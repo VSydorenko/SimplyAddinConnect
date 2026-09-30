@@ -256,6 +256,19 @@ CertId = ""; Кандидатів = 0;
 **У `keyUsage` присутні ЛИШЕ виставлені біти** (`extension-helper-json.cpp:412-417`): відсутність
 `digitalSignature` означає «не підписний», а не «невідомо».
 
+> **`CERT_INFO` і `LIST_CERTS` — різні форми, класифікатор — один.** `LIST_CERTS` із
+> `showCertInfos: true` віддає **пласкі** поля прямо в `certInfos[]`: `isCa` — лише коли в
+> `basicConstraints` виставлено `cA` (`list-certs.cpp:57`), і `keyUsage` окремим об'єктом
+> `{"digitalSignature": true, …}` (`list-certs.cpp:135-136`). У `CERT_INFO` пласких полів
+> **немає**: замість них — масив `extensions`, де кожне відоме розширення розкодоване в
+> `decoded {id, value}` (`store-json.cpp:232` `extensionsToJson`, `:57`
+> `extn_json_add_decoded`) — `id = "keyUsage"` з бітами у `value`, `id = "basicConstraints"`
+> з `value.cA`. **Виміряно в споживача, 2026-09-24 [споживач]:** класифікатор, написаний під
+> форму `LIST_CERTS` (`Інфо.isCa`, `Інфо.keyUsage.digitalSignature`), на `CERT_INFO` не
+> знаходив підписного сертифіката ніколи — цих полів там просто нема. Правило: класифікатор
+> лишається один, а `CERT_INFO` приводиться до форми `LIST_CERTS` в одному місці, а не
+> дублюється під кожну форму окремо.
+
 #### Запасний шлях — перебір `keyId2` → `id`
 
 Лишається для контейнерів, до яких сертифіката немає **взагалі** — ні в базі, ні всередині.
@@ -565,7 +578,8 @@ TSP-адресу бібліотека бере **з сертифіката пі�
 [`.claude/skills/ecp-testing-without-1c`](../../.claude/skills/ecp-testing-without-1c/SKILL.md).
 
 > Тестовий ланцюг сертифікатів **прострочений** (тому в сценаріях скрізь `offline:true` +
-> `ignoreCertStatus:true`, а `VERIFY` — у режимі STRUCT). Для бойового підпису потрібні чинні
+> `ignoreCertStatus:true` — опції `SIGN`, — а `VERIFY` іде в режимі STRUCT, який строку дії
+> сертифіката не перевіряє незалежно від жодних опцій). Для бойового підпису потрібні чинні
 > ключ і сертифікат.
 
 **Перевірка §4.3 з РЕАЛЬНОЇ 1С — тестова обробка `bin/Release/SimplyAddinConnect.epf`.** Харнес
@@ -802,8 +816,11 @@ UAPKI (не вдалось підписати квитанцію/еталон).
 > невідомий шлях, порядок перевірок `/fs/doc` (номер раніше за стан зміни — **[припущення]**),
 > формат відмови (Опис допускає і текст, і квитанцію — звідси `rejectFormat`), стала частина тексту
 > коду 7. Квитанції й `Data` тип 2 підписані **простроченим** тестовим ключем — перевірка в 1С лише
-> STRUCT з `ignoreCertStatus`. Поза обсягом: `/fs/pck` і офлайн, `?resultAsJson=true`, `415`,
-> команди `Check`/`ZRep` без `Ext`, сторно й `DOCTYPE 1..3` у підсумках.
+> STRUCT, і саме тому проходить попри прострочення (§6); `ignoreCertStatus` тут ні до чого — це
+> опція `SIGN`, а не `VERIFY` (`api/verify.cpp`, `parse_verify_options` бере лише
+> `validationType`, `onlyCrl`, `verifySignerInfoIndex`). Поза обсягом: `/fs/pck` і офлайн,
+> `?resultAsJson=true`, `415`, команди `Check`/`ZRep` без `Ext`, сторно й `DOCTYPE 1..3` у
+> підсумках.
 
 ---
 
