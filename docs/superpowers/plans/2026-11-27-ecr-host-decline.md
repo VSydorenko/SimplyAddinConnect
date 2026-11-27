@@ -15,7 +15,7 @@
 
 ## Глобальні обмеження
 
-- Наявні рівні гейта лишаються зеленими: `run_tests.ps1 x64` і `x86`, повна збірка `-WithUAPKI -WithTests`. Наявні `CHECK`, що чекали протокольні коди в `code` (`"0000"`, `"1001"`, `"1002"`), **переписуються на категорії** (`OK`, `CANCELLED_ON_TERMINAL`, `TERMINAL_ERROR`) і не видаляються. Їх перелік — `git grep -n 'code == "\(0000\|1001\|1002\)"' tests/`.
+- Наявні рівні гейта лишаються зеленими: `run_tests.ps1 x64` і `x86`, повна збірка `-WithUAPKI -WithTests`. Наявні `CHECK`, що чекали протокольні коди в `code` (`"0000"`, `"1001"`, `"1002"`), **переписуються на категорії** (`OK`, `CANCELLED_ON_TERMINAL`, `TERMINAL_ERROR`) і не видаляються. Перелік — `git grep -nE '[Cc]ode[^;]*== "[0-9]' tests/`. Він ловить і `factsCode` (`tests/ecr_privatjson_selftest.cpp:1345`, гілка `if (gotForeign)`, яка виконується не в кожному прогоні: її правити обов'язково, навіть якщо прогін зелений).
 - Числа `ПолучитьОшибку` 0…18 не рухаються (`BpoFacadeBase.cpp:26-30`, коментар таблиці).
 - Тести — мінімум (глобальне правило): лише контракт між сторонами, інваріант грошей і один контроль харнеса. Кожен новий `CHECK` проходить негативну верифікацію (`docs/architecture/testing-rules.md`, правило 1): тимчасово повернути дефект, побачити червоне, повернути.
 - Логування — лише макроси `ServiceTools.h`; конвенції `AGENTS.md`. Нові `.cpp` не додаються; якщо все ж додасте — `/utf-8` у `CMake/compiler_settings.cmake`.
@@ -28,6 +28,9 @@
 | Р1 | Тести B3/B6 реєструють обробники **in-process** у `ecr_native_host` (`tests/ecr_native_host.cpp:160-189`, `TerminalEmulator::OnRequest`). Консольний емулятор (B4) — лише для ручного тесту з 1С. Через це B3 і B6 від B4 не залежать. | §3: прибрати B4 з «Depends on» B2/B3/B6 — задача 0 |
 | Р2 | Категорія для `PARTIAL_APPROVED` у **JSON-API** — `ok:true`; автоскасування лише в `AcquiringFacadeBase::RunPurchase` (синхронна команда БПО). `НачатьОплату` віддає `PARTIAL_APPROVED` без скасування. | немає (спека §5.3) |
 | Р3 | Машинні поля 22/23/24 (`invoiceNumber`, `rrn`, `approvedAmount`, `requestedAmount`, `cancelCode`) зберігає `BpoFacadeBase` поруч із `lastErrorCode_`/`lastErrorDesc_` і чистить у `ClearError`. Окремого сховища немає. | немає (спека §5.3) |
+| Р5 | Порушення протоколу (`error:false` з кодом відмови) драйвер позначає в `payload.protocolViolation:true` поруч із `WARN`. Без цього фасад не відрізнить 23 від 24: прапорця `error` конверт не несе. | §5.1, §5.3: додати поле — задача 0 |
+| Р6 | Таймаут/desync-фікс для `Withdrawal` стоїть в `ExecuteInternal` за `method == "Withdrawal"`, а не в обгортці `Withdrawal()`. Тоді тест через `Execute("Withdrawal", …, короткий таймаут)` його покриває. | немає |
+| Р7 | Часткове повернення обробляє `AcquiringFacadeBase::RunRefund`. Через нього ж іде відкат «Отмена» (`AcquiringFacadeBase.cpp:66`), тож лямбди фасадів 3004/4000 не чіпаються. | немає |
 | Р4 | Відповідність «(`TargetKey`, `MerchantIndex`) → номер мерчанта» тримає `EcrPrivatJsonDriver` (знімок долі будує він). `MerchantIndex` і `TargetKey` йому передає `EcrPrivatJsonAcquiring::Open`. | немає (спека §5.6) |
 
 ## Інтерфейси
@@ -47,11 +50,11 @@
 |---|---|
 | `ok:true` неможливий при `rc` ∉ {0, 10, порожній}, окрім `GetReceiptInfo` | матриця `MapResult` (задача 1). Мутація: повернути `ok = !error` → рядок `error:false`+`0005` червоніє |
 | `GetReceiptInfo` з `rc` відмови лишається `ok:true` (факт) | той самий рядок матриці. Мутація: прибрати виняток для `GetReceiptInfo` → червоніє |
-| відмова банку `0017` не дає 17 | `ecr_native_host` (задача 3). Мутація: повернути числовий прохід у `CodeToInt` → 17 замість 19 |
-| БПО не повертає `true` на `PARTIAL_APPROVED` | `ecr_native_host`: partial → 22. Мутація: прибрати виклик `CancelByReceipt` → `true` |
-| 23 лише для однозначної відмови `Withdrawal`, решта → 24 | `ecr_native_host`: `Withdrawal` `error:true`+`0005` → 23; `1000` → 24; drop → 24. Мутація: поміняти гілки → червоніє |
-| обрив `Withdrawal` не лишає `Connecting` назавжди | `ecr_native_host`: після drop → 24 наступна `Оплата` → `true`. Мутація: прибрати `EnsureRecoveryRunning` → `RECONNECTING` |
-| `Withdrawal` поза `IsFinancial` | той самий тест drop: 24, а не 17 |
+| відмова банку `0017` не дає 17 | `ecr_native_host` (задача 3). Мутація: `MapResult` кладе сирий `rc` у `code` (як зараз, `EcrPrivatJsonDriver.cpp:337`) → 17 замість 19 |
+| БПО не повертає `true` на `PARTIAL_APPROVED` — ні оплата, ні повернення, ні «Отмена» | `ecr_native_host`: `Purchase` partial → 22; `Refund` `0010` → 23; «Отмена»→`Refund` `0010` → 23. Мутація: прибрати виклик `CancelByReceipt` / гілку в `RunRefund` → `true` |
+| 23 лише для однозначної відмови `Withdrawal`, решта → 24 | `ecr_native_host`: `Withdrawal` `error:true`+`0005` → 23; `error:false`+`05` → 24 (Р5); `1000` → 24; drop → 24. Мутація: ігнорувати `protocolViolation` → `error:false`+`05` дає 23 |
+| `Connecting` без виконавця не лишається назавжди | `ecr_privatjson_selftest` (задача 2), детерміновано: через тестовий шов `Connecting` при вже завершеному джобі відновлення → одна команда → `RECONNECTING` → `Ready` без нових команд. Мутація: прибрати `EnsureRecoveryRunning` у гілці `RECONNECTING` → `Connecting` лишається. Простий Timeout і drop дефекту не відтворюють: їх лікує хук `up` (`EcrPrivatJsonDriver.cpp:199`) |
+| `Withdrawal` поза `IsFinancial` | `ecr_native_host`, тест drop: `cancelCode` у `ПоследняяОшибкаJSON` = `DISCONNECTED`, а не `UNKNOWN_OUTCOME`, і `generation` у `ИсходПоследнейОперацииJSON` не зріс. Мутація: додати `Withdrawal` в `IsFinancial` → `UNKNOWN_OUTCOME` (число 24 тут нічого не доводить, бо обидва варіанти дають 24) |
 | `ПоследняяОшибкаJSON` не чіпає `lastError` | повторний `ПолучитьОшибку` після неї дає те саме число (задача 3) |
 | операція не йде з чужим/дефолтним `merchantId` | `ecr_native_host`: `MerchantIndex=2` на всіх семи шляхах спеки §3 B6. Мутація: забути `StartPurchase` → червоніє |
 | чек іншого мерчанта не дає `match`; `Refund` відповідність не поповнює; розбіжність → `unknown` | `ecr_privatjson_selftest` (задача 4), три значення + переживає `Close`/`Open` |
@@ -71,16 +74,19 @@
 
 ## Задача 0
 
-**Що:** перевірити, що якорі спеки §5.1–§5.6 і цього плану існують на HEAD гілки (номери рядків — `cd8e9be`; код гілкою ще не змінено). Внести в спеку поправку Р1: B2/B3/B6 залежать від B4 лише за ручним тестом, done-when B3/B6 — in-process обробники `ecr_native_host`.
+**Що:** перевірити, що якорі спеки §5.1–§5.6 і цього плану існують на HEAD гілки (номери рядків — `cd8e9be`; код гілкою ще не змінено). Внести в спеку дві поправки:
+- Р1: B2/B3/B6 залежать від B4 лише за ручним тестом; done-when B3/B6 — in-process обробники `ecr_native_host`;
+- Р5: поле `payload.protocolViolation` у §5.1, а в §5.3 рядок 23 — «`BANK_DECLINED` без `protocolViolation`».
+
 **Файли:** спека, цей план.
-**Done-when:** `python scripts/check-doc-anchors.py --quiet` зелений; у спеці §3 B4 не стоїть у «Depends on» B2/B3/B6; diff спеки — лише цей рядок і примітка.
+**Done-when:** `python scripts/check-doc-anchors.py --quiet` зелений; у спеці §3 B4 не стоїть у «Depends on» B2/B3/B6; `protocolViolation` названо в §5.1 і §5.3; diff спеки — лише ці правки.
 **Перевірка:** лише документи.
 
 ## Задача 1
 
 **Що:** спека §5.1 повністю.
 - `ResultEnvelope` + `ToJson` (`src/platform/ResultEnvelope.h`, `.cpp`).
-- `MapResult` (`EcrPrivatJsonDriver.cpp:319-341`) з окремою гілкою `GetReceiptInfo`, нормалізацією `rc`, `WARN` на `error:false`+відмова.
+- `MapResult` (`EcrPrivatJsonDriver.cpp:319-341`) з окремою гілкою `GetReceiptInfo`, нормалізацією `rc`, `WARN` + `payload.protocolViolation:true` на `error:false`+відмова (Р5). Транспортні статуси (`DISCONNECTED`, `STOPPED`, …) лишаються категоріями до розбору кадру, бо на них спирається `:638`.
 - `requestedAmount` у `EcrPrivatJsonDriver::Purchase`; `deviceCode`/`source` у події `result` (`:509`); `factsCode` знімка (`:779`) несе категорію.
 - Переписати наявні `CHECK` на протокольні коди (глобальні обмеження).
 
@@ -93,10 +99,13 @@
 - `EcrPrivatJsonDriver::Withdrawal(invoiceNumber)` через `Execute`; порожній номер → `BAD_INPUT` до дроту.
 - `IAcquiringDriver::CancelByReceipt` + реалізація в `EcrPrivatJsonAcquiring`.
 - `IsFinancial` **не** розширювати; коментар над ним (`:702-711`) оновити з причиною зі спеки §5.2.
-- При `Timeout`/desync `Withdrawal` — `SetLinkState(Connecting,"timeout")` + `EnsureRecoveryRunning()`.
+- При `Timeout`/desync `Withdrawal` — `SetLinkState(Connecting,"timeout")` + `EnsureRecoveryRunning()`, в `ExecuteInternal` (Р6).
 - У гілці `!IsReady()` → `RECONNECTING` (`:446-447`) — `EnsureRecoveryRunning()` перед поверненням.
 
-**Done-when:** `ecr_privatjson_selftest`: `Withdrawal` іде на дріт з `invoiceNumber`; порожній дає `BAD_INPUT` без дроту; після `Timeout` `Withdrawal` стан повертається в `Ready` без нової команди (`LinkState` спостерігається через подію `connection` або `IsReady`). Наявні тести життєвого циклу (`ThreeStates`, `ReconnectByHand`, `Gate*`) зелені — правка гілки `RECONNECTING` їх зачіпає.
+**Done-when:** `ecr_privatjson_selftest`:
+- `Withdrawal` іде на дріт з `invoiceNumber`; порожній дає `BAD_INPUT` без дроту;
+- детермінований тест самозцілення `Connecting` (рядок інваріантів), з негативною верифікацією на виклику в гілці `RECONNECTING`. Тестовий шов — наявний доступ selftest до драйвера (за зразком `TestLinkEpochRejectsStaleReady`, `tests/ecr_privatjson_selftest.cpp:492`) або вузький тестовий хук без `#ifdef`;
+- наявні тести життєвого циклу (`ThreeStates`, `ReconnectByHand`, `Gate*`) зелені, бо правка гілки `RECONNECTING` їх зачіпає.
 **Перевірка:** як задача 1.
 
 ## Задача 3
@@ -104,8 +113,10 @@
 **Що:** спека §5.3.
 - `BpoFacadeBase`: `CodeToInt` без числового проходу (`:31-35`), категорії 19–24; `SetError` з `source`/`deviceCode`/машинними полями (Р3); `MapEnvToBool` бере їх з конверта; метод `LastErrorJSON`/`ПоследняяОшибкаJSON`; текст помилки з кодом пристрою.
 - `AcquiringFacadeBase::RunPurchase`: автоскасування за таблицею спеки §5.3 (22/23/24).
-- `Refund` з `PARTIAL_APPROVED` → 23.
+- `Refund` з `PARTIAL_APPROVED` → 23 в `AcquiringFacadeBase::RunRefund` (Р7).
+- Розрізнення 23/24 для `BANK_DECLINED` — за `payload.protocolViolation` (Р5).
 - Фасади 3004/4000 не змінюються, окрім того, що вже йде через спільну точку.
+- У тесті треба додати обробники `Withdrawal`, `Audit`, `Verify`: зараз їх там немає. Обробники міняються після `Start`, як у `ecr_native_host.cpp:609,698`.
 
 **Done-when:** `ecr_native_host` (фасад 3004, in-process обробники), кожен пункт — один `CHECK`:
 - `Purchase` `error:true`+`0005` → `false`, 19, `deviceCode "0005"` у `ПоследняяОшибкаJSON`;
@@ -113,8 +124,10 @@
 - `error:false`+`05` → `false`, 19;
 - partial + `Withdrawal` `0000` → 22;
 - partial + `Withdrawal` `error:true`+`0005` → 23 з `invoiceNumber`;
+- partial + `Withdrawal` `error:false`+`05` → 24;
 - partial + `1000` → 24;
-- partial + drop на `Withdrawal` → 24, далі `Оплата` → `true`;
+- partial + drop на `Withdrawal` → 24, `cancelCode = DISCONNECTED`, `generation` знімка не зріс, далі `Оплата` → `true`;
+- `Возврат` з `0010` → 23; «Отмена» (відкат на `Refund`) з `0010` → 23;
 - повторний `ПолучитьОшибку` після `ПоследняяОшибкаJSON` — те саме число.
 
 Фасад 4000: одна перевірка «відмова → 19». Наявний `CHECK(code == 3)` (`:581`) і `== 17` (`:651`) зелені.
