@@ -1,6 +1,8 @@
 #pragma once
+#include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <string>
 #include <chrono>
 #include <atomic>
@@ -34,6 +36,7 @@ struct OperationIntent {
     std::string amount;      ///< рядком, як пішло на дріт (MoneyToString)
     std::string rrn;         ///< для Refund; інакше порожньо
     std::string requestId;   ///< ИдентификаторЗапроса з 1С, прозорий; "" якщо не задано
+    std::string merchantIndex;   ///< індекс мерчанта на дроті (merchantId запиту); "" = "0"/не задано (спека §5.6)
     std::chrono::system_clock::time_point startedAt{};
 };
 
@@ -136,6 +139,11 @@ public:
     /// одноразово на вході наступної фінансової операції.
     void SetRequestId(std::string id);
 
+    /// Ключ цілі (TargetKey фасаду), під яким драйвер тримає відповідність «(ключ, індекс мерчанта) ->
+    /// номер мерчанта банку» (спека ecr-host-decline §5.6). Ставить Open адаптера. Відповідність НЕ скидається
+    /// ні тут, ні в Connect/Disconnect: вона живе стільки, скільки драйвер.
+    void SetTargetKey(std::string key);
+
     /// Тестові шви (у продакшені не викликаються).
     using TransportFactory = std::function<std::unique_ptr<ITransport>(const EcrConnParams&)>;
     /// Підмінити фабрику транспорту (стаб Send<0 без закриття сокета). Ставити ДО Connect.
@@ -145,7 +153,8 @@ public:
     /// тесту №25, щоб джоб гарантовано ДІЙШОВ до backoff-сну, а не стояв у чеканні відповіді.
     void SetOutcomeTimingForTest(int idleWaitMs, int syncWaitMs, int pingTimeoutMs = -1);
     /// Зафіксувати намір БЕЗ старту джоба - модель вікна «Pending без виконавця» (спека §4.4).
-    void MarkPendingForTest(const std::string& method, const std::string& amount, const std::string& reason);
+    void MarkPendingForTest(const std::string& method, const std::string& amount, const std::string& reason,
+                            const std::string& merchantIndex = std::string{});
     /// Детермінований тест №23-біс (рев'ю Task 4, I1): хук викликається в EnsureReady МІЖ
     /// отриманням Response/Busy на Ping і SetLinkState(Ready, "", epoch) - у вікні, де тест сам
     /// рве з'єднання, епоха встигає піти вперед, і Ready записується зі СВІДОМО застарілим
@@ -251,9 +260,15 @@ private:
     /// з'ясування долі. code валідний ЛИШЕ при Response; інакше не чіпається.
     RequestStatus PollStatusOnce(int& code);
 
-    mutable std::mutex outcomeMutex_;   ///< lastOutcome_ + pendingRequestId_
+    mutable std::mutex outcomeMutex_;   ///< lastOutcome_ + pendingRequestId_ + targetKey_ + merchantNames_
     LastOutcome        lastOutcome_;
     std::string        pendingRequestId_;
+    std::string        targetKey_;      ///< ключ цілі для merchantNames_ (SetTargetKey)
+    /// (targetKey_, індекс мерчанта) -> номер мерчанта банку з params.merchant успішної Purchase
+    /// (спека §5.6, рішення Р4). Живе стільки, скільки драйвер: не чиститься в Connect/Disconnect.
+    std::map<std::pair<std::string, std::string>, std::string> merchantNames_;
+    /// Поповнити відповідність з успішної Purchase/StartPurchase; розбіжність видаляє запис (WARN).
+    void LearnMerchant(const std::string& merchantIndex, const std::string& merchantName);
 
     /// Єдина точка зміни стану зв'язку. Пишуть три потоки: dispatcher-хук, фоновий джоб
     /// і потік 1С. reason - для події; epoch береться до участі ЛИШЕ для Ready: Ping зі

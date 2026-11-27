@@ -32,6 +32,15 @@ void FillPaymentDefaults(nlohmann::json& p, bool withFacepay) {
     if (withFacepay && !p.contains("facepay")) p["facepay"] = "false";
 }
 
+// Індекс мерчанта, що йде на дріт у запиті. "0", порожнє й відсутнє - «усі мерчанти», у знімку й
+// відповідності це порожній рядок (спека §5.6: порожній MerchantIndex дає unknown).
+std::string WireMerchantIndex(const nlohmann::json& params) {
+    if (!params.is_object() || !params.contains("merchantId") || !params["merchantId"].is_string())
+        return std::string{};
+    const std::string v = params["merchantId"].get<std::string>();
+    return v == "0" ? std::string{} : v;
+}
+
 // ISO 8601 UTC із мілісекундами. Дефолтний time_point (наміру не було) -> порожній рядок,
 // щоб 1С не бачила фальшиве "1970-01-01".
 std::string IsoUtc(std::chrono::system_clock::time_point tp) {
@@ -552,6 +561,7 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         intent.amount    = params.is_object() ? params.value("amount", std::string{}) : std::string{};
         intent.rrn       = params.is_object() ? params.value("rrn", std::string{}) : std::string{};
         intent.requestId = requestId;
+        intent.merchantIndex = WireMerchantIndex(params);
         intent.startedAt = startedAt;
         // Після Timeout primary супервізор DeviceSession негайно робить connected_=false і
         // Close->Open (DeviceSession.cpp:436-447), навіть якщо TCP був живий. Отже «зв'язок є»
@@ -585,6 +595,14 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
             EnsureRecoveryRunning();
         }
         env = MapResult(r, method);
+        // Відповідність мерчанта (спека §5.6, Р4): лише успішна Purchase/StartPurchase. Refund джерелом
+        // не є: повернення йде за rrn, і на чужий rrn протокол не каже, чий номер прийде.
+        if (method == "Purchase" && env.ok && env.payload.is_object() && env.payload.contains("merchant")
+            && env.payload["merchant"].is_string()) {
+            const std::string idx = WireMerchantIndex(params);
+            const std::string name = env.payload["merchant"].get<std::string>();
+            if (!idx.empty() && !name.empty()) LearnMerchant(idx, name);
+        }
     }
     // Завершення операції → у 1С (фінальний результат: approved/declined/помилка).
     EmitEvent("result", { {"ok", env.ok}, {"code", env.code}, {"description", env.description},
@@ -810,6 +828,33 @@ void EcrPrivatJsonDriver::SetRequestId(std::string id) {
     pendingRequestId_ = std::move(id);
 }
 
+void EcrPrivatJsonDriver::SetTargetKey(std::string key) {
+    std::lock_guard<std::mutex> lk(outcomeMutex_);
+    targetKey_ = std::move(key);
+}
+
+void EcrPrivatJsonDriver::LearnMerchant(const std::string& merchantIndex, const std::string& merchantName) {
+    bool mismatch = false;
+    std::string previous;
+    {
+        std::lock_guard<std::mutex> lk(outcomeMutex_);
+        const auto key = std::make_pair(targetKey_, merchantIndex);
+        auto it = merchantNames_.find(key);
+        if (it == merchantNames_.end()) {
+            merchantNames_[key] = merchantName;
+        } else if (it->second != merchantName) {
+            // Не перезаписуємо: компонента невідповідності не довіряє в жоден бік. Наступні знімки
+            // дають unknown, доки наступна Purchase не дасть номер знову.
+            previous = it->second;
+            merchantNames_.erase(it);
+            mismatch = true;
+        }
+    }
+    if (mismatch)
+        NEUTRAL_REPORT_WARN("ECRPrivatJSON", "Номер мерчанта для індексу " + merchantIndex + " змінився ("
+                            + previous + " -> " + merchantName + "); відповідність скинуто");
+}
+
 void EcrPrivatJsonDriver::SetTransportFactoryForTest(TransportFactory f) { transportFactory_ = std::move(f); }
 
 void EcrPrivatJsonDriver::SetOutcomeTimingForTest(int idleWaitMs, int syncWaitMs, int pingTimeoutMs) {
@@ -819,10 +864,11 @@ void EcrPrivatJsonDriver::SetOutcomeTimingForTest(int idleWaitMs, int syncWaitMs
 }
 
 void EcrPrivatJsonDriver::MarkPendingForTest(const std::string& method, const std::string& amount,
-                                             const std::string& reason) {
+                                             const std::string& reason, const std::string& merchantIndex) {
     OperationIntent intent;
     intent.method    = method;
     intent.amount    = amount;
+    intent.merchantIndex = merchantIndex;
     intent.startedAt = std::chrono::system_clock::now();
     MarkPending(intent, reason);
 }
@@ -857,8 +903,20 @@ nlohmann::json EcrPrivatJsonDriver::OutcomeSnapshotJson() {
     const bool channel = IsConnected();          // ПОЗА локом: чіпає сесію, не lastOutcome_
     const char* link   = LinkStateNameNow();     // ПОЗА локом: бере linkMutex_ (див. оголошення)
     std::lock_guard<std::mutex> lk(outcomeMutex_);
+    // merchantCheck (спека §5.6): чи факти належать нашому мерчанту. unknown - номера немає (індекс
+    // порожній, відповідність ще не поповнена за життя драйвера, у facts немає merchant).
+    const char* merchantCheck = "unknown";
+    if (!lastOutcome_.intent.merchantIndex.empty() && lastOutcome_.state == OutcomeState::Resolved
+        && lastOutcome_.facts.payload.is_object() && lastOutcome_.facts.payload.contains("merchant")
+        && lastOutcome_.facts.payload["merchant"].is_string()) {
+        const std::string factsMerchant = lastOutcome_.facts.payload["merchant"].get<std::string>();
+        auto it = merchantNames_.find(std::make_pair(targetKey_, lastOutcome_.intent.merchantIndex));
+        if (!factsMerchant.empty() && it != merchantNames_.end())
+            merchantCheck = (it->second == factsMerchant) ? "match" : "mismatch";
+    }
     return nlohmann::json{
         {"state",      OutcomeStateName(lastOutcome_.state)},
+        {"merchantCheck", merchantCheck},
         {"generation", lastOutcome_.generation},
         {"reason",     lastOutcome_.reason},
         {"intent", nlohmann::json{
@@ -866,6 +924,7 @@ nlohmann::json EcrPrivatJsonDriver::OutcomeSnapshotJson() {
             {"amount",    lastOutcome_.intent.amount},
             {"rrn",       lastOutcome_.intent.rrn},
             {"requestId", lastOutcome_.intent.requestId},
+            {"merchantIndex", lastOutcome_.intent.merchantIndex},
             {"startedAt", IsoUtc(lastOutcome_.intent.startedAt)}}},
         {"terminalIdle", lastOutcome_.terminalIdle},
         // facts - сирі поля §5.30 як є; null, поки доля не з'ясована.

@@ -26,6 +26,8 @@ int main() {
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <map>
+#include <mutex>
 
 #include <nlohmann/json.hpp>
 
@@ -619,6 +621,8 @@ int main() {
             // Стоїть ДО блоку обриву з 17: там лишається намір, гейт якого відбив би оплати тут.
             if (idxPay >= 0 && !deviceId.empty()) {
                 long idxLastErr = bpo->FindMethod(L"GetLastError");
+                const long idxBpoConnM = bpo->FindMethod(L"Connect");
+                const long idxBpoDiscM = bpo->FindMethod(L"Disconnect");
                 long idxLastErrJson = bpo->FindMethod(L"ПоследняяОшибкаJSON");   // кириличне ім'я: /utf-8 під контролем
                 long idxRefund = bpo->FindMethod(L"ReturnPaymentByPaymentCard");
                 long idxOc = bpo->FindMethod(L"InquireLastOutcome");
@@ -816,6 +820,161 @@ int main() {
                                        R"("rrn":"555000222","approvalCode":"B67890","pan":"444455**1234",)"
                                        R"("amount":"100.50","receiptText":"ПОВЕРНЕННЯ"},"error":false})");
                 });
+
+                // ---- B6 «Мерчант» (#34, спека ecr-host-decline §5.6): merchantId на дроті для семи шляхів ----
+                // Обробники in-process запам'ятовують merchantId запиту (рішення Р1 плану). Стоїть ДО блоку обриву з 17.
+                {
+                    std::mutex mm;
+                    std::map<std::string, std::string> seen;   // метод -> merchantId останнього запиту
+                    auto record = [&](const char* method, const std::string& response) {
+                        const std::string name = method;
+                        emu.OnRequest(method, [&mm, &seen, name, response](const json& q) {
+                            std::lock_guard<std::mutex> lk(mm);
+                            seen[name] = (q.contains("params") && q["params"].is_object())
+                                             ? q["params"].value("merchantId", std::string("<немає>")) : std::string("<немає>");
+                            return response;
+                        });
+                    };
+                    record("Purchase", R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"77",)"
+                                       R"("rrn":"555000111","approvalCode":"A12345","pan":"444455**1234",)"
+                                       R"("amount":"100.50","receiptText":"СЛІП\nрядок 2"},"error":false})");
+                    record("Refund", R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"78",)"
+                                     R"("rrn":"555000222","approvalCode":"B67890","pan":"444455**1234",)"
+                                     R"("amount":"100.50","receiptText":"ПОВЕРНЕННЯ"},"error":false})");
+                    record("Audit", R"({"method":"Audit","params":{"responseCode":"0000","receipt":"X"},"error":false})");
+                    record("Verify", R"({"method":"Verify","params":{"responseCode":"0000","receipt":"Z"},"error":false})");
+                    auto seenOf = [&](const char* method) {
+                        std::lock_guard<std::mutex> lk(mm);
+                        auto it = seen.find(method);
+                        return it == seen.end() ? std::string("<не було запиту>") : it->second;
+                    };
+                    auto clearSeen = [&] { std::lock_guard<std::mutex> lk(mm); seen.clear(); };
+                    // Нове значення мерчанта діє з наступного Подключить: знімок робить Open.
+                    auto reconnectWith = [&](const std::string& merchant) -> bool {
+                        bool rb = false; std::string rs; bool gs = false;
+                        callFunc(bpo, idxBpoDiscM, { deviceId }, rb, rs, gs);
+                        callFunc(bpo, idxSetParam, { "MerchantIndex", merchant }, rb, rs, gs);
+                        tVariant p; tVarInit(&p);
+                        tVariant ret; tVarInit(&ret);
+                        bpo->CallAsFunc(idxBpoConnM, &ret, &p, 1);
+                        if (p.vt == VTYPE_PWSTR && p.pwstrVal) free(p.pwstrVal);
+                        return ret.vt == VTYPE_BOOL && ret.bVal;
+                    };
+                    auto asyncDone = [&] {
+                        long idxState = bpo->FindMethod(L"OperationState");
+                        for (int i = 0; i < 1000; ++i) {
+                            tVariant ret; tVarInit(&ret);
+                            bpo->CallAsFunc(idxState, &ret, nullptr, 0);
+                            const long st = (ret.vt == VTYPE_I4) ? ret.lVal : (long)ret.dblVal;
+                            if (st == 3 || st == 4) return st == 3;
+                            Sleep(20);
+                        }
+                        return false;
+                    };
+                    // Сім шляхів: Purchase, Refund, «Отмена»->Refund, StartPurchase, StartRefund, Audit, Verify.
+                    auto runSevenPaths = [&](const std::string& expected, const char* label) {
+                        const std::string tag = std::string("L3-bpo: merchantId ") + label;
+                        clearSeen();
+                        { const bool rb = pay(100.50);
+                          CHECK(rb && seenOf("Purchase") == expected, (tag + " - Оплата (Purchase)").c_str()); }
+                        clearSeen();
+                        { const bool rb = refund(100.50, "555000111");
+                          CHECK(rb && seenOf("Refund") == expected, (tag + " - Возврат (Refund)").c_str()); }
+                        clearSeen();
+                        { bool rb = false; std::string slip; callVoid("555000111", rb, slip);
+                          CHECK(rb && seenOf("Refund") == expected, (tag + " - Отмена (відкат на Refund)").c_str()); }
+                        clearSeen();
+                        { tVariant a; tVarInit(&a); a.vt = VTYPE_R8; a.dblVal = 10.0;
+                          tVariant ret; tVarInit(&ret);
+                          bpo->CallAsFunc(bpo->FindMethod(L"StartPurchase"), &ret, &a, 1);
+                          const bool started = ret.vt == VTYPE_BOOL && ret.bVal;
+                          const bool done = started && asyncDone();
+                          CHECK(done && seenOf("Purchase") == expected, (tag + " - НачатьОплату (StartPurchase)").c_str()); }
+                        clearSeen();
+                        { tVariant a[2]; tVarInit(&a[0]);
+                          a[0].vt = VTYPE_R8; a[0].dblVal = 10.0;
+                          setInStr(a[1], u8to16("555000111"));
+                          tVariant ret; tVarInit(&ret);
+                          bpo->CallAsFunc(bpo->FindMethod(L"StartRefund"), &ret, a, 2);
+                          if (a[1].vt == VTYPE_PWSTR && a[1].pwstrVal) free(a[1].pwstrVal);
+                          const bool started = ret.vt == VTYPE_BOOL && ret.bVal;
+                          const bool done = started && asyncDone();
+                          CHECK(done && seenOf("Refund") == expected, (tag + " - НачатьВозврат (StartRefund)").c_str()); }
+                        clearSeen();
+                        { bool rb = false; std::string rs; bool gs = false;
+                          callFunc(bpo, bpo->FindMethod(L"DoAdditionalAction"), { "XReport" }, rb, rs, gs);
+                          CHECK(rb && seenOf("Audit") == expected, (tag + " - X-звіт (Audit)").c_str()); }
+                        clearSeen();
+                        { tVariant p[2];
+                          for (auto& v : p) tVarInit(&v);
+                          setInStr(p[0], u8to16(deviceId));
+                          tVariant ret; tVarInit(&ret);
+                          bpo->CallAsFunc(bpo->FindMethod(L"CardDayTotals"), &ret, p, 2);
+                          for (auto& v : p) if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+                          const bool rb = ret.vt == VTYPE_BOOL && ret.bVal;
+                          CHECK(rb && seenOf("Verify") == expected, (tag + " - ИтогиДняПоКартам (Verify)").c_str()); }
+                    };
+
+                    // Доказ стану (правило 2): зв'язок ready, наміру немає - інакше гейт 17 відбив би оплати.
+                    {
+                        bool ready = false;
+                        for (int i = 0; i < 1000 && !ready; ++i) {
+                            const json oc = outcome();
+                            ready = oc.value("linkState", std::string{}) == "ready" && oc.value("state", std::string{}) == "none";
+                            if (!ready) Sleep(20);
+                        }
+                        CHECK(ready, "L3-bpo: merchantId - перед блоком зв'язок ready, наміру немає");
+                    }
+                    CHECK(reconnectWith("2"), "L3-bpo: Подключить з MerchantIndex=2 -> true");
+                    runSevenPaths("2", "2 на дроті");
+                    // TargetKey не залежить від MerchantIndex: ТестУстройства бачить ту саму ціль, текст не міняється.
+                    {
+                        bool sb = false; std::string ss; bool sg = false;
+                        callFunc(bpo, idxSetParam, { "MerchantIndex", "5" }, sb, ss, sg);
+                        tVariant t[2];
+                        for (auto& v : t) tVarInit(&v);
+                        tVariant tret; tVarInit(&tret);
+                        bpo->CallAsFunc(idxTest, &tret, t, 2);
+                        const std::string text = (t[0].vt == VTYPE_PWSTR && t[0].pwstrVal)
+                            ? u16to8(reinterpret_cast<const wchar_t*>(t[0].pwstrVal), t[0].wstrLen) : std::string{};
+                        for (auto& v : t) if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+                        const std::string suffix = "(tcp://127.0.0.1:" + std::to_string(emu.Port()) + ")";
+                        std::printf("  РезультатТеста (MerchantIndex змінено): %s\n", text.c_str());
+                        CHECK(tret.vt == VTYPE_BOOL && tret.bVal && text.size() >= suffix.size()
+                              && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0,
+                              "L3-bpo: зміна MerchantIndex не змінює TargetKey (ціль у ТестУстройства та сама)");
+                        // Знімок: до наступного Подключить на дріт іде 2, а не змінене значення 5.
+                        clearSeen();
+                        const bool rb = pay(100.50);
+                        CHECK(rb && seenOf("Purchase") == "2",
+                              "L3-bpo: значення, змінене після Подключить, не діє до наступного Подключить");
+                    }
+                    CHECK(reconnectWith(""), "L3-bpo: Подключить з порожнім MerchantIndex -> true");
+                    runSevenPaths("0", "порожній -> 0 на дроті");
+                    // 0 і нечислове - BAD_INPUT на Подключить, ПолучитьОшибку = 12.
+                    { const bool rb = reconnectWith("0");
+                      CHECK(!rb && lastErr() == 12, "L3-bpo: MerchantIndex=0 -> Подключить Ложь, BAD_INPUT (12)"); }
+                    { const bool rb = reconnectWith("abc");
+                      CHECK(!rb && lastErr() == 12, "L3-bpo: MerchantIndex=abc -> Подключить Ложь, BAD_INPUT (12)"); }
+                    // Повертаємо штатний стан для наступних блоків: без мерчанта, підключено, штатні відповіді.
+                    CHECK(reconnectWith(""), "L3-bpo: після BAD_INPUT Подключить з порожнім MerchantIndex -> true");
+                    emu.OnRequest("Purchase", [](const json&) {
+                        return std::string(R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"77",)"
+                                           R"("rrn":"555000111","approvalCode":"A12345","pan":"444455**1234",)"
+                                           R"("amount":"100.50","receiptText":"СЛІП\nрядок 2"},"error":false})");
+                    });
+                    emu.OnRequest("Refund", [](const json&) {
+                        return std::string(R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"78",)"
+                                           R"("rrn":"555000222","approvalCode":"B67890","pan":"444455**1234",)"
+                                           R"("amount":"100.50","receiptText":"ПОВЕРНЕННЯ"},"error":false})");
+                    });
+                    emu.OnRequest("Audit", [](const json&) {
+                        return std::string(R"({"method":"Audit","params":{"responseCode":"0000","receipt":"X"},"error":false})");
+                    });
+                    emu.OnRequest("Verify", [](const json&) {
+                        return std::string(R"({"method":"Verify","params":{"responseCode":"0000","receipt":"Z"},"error":false})");
+                    });
+                }
             }
 
             // ---- Обрив під час оплати: БПО віддає Ложь + 17, OUT-параметри лишаються порожні ----

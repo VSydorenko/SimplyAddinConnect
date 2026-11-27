@@ -1926,12 +1926,104 @@ static void TestConnectingSelfHeals() {
     emu.Stop();
 }
 
+// Відповідність мерчанта (спека ecr-host-decline §5.6, Р4). Поповнюється лише з успішних Purchase/StartPurchase,
+// Refund її не поповнює, розбіжність видаляє запис (не перезаписує), відповідність переживає Close/Open.
+// Захищає гроші: чек іншої каси спільного термінала не має зараховуватись як наш (match лише за збігу номера).
+static void TestMerchantCheck() {
+    struct Shared { std::mutex m; std::string purchaseMerchant = "TSTTTTTT"; std::string factsMerchant = "TSTTTTTT"; } sh;
+    TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
+    emu.OnRequest("Purchase", [&sh](const nlohmann::json&) {
+        std::lock_guard<std::mutex> lk(sh.m);
+        return std::string(R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"1","rrn":"1","merchant":")")
+             + sh.purchaseMerchant + R"("},"error":false})";
+    });
+    emu.OnRequest("Refund", [](const nlohmann::json&) {
+        return std::string(R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"2","rrn":"2","merchant":"REFMERCH"},"error":false})");
+    });
+    emu.OnRequest("GetReceiptInfo", [&sh](const nlohmann::json&) {
+        std::lock_guard<std::mutex> lk(sh.m);
+        return std::string(R"({"method":"GetReceiptInfo","params":{"responseCode":"0000","invoiceNumber":"9","rrn":"9","amount":"10.00","merchant":")")
+             + sh.factsMerchant + R"("},"error":false})";
+    });
+    CHECK(emu.Start(), "MerchantCheck: емулятор стартував");
+    const std::string conn = std::string("tcp://127.0.0.1:") + std::to_string(emu.Port());
+    EcrPrivatJsonDriver drv;
+    CHECK(drv.Connect(conn), "MerchantCheck: Connect");
+    drv.SetTargetKey(conn);
+
+    auto setServer = [&](const std::string& purchaseMerchant, const std::string& factsMerchant) {
+        std::lock_guard<std::mutex> lk(sh.m);
+        sh.purchaseMerchant = purchaseMerchant; sh.factsMerchant = factsMerchant;
+    };
+    // Зафіксувати намір з індексом і дочекатися знімка resolved; повертає outcome.
+    auto resolveFor = [&](const std::string& idx) -> nlohmann::json {
+        drv.MarkPendingForTest("Purchase", "10.00", "TIMEOUT", idx);
+        nlohmann::json oc;
+        WaitFor([&]{ oc = OutcomeOf(drv); return oc.value("state", std::string{}) == "resolved"; });
+        return oc;
+    };
+    const auto check = [](const nlohmann::json& oc) { return oc.value("merchantCheck", std::string{}); };
+    const auto factsMerchant = [](const nlohmann::json& oc) {
+        return (oc.contains("facts") && oc["facts"].is_object()) ? oc["facts"].value("merchant", std::string{}) : std::string{};
+    };
+
+    // unknown: відповідності ще немає. Доказ стану (правило 2): знімок resolved, facts.merchant є, індекс у наміру "2".
+    auto oc = resolveFor("2");
+    CHECK(oc.value("state", std::string{}) == "resolved" && factsMerchant(oc) == "TSTTTTTT"
+          && oc["intent"].value("merchantIndex", std::string{}) == "2",
+          "MerchantCheck: стан для unknown - resolved, facts.merchant є, intent.merchantIndex=2");
+    CHECK(check(oc) == "unknown", "MerchantCheck: перша оплата за життя драйвера ще не було -> unknown");
+
+    // match: успішна Purchase з merchantId 2 поповнює відповідність.
+    auto pr = drv.Purchase("10.00", nlohmann::json{{"merchantId", "2"}});
+    CHECK(pr.ok && pr.payload.value("merchant", std::string{}) == "TSTTTTTT", "MerchantCheck: Purchase merchantId 2 успішна, merchant=TSTTTTTT");
+    oc = resolveFor("2");
+    CHECK(factsMerchant(oc) == "TSTTTTTT" && check(oc) == "match", "MerchantCheck: facts.merchant збігся -> match");
+
+    // mismatch: чек іншого мерчанта на тому ж індексі.
+    setServer("TSTTTTTT", "OTHER000");
+    oc = resolveFor("2");
+    CHECK(factsMerchant(oc) == "OTHER000" && check(oc) == "mismatch", "MerchantCheck: facts.merchant інший -> mismatch");
+
+    // Refund відповідність не поповнює: індекс 3 знає лише повернення, номер REFMERCH збігся б, якби поповнило.
+    setServer("TSTTTTTT", "REFMERCH");
+    auto rf = drv.Refund("5.00", "2", nlohmann::json{{"merchantId", "3"}});
+    CHECK(rf.ok && rf.payload.value("merchant", std::string{}) == "REFMERCH", "MerchantCheck: Refund merchantId 3 успішне, merchant=REFMERCH");
+    oc = resolveFor("3");
+    CHECK(factsMerchant(oc) == "REFMERCH" && check(oc) == "unknown", "MerchantCheck: Refund не поповнює відповідність -> unknown");
+
+    // Розбіжність номера видаляє запис: другий номер для індексу 2 не стає «правдою».
+    setServer("CHANGED0", "CHANGED0");
+    pr = drv.Purchase("10.00", nlohmann::json{{"merchantId", "2"}});
+    CHECK(pr.ok && pr.payload.value("merchant", std::string{}) == "CHANGED0", "MerchantCheck: Purchase merchantId 2 віддала інший номер CHANGED0");
+    oc = resolveFor("2");
+    CHECK(factsMerchant(oc) == "CHANGED0" && check(oc) == "unknown", "MerchantCheck: розбіжність видалила запис, не перезаписала -> unknown");
+
+    // Наступна Purchase (асинхронна) повертає номер у відповідність.
+    CHECK(drv.StartPurchase("10.00", nlohmann::json{{"merchantId", "2"}}), "MerchantCheck: StartPurchase merchantId 2 стартувала");
+    CHECK(WaitFor([&]{ return drv.OperationState() == JobState::Done; }), "MerchantCheck: StartPurchase завершилась");
+    oc = resolveFor("2");
+    CHECK(factsMerchant(oc) == "CHANGED0" && check(oc) == "match", "MerchantCheck: StartPurchase поповнила відповідність -> match");
+
+    // Відповідність переживає Close/Open (Подключить її не скидає).
+    drv.Disconnect();
+    CHECK(!drv.IsConnected(), "MerchantCheck: Disconnect виконано");
+    CHECK(drv.Connect(conn), "MerchantCheck: повторний Connect");
+    drv.SetTargetKey(conn);
+    oc = resolveFor("2");
+    CHECK(factsMerchant(oc) == "CHANGED0" && check(oc) == "match", "MerchantCheck: відповідність пережила Close/Open -> match");
+
+    drv.Disconnect();
+    emu.Stop();
+}
+
 int main() {
     TestResultEnvelope();
     TestMapResultMatrix();
     TestPurchasePartialRequestedAmount();
     TestWithdrawalWire();
     TestConnectingSelfHeals();
+    TestMerchantCheck();
     TestEcrJsonCodec();
     TestEcrClassifier();
     TestEmulatorPing();
