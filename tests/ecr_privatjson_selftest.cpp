@@ -1857,10 +1857,80 @@ static void TestPurchasePartialRequestedAmount() {
     emu.Stop();
 }
 
+// Withdrawal (спека ecr-host-decline §5.2): на дріт іде invoiceNumber; порожній номер - BAD_INPUT без дроту.
+static void TestWithdrawalWire() {
+    TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
+    std::atomic<int> withdrawals{ 0 };
+    std::mutex invMutex; std::string seenInvoice;
+    emu.OnRequest("Withdrawal", [&](const nlohmann::json& q) {
+        withdrawals.fetch_add(1);
+        {
+            std::lock_guard<std::mutex> lk(invMutex);
+            seenInvoice = (q.contains("params") && q["params"].is_object())
+                              ? q["params"].value("invoiceNumber", std::string{}) : std::string{};
+        }
+        return R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"77"},"error":false})";
+    });
+    CHECK(emu.Start(), "Withdrawal: емулятор стартував");
+    EcrPrivatJsonDriver drv;
+    CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "Withdrawal: Connect");
+
+    ResultEnvelope w = drv.Withdrawal("77");
+    {
+        std::lock_guard<std::mutex> lk(invMutex);
+        CHECK(w.ok && w.code == "OK" && withdrawals.load() == 1 && seenInvoice == "77",
+              "Withdrawal: метод пішов на дріт з params.invoiceNumber");
+    }
+    ResultEnvelope e = drv.Withdrawal("");
+    CHECK(!e.ok && e.code == "BAD_INPUT" && withdrawals.load() == 1,
+          "Withdrawal: порожній invoiceNumber -> BAD_INPUT, на дріт нічого не пішло");
+    drv.Disconnect();
+    emu.Stop();
+}
+
+// Самозцілення Connecting без виконавця (спека §5.2, рядок інваріантів плану). Connecting, що ліг
+// ПІСЛЯ того, як джоб відновлення поставив Ready і вийшов, сам себе не лікує: хук up уже
+// відпрацював. У живому коді це гонка (таймаут Withdrawal проти Ping джоба), тут вікно
+// відтворюється детерміновано швом MarkConnectingForTest. Ліки - гілка RECONNECTING в
+// ExecuteInternal: одна команда -> RECONNECTING -> Ready без нових команд.
+static void TestConnectingSelfHeals() {
+    TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
+    CHECK(emu.Start(), "SelfHealConnecting: емулятор стартував");
+    EcrPrivatJsonDriver drv;
+    CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "SelfHealConnecting: Connect");
+
+    // Обрив -> джоб відновлення робить Ping -> Ready -> джоб виходить. Це «вже завершений джоб».
+    emu.DropConnection();
+    WaitFor([&]{ return !drv.IsReady(); });
+    WaitFor([&]{ return drv.IsReady(); }, 20000);
+    const auto jobIdle = [&]{
+        const JobState js = drv.RecoveryJobStateForTest();
+        return js != JobState::Running && js != JobState::Interrupting;
+    };
+    WaitFor(jobIdle);
+
+    const int pingsBefore = st.pings.load();
+    drv.MarkConnectingForTest();   // Connecting ліг запізно: виконавця немає
+    // Доказ стану (testing-rules, правило 2): Connecting, а не Disconnected - тією парою, якою код
+    // розрізняє стани в ExecuteInternal (IsConnected() і IsReady()); «виконавця немає» - тим, на
+    // чому відбивається EnsureRecoveryRunning (JobEngine::Start: Running/Interrupting).
+    CHECK(drv.IsConnected() && !drv.IsReady() && jobIdle(),
+          "SelfHealConnecting: стан Connecting при завершеному джобі відновлення");
+
+    ResultEnvelope c = drv.CheckConnection();
+    CHECK(!c.ok && c.code == "RECONNECTING", "SelfHealConnecting: команда під Connecting -> RECONNECTING");
+    CHECK(WaitFor([&]{ return drv.IsReady(); }, 10000) && st.pings.load() > pingsBefore,
+          "SelfHealConnecting: Ready відновлено Ping-ом без нових команд");
+    drv.Disconnect();
+    emu.Stop();
+}
+
 int main() {
     TestResultEnvelope();
     TestMapResultMatrix();
     TestPurchasePartialRequestedAmount();
+    TestWithdrawalWire();
+    TestConnectingSelfHeals();
     TestEcrJsonCodec();
     TestEcrClassifier();
     TestEmulatorPing();

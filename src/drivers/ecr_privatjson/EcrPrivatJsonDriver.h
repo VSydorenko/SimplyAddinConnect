@@ -100,6 +100,9 @@ public:
 
     ResultEnvelope Purchase(const std::string& amount, const nlohmann::json& extra = {});
     ResultEnvelope Refund(const std::string& amount, const std::string& rrn, const nlohmann::json& extra = {});
+    /// Скасування за номером чека (протокол §5.3, спека ecr-host-decline §5.2). Порожній номер -
+    /// BAD_INPUT до дроту. НЕ фінансовий у сенсі IsFinancial (причина - коментар над IsFinancial у .cpp).
+    ResultEnvelope Withdrawal(const std::string& invoiceNumber);
     ResultEnvelope CheckConnection();
     ResultEnvelope GetReceiptInfo(const std::string& invoiceNumber);
     /// X-звіт (спека §5.17 "Audit. Він же X-balance") — підсумки без вилучення.
@@ -152,6 +155,13 @@ public:
     /// Тестовий шов: зупинити ЛИШЕ сесію (усі pending -> Stopped), не чіпаючи драйвер.
     /// Моделює Stopped-тригер без session_.reset() під активним запитом.
     void StopSessionForTest();
+
+    /// Поставити Connecting БЕЗ старту відновлення - модель вікна «Connecting без виконавця»
+    /// (спека ecr-host-decline §5.2: Connecting після таймауту Withdrawal ліг, коли джоб уже
+    /// поставив Ready і вийшов). Детерміновано відтворює те, що в живому коді - гонка потоків.
+    void MarkConnectingForTest();
+    /// Стан джоба відновлення - доказ «виконавця немає» в тесті самозцілення.
+    JobState RecoveryJobStateForTest() const;
 
 private:
     std::unique_ptr<ITransport> MakeTransport(const EcrConnParams& p) const;
@@ -223,7 +233,7 @@ private:
     static constexpr int kReconnectDelayMs    = 1000;
     static constexpr int kReconnectMaxDelayMs = 15000;
 
-    static bool IsFinancial(const std::string& method);   ///< WHITELIST {Purchase, Refund}: гейт §4.6 + requestId + тригер Pending; новий фінансовий метод — сюди, інакше тихо випаде (див. .cpp)
+    static bool IsFinancial(const std::string& method);   ///< WHITELIST {Purchase, Refund}: гейт §4.6 + requestId + тригер Pending; новий фінансовий метод — сюди, інакше тихо випаде; Withdrawal свідомо поза ним (див. .cpp)
 
     /// Зафіксувати намір: state=Pending, generation++, reason. Повертає нове покоління.
     std::uint64_t MarkPending(const OperationIntent& intent, const std::string& reason);

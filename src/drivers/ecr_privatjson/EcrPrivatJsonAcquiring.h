@@ -22,6 +22,7 @@ public:
 
     ResultEnvelope Purchase(double amount) override;
     ResultEnvelope Refund(double amount, const std::string& rrn) override;
+    ResultEnvelope CancelByReceipt(const std::string& invoiceNumber) override;   ///< -> Withdrawal драйвера
     ResultEnvelope DayTotals() override;
     ResultEnvelope Audit() override;
     // Void/EmergencyVoid НЕ перевизначені: власних операцій протокол не має,

@@ -504,8 +504,14 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
     // !IsReady() без IsConnected() перед ним перекрив би NOT_CONNECTED для всіх викликів
     // до Connect() і після Отключить - каса чекала б реконекту, якого нікому робити.
     if (!IsConnected()) return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не підключено");
-    if (!IsReady())     return ResultEnvelope::Fail("RECONNECTING",
-                                                    "Зв'язок з терміналом відновлюється, повторіть за мить");
+    if (!IsReady()) {
+        // Самозцілення Connecting без виконавця (спека ecr-host-decline §5.2): Connecting, поставлений
+        // запізно (таймаут Withdrawal після того, як джоб уже поставив Ready і вийшов), сам себе не
+        // лікує - хук up уже відпрацював, а EnsureRecoveryRunning у потоці операції відбився, поки
+        // джоб ще був Running. Виклик ідемпотентний: якщо джоб іде, нічого не робить.
+        EnsureRecoveryRunning();
+        return ResultEnvelope::Fail("RECONNECTING", "Зв'язок з терміналом відновлюється, повторіть за мить");
+    }
     lastStatus_.store(-1);
     interruptSent_.store(false);   // interruptRequested_ ТУТ НЕ чіпаємо (fix E)
     EmitEvent("state", { {"state", "Running"}, {"method", method} });   // старт операції → у 1С
@@ -563,6 +569,16 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         if (IsConnected() && !desync) WaitOutcomeBounded(gen);
         env = BuildUnknownOutcome();
     } else {
+        // Withdrawal поза IsFinancial (спека §5.2), але вікно desync після нього закривається так само,
+        // як у фінансовій гілці вище: після Timeout супервізор рве й перевідкриває сесію, чесний стан -
+        // Connecting. EnsureRecoveryRunning ОДРАЗУ: Connecting, поставлений тут запізно (джоб уже
+        // поставив Ready від Ping і вийшов), інакше лишився б без виконавця. Без pending джоб
+        // відновлює лише готовність, з'ясування долі не запускає. Стоїть тут, а не в обгортці
+        // Withdrawal(), щоб Execute("Withdrawal", ...) ішов тим самим шляхом (рішення Р6 плану).
+        if (method == "Withdrawal" && (r.status == RequestStatus::Timeout || desync)) {
+            SetLinkState(LinkState::Connecting, "timeout");
+            EnsureRecoveryRunning();
+        }
         env = MapResult(r, method);
     }
     // Завершення операції → у 1С (фінальний результат: approved/declined/помилка).
@@ -765,9 +781,19 @@ ResultEnvelope EcrPrivatJsonDriver::RequestReceiptFacts(const std::string& invoi
 // і сам тригер Pending. Метод драйвера, що рухає гроші й не доданий сюди, ТИХО випаде з усіх
 // трьох: жодної помилки збірки, а дефект - про гроші. Це НЕ гіпотетично: протокол ПриватБанку
 // вже описує фінансові методи, яких драйвер поки не реалізує - Cashback (§5.16),
-// Preauthorization (§5.26), SaleCompletion (§5.27), Withdrawal/WithdrawalPartly, ServiceRefund,
+// Preauthorization (§5.26), SaleCompletion (§5.27), WithdrawalPartly, ServiceRefund,
 // ServicePbP/ServiceRefPbP (docs/ECR_Privat_JSON_Protokol.md). Реалізуєш будь-який - додай сюди
-// й у тести тригера (Task 2). Скасування (Void) протокол не має: RunVoid фасаду відкочується
+// й у тести тригера (Task 2).
+//
+// СВІДОМИЙ ВІДСТУП: Withdrawal (скасування за чеком, спека ecr-host-decline §5.2) реалізовано, але
+// сюди НЕ додано. Механізм з'ясування долі розрахований на операцію, яку замовила 1С: intent
+// будується з params.amount/params.rrn (у Withdrawal їх немає), requestId уже спожив Purchase, а
+// знімок питає ОСТАННІЙ чек (RequestReceiptFacts("")), а не чек invoiceNumber. З Withdrawal тут 1С
+// звіряла б факти часткової оплати зі своїм наміром, бачила б 0010 != 0000 і закривала намір як
+// невиконаний, хоча гроші списано. Обрив Withdrawal повертає звичайний TIMEOUT/DISCONNECTED/
+// SEND_FAILED/DESYNC; вікно desync після нього закриває окрема гілка в ExecuteInternal.
+//
+// Скасування (Void) протокол не має: RunVoid фасаду відкочується
 // на Refund (AcquiringFacadeBase.cpp:49-68), тому збіг переліку з командами БПО
 // {Sales, Refund, Void} сьогодні тримається на цьому відкаті.
 bool EcrPrivatJsonDriver::IsFinancial(const std::string& method) {
@@ -801,6 +827,10 @@ void EcrPrivatJsonDriver::SetBeforeReadyHookForTest(std::function<void()> hook) 
 }
 
 void EcrPrivatJsonDriver::StopSessionForTest() { if (session_) session_->Stop(); }
+
+void EcrPrivatJsonDriver::MarkConnectingForTest() { SetLinkState(LinkState::Connecting, "test"); }
+
+JobState EcrPrivatJsonDriver::RecoveryJobStateForTest() const { return recoveryJob_.State(); }
 
 std::uint64_t EcrPrivatJsonDriver::MarkPending(const OperationIntent& intent, const std::string& reason) {
     std::lock_guard<std::mutex> lk(outcomeMutex_);
@@ -893,6 +923,13 @@ ResultEnvelope EcrPrivatJsonDriver::Refund(const std::string& amount, const std:
     p["amount"] = amount; p["rrn"] = rrn;
     FillPaymentDefaults(p, /*withFacepay=*/false);
     return Execute("Refund", p, kOperationTimeoutMs);
+}
+
+ResultEnvelope EcrPrivatJsonDriver::Withdrawal(const std::string& invoiceNumber) {
+    // Протокол §5.3: {"method":"Withdrawal","params":{"invoiceNumber":"..."}}; відповідь розбирає MapResult.
+    if (invoiceNumber.empty())
+        return ResultEnvelope::Fail("BAD_INPUT", "Не задано номер чека для скасування");
+    return Execute("Withdrawal", nlohmann::json{{"invoiceNumber", invoiceNumber}}, kOperationTimeoutMs);
 }
 
 ResultEnvelope EcrPrivatJsonDriver::Audit(const std::string& merchantId) {

@@ -145,6 +145,14 @@ ResultEnvelope EcrPrivatJsonAcquiring::Refund(double amount, const std::string& 
     }
 }
 
+ResultEnvelope EcrPrivatJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber) {
+    try { return drv_.Withdrawal(invoiceNumber); }
+    catch (const std::exception& e) {
+        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка CancelByReceipt: ") + e.what());
+        return ResultEnvelope::Fail("EXCEPTION", e.what());
+    }
+}
+
 ResultEnvelope EcrPrivatJsonAcquiring::DayTotals() {
     // ИтогиДняПоКартам = підсумки на хост для звірки = Verify драйвера (спека §5.18).
     try { return drv_.Verify("0"); }
