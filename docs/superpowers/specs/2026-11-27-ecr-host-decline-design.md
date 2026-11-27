@@ -30,7 +30,7 @@ Issue: #35 — статус живе в GitHub, не в цьому файлі.
 | B1 Правило успіху й категорії в драйвері | `ResultEnvelope` (+`deviceCode`, `source`), `EcrPrivatJsonDriver::MapResult`, `requestedAmount` у `EcrPrivatJsonDriver::Purchase`, подія `result`, `factsCode` знімка | матриця `MapResult` у `ecr_privatjson_selftest` зелена, а при поверненні `ok = !error` червоніє; `Purchase` з `0010` несе `requestedAmount` | — |
 | B4 Емулятор | `tests/ecr_terminal_emulator_main.cpp`, `tests/support/TerminalEmulator` (якщо потрібно) | вручну проти емулятора: `reject on` відповідає протоколу; працюють режими `reject <код>`, `reject-soft`, `partial`, `withdraw-fail`, `withdraw-drop`; є обробник `Withdrawal` | — (протокол `Withdrawal` — §5.3 протоколу, не B2) |
 | B2 `Withdrawal` у драйвері | `EcrPrivatJsonDriver::Withdrawal(invoiceNumber)`, `IAcquiringDriver::CancelByReceipt`, `EcrPrivatJsonAcquiring` | `ecr_privatjson_selftest`: `Withdrawal` іде на дріт з `invoiceNumber`; порожній `invoiceNumber` дає `BAD_INPUT` без дроту | B1 (категорії), B4 (обробник `Withdrawal`) |
-| B3 БПО-фасад: таксономія, `ПоследняяОшибкаJSON`, автоскасування часткового | `BpoFacadeBase` (`CodeToInt`, `SetError`, новий метод), `AcquiringFacadeBase`/`AcquiringBpo3004`/`AcquiringBpo4000` | `ecr_native_host`: відмова дає `false`, 19 і `deviceCode`; `reject 0017` дає 19, а не 17; часткове дає `false` і 22; `withdraw-fail` дає 23 з машинними полями; `withdraw-drop` дає 24, а не 17 | B1 (`ResultEnvelope`), B2 (`CancelByReceipt`), B4 (режими) |
+| B3 БПО-фасад: таксономія, `ПоследняяОшибкаJSON`, автоскасування часткового | `BpoFacadeBase` (`CodeToInt`, `SetError`, новий метод), `AcquiringFacadeBase`/`AcquiringBpo3004`/`AcquiringBpo4000` | `ecr_native_host`: відмова дає `false`, 19 і `deviceCode`; `reject 0017` дає 19, а не 17; часткове дає `false` і 22; `withdraw-fail 0005` дає 23 з машинними полями; `withdraw-fail` (1000) і `withdraw-drop` дають 24, а не 17; після `withdraw-drop` наступна оплата проходить | B1 (`ResultEnvelope`), B2 (`CancelByReceipt`), B4 (режими) |
 | B5 Документація | `docs/architecture/ecrprivatjson.md`, `docs/architecture/bpo-contract.md`, `docs/integration-1c/ecr-privatjson.md` | старих формулювань (`ok=!error`, «`0010` приходить із `ok:true`», «рішення за `code`, а не за `ok`») пошук не знаходить; `check-doc-anchors.py` зелений | B1–B4 |
 
 ## 4. Interfaces
@@ -44,7 +44,7 @@ Issue: #35 — статус живе в GitHub, не в цьому файлі.
 | `IAcquiringDriver::CancelByReceipt(invoiceNumber)` | API | B2 | B3 | §5.2 |
 | числова таксономія `ПолучитьОшибку` (19–24) | 1С-контракт | B3 | simplyConnect, штатний БПО | §5.3 |
 | `LastErrorJSON` / `ПоследняяОшибкаJSON` | 1С-метод | B3 | simplyConnect (за бажанням) | §5.3 |
-| команди емулятора `reject [код]`, `reject-soft`, `partial`, `withdraw-fail`, `withdraw-drop` | консоль | B4 | тестувальник 1С, B5 | §5.4 |
+| команди емулятора `reject [код]`, `reject-soft`, `partial`, `withdraw-fail [код]`, `withdraw-drop` | консоль | B4 | тестувальник 1С, B5 | §5.4 |
 
 ## 5. Blocks in detail
 
@@ -103,7 +103,7 @@ Issue: #35 — статус живе в GitHub, не в цьому файлі.
   - знімок питає останній чек (`RequestReceiptFacts(std::string{})`, `:636`), а не чек `invoiceNumber`.
 
   Через це 1С звіряла б факти часткової оплати зі своїм наміром оплати, бачила б `0010` ≠ `0000` і закривала намір як невиконаний, хоча X списано. Невдачу `Withdrawal` фасад віддає кодом 23, невідомість — кодом 24 (§5.3). Без `IsFinancial` обрив `Withdrawal` повертає звичайний `TIMEOUT`/`DISCONNECTED`/`SEND_FAILED`/`DESYNC`.
-- **Вікно desync після `Withdrawal` закривається.** При `Timeout` або desync `Withdrawal` драйвер ставить `SetLinkState(Connecting, "timeout")` так само, як фінансова гілка (`EcrPrivatJsonDriver.cpp:493-494`). Інакше наступна `Purchase` між таймаутом і реконектом могла б отримати `Desynchronized` без дроту і стати pending. Тоді знімок (`RequestReceiptFacts("")`) прикріпив би до її наміру чек `Withdrawal` з `0000`, тобто дав би успіх без схвалення.
+- **Вікно desync після `Withdrawal` закривається.** При `Timeout` або desync `Withdrawal` драйвер ставить `SetLinkState(Connecting, "timeout")` і **одразу** викликає `EnsureRecoveryRunning()`, так само як фінансова гілка (`EcrPrivatJsonDriver.cpp:493-496`). Без цього виклику `Connecting`, поставлений запізно, лишився б назавжди. Так буває, коли супервізор уже реконектнувся і `Ready` від Ping стоїть, або його відкинула перевірка епохи (`:306-313`). Гілка `RECONNECTING` (`:446-447`) відновлення сама не запускає, а pending, який кличе його на гейті (`:432`), у `Withdrawal` немає. `EnsureRecoveryRunning` без pending відновлює лише готовність (`:522`, `RecoveryJob` `:546`), тож з'ясування долі він не запускає. Інакше наступна `Purchase` між таймаутом і реконектом могла б отримати `Desynchronized` без дроту і стати pending. Тоді знімок (`RequestReceiptFacts("")`) прикріпив би до її наміру чек `Withdrawal` з `0000`, тобто дав би успіх без схвалення.
 - `IAcquiringDriver::CancelByReceipt(const std::string& invoiceNumber)` — віртуальний метод з дефолтом `AcquiringUnsupported`. `EcrPrivatJsonAcquiring` делегує його в `Withdrawal`.
 - Порожній `invoiceNumber` дає `BAD_INPUT` до дроту.
 
@@ -117,8 +117,8 @@ Issue: #35 — статус живе в GitHub, не в цьому файлі.
 | 20 | `TERMINAL_ERROR` | помилка термінала |
 | 21 | `CANCELLED_ON_TERMINAL` | скасовано на терміналі |
 | 22 | `PARTIAL_REVERSED` | часткове схвалення, компонента його скасувала; гроші не списано |
-| 23 | `PARTIAL_NOT_REVERSED` | часткове схвалення, термінал **відповів** на `Withdrawal` відмовою або несподіваним результатом (`BANK_DECLINED`, `TERMINAL_ERROR`, `CANCELLED_ON_TERMINAL`, `PARTIAL_APPROVED`), або скасування неможливе до дроту (`BAD_INPUT`, `UNSUPPORTED`, порожній `invoiceNumber`); **X списано** |
-| 24 | `PARTIAL_REVERSAL_UNKNOWN` | часткове схвалення, відповіді на `Withdrawal` немає або вона нерозбірна (`TIMEOUT`, `DISCONNECTED`, `SEND_FAILED`, `DESYNC`, `STOPPED`, `BAD_RESPONSE`, будь-яка інша категорія, не названа в рядку 23); **чи списано X, невідомо** — треба дивитися останній чек на терміналі |
+| 23 | `PARTIAL_NOT_REVERSED` | часткове схвалення, термінал **однозначно відмовив** у `Withdrawal` (`BANK_DECLINED` — rc 1…999, `CANCELLED_ON_TERMINAL` — 1001), або скасування неможливе до дроту (`BAD_INPUT`, `UNSUPPORTED`, порожній `invoiceNumber`); **X списано** |
+| 24 | `PARTIAL_REVERSAL_UNKNOWN` | часткове схвалення, відповіді на `Withdrawal` немає або вона не виключає, що скасування пройшло: `TERMINAL_ERROR` (зокрема 1008 «Transaction is already complete», 1004 «No connection with host», 1000), `PARTIAL_APPROVED`, нерозбірна відповідь (`TIMEOUT`, `DISCONNECTED`, `SEND_FAILED`, `DESYNC`, `STOPPED`, `BAD_RESPONSE`, будь-яка інша категорія, не названа в рядку 23); **чи списано X, невідомо** — треба дивитися останній чек на терміналі |
 
 Для 22/23/24 `source` = `bank`, `deviceCode` = `"0010"`: код часткового схвалення `Purchase`, з якого все почалося. Результат самого `Withdrawal` іде в текст і в машинне поле `cancelCode` (категорія, наприклад `BANK_DECLINED` чи `TIMEOUT`). Правило §5.1 «`deviceCode` порожній при `source = component`» не порушується.
 
@@ -155,8 +155,9 @@ Issue: #35 — статус живе в GitHub, не в цьому файлі.
 **Інваріанти й що їх тримає:**
 - БПО-фасад не повертає `true` для `PARTIAL_APPROVED`. Тримає `ecr_native_host` (`partial` дає 22).
 - Числа 17/18 ставить лише компонента, не банк. Тримає `ecr_native_host` (`reject 0017` дає 19).
-- Неуспішне скасування не маскується під звичайну відмову: 23 з машинними полями. Тримає `ecr_native_host` (`partial` + `withdraw-fail` дає 23 і `invoiceNumber` у `ПоследняяОшибкаJSON`).
-- Обрив під час `Withdrawal` дає 24, а не 17 і не 23. Тримає `ecr_native_host` (`partial` + `withdraw-drop`). Тест ловить регрес, коли `Withdrawal` повертають у `IsFinancial`.
+- Неуспішне скасування не маскується під звичайну відмову: 23 з машинними полями. Тримає `ecr_native_host` (`partial` + `withdraw-fail 0005` дає 23 і `invoiceNumber` у `ПоследняяОшибкаJSON`).
+- Обрив під час `Withdrawal` дає 24, а не 17 і не 23, і наступна оплата після реконекту проходить, а не застрягає в `RECONNECTING`. Тримає `ecr_native_host` (`partial` + `withdraw-drop`, далі `partial off` і `Оплата` → `true`).
+- `withdraw-fail` (`error:true` + `1000`) дає 24, а не 23 (код 1000 нічого не каже про долю). 23 перевіряється через `withdraw-fail <код>` з кодом відмови банку, наприклад `0005`. Тест ловить регрес, коли `Withdrawal` повертають у `IsFinancial`.
 - `ПоследняяОшибкаJSON` не чіпає `lastError`: перевіряється в тому самому тесті `ecr_native_host` повторним читанням `ПолучитьОшибку`.
 
 ### 5.4 B4 Емулятор
@@ -166,7 +167,7 @@ Issue: #35 — статус живе в GitHub, не в цьому файлі.
 - `reject <код>` — необов'язковий аргумент коду. Типово `0005`. Потрібен для перевірки колізії, наприклад `0017`.
 - `partial <сума>` / `partial off` — `Purchase` віддає `"0010"`, `error:false` і `amount` = задана сума.
 - Обробник `Withdrawal` за `invoiceNumber`: фіксує чек з `txnType "3"` (§5.30, `3 – Withdrawal`) і `trnStatus "4"` і віддає `0000`. `trnStatus` у JSON-протоколі для `Withdrawal` не визначено; береться з BPOS-переліку (рядок 599) як орієнтир. На живому терміналі значення не перевірене.
-- `withdraw-fail on` змушує обробник відповідати `error:true` + `"1000"`. `withdraw-drop on` обриває з'єднання замість відповіді.
+- `withdraw-fail [код]` / `withdraw-fail off` змушує обробник відповідати відмовою: типово `error:true` + `"1000"`, з кодом 1…999 — `error:true` + цей код (відмова банку). `withdraw-drop on` обриває з'єднання замість відповіді.
 
 ### 5.5 B5 Документація
 
