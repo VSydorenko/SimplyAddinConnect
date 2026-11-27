@@ -1024,12 +1024,12 @@ static void TestDriverPurchaseHappy() {
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "DriverPurchase: Connect");
 
     auto pr = drv.Purchase("100.00");
-    CHECK(pr.ok && pr.code == "0000" && pr.payload["invoiceNumber"] == "42",
-          "Purchase happy → ok, code 0000, invoiceNumber");
+    CHECK(pr.ok && pr.code == "OK" && pr.payload["invoiceNumber"] == "42",
+          "Purchase happy → ok, code OK, invoiceNumber");
 
     auto rf = drv.Refund("50.00", "123");
-    CHECK(!rf.ok && rf.code == "1002" && rf.description == "EMV Decline",
-          "Refund declined → !ok, code 1002, description");
+    CHECK(!rf.ok && rf.code == "TERMINAL_ERROR" && rf.description == "EMV Decline",
+          "Refund declined → !ok, code TERMINAL_ERROR (rc 1002), description");
 
     drv.Disconnect();
     emu.Stop();
@@ -1074,11 +1074,11 @@ static void TestDriverStrictTerminalParams() {
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "StrictParams: Connect");
 
     auto pr = drv.Purchase("1.00");
-    CHECK(pr.ok && pr.code == "0000",
+    CHECK(pr.ok && pr.code == "OK",
           "Purchase проти строгого термінала → ok (дефолти discount/merchantId/facepay)");
 
     auto rf = drv.Refund("1.00", "123456");
-    CHECK(rf.ok && rf.code == "0000",
+    CHECK(rf.ok && rf.code == "OK",
           "Refund проти строгого термінала → ok (дефолти discount/merchantId)");
 
     drv.Disconnect();
@@ -1118,7 +1118,7 @@ static void TestDriverReports() {
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "Reports: Connect");
 
     auto x = drv.Audit();
-    CHECK(x.ok && x.code == "0000" && x.payload["merchantId"] == "0"
+    CHECK(x.ok && x.code == "OK" && x.payload["merchantId"] == "0"
               && x.payload["receipt"] == "[ Audit OK ]",
           "Audit (X-звіт) → ok, merchantId дефолт 0, receipt");
 
@@ -1126,7 +1126,7 @@ static void TestDriverReports() {
     CHECK(x2.ok && x2.payload["merchantId"] == "2", "Audit з явним merchantId");
 
     auto v = drv.Verify();
-    CHECK(v.ok && v.code == "0000" && v.payload["merchantId"] == "0"
+    CHECK(v.ok && v.code == "OK" && v.payload["merchantId"] == "0"
               && v.payload["receipt"] == "[ Verify OK ]",
           "Verify (Звірка) → ok, merchantId дефолт 0, receipt");
 
@@ -1153,7 +1153,7 @@ static void TestDriverStatusPoll() {
     EcrPrivatJsonDriver drv;
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "StatusPoll: Connect");
     auto pr = drv.Purchase("10.00");
-    CHECK(pr.ok && pr.code == "0000", "StatusPoll: Purchase завершився ok");
+    CHECK(pr.ok && pr.code == "OK", "StatusPoll: Purchase завершився ok");
     CHECK(drv.LastStatus() == 3, "StatusPoll: poller зафіксував LastStatMsgCode=3 під час операції");
     drv.Disconnect();
     emu.Stop();
@@ -1184,7 +1184,7 @@ static void TestDriverInterrupt() {
     auto pr = drv.Purchase("10.00");
     canceller.join();
     CHECK(interruptSeen.load(), "Interrupt: термінал отримав interrupt");
-    CHECK(!pr.ok && pr.code == "1001", "Interrupt: Purchase завершився responseCode 1001 (скасовано)");
+    CHECK(!pr.ok && pr.code == "CANCELLED_ON_TERMINAL", "Interrupt: Purchase завершився CANCELLED_ON_TERMINAL (rc 1001)");
     drv.Disconnect();
     emu.Stop();
 }
@@ -1252,7 +1252,7 @@ static void TestDriverAsyncCancel() {
     CHECK(interruptSeen.load(), "AsyncCancel: термінал отримав interrupt (cancel не загубився)");
     CHECK(drv.OperationState() == JobState::Done, "AsyncCancel: операція завершилась (Done)");
     ResultEnvelope out;
-    CHECK(drv.TryGetOperationResult(out) && out.code == "1001", "AsyncCancel: результат code=1001 (скасовано)");
+    CHECK(drv.TryGetOperationResult(out) && out.code == "CANCELLED_ON_TERMINAL", "AsyncCancel: результат code=CANCELLED_ON_TERMINAL (скасовано)");
     drv.Disconnect();
     emu.Stop();
 }
@@ -1342,7 +1342,7 @@ static void TestForeignReceiptNotCredited() {
     CHECK(gotForeign || gotFailure,
           "ForeignReceipt: outcome.facts описує САМЕ запит чека (чужий чек або чесна невдача)");
     if (gotForeign)
-        CHECK(oc.value("factsOk", false) == true && oc.value("factsCode", std::string{}) == "0000",
+        CHECK(oc.value("factsOk", false) == true && oc.value("factsCode", std::string{}) == "OK",
               "ForeignReceipt: чужий чек прийшов - factsOk/factsCode це відображають");
     // Головне: жодне поле чужого чека НЕ на топ-рівні payload - там раніше стояли rrn/amount.
     CHECK(!env.payload.contains("rrn") && !env.payload.contains("amount") && !env.payload.contains("invoiceNumber"),
@@ -1530,7 +1530,7 @@ static void TestReconnectByHandKeepsReady() {
 
     const int pingsAfterConnect = pings.load();      // лише хендшейки кроку 1 (по одному на Connect)
     ResultEnvelope p = drv.Purchase("10.00");
-    CHECK(p.ok && p.code == "0000", "ReconnectByHand: перша оплата після Connect проходить");
+    CHECK(p.ok && p.code == "OK", "ReconnectByHand: перша оплата після Connect проходить");
     CHECK(p.code != "CONCURRENT", "ReconnectByHand: не CONCURRENT");
     CHECK(pings.load() == pingsAfterConnect,
           "ReconnectByHand: на персистентній сесії нуль зайвих PingDevice");
@@ -1698,7 +1698,7 @@ static void TestGateBlocksSecondPurchase() {
     CHECK(WaitFor([&]{ return OutcomeOf(drv).value("state", std::string{}) == "resolved"; }),
           "Gate: знімок зроблено");
     ResultEnvelope third = drv.Purchase("100.51");
-    CHECK(third.ok && third.code == "0000", "Gate(№5): після resolved оплата проходить");
+    CHECK(third.ok && third.code == "OK", "Gate(№5): після resolved оплата проходить");
     CHECK(firstDone.load() && st.purchases.load() == purchasesBefore + 1,
           "Gate(№5): саме ця оплата дійшла до термінала");
     drv.Disconnect();
@@ -1771,8 +1771,96 @@ static void TestGateConsumesRequestId() {
     emu.Stop();
 }
 
+// Матриця правила успіху й категорій (спека ecr-host-decline §5.1): сім рядків таблиці, нормалізація rc,
+// гілка GetReceiptInfo. Інваріанти: ok:true неможливий при rc поза {0, 10, порожній}; сирий код у code не потрапляє.
+static RequestResult Frame(const std::string& rc, bool error, const std::string& desc = std::string{},
+                           bool withRc = true) {
+    nlohmann::json params = nlohmann::json::object();
+    if (withRc) params["responseCode"] = rc;
+    params["amount"] = "7.00";
+    nlohmann::json j = { {"method", "Purchase"}, {"params", params}, {"error", error}, {"errorDescription", desc} };
+    const std::string t = j.dump();
+    return RequestResult{ RequestStatus::Response, std::vector<uint8_t>(t.begin(), t.end()) };
+}
+
+static void TestMapResultMatrix() {
+    // 1. rc 0 / порожній, error:false -> OK (bank / terminal); "00" == "0000"
+    auto r = EcrPrivatJsonDriver::MapResult(Frame("0000", false), "Purchase");
+    CHECK(r.ok && r.code == "OK" && r.source == "bank" && r.deviceCode == "0000", "MapResult р.1: 0000 -> OK/bank");
+    r = EcrPrivatJsonDriver::MapResult(Frame("00", false), "Purchase");
+    CHECK(r.ok && r.code == "OK", "MapResult р.1: нормалізація 00 == 0000");
+    r = EcrPrivatJsonDriver::MapResult(Frame("", false, "", false), "Purchase");
+    CHECK(r.ok && r.code == "OK" && r.source == "terminal" && r.deviceCode.empty(), "MapResult р.1: без rc -> OK/terminal");
+    // 2. rc 10, error:false -> PARTIAL_APPROVED + partial/approvedAmount
+    r = EcrPrivatJsonDriver::MapResult(Frame("0010", false), "Purchase");
+    CHECK(r.ok && r.code == "PARTIAL_APPROVED" && r.source == "bank" && r.payload.value("partial", false)
+          && r.payload.value("approvedAmount", std::string{}) == "7.00", "MapResult р.2: 0010 -> PARTIAL_APPROVED, partial, approvedAmount");
+    // 3. rc 1001 -> CANCELLED_ON_TERMINAL
+    r = EcrPrivatJsonDriver::MapResult(Frame("1001", true, "Cancelled"), "Purchase");
+    CHECK(!r.ok && r.code == "CANCELLED_ON_TERMINAL" && r.source == "terminal" && r.deviceCode == "1001",
+          "MapResult р.3: 1001 -> CANCELLED_ON_TERMINAL");
+    // 4. rc >= 1000 -> TERMINAL_ERROR
+    r = EcrPrivatJsonDriver::MapResult(Frame("1004", true), "Purchase");
+    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.source == "terminal" && r.deviceCode == "1004"
+          && r.description == "Помилка термінала (код 1004)", "MapResult р.4: 1004 -> TERMINAL_ERROR, текст компонента");
+    // 5. rc 1..999 -> BANK_DECLINED; 10 при error:true теж; "05" == "0005"
+    r = EcrPrivatJsonDriver::MapResult(Frame("05", true), "Purchase");
+    CHECK(!r.ok && r.code == "BANK_DECLINED" && r.source == "bank" && r.deviceCode == "05"
+          && !r.payload.contains("protocolViolation") && r.description == "Банк відхилив операцію (код 05)",
+          "MapResult р.5: 05 + error:true -> BANK_DECLINED без protocolViolation");
+    r = EcrPrivatJsonDriver::MapResult(Frame("0010", true), "Purchase");
+    CHECK(!r.ok && r.code == "BANK_DECLINED", "MapResult р.5: 0010 при error:true -> BANK_DECLINED (не часткове)");
+    // 5б. порушення протоколу: error:false з відмовою -> ok:false, protocolViolation (Р5)
+    r = EcrPrivatJsonDriver::MapResult(Frame("0005", false), "Purchase");
+    CHECK(!r.ok && r.code == "BANK_DECLINED" && r.payload.value("protocolViolation", false),
+          "MapResult р.5б: 0005 + error:false -> !ok, BANK_DECLINED, protocolViolation:true");
+    // 6. rc нечисловий, error:false -> BAD_RESPONSE / component
+    r = EcrPrivatJsonDriver::MapResult(Frame("ABCD", false), "Purchase");
+    CHECK(!r.ok && r.code == "BAD_RESPONSE" && r.source == "component" && r.deviceCode.empty(),
+          "MapResult р.6: нечисловий rc + error:false -> BAD_RESPONSE/component");
+    // 7. error:true, rc порожній / нечисловий / 0 -> TERMINAL_ERROR
+    r = EcrPrivatJsonDriver::MapResult(Frame("", true, "", false), "Purchase");
+    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.source == "terminal", "MapResult р.7: error:true без rc -> TERMINAL_ERROR");
+    r = EcrPrivatJsonDriver::MapResult(Frame("0000", true), "Purchase");
+    CHECK(!r.ok && r.code == "TERMINAL_ERROR", "MapResult р.7: error:true + rc 0 -> TERMINAL_ERROR (не OK)");
+    r = EcrPrivatJsonDriver::MapResult(Frame("ABCD", true), "Purchase");
+    CHECK(!r.ok && r.code == "TERMINAL_ERROR", "MapResult р.7: error:true + нечисловий rc -> TERMINAL_ERROR");
+    // Інваріант 2: сирий код пристрою ніколи не в code
+    r = EcrPrivatJsonDriver::MapResult(Frame("0005", true), "Purchase");
+    CHECK(r.code != "0005" && r.deviceCode == "0005", "MapResult: сирий код у deviceCode, не в code");
+
+    // GetReceiptInfo: rc - факт чека, error - самого методу
+    r = EcrPrivatJsonDriver::MapResult(Frame("0005", false), "GetReceiptInfo");
+    CHECK(r.ok && r.code == "OK" && r.deviceCode.empty() && r.payload.value("responseCode", std::string{}) == "0005",
+          "GetReceiptInfo ok: rc старої відмови -> OK, rc лише в payload");
+    r = EcrPrivatJsonDriver::MapResult(Frame("0005", true), "GetReceiptInfo");
+    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.deviceCode.empty() && r.source == "terminal",
+          "GetReceiptInfo !ok, rc 1..999 -> TERMINAL_ERROR без deviceCode (не BANK_DECLINED)");
+    r = EcrPrivatJsonDriver::MapResult(Frame("1004", true), "GetReceiptInfo");
+    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.deviceCode == "1004", "GetReceiptInfo !ok, rc >= 1000 -> deviceCode = rc");
+}
+
+// requestedAmount дописує Purchase після Execute (суми запиту MapResult не бачить)
+static void TestPurchasePartialRequestedAmount() {
+    TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
+    emu.OnRequest("Purchase", [](const nlohmann::json&) {
+        return R"({"method":"Purchase","params":{"responseCode":"0010","amount":"3.00","invoiceNumber":"9"},"error":false})";
+    });
+    CHECK(emu.Start(), "PartialAmount: емулятор стартував");
+    EcrPrivatJsonDriver drv;
+    CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "PartialAmount: Connect");
+    auto pr = drv.Purchase("10.00");
+    CHECK(pr.ok && pr.code == "PARTIAL_APPROVED" && pr.payload.value("approvedAmount", std::string{}) == "3.00"
+          && pr.payload.value("requestedAmount", std::string{}) == "10.00",
+          "PartialAmount: Purchase віддає approvedAmount 3.00 і requestedAmount 10.00");
+    drv.Disconnect();
+    emu.Stop();
+}
+
 int main() {
     TestResultEnvelope();
+    TestMapResultMatrix();
+    TestPurchasePartialRequestedAmount();
     TestEcrJsonCodec();
     TestEcrClassifier();
     TestEmulatorPing();

@@ -85,6 +85,11 @@ public:
     // Синхронні операції (start+wait). Повертають ResultEnvelope (ok/code/description/payload).
     ResultEnvelope Execute(const std::string& method, const nlohmann::json& params, int timeoutMs);
 
+    /// Розбір результату запиту у конверт (правило успіху й категорії, спека ecr-host-decline §5.1).
+    /// `method` потрібен лише для GetReceiptInfo (там responseCode - факт чека, а не результат методу).
+    /// Публічний для тесту матриці в ecr_privatjson_selftest.
+    static ResultEnvelope MapResult(const RequestResult& r, const std::string& method = std::string{});
+
     /// Увімкнути/вимкнути wire-трасування (діє з наступного Connect).
     void SetTrace(bool on) { traceEnabled_.store(on); }
 
@@ -158,7 +163,6 @@ private:
     std::string vendor_, model_;
     JobEngine job_;                            ///< одне активне асинхронне завдання
 
-    static ResultEnvelope MapResult(const RequestResult& r);
     static constexpr int kOperationTimeoutMs = 120000;   ///< до 120с на фінансову операцію
 
     /// Poller-цикл: під час активної primary-операції полить getLastStatMsgCode на

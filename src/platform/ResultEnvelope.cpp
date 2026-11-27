@@ -7,5 +7,7 @@ nlohmann::json ResultEnvelope::ToJson() const {
     j["code"] = code;
     j["description"] = description;
     j["payload"] = payload;
+    j["deviceCode"] = deviceCode;
+    j["source"] = source;
     return j;
 }

@@ -245,7 +245,7 @@ int main() {
                 std::string invoice;
                 if (j.contains("payload") && j["payload"].is_object())
                     invoice = j["payload"].value("invoiceNumber", std::string{});
-                CHECK(code == "0000", "L3: Оплата responseCode == 0000");
+                CHECK(code == "OK", "L3: Оплата code == OK");
                 CHECK(invoice == "77", "L3: Оплата invoiceNumber == 77");
             }
         }
