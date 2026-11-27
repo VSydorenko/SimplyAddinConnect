@@ -76,7 +76,7 @@ protected:
 
     /// lastError для ПолучитьОшибку / ПоследняяОшибкаJSON. source — "bank"/"terminal"/"component";
     /// deviceCode — сирий код пристрою або порожній; machine — машинні поля 22/23/24
-    /// (invoiceNumber, rrn, approvedAmount, requestedAmount, cancelCode; спека ecr-host-decline §5.3).
+    /// (invoiceNumber, rrn, approvedAmount, requestedAmount, cancelCode; docs/architecture/bpo-contract.md §4.3).
     void SetError(int code, const std::string& description,
                   const std::string& source = "component", const std::string& deviceCode = std::string(),
                   const nlohmann::json& machine = nlohmann::json::object());
@@ -114,7 +114,7 @@ private:
     std::string deviceId_;                        ///< видане при Подключить
     int lastErrorCode_ = 0;
     std::string lastErrorDesc_;
-    // Поруч із числом і текстом (рішення Р3): решта полів ПоследняяОшибкаJSON. Чистить ClearError.
+    // Поруч із числом і текстом (docs/architecture/bpo-contract.md §4.3): решта полів ПоследняяОшибкаJSON. Чистить ClearError.
     std::string lastErrorName_;                                   ///< категорія
     std::string lastErrorSource_;                                 ///< bank / terminal / component
     std::string lastErrorDeviceCode_;                             ///< сирий код пристрою

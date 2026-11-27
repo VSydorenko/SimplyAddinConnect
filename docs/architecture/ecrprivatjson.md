@@ -563,10 +563,12 @@ if (!IsReady())                        return Fail("RECONNECTING",  …);   // 1
 
 ```json
 { "state": "pending" | "resolved" | "none",
+  "merchantCheck": "match" | "mismatch" | "unknown",
   "generation": 3,
   "reason": "DISCONNECTED",
   "intent": { "method": "Purchase", "amount": "100.51", "rrn": "",
-              "requestId": "e4b1c9d2-…", "startedAt": "2026-09-05T12:34:07.123Z" },
+              "requestId": "e4b1c9d2-…", "merchantIndex": "2",
+              "startedAt": "2026-09-05T12:34:07.123Z" },
   "terminalIdle": true,
   "facts": { "amount": "100.51", "rrn": "…", "invoiceNumber": "…", "date": "…", "time": "…",
              "responseCode": "0000", "txnType": "1", "approvalCode": "…", "pan": "…" },
@@ -578,7 +580,8 @@ if (!IsReady())                        return Fail("RECONNECTING",  …);   // 1
 `factsCode` порожній). `intent.amount` — рядок у тому вигляді, в якому пішов на дріт (`MoneyToString`:
 крапка, рівно два знаки, без групових роздільників), тож 1С може порівнювати текстово.
 `intent.startedAt` — годинник **машини каси** (ISO 8601 UTC); `facts.date`/`facts.time` — годинник
-**термінала** у його форматі. `channelConnected` — сокет, не готовність.
+**термінала** у його форматі. `channelConnected` — сокет, не готовність. `merchantCheck` і
+`intent.merchantIndex` (порожній рядок, якщо індекс не задано) — відповідність мерчанта, §6.9.
 
 **Події.** `outcome` несе **лише** об'єкт `outcome` (без конверта `ok`/`code`) — як `status`/`state`
 несуть свої дані; конверт є в `result` і в `InquireLastOutcome`. На операцію з невідомою долею
@@ -623,6 +626,13 @@ if (!IsReady())                        return Fail("RECONNECTING",  …);   // 1
 `invoiceNumber`. Через це 1С звіряла б факти часткової оплати зі своїм наміром оплати, бачила б `0010`
 ≠ `0000` і закривала намір як невиконаний, хоча X списано. Тому невдачу `Withdrawal` віддає фасад
 (`23`/`24`), а обрив дає звичайний `TIMEOUT`/`DISCONNECTED`/`SEND_FAILED`/`DESYNC`.
+
+**Desync без відповіді на `Withdrawal` — завжди `DESYNC`, не `UNSUPPORTED`.** Poller `getLastStatMsgCode`
+іде під час будь-якої операції, тож `methodNotImplemented` при обох pending класифікатор віддає як
+`RejectBoth` (§4): primary отримує `Unsupported`, хоча кадр міг відхиляти лише poller, а `Withdrawal` уже
+був на дроті. `UNSUPPORTED` фасад читає як «скасування однозначно не пройшло» (`23`, «X списано»), тож
+`ExecuteInternal` при desync і статусі, відмінному від `Response`, віддає для `Withdrawal` `DESYNC` (`24`,
+доля невідома). Однозначний `RejectPrimary` desync не ставить і лишається `UNSUPPORTED`.
 
 **Вікно desync після `Withdrawal` закривається окремо.** Без `IsFinancial` ніхто не веде знімка, тож при
 `Timeout`/desync `Withdrawal` сам ставить `Connecting` і **одразу** викликає `EnsureRecoveryRunning()`, як

@@ -36,7 +36,7 @@ void BpoFacadeBase::ClearError() {
 
 namespace {
 // Числова таксономія для ПолучитьОшибку (LONG): ЛИШЕ категорії компоненти. Сирий код
-// пристрою числом НЕ проходить (спека ecr-host-decline §5.3): відмова банку "0017" інакше
+// пристрою числом НЕ проходить (docs/architecture/bpo-contract.md §4.3): відмова банку "0017" інакше
 // стала б 17 = UNKNOWN_OUTCOME, і каса пішла б з'ясовувати долю операції, якої не було.
 // ⚠️ Таблиця ЄДИНА на всю компоненту: числа 0..11 — наявна нумерація еквайрингу
 // (ecr_native_host жорстко чекає 3 = UNSUPPORTED), 12..16 — коди принтера етикеток,
@@ -71,7 +71,7 @@ constexpr CodeEntry kCodes[] = {
     { "PARTIAL_REVERSAL_UNKNOWN", 24 },  // часткове схвалення, доля скасування невідома
 };
 
-// Текст-префікс категорії відповіді термінала: називає код пристрою (спека §5.3).
+// Текст-префікс категорії відповіді термінала: називає код пристрою (docs/architecture/bpo-contract.md §4.3).
 const char* DeviceCodeLead(const std::string& category) {
     if (category == "BANK_DECLINED")         return "Банк відхилив операцію";
     if (category == "TERMINAL_ERROR")        return "Помилка термінала";

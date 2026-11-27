@@ -1888,6 +1888,51 @@ static void TestWithdrawalWire() {
     emu.Stop();
 }
 
+// RejectBoth під час Withdrawal (docs/architecture/ecrprivatjson.md §6.8): poller getLastStatMsgCode отримує
+// methodNotImplemented, поки Withdrawal pending, і класифікатор завершує обидві доріжки з Unsupported +
+// desync. Withdrawal уже був на дроті - доля скасування невідома, тож DESYNC (24 у фасаді), а не
+// UNSUPPORTED (23, «X списано»). Детерміновано: термінал відповідає на Withdrawal пізніше за poller.
+static void TestWithdrawalRejectBothIsDesync() {
+    TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
+    std::atomic<bool> withdrawalPending{ false };
+    std::atomic<bool> withdrawalAnswered{ false };
+    std::atomic<int> rejectsDuringWithdrawal{ 0 };
+    emu.OnRequest("Withdrawal", [&](const nlohmann::json&) {
+        withdrawalPending.store(true);
+        // Довше за інтервал poller'а (500 мс) з запасом: RejectBoth приходить раніше за відповідь.
+        std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+        withdrawalAnswered.store(true);
+        return std::string(R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"77"},"error":false})");
+    });
+    emu.OnRequest("ServiceMessage", [&](const nlohmann::json& q) -> std::string {
+        const auto mt = q.contains("params") ? q["params"].value("msgType", std::string{}) : std::string{};
+        if (mt == "identify")
+            return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
+        if (mt == "getLastStatMsgCode" && withdrawalPending.load() && !withdrawalAnswered.load()) {
+            rejectsDuringWithdrawal.fetch_add(1);
+            return R"({"method":"ServiceMessage","params":{"msgType":"methodNotImplemented"},"error":false})";
+        }
+        if (mt == "getLastStatMsgCode")
+            return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":"0"},"error":false})";
+        return "";
+    });
+    CHECK(emu.Start(), "WithdrawalRejectBoth: емулятор стартував");
+    EcrPrivatJsonDriver drv;
+    CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "WithdrawalRejectBoth: Connect");
+
+    ResultEnvelope w = drv.Withdrawal("77");
+    // Доказ стану (правило 2): Withdrawal завершився RejectBoth, а не відповіддю термінала - тією парою, якою
+    // код розрізняє гілку: кадр methodNotImplemented пішов, поки Withdrawal pending (обидві доріжки зайняті),
+    // і виклик повернувся ДО відповіді на Withdrawal (тобто primary завершив саме reject).
+    const bool answeredAtReturn = withdrawalAnswered.load();
+    CHECK(rejectsDuringWithdrawal.load() > 0 && !answeredAtReturn,
+          "WithdrawalRejectBoth: стан - methodNotImplemented на poller при pending Withdrawal, відповіді ще не було");
+    CHECK(!w.ok && w.code == "DESYNC",
+          ("WithdrawalRejectBoth: RejectBoth під час Withdrawal -> DESYNC, не UNSUPPORTED (code=" + w.code + ")").c_str());
+    drv.Disconnect();
+    emu.Stop();
+}
+
 // Самозцілення Connecting без виконавця (спека §5.2, рядок інваріантів плану). Connecting, що ліг
 // ПІСЛЯ того, як джоб відновлення поставив Ready і вийшов, сам себе не лікує: хук up уже
 // відпрацював. У живому коді це гонка (таймаут Withdrawal проти Ping джоба), тут вікно
@@ -2041,6 +2086,7 @@ int main() {
     TestMapResultMatrix();
     TestPurchasePartialRequestedAmount();
     TestWithdrawalWire();
+    TestWithdrawalRejectBothIsDesync();
     TestConnectingSelfHeals();
     TestMerchantCheck();
     TestEcrJsonCodec();

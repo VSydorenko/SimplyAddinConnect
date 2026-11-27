@@ -36,8 +36,8 @@ struct OperationIntent {
     std::string amount;      ///< рядком, як пішло на дріт (MoneyToString)
     std::string rrn;         ///< для Refund; інакше порожньо
     std::string requestId;   ///< ИдентификаторЗапроса з 1С, прозорий; "" якщо не задано
-    std::string targetKey;       ///< ключ цілі НА СТАРТІ операції: відповідність мерчанта читається за ним, не за поточним (спека §5.6)
-    std::string merchantIndex;   ///< індекс мерчанта на дроті (merchantId запиту); "" = "0"/не задано (спека §5.6)
+    std::string targetKey;       ///< ключ цілі НА СТАРТІ операції: відповідність мерчанта читається за ним, не за поточним (docs/architecture/ecrprivatjson.md §6.9)
+    std::string merchantIndex;   ///< індекс мерчанта на дроті (merchantId запиту); "" = "0"/не задано (docs/architecture/ecrprivatjson.md §6.9)
     std::chrono::system_clock::time_point startedAt{};
 };
 
@@ -89,7 +89,7 @@ public:
     // Синхронні операції (start+wait). Повертають ResultEnvelope (ok/code/description/payload).
     ResultEnvelope Execute(const std::string& method, const nlohmann::json& params, int timeoutMs);
 
-    /// Розбір результату запиту у конверт (правило успіху й категорії, спека ecr-host-decline §5.1).
+    /// Розбір результату запиту у конверт (правило успіху й категорії, docs/architecture/ecrprivatjson.md §6.5).
     /// `method` потрібен лише для GetReceiptInfo (там responseCode - факт чека, а не результат методу).
     /// Публічний для тесту матриці в ecr_privatjson_selftest.
     static ResultEnvelope MapResult(const RequestResult& r, const std::string& method = std::string{});
@@ -104,7 +104,7 @@ public:
 
     ResultEnvelope Purchase(const std::string& amount, const nlohmann::json& extra = {});
     ResultEnvelope Refund(const std::string& amount, const std::string& rrn, const nlohmann::json& extra = {});
-    /// Скасування за номером чека (протокол §5.3, спека ecr-host-decline §5.2). Порожній номер -
+    /// Скасування за номером чека (протокол §5.3, docs/architecture/ecrprivatjson.md §6.8). Порожній номер -
     /// BAD_INPUT до дроту. НЕ фінансовий у сенсі IsFinancial (причина - коментар над IsFinancial у .cpp).
     ResultEnvelope Withdrawal(const std::string& invoiceNumber);
     ResultEnvelope CheckConnection();
@@ -141,7 +141,7 @@ public:
     void SetRequestId(std::string id);
 
     /// Ключ цілі (TargetKey фасаду), під яким драйвер тримає відповідність «(ключ, індекс мерчанта) ->
-    /// номер мерчанта банку» (спека ecr-host-decline §5.6). Ставить Open адаптера. Відповідність НЕ скидається
+    /// номер мерчанта банку» (docs/architecture/ecrprivatjson.md §6.9). Ставить Open адаптера. Відповідність НЕ скидається
     /// ні тут, ні в Connect/Disconnect: вона живе стільки, скільки драйвер.
     void SetTargetKey(std::string key);
 
@@ -167,7 +167,7 @@ public:
     void StopSessionForTest();
 
     /// Поставити Connecting БЕЗ старту відновлення - модель вікна «Connecting без виконавця»
-    /// (спека ecr-host-decline §5.2: Connecting після таймауту Withdrawal ліг, коли джоб уже
+    /// (docs/architecture/ecrprivatjson.md §6.8: Connecting після таймауту Withdrawal ліг, коли джоб уже
     /// поставив Ready і вийшов). Детерміновано відтворює те, що в живому коді - гонка потоків.
     void MarkConnectingForTest();
     /// Стан джоба відновлення - доказ «виконавця немає» в тесті самозцілення.
@@ -266,7 +266,7 @@ private:
     std::string        pendingRequestId_;
     std::string        targetKey_;      ///< ключ цілі для merchantNames_ (SetTargetKey)
     /// (targetKey_, індекс мерчанта) -> номер мерчанта банку з params.merchant успішної Purchase
-    /// (спека §5.6, рішення Р4). Живе стільки, скільки драйвер: не чиститься в Connect/Disconnect.
+    /// (docs/architecture/ecrprivatjson.md §6.9). Живе стільки, скільки драйвер: не чиститься в Connect/Disconnect.
     std::map<std::pair<std::string, std::string>, std::string> merchantNames_;
     /// Поповнити відповідність з успішної Purchase/StartPurchase; розбіжність видаляє запис (WARN).
     void LearnMerchant(const std::string& targetKey, const std::string& merchantIndex, const std::string& merchantName);

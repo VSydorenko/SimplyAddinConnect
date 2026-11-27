@@ -33,7 +33,7 @@ std::string EcrPrivatJsonAcquiring::BuildConnectionString(
     return host.empty() ? std::string() : ("tcp://" + host + ":" + port);
 }
 
-// MerchantIndex: порожнє або ціле число >= 1 (спека §5.6). 0 означає «усі мерчанти» у протоколі звітів,
+// MerchantIndex: порожнє або ціле число >= 1 (docs/architecture/ecrprivatjson.md §6.9). 0 означає «усі мерчанти» у протоколі звітів,
 // тож явний нуль у записі обладнання закрив би пакети всіх організацій - відхиляється, як і нечислове.
 bool EcrPrivatJsonAcquiring::ParseMerchantIndex(const std::map<std::string, std::string>& params,
                                                 std::string& normalized) {
@@ -48,7 +48,7 @@ bool EcrPrivatJsonAcquiring::ParseMerchantIndex(const std::map<std::string, std:
     if (v.empty()) return true;
     if (v.size() > 9) return false;   // індекс мерчанта - мала кількість; довшим числам тут не місце
     // Строго ^[1-9][0-9]{0,8}$: провідний нуль ("007", "00", "0") - неоднозначний ввід для індексу, що веде
-    // на гроші іншої організації; відхиляється, а не нормалізується (рішення архітектора, фікс-раунд 2).
+    // на гроші іншої організації; відхиляється, а не нормалізується.
     if (v[0] < '1' || v[0] > '9') return false;
     for (char c : v) if (c < '0' || c > '9') return false;
     normalized = v;
@@ -70,10 +70,13 @@ ResultEnvelope EcrPrivatJsonAcquiring::Open(const std::map<std::string, std::str
     if (!ParseMerchantIndex(params, merchant))
         return ResultEnvelope::Fail("BAD_INPUT",
             "Індекс мерчанта (MerchantIndex) має бути порожнім або цілим числом від 1; 0 і нечислові значення не допускаються");
-    merchantIndex_ = merchant;
-    drv_.SetTargetKey(TargetKey(params));
     if (!drv_.Connect(conn))
         return ResultEnvelope::Fail("NOT_CONNECTED", "Не вдалося підключитися до термінала: " + conn);
+    // Мерчант і ключ цілі - лише ПІСЛЯ успішного Connect: невдалий Connect може лишити живою стару
+    // сесію (docs/tech-debt.md), і наступна оплата пішла б на старий термінал з новим merchantId, а
+    // навчання відповідності записало б номер старого мерчанта під новим ключем.
+    merchantIndex_ = merchant;
+    drv_.SetTargetKey(TargetKey(params));
     return ResultEnvelope::Ok({ { "connection", conn } });
 }
 

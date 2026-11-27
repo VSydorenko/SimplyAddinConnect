@@ -20,7 +20,7 @@ ResultEnvelope AcquiringFacadeBase::Unsupported(const std::string& method) {
 
 // ---------------------------- операції ----------------------------
 
-// Конверт 22/23/24 (спека ecr-host-decline §5.3): source bank, deviceCode - код часткового
+// Конверт 22/23/24 (docs/architecture/bpo-contract.md §4.3): source bank, deviceCode - код часткового
 // схвалення, з якого все почалося; результат скасування - у тексті й у машинному полі cancelCode.
 // Машинні поля кладуться в payload, звідки їх бере BpoFacadeBase::SetErrorFromEnv.
 static ResultEnvelope PartialEnvelope(const char* category, const std::string& text,
@@ -95,8 +95,8 @@ ResultEnvelope AcquiringFacadeBase::RunPurchase(double amount) {
         // так само, як робив REPORT_ERROR до рефакторингу на IAcquiringDriver.
         if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
         // ⚠️ Часткове схвалення БПО-фасад успіхом НЕ віддає: штатний БПО фактичну суму до
-        // чека не доносить, і «успіх + фактична сума» дав би чек на Y при списаних X (спека §5.3).
-        // Тому - автоскасування й 22/23/24. JSON-API (НачатьОплату) цього не робить (рішення Р2).
+        // чека не доносить, і «успіх + фактична сума» дав би чек на Y при списаних X (docs/architecture/bpo-contract.md §4.3).
+        // Тому - автоскасування й 22/23/24. JSON-API (НачатьОплату) цього не робить: він віддає PARTIAL_APPROVED як є (docs/architecture/ecrprivatjson.md §6.8).
         if (env.code == "PARTIAL_APPROVED") return CancelPartialApproval(env, amount);
         return env;
     }
@@ -111,7 +111,7 @@ ResultEnvelope AcquiringFacadeBase::RunRefund(double amount, const std::string& 
         ResultEnvelope env = Driver().Refund(amount, rrn);
         if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
         // Часткове повернення протоколом не описане; скасовувати повернення не можна - 23
-        // (рішення Р7). Сюди ж приходить відкат «Отмена» -> Refund (RunVoid), тож обидва
+        // (docs/architecture/bpo-contract.md §4.3). Сюди ж приходить відкат «Отмена» -> Refund (RunVoid), тож обидва
         // шляхи покриті однією гілкою, а лямбди ревізійних фасадів не чіпаються.
         if (env.code == "PARTIAL_APPROVED") {
             const std::string invoice = PayloadStr(env, "invoiceNumber");

@@ -33,7 +33,7 @@ void FillPaymentDefaults(nlohmann::json& p, bool withFacepay) {
 }
 
 // Індекс мерчанта, що йде на дріт у запиті. "0", порожнє й відсутнє - «усі мерчанти», у знімку й
-// відповідності це порожній рядок (спека §5.6: порожній MerchantIndex дає unknown).
+// відповідності це порожній рядок (порожній MerchantIndex дає unknown, docs/architecture/ecrprivatjson.md §6.9).
 std::string WireMerchantIndex(const nlohmann::json& params) {
     if (!params.is_object() || !params.contains("merchantId") || !params["merchantId"].is_string())
         return std::string{};
@@ -226,7 +226,7 @@ bool EcrPrivatJsonDriver::Connect(const std::string& connString) {
         // супервізор живими, хук уже стоїть - без Stop() хук міг би виконати EnsureRecoveryRunning()
         // над знищеною сесією (use-after-free у вікні до першої спроби реконекту).
         session_->Stop();
-        // recoveryJob_.Join() ТУТ ЖЕ (рев'ю Task 4, фікс-раунд 2) - для симетрії з Disconnect():
+        // recoveryJob_.Join() ТУТ ЖЕ (рев'ю Task 4) - для симетрії з Disconnect():
         // Stop() нічого не знає про recoveryJob_ і не приєднує його. Практично вікно перекрите
         // таймінгом супервізора (хук не встигає стартувати джоб до Stop), але це побічний ефект
         // конфігурації, а не гарантія - Join() тут прибирає залежність від таймінгу.
@@ -307,7 +307,7 @@ void EcrPrivatJsonDriver::SetLinkState(LinkState target, const char* reason, std
     // тепер ще й ПІД linkEmitMutex_. Порядок узяття - ЗАВЖДИ linkEmitMutex_ -> linkMutex_ і
     // linkEmitMutex_ -> eventMutex_ (усередині EmitEvent), НІКОЛИ навпаки: жоден обробник
     // події не кличе SetLinkState, дедлоку це не додає. НЕ прибирай цей лок - саме він і є
-    // фіксом інверсії журналу подій (рев'ю Task 4, фікс-раунд 2).
+    // фіксом інверсії журналу подій (рев'ю Task 4).
     std::lock_guard<std::mutex> emitLk(linkEmitMutex_);
     {
         std::lock_guard<std::mutex> lk(linkMutex_);
@@ -341,7 +341,7 @@ ResultEnvelope EcrPrivatJsonDriver::MapResult(const RequestResult& r, const std:
     ParsedResponse pr = EcrJsonCodec::Parse(r.frame);
     if (!pr.valid) return ResultEnvelope::Fail("BAD_RESPONSE", "Невалідна відповідь термінала");
 
-    // Правило успіху - спека ecr-host-decline §5.1. Протокол вимагає error:true при responseCode != 0000,
+    // Правило успіху - docs/architecture/ecrprivatjson.md §6.5. Протокол вимагає error:true при responseCode != 0000,
     // але компонента на прапорець не покладається: рішення приймається за rc, а error лише уточнює.
     // responseCode не рядок (число) - не кидаємо type_error за межу, а беремо серіалізацію: інваріант «ok лише при rc 0/10/порожньому» лишається.
     std::string rc;
@@ -484,7 +484,7 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
     std::string requestId;
     // Ключ цілі береться тут же, на старті: Open адаптера міняє targetKey_, поки StartPurchase старої
     // цілі ще допрацьовує в Connect->Disconnect->job_.Join(), і навчання під ПОТОЧНИМ ключем записало б
-    // номер старого термінала під новий (спека §5.6, відповідність прив'язана до операції).
+    // номер старого термінала під новий (відповідність прив'язана до операції, docs/architecture/ecrprivatjson.md §6.9).
     std::string opTargetKey;
     {
         std::lock_guard<std::mutex> lk(outcomeMutex_);
@@ -519,7 +519,7 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
     // до Connect() і після Отключить - каса чекала б реконекту, якого нікому робити.
     if (!IsConnected()) return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не підключено");
     if (!IsReady()) {
-        // Самозцілення Connecting без виконавця (спека ecr-host-decline §5.2): Connecting, поставлений
+        // Самозцілення Connecting без виконавця (docs/architecture/ecrprivatjson.md §6.8): Connecting, поставлений
         // запізно (таймаут Withdrawal після того, як джоб уже поставив Ready і вийшов), сам себе не
         // лікує - хук up уже відпрацював, а EnsureRecoveryRunning у потоці операції відбився, поки
         // джоб ще був Running. Виклик ідемпотентний: якщо джоб іде, нічого не робить.
@@ -568,7 +568,7 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         intent.requestId = requestId;
         intent.merchantIndex = WireMerchantIndex(params);
         // Ключ - з наміру (захоплений на старті операції), не поточний targetKey_. Навмисно без тесту:
-        // гонку Open<->StartPurchase не відтворити; див. task 4 #35. Не "спрощувати".
+        // гонку Open<->StartPurchase не відтворити. Не "спрощувати".
         intent.targetKey = opTargetKey;
         intent.startedAt = startedAt;
         // Після Timeout primary супервізор DeviceSession негайно робить connected_=false і
@@ -587,30 +587,41 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         if (IsConnected() && !desync) WaitOutcomeBounded(gen);
         env = BuildUnknownOutcome();
     } else {
-        // Withdrawal поза IsFinancial (спека §5.2), але вікно desync після нього закривається так само,
-        // як у фінансовій гілці вище: після Timeout супервізор рве й перевідкриває сесію, чесний стан -
-        // Connecting. EnsureRecoveryRunning ОДРАЗУ: Connecting, поставлений тут запізно (джоб уже
-        // поставив Ready від Ping і вийшов), інакше лишився б без виконавця. Без pending джоб
-        // відновлює лише готовність, з'ясування долі не запускає. Стоїть тут, а не в обгортці
-        // Withdrawal(), щоб Execute("Withdrawal", ...) ішов тим самим шляхом (рішення Р6 плану).
+        // Withdrawal поза IsFinancial (docs/architecture/ecrprivatjson.md §6.8), але вікно desync після
+        // нього закривається так само, як у фінансовій гілці вище: після Timeout супервізор рве й
+        // перевідкриває сесію, чесний стан - Connecting. EnsureRecoveryRunning ОДРАЗУ: Connecting,
+        // поставлений тут запізно (джоб уже поставив Ready від Ping і вийшов), інакше лишився б без
+        // виконавця. Без pending джоб відновлює лише готовність, з'ясування долі не запускає. Стоїть
+        // тут, а не в обгортці Withdrawal(), щоб Execute("Withdrawal", ...) ішов тим самим шляхом.
         // ⚠️ Навмисно НЕ покрито тестом, але рядки не мертві: вікно між поверненням DoRequest
         // (Timeout ставить desync і будить супервізор, DeviceSession.cpp:216-222) і захопленням m_
         // супервізором (connected_ = false, DeviceSession.cpp:438-445) тестом не відтворюється.
         // Вимір: 30 прогонів мутації (без SetLinkState), 0 червоних - Purchase щоразу отримувала
-        // NOT_CONNECTED (task 3, #35). Без цього фіксу Purchase, що влізла у вікно, стала б pending.
+        // NOT_CONNECTED (#35). Без цього фіксу Purchase, що влізла у вікно, стала б pending.
         if (method == "Withdrawal" && (r.status == RequestStatus::Timeout || desync)) {
             SetLinkState(LinkState::Connecting, "timeout");
             EnsureRecoveryRunning();
         }
-        env = MapResult(r, method);
-        // Відповідність мерчанта (спека §5.6, Р4): лише успішна Purchase/StartPurchase. Refund джерелом
-        // не є: повернення йде за rrn, і на чужий rrn протокол не каже, чий номер прийде.
+        // ⚠️ Гроші: desync без відповіді на Withdrawal - доля скасування НЕВІДОМА, навіть якщо статус
+        // однозначний на вигляд. methodNotImplemented при обох pending (poller getLastStatMsgCode іде
+        // під час будь-якої операції) класифікатор віддає як RejectBoth: primary отримує Unsupported,
+        // хоча кадр міг відхиляти лише poller, а Withdrawal уже був на дроті. UNSUPPORTED тут фасад
+        // прочитав би як «скасування однозначно не пройшло» (23, «X списано»), а чесне - 24
+        // (docs/architecture/bpo-contract.md §4.3). Однозначний RejectPrimary desync не ставить і
+        // лишається UNSUPPORTED.
+        if (method == "Withdrawal" && desync && r.status != RequestStatus::Response)
+            env = ResultEnvelope::Fail("DESYNC", "Потрібне відновлення зв'язку; доля скасування невідома");
+        else
+            env = MapResult(r, method);
+        // Відповідність мерчанта (docs/architecture/ecrprivatjson.md §6.9): лише успішна
+        // Purchase/StartPurchase. Refund джерелом не є: повернення йде за rrn, і на чужий rrn
+        // протокол не каже, чий номер прийде.
         if (method == "Purchase" && env.ok && env.payload.is_object() && env.payload.contains("merchant")
             && env.payload["merchant"].is_string()) {
             const std::string idx = WireMerchantIndex(params);
             const std::string name = env.payload["merchant"].get<std::string>();
             // Ключ - з наміру (захоплений на старті операції), не поточний targetKey_: Open міняє його, поки
-            // StartPurchase старої цілі ще допрацьовує. Навмисно без тесту: гонку не відтворити; див. task 4 #35.
+            // StartPurchase старої цілі ще допрацьовує. Навмисно без тесту: гонку не відтворити.
             if (!idx.empty() && !name.empty()) LearnMerchant(opTargetKey, idx, name);
         }
     }
@@ -818,7 +829,7 @@ ResultEnvelope EcrPrivatJsonDriver::RequestReceiptFacts(const std::string& invoi
 // ServicePbP/ServiceRefPbP (docs/ECR_Privat_JSON_Protokol.md). Реалізуєш будь-який - додай сюди
 // й у тести тригера (Task 2).
 //
-// СВІДОМИЙ ВІДСТУП: Withdrawal (скасування за чеком, спека ecr-host-decline §5.2) реалізовано, але
+// СВІДОМИЙ ВІДСТУП: Withdrawal (скасування за чеком, docs/architecture/ecrprivatjson.md §6.8) реалізовано, але
 // сюди НЕ додано. Механізм з'ясування долі розрахований на операцію, яку замовила 1С: intent
 // будується з params.amount/params.rrn (у Withdrawal їх немає), requestId уже спожив Purchase, а
 // знімок питає ОСТАННІЙ чек (RequestReceiptFacts("")), а не чек invoiceNumber. З Withdrawal тут 1С
@@ -826,8 +837,8 @@ ResultEnvelope EcrPrivatJsonDriver::RequestReceiptFacts(const std::string& invoi
 // невиконаний, хоча гроші списано. Обрив Withdrawal повертає звичайний TIMEOUT/DISCONNECTED/
 // SEND_FAILED/DESYNC; вікно desync після нього закриває окрема гілка в ExecuteInternal.
 //
-// Скасування (Void) протокол не має: RunVoid фасаду відкочується
-// на Refund (AcquiringFacadeBase.cpp:49-68), тому збіг переліку з командами БПО
+// Скасування (Void) протокол не має: AcquiringFacadeBase::RunVoid відкочується
+// на Refund, тому збіг переліку з командами БПО
 // {Sales, Refund, Void} сьогодні тримається на цьому відкаті.
 bool EcrPrivatJsonDriver::IsFinancial(const std::string& method) {
     return method == "Purchase" || method == "Refund";
@@ -915,8 +926,9 @@ nlohmann::json EcrPrivatJsonDriver::OutcomeSnapshotJson() {
     const bool channel = IsConnected();          // ПОЗА локом: чіпає сесію, не lastOutcome_
     const char* link   = LinkStateNameNow();     // ПОЗА локом: бере linkMutex_ (див. оголошення)
     std::lock_guard<std::mutex> lk(outcomeMutex_);
-    // merchantCheck (спека §5.6): чи факти належать нашому мерчанту. unknown - номера немає (індекс
-    // порожній, відповідність ще не поповнена за життя драйвера, у facts немає merchant).
+    // merchantCheck (docs/architecture/ecrprivatjson.md §6.9): чи факти належать нашому мерчанту.
+    // unknown - номера немає (індекс порожній, відповідність ще не поповнена за життя драйвера,
+    // у facts немає merchant).
     const char* merchantCheck = "unknown";
     if (!lastOutcome_.intent.merchantIndex.empty() && lastOutcome_.state == OutcomeState::Resolved
         && lastOutcome_.facts.payload.is_object() && lastOutcome_.facts.payload.contains("merchant")
@@ -989,7 +1001,7 @@ ResultEnvelope EcrPrivatJsonDriver::Purchase(const std::string& amount, const nl
     p["amount"] = amount;
     FillPaymentDefaults(p, /*withFacepay=*/true);
     ResultEnvelope env = Execute("Purchase", p, kOperationTimeoutMs);
-    // Суми запиту MapResult не бачить (RequestResult має лише status і frame) - дописуємо тут (спека §5.1).
+    // Суми запиту MapResult не бачить (RequestResult має лише status і frame) - дописуємо тут (docs/architecture/ecrprivatjson.md §6.8).
     if (env.code == "PARTIAL_APPROVED" && env.payload.is_object()) env.payload["requestedAmount"] = amount;
     return env;
 }

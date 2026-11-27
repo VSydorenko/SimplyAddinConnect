@@ -40,7 +40,7 @@ public:
 
 private:
     static std::string BuildConnectionString(const std::map<std::string, std::string>& params);
-    /// Валідація параметра MerchantIndex (спека ecr-host-decline §5.6): порожній або ціле >= 1.
+    /// Валідація параметра MerchantIndex (docs/architecture/ecrprivatjson.md §6.9): порожній або ціле >= 1.
     /// true - значення прийнято, `normalized` - канонічний запис ("" для порожнього).
     static bool ParseMerchantIndex(const std::map<std::string, std::string>& params, std::string& normalized);
     /// extra для платіжних запитів драйвера: {"merchantId": знімок}; порожній знімок - порожній об'єкт
