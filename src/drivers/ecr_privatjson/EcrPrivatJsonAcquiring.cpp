@@ -47,10 +47,11 @@ bool EcrPrivatJsonAcquiring::ParseMerchantIndex(const std::map<std::string, std:
     v = v.substr(b, v.find_last_not_of(ws) - b + 1);
     if (v.empty()) return true;
     if (v.size() > 9) return false;   // індекс мерчанта - мала кількість; довшим числам тут не місце
+    // Строго ^[1-9][0-9]{0,8}$: провідний нуль ("007", "00", "0") - неоднозначний ввід для індексу, що веде
+    // на гроші іншої організації; відхиляється, а не нормалізується (рішення архітектора, фікс-раунд 2).
+    if (v[0] < '1' || v[0] > '9') return false;
     for (char c : v) if (c < '0' || c > '9') return false;
-    const size_t firstNonZero = v.find_first_not_of('0');
-    if (firstNonZero == std::string::npos) return false;   // 0, 00...
-    normalized = v.substr(firstNonZero);
+    normalized = v;
     return true;
 }
 

@@ -954,6 +954,8 @@ int main() {
                     // 0 і нечислове - BAD_INPUT на Подключить, ПолучитьОшибку = 12.
                     { const bool rb = reconnectWith("0");
                       CHECK(!rb && lastErr() == 12, "L3-bpo: MerchantIndex=0 -> Подключить Ложь, BAD_INPUT (12)"); }
+                    { const bool rb = reconnectWith("007");
+                      CHECK(!rb && lastErr() == 12, "L3-bpo: MerchantIndex=007 (провідний нуль) -> Подключить Ложь, BAD_INPUT (12)"); }
                     { const bool rb = reconnectWith("abc");
                       CHECK(!rb && lastErr() == 12, "L3-bpo: MerchantIndex=abc -> Подключить Ложь, BAD_INPUT (12)"); }
                     // Повертаємо штатний стан для наступних блоків: без мерчанта, підключено, штатні відповіді.

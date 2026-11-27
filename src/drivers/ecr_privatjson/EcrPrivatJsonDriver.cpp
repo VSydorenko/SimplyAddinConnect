@@ -567,6 +567,8 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         intent.rrn       = params.is_object() ? params.value("rrn", std::string{}) : std::string{};
         intent.requestId = requestId;
         intent.merchantIndex = WireMerchantIndex(params);
+        // Ключ - з наміру (захоплений на старті операції), не поточний targetKey_. Навмисно без тесту:
+        // гонку Open<->StartPurchase не відтворити; див. task 4 #35. Не "спрощувати".
         intent.targetKey = opTargetKey;
         intent.startedAt = startedAt;
         // Після Timeout primary супервізор DeviceSession негайно робить connected_=false і
@@ -607,6 +609,8 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
             && env.payload["merchant"].is_string()) {
             const std::string idx = WireMerchantIndex(params);
             const std::string name = env.payload["merchant"].get<std::string>();
+            // Ключ - з наміру (захоплений на старті операції), не поточний targetKey_: Open міняє його, поки
+            // StartPurchase старої цілі ще допрацьовує. Навмисно без тесту: гонку не відтворити; див. task 4 #35.
             if (!idx.empty() && !name.empty()) LearnMerchant(opTargetKey, idx, name);
         }
     }
