@@ -1,6 +1,7 @@
 #include "../core/pch.h"
 #include "AcquiringFacadeBase.h"
 #include "../helpers/ServiceTools.h"
+#include "../platform/MoneyFormat.h"
 
 AcquiringFacadeBase::AcquiringFacadeBase() = default;
 
@@ -19,6 +20,73 @@ ResultEnvelope AcquiringFacadeBase::Unsupported(const std::string& method) {
 
 // ---------------------------- операції ----------------------------
 
+// Конверт 22/23/24 (спека ecr-host-decline §5.3): source bank, deviceCode - код часткового
+// схвалення, з якого все почалося; результат скасування - у тексті й у машинному полі cancelCode.
+// Машинні поля кладуться в payload, звідки їх бере BpoFacadeBase::SetErrorFromEnv.
+static ResultEnvelope PartialEnvelope(const char* category, const std::string& text,
+                                      const ResultEnvelope& partial, const std::string& invoice,
+                                      const std::string& rrn, const std::string& approved, const std::string& requested,
+                                      const std::string& cancelCode) {
+    ResultEnvelope env = ResultEnvelope::Fail(category, text);
+    env.source = "bank";
+    env.deviceCode = partial.deviceCode;
+    env.payload = nlohmann::json{
+        {"invoiceNumber",   invoice},
+        {"rrn",             rrn},
+        {"approvedAmount",  approved},
+        {"requestedAmount", requested},
+        {"cancelCode",      cancelCode}};
+    return env;
+}
+
+ResultEnvelope AcquiringFacadeBase::CancelPartialApproval(const ResultEnvelope& partial, double amount) {
+    const std::string invoice = PayloadStr(partial, "invoiceNumber");
+    const std::string approved = PayloadStr(partial, "approvedAmount");
+    std::string requested = PayloadStr(partial, "requestedAmount");
+    if (requested.empty()) requested = MoneyToString(amount);
+
+    // Одна спроба скасування за команду: повторного CancelByReceipt тут немає за побудовою.
+    // Порожній номер чека - скасувати нема за чим, на дріт не йдемо (рядок 23 таксономії).
+    ResultEnvelope cancel;
+    if (invoice.empty()) {
+        cancel = ResultEnvelope::Fail("BAD_INPUT", "Термінал не повернув номер чека часткового схвалення");
+    } else {
+        try { cancel = Driver().CancelByReceipt(invoice); }
+        catch (const std::exception& e) {
+            // Виняток міг вилетіти вже після дроту - доля скасування невідома (рядок 24).
+            cancel = ResultEnvelope::Fail("EXCEPTION", e.what());
+        }
+    }
+
+    if (cancel.ok && cancel.code == "OK")
+        return PartialEnvelope("PARTIAL_REVERSED",
+            "Банк схвалив лише " + approved + " з " + requested
+                + ", операцію скасовано. Оберіть інший спосіб оплати",
+            partial, invoice, PayloadStr(partial, "rrn"), approved, requested, cancel.code);
+
+    // Рядок 23: термінал ОДНОЗНАЧНО відмовив у скасуванні або скасування неможливе до дроту.
+    // BANK_DECLINED з protocolViolation (відмова при error:false) однозначним не є - рядок 24.
+    const bool declinedClean = cancel.code == "BANK_DECLINED"
+        && !(cancel.payload.is_object() && cancel.payload.value("protocolViolation", false));
+    const bool notReversed = declinedClean || cancel.code == "CANCELLED_ON_TERMINAL"
+        || cancel.code == "BAD_INPUT" || cancel.code == "UNSUPPORTED";
+    if (notReversed) {
+        const std::string why = cancel.deviceCode.empty() ? cancel.code : cancel.deviceCode;
+        const std::string text = "Банк списав " + approved + " з " + requested
+            + ", скасувати не вдалося (чек " + invoice + ", код " + why
+            + "). Розберіть операцію вручну, НЕ повторюйте оплату карткою";
+        REPORT_ERROR(text);
+        return PartialEnvelope("PARTIAL_NOT_REVERSED", text, partial, invoice, PayloadStr(partial, "rrn"), approved, requested, cancel.code);
+    }
+
+    // Рядок 24: відповіді немає або вона не виключає, що скасування пройшло.
+    const std::string text = "Банк схвалив " + approved + " з " + requested
+        + ", результат скасування невідомий (чек " + invoice
+        + "). Перевірте останній чек на терміналі, НЕ повторюйте оплату карткою";
+    REPORT_ERROR(text + " (результат скасування: " + cancel.code + ")");
+    return PartialEnvelope("PARTIAL_REVERSAL_UNKNOWN", text, partial, invoice, PayloadStr(partial, "rrn"), approved, requested, cancel.code);
+}
+
 ResultEnvelope AcquiringFacadeBase::RunPurchase(double amount) {
     try {
         ResultEnvelope env = Driver().Purchase(amount);
@@ -26,6 +94,10 @@ ResultEnvelope AcquiringFacadeBase::RunPurchase(double amount) {
         // ResultEnvelope), але сам не реєструє помилку для 1С — це робимо тут,
         // так само, як робив REPORT_ERROR до рефакторингу на IAcquiringDriver.
         if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
+        // ⚠️ Часткове схвалення БПО-фасад успіхом НЕ віддає: штатний БПО фактичну суму до
+        // чека не доносить, і «успіх + фактична сума» дав би чек на Y при списаних X (спека §5.3).
+        // Тому - автоскасування й 22/23/24. JSON-API (НачатьОплату) цього не робить (рішення Р2).
+        if (env.code == "PARTIAL_APPROVED") return CancelPartialApproval(env, amount);
         return env;
     }
     catch (const std::exception& e) {
@@ -38,6 +110,19 @@ ResultEnvelope AcquiringFacadeBase::RunRefund(double amount, const std::string& 
     try {
         ResultEnvelope env = Driver().Refund(amount, rrn);
         if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
+        // Часткове повернення протоколом не описане; скасовувати повернення не можна - 23
+        // (рішення Р7). Сюди ж приходить відкат «Отмена» -> Refund (RunVoid), тож обидва
+        // шляхи покриті однією гілкою, а лямбди ревізійних фасадів не чіпаються.
+        if (env.code == "PARTIAL_APPROVED") {
+            const std::string invoice = PayloadStr(env, "invoiceNumber");
+            const std::string approved = PayloadStr(env, "approvedAmount");
+            std::string requested = PayloadStr(env, "requestedAmount");
+            if (requested.empty()) requested = MoneyToString(amount);
+            const std::string text = "Повернено " + approved + " з " + requested
+                + " (чек " + invoice + "), розберіть вручну";
+            REPORT_ERROR(text);
+            return PartialEnvelope("PARTIAL_NOT_REVERSED", text, env, invoice, PayloadStr(env, "rrn"), approved, requested, std::string());
+        }
         return env;
     }
     catch (const std::exception& e) {
@@ -121,7 +206,7 @@ bool AcquiringFacadeBase::AcceptEquipmentType(const std::string& value) const {
 bool AcquiringFacadeBase::OpenDevice(std::string& deviceIdOut) {
     const ResultEnvelope env = Driver().Open(Params());
     if (!env.ok) {
-        SetError(CodeToInt(env.code), env.description);
+        SetErrorFromEnv(env);
         return false;
     }
     activeTarget_ = Driver().TargetKey(Params());   // ціль живого каналу — її ж перевіряє ТестУстройства
@@ -175,7 +260,7 @@ bool AcquiringFacadeBase::ProbeDevice(std::string& resultOut, bool& demoOut) {
     if (!reuseActive) {
         const ResultEnvelope opened = probeDriver.Open(Params());
         if (!opened.ok) {
-            SetError(CodeToInt(opened.code), opened.description);
+            SetErrorFromEnv(opened);
             resultOut = opened.description;
             return false;
         }
@@ -192,7 +277,7 @@ bool AcquiringFacadeBase::ProbeDevice(std::string& resultOut, bool& demoOut) {
     // при незаповнених параметрах — тоді порожніх дужок не малюємо.
     const std::string where = target.empty() ? std::string() : (" (" + target + ")");
     if (!env.ok) {
-        SetError(CodeToInt(env.code), env.description);
+        SetErrorFromEnv(env);
         resultOut = "Підключення є, але термінал відповів помилкою: " + env.code + where;
         return false;
     }

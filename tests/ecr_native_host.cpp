@@ -186,6 +186,17 @@ int main() {
                            R"("rrn":"555000222","approvalCode":"B67890","pan":"444455**1234",)"
                            R"("amount":"100.50","receiptText":"ПОВЕРНЕННЯ"},"error":false})");
     });
+    // Скасування часткового схвалення (Withdrawal) і звіти (Audit/Verify). Ключі реєструємо ДО
+    // Start: тести нижче лише міняють відповідь на наявному ключі, а не додають нові на ходу.
+    emu.OnRequest("Withdrawal", [](const json&) {
+        return std::string(R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"91"},"error":false})");
+    });
+    emu.OnRequest("Audit", [](const json&) {
+        return std::string(R"({"method":"Audit","params":{"responseCode":"0000","receipt":"X"},"error":false})");
+    });
+    emu.OnRequest("Verify", [](const json&) {
+        return std::string(R"({"method":"Verify","params":{"responseCode":"0000","receipt":"Z"},"error":false})");
+    });
     CHECK(emu.Start(), "L3: емулятор стартував");
 
     // 2) Завантажити ГОЛОВНУ DLL і створити компоненту ECRPrivatJSON.
@@ -604,6 +615,190 @@ int main() {
                 }
             }
 
+            // ---- Таксономія 19..24 і автоскасування часткового схвалення (спека ecr-host-decline §5.3) ----
+            // Стоїть ДО блоку обриву з 17: там лишається намір, гейт якого відбив би оплати тут.
+            if (idxPay >= 0 && !deviceId.empty()) {
+                long idxLastErr = bpo->FindMethod(L"GetLastError");
+                long idxLastErrJson = bpo->FindMethod(L"ПоследняяОшибкаJSON");   // кириличне ім'я: /utf-8 під контролем
+                long idxRefund = bpo->FindMethod(L"ReturnPaymentByPaymentCard");
+                long idxOc = bpo->FindMethod(L"InquireLastOutcome");
+                auto pay = [&](double amount) -> bool {
+                    tVariant p[7];
+                    for (auto& v : p) tVarInit(&v);
+                    setInStr(p[0], u8to16(deviceId));
+                    p[2].vt = VTYPE_R8; p[2].dblVal = amount;
+                    tVariant ret; tVarInit(&ret);
+                    bpo->CallAsFunc(idxPay, &ret, p, 7);
+                    for (auto& v : p)
+                        if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+                    return ret.vt == VTYPE_BOOL && ret.bVal;
+                };
+                auto refund = [&](double amount, const std::string& rrnIn) -> bool {
+                    tVariant p[7];
+                    for (auto& v : p) tVarInit(&v);
+                    setInStr(p[0], u8to16(deviceId));
+                    p[2].vt = VTYPE_R8; p[2].dblVal = amount;
+                    setInStr(p[4], u8to16(rrnIn));
+                    tVariant ret; tVarInit(&ret);
+                    bpo->CallAsFunc(idxRefund, &ret, p, 7);
+                    for (auto& v : p)
+                        if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+                    return ret.vt == VTYPE_BOOL && ret.bVal;
+                };
+                auto lastErr = [&]() -> long {
+                    tVariant ep, eret; tVarInit(&ep); tVarInit(&eret);
+                    bpo->CallAsFunc(idxLastErr, &eret, &ep, 1);
+                    std::string desc;
+                    if (ep.vt == VTYPE_PWSTR && ep.pwstrVal) {
+                        desc = u16to8(reinterpret_cast<const wchar_t*>(ep.pwstrVal), ep.wstrLen);
+                        free(ep.pwstrVal);
+                    }
+                    const long code = (eret.vt == VTYPE_I4) ? eret.lVal : -100;
+                    std::printf("  bpo ПолучитьОшибку: %ld %s\n", code, desc.c_str());
+                    return code;
+                };
+                auto lastErrJson = [&]() -> json {
+                    bool rb = false; std::string rs; bool gs = false;
+                    callFunc(bpo, idxLastErrJson, {}, rb, rs, gs);
+                    std::printf("  bpo ПоследняяОшибкаJSON: %s\n", rs.c_str());
+                    json j = json::parse(rs, nullptr, false);
+                    return j.is_object() ? j : json::object();
+                };
+                auto outcome = [&]() -> json {
+                    bool rb = false; std::string rs; bool gs = false;
+                    callFunc(bpo, idxOc, {}, rb, rs, gs);
+                    json j = json::parse(rs, nullptr, false);
+                    if (j.is_object() && j.contains("payload") && j["payload"].is_object()
+                        && j["payload"].contains("outcome") && j["payload"]["outcome"].is_object())
+                        return j["payload"]["outcome"];
+                    return json::object();
+                };
+                CHECK(idxLastErr >= 0 && idxLastErrJson >= 0 && idxRefund >= 0 && idxOc >= 0,
+                      "L3-bpo: ПолучитьОшибку/ПоследняяОшибкаJSON/Возврат/ИсходПоследнейОперацииJSON знайдено");
+
+                // Відмова банку за протоколом (error:true) -> 19, код пристрою - у JSON.
+                emu.OnRequest("Purchase", [](const json&) {
+                    return std::string(R"({"method":"Purchase","params":{"responseCode":"0005","invoiceNumber":"90"},"error":true,"errorDescription":"Declined"})");
+                });
+                {
+                    const bool rb = pay(100.50);
+                    const long code = lastErr();
+                    const json j = lastErrJson();
+                    CHECK(!rb && code == 19 && j.value("deviceCode", std::string{}) == "0005",
+                          "L3-bpo: відмова 0005 -> Ложь, 19, deviceCode 0005 у ПоследняяОшибкаJSON");
+                }
+                // Колізія: відмова банку з кодом 0017 не стає 17 (UNKNOWN_OUTCOME).
+                emu.OnRequest("Purchase", [](const json&) {
+                    return std::string(R"({"method":"Purchase","params":{"responseCode":"0017"},"error":true,"errorDescription":""})");
+                });
+                {
+                    const bool rb = pay(100.50);
+                    CHECK(!rb && lastErr() == 19, "L3-bpo: відмова 0017 -> 19, не 17");
+                }
+                // Порушення протоколу: відмова з error:false - теж відмова, не успіх.
+                emu.OnRequest("Purchase", [](const json&) {
+                    return std::string(R"({"method":"Purchase","params":{"responseCode":"05"},"error":false})");
+                });
+                {
+                    const bool rb = pay(100.50);
+                    CHECK(!rb && lastErr() == 19, "L3-bpo: error:false + 05 -> Ложь, 19");
+                }
+
+                // Часткове схвалення: 30.00 з 100.50, чек 91.
+                emu.OnRequest("Purchase", [](const json&) {
+                    return std::string(R"({"method":"Purchase","params":{"responseCode":"0010","amount":"30.00",)"
+                                       R"("invoiceNumber":"91","rrn":"555000333"},"error":false})");
+                });
+                emu.OnRequest("Withdrawal", [](const json&) {
+                    return std::string(R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"91"},"error":false})");
+                });
+                {
+                    const bool rb = pay(100.50);
+                    CHECK(!rb && lastErr() == 22, "L3-bpo: часткове + Withdrawal 0000 -> 22 (скасовано)");
+                }
+                emu.OnRequest("Withdrawal", [](const json&) {
+                    return std::string(R"({"method":"Withdrawal","params":{"responseCode":"0005","invoiceNumber":"91"},"error":true,"errorDescription":"Declined"})");
+                });
+                {
+                    const bool rb = pay(100.50);
+                    const long first = lastErr();
+                    const json j = lastErrJson();
+                    const long second = lastErr();
+                    CHECK(!rb && first == 23 && j.value("invoiceNumber", std::string{}) == "91",
+                          "L3-bpo: часткове + Withdrawal error:true 0005 -> 23, invoiceNumber у ПоследняяОшибкаJSON");
+                    CHECK(second == first && j.value("code", -1) == first,
+                          "L3-bpo: ПолучитьОшибку ПІСЛЯ ПоследняяОшибкаJSON - те саме число");
+                }
+                emu.OnRequest("Withdrawal", [](const json&) {
+                    return std::string(R"({"method":"Withdrawal","params":{"responseCode":"05","invoiceNumber":"91"},"error":false})");
+                });
+                {
+                    const bool rb = pay(100.50);
+                    CHECK(!rb && lastErr() == 24, "L3-bpo: часткове + Withdrawal error:false 05 -> 24 (порушення протоколу)");
+                }
+                emu.OnRequest("Withdrawal", [](const json&) {
+                    return std::string(R"({"method":"Withdrawal","params":{"responseCode":"1000"},"error":true,"errorDescription":""})");
+                });
+                {
+                    const bool rb = pay(100.50);
+                    CHECK(!rb && lastErr() == 24, "L3-bpo: часткове + Withdrawal 1000 -> 24");
+                }
+                // Обрив на Withdrawal: 24, а не 17 і не 23; намір не створюється (generation не росте).
+                emu.OnRequest("Withdrawal", [&emu](const json&) -> std::string {
+                    emu.DropConnection();
+                    return "";
+                });
+                {
+                    const json gen0 = outcome().value("generation", json());
+                    const bool rb = pay(100.50);
+                    const long code = lastErr();
+                    const json j = lastErrJson();
+                    const json gen1 = outcome().value("generation", json());
+                    std::printf("  generation: %s -> %s\n", gen0.dump().c_str(), gen1.dump().c_str());
+                    CHECK(!rb && code == 24 && j.value("cancelCode", std::string{}) == "DISCONNECTED"
+                          && !gen0.is_null() && gen1 == gen0,
+                          "L3-bpo: часткове + обрив на Withdrawal -> 24, cancelCode DISCONNECTED, generation не зріс");
+                }
+                emu.OnRequest("Purchase", [](const json&) {
+                    return std::string(R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"77",)"
+                                       R"("rrn":"555000111","approvalCode":"A12345","pan":"444455**1234",)"
+                                       R"("amount":"100.50","receiptText":"СЛІП\nрядок 2"},"error":false})");
+                });
+                emu.OnRequest("Withdrawal", [](const json&) {
+                    return std::string(R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"91"},"error":false})");
+                });
+                // Доказ стану перед оплатою (правило 2): зв'язок відновлено, наміру немає.
+                {
+                    bool ready = false;
+                    for (int i = 0; i < 1000 && !ready; ++i) {
+                        const json oc = outcome();
+                        ready = oc.value("linkState", std::string{}) == "ready" && oc.value("state", std::string{}) == "none";
+                        if (!ready) Sleep(20);
+                    }
+                    CHECK(ready, "L3-bpo: після обриву на Withdrawal зв'язок ready, наміру немає");
+                    CHECK(pay(100.50), "L3-bpo: після реконекту Оплата -> true");
+                }
+
+                // Повернення з частковим схваленням -> 23; той самий шлях і для відкату «Отмена».
+                emu.OnRequest("Refund", [](const json&) {
+                    return std::string(R"({"method":"Refund","params":{"responseCode":"0010","amount":"40.00",)"
+                                       R"("invoiceNumber":"92","rrn":"555000444"},"error":false})");
+                });
+                CHECK(!refund(100.50, "555000111") && lastErr() == 23, "L3-bpo: Возврат з 0010 -> 23");
+                {
+                    bool sb = false; std::string ss; bool sg = false;
+                    callFunc(bpo, idxSetParam, { "VoidAsRefund", "true" }, sb, ss, sg);
+                    bool rb = false; std::string slip;
+                    callVoid("555000111", rb, slip);
+                    CHECK(!rb && lastErr() == 23, "L3-bpo: Отмена (відкат на Refund) з 0010 -> 23");
+                }
+                emu.OnRequest("Refund", [](const json&) {
+                    return std::string(R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"78",)"
+                                       R"("rrn":"555000222","approvalCode":"B67890","pan":"444455**1234",)"
+                                       R"("amount":"100.50","receiptText":"ПОВЕРНЕННЯ"},"error":false})");
+                });
+            }
+
             // ---- Обрив під час оплати: БПО віддає Ложь + 17, OUT-параметри лишаються порожні ----
             {
                 emu.OnRequest("Purchase", [&emu](const json&) -> std::string {
@@ -835,6 +1030,27 @@ int main() {
                       "L3-bpo4000: часткове скасування явно відхилено");
                 for (auto& v : p)
                     if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+            }
+
+            // Відмова банку на 4000 іде тією самою спільною точкою -> 19.
+            long idxErr4000 = bpo->FindMethod(L"GetLastError");
+            if (idxPay >= 0 && idxErr4000 >= 0 && !deviceId.empty()) {
+                emu.OnRequest("Purchase", [](const json&) {
+                    return std::string(R"({"method":"Purchase","params":{"responseCode":"0005"},"error":true,"errorDescription":"Declined"})");
+                });
+                tVariant p[9];
+                for (auto& v : p) tVarInit(&v);
+                setInStr(p[0], u8to16(deviceId));
+                p[3].vt = VTYPE_R8; p[3].dblVal = 100.50;
+                tVariant ret; tVarInit(&ret);
+                bpo->CallAsFunc(idxPay, &ret, p, 9);
+                for (auto& v : p)
+                    if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+                tVariant ep, eret; tVarInit(&ep); tVarInit(&eret);
+                bpo->CallAsFunc(idxErr4000, &eret, &ep, 1);
+                if (ep.vt == VTYPE_PWSTR && ep.pwstrVal) free(ep.pwstrVal);
+                CHECK(ret.vt == VTYPE_BOOL && !ret.bVal && eret.vt == VTYPE_I4 && eret.lVal == 19,
+                      "L3-bpo4000: відмова банку -> Ложь, 19");
             }
 
             // Методи, яких термінал не вміє, зареєстровані й чесно відмовляють.

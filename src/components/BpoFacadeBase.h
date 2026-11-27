@@ -74,13 +74,27 @@ protected:
     bool ParamBool(const char* name, bool fallback) const;
     const std::map<std::string, std::string>& Params() const { return params_; }
 
-    void SetError(int code, const std::string& description);
+    /// lastError для ПолучитьОшибку / ПоследняяОшибкаJSON. source — "bank"/"terminal"/"component";
+    /// deviceCode — сирий код пристрою або порожній; machine — машинні поля 22/23/24
+    /// (invoiceNumber, rrn, approvedAmount, requestedAmount, cancelCode; спека ecr-host-decline §5.3).
+    void SetError(int code, const std::string& description,
+                  const std::string& source = "component", const std::string& deviceCode = std::string(),
+                  const nlohmann::json& machine = nlohmann::json::object());
+    /// lastError з конверта: число за категорією, source/deviceCode/машинні поля — з конверта,
+    /// текст називає код пристрою.
+    void SetErrorFromEnv(const ResultEnvelope& env);
     void ClearError();
+    /// Поточний lastError рядком JSON {code, name, source, deviceCode, description} (+ машинні
+    /// поля 22/23/24). lastError НЕ чіпає - той самий інваріант, що в ИсходПоследнейОперацииJSON.
+    std::string LastErrorJson() const;
     /// Хвіст методу: ставить lastError із конверта і повертає значення для 1С.
     bool MapEnvToBool(const ResultEnvelope& env);
     /// ЄДИНА числова таксономія на всю компоненту (див. план, Global Constraints).
     /// Не робити віртуальною: кожен новий драйвер завів би свою нумерацію.
+    /// Мапить ЛИШЕ категорії: сирий код пристрою (напр. "0017") числом НЕ проходить.
     static int CodeToInt(const std::string& code);
+    /// Зворотне до CodeToInt: категорія за числом; невідоме число — порожній рядок.
+    static std::string CodeName(int code);
     /// Рядкове поле з payload конверта; відсутнє поле → порожній рядок.
     static std::string PayloadStr(const ResultEnvelope& env, const char* field);
 
@@ -100,4 +114,9 @@ private:
     std::string deviceId_;                        ///< видане при Подключить
     int lastErrorCode_ = 0;
     std::string lastErrorDesc_;
+    // Поруч із числом і текстом (рішення Р3): решта полів ПоследняяОшибкаJSON. Чистить ClearError.
+    std::string lastErrorName_;                                   ///< категорія
+    std::string lastErrorSource_;                                 ///< bank / terminal / component
+    std::string lastErrorDeviceCode_;                             ///< сирий код пристрою
+    nlohmann::json lastErrorMachine_ = nlohmann::json::object();  ///< машинні поля 22/23/24
 };

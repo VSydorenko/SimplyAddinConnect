@@ -1901,13 +1901,14 @@ static void TestConnectingSelfHeals() {
 
     // Обрив -> джоб відновлення робить Ping -> Ready -> джоб виходить. Це «вже завершений джоб».
     emu.DropConnection();
-    WaitFor([&]{ return !drv.IsReady(); });
-    WaitFor([&]{ return drv.IsReady(); }, 20000);
+    // Доказ кожного кроку підготовки (правило 2): без них «джоб уже завершився» лише припущення.
+    CHECK(WaitFor([&]{ return !drv.IsReady(); }), "SelfHealConnecting: обрив зняв Ready");
+    CHECK(WaitFor([&]{ return drv.IsReady(); }, 20000), "SelfHealConnecting: джоб відновлення повернув Ready");
     const auto jobIdle = [&]{
         const JobState js = drv.RecoveryJobStateForTest();
         return js != JobState::Running && js != JobState::Interrupting;
     };
-    WaitFor(jobIdle);
+    CHECK(WaitFor(jobIdle), "SelfHealConnecting: джоб відновлення завершився");
 
     const int pingsBefore = st.pings.load();
     drv.MarkConnectingForTest();   // Connecting ліг запізно: виконавця немає

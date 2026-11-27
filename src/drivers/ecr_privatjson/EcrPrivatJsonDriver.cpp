@@ -375,7 +375,7 @@ ResultEnvelope EcrPrivatJsonDriver::MapResult(const RequestResult& r, const std:
         env.payload["approvedAmount"] = pr.params.contains("amount") ? pr.params["amount"] : nlohmann::json("");
     } else if (rcNumeric && rcNum == 1001) {
         env.ok = false; env.code = "CANCELLED_ON_TERMINAL"; env.source = "terminal";
-        if (env.description.empty()) env.description = "Помилка термінала" + rcText;
+        if (env.description.empty()) env.description = "Операцію скасовано на терміналі" + rcText;
     } else if (rcNumeric && rcNum >= 1000) {
         env.ok = false; env.code = "TERMINAL_ERROR"; env.source = "terminal";
         if (env.description.empty()) env.description = "Помилка термінала" + rcText;
