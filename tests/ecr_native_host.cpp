@@ -792,6 +792,25 @@ int main() {
                     callVoid("555000111", rb, slip);
                     CHECK(!rb && lastErr() == 23, "L3-bpo: Отмена (відкат на Refund) з 0010 -> 23");
                 }
+                // Запобіжник MapEnvToBool: часткова відповідь не з оплати/повернення -> 24, не успіх.
+                emu.OnRequest("Verify", [](const json&) {
+                    return std::string(R"({"method":"Verify","params":{"responseCode":"0010","receipt":"Z"},"error":false})");
+                });
+                {
+                    long idxTotals = bpo->FindMethod(L"CardDayTotals");
+                    tVariant p[2];
+                    for (auto& v : p) tVarInit(&v);
+                    setInStr(p[0], u8to16(deviceId));
+                    tVariant ret; tVarInit(&ret);
+                    if (idxTotals >= 0) bpo->CallAsFunc(idxTotals, &ret, p, 2);
+                    for (auto& v : p)
+                        if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+                    CHECK(idxTotals >= 0 && ret.vt == VTYPE_BOOL && !ret.bVal && lastErr() == 24,
+                          "L3-bpo: ИтогиДняПоКартам (Verify) з 0010 -> Ложь, 24");
+                }
+                emu.OnRequest("Verify", [](const json&) {
+                    return std::string(R"({"method":"Verify","params":{"responseCode":"0000","receipt":"Z"},"error":false})");
+                });
                 emu.OnRequest("Refund", [](const json&) {
                     return std::string(R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"78",)"
                                        R"("rrn":"555000222","approvalCode":"B67890","pan":"444455**1234",)"

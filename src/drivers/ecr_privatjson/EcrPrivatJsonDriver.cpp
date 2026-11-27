@@ -575,6 +575,11 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         // поставив Ready від Ping і вийшов), інакше лишився б без виконавця. Без pending джоб
         // відновлює лише готовність, з'ясування долі не запускає. Стоїть тут, а не в обгортці
         // Withdrawal(), щоб Execute("Withdrawal", ...) ішов тим самим шляхом (рішення Р6 плану).
+        // ⚠️ Навмисно НЕ покрито тестом, але рядки не мертві: вікно між поверненням DoRequest
+        // (Timeout ставить desync і будить супервізор, DeviceSession.cpp:216-222) і захопленням m_
+        // супервізором (connected_ = false, DeviceSession.cpp:438-445) тестом не відтворюється.
+        // Вимір: 30 прогонів мутації (без SetLinkState), 0 червоних - Purchase щоразу отримувала
+        // NOT_CONNECTED (task 3, #35). Без цього фіксу Purchase, що влізла у вікно, стала б pending.
         if (method == "Withdrawal" && (r.status == RequestStatus::Timeout || desync)) {
             SetLinkState(LinkState::Connecting, "timeout");
             EnsureRecoveryRunning();

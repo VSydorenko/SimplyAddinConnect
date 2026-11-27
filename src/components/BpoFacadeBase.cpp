@@ -18,8 +18,9 @@ void BpoFacadeBase::SetError(int code, const std::string& description,
                              const nlohmann::json& machine) {
     lastErrorCode_ = code;
     lastErrorDesc_ = description;
-    lastErrorName_ = CodeName(code);
-    lastErrorSource_ = source.empty() ? std::string("component") : source;
+    // Невідома категорія (-1): таблиця її не знає, тож і джерело не стверджуємо.
+    lastErrorName_ = code < 0 ? std::string("UNKNOWN") : CodeName(code);
+    lastErrorSource_ = (code < 0 || source.empty()) ? std::string("component") : source;
     lastErrorDeviceCode_ = deviceCode;
     lastErrorMachine_ = machine.is_object() ? machine : nlohmann::json::object();
 }
@@ -108,11 +109,25 @@ void BpoFacadeBase::SetErrorFromEnv(const ResultEnvelope& env) {
             machine[key] = PayloadStr(env, key);
     }
     SetError(code, text, env.source, env.deviceCode, machine);
-    // Невідома категорія (-1) - ім'я лишаємо таким, як прийшло: таблиця його не знає.
-    if (code < 0) lastErrorName_ = env.code;
 }
 
 bool BpoFacadeBase::MapEnvToBool(const ResultEnvelope& env) {
+    // Запобіжник: PARTIAL_APPROVED має ok:true, але БПО-фасад успіхом його не віддає ніколи.
+    // Оплату й повернення розбирає AcquiringFacadeBase (22/23/24); сюди він доходить лише з
+    // іншої операції. Там стан грошей неоднозначний, тож 24 («звірте чек»), а не 23 («X списано»).
+    if (env.code == "PARTIAL_APPROVED") {
+        const std::string invoice = PayloadStr(env, "invoiceNumber");
+        const std::string approved = PayloadStr(env, "approvedAmount");
+        const std::string text = "Термінал несподівано відповів частковим схваленням (код "
+            + env.deviceCode + ", сума " + approved + ", чек " + invoice
+            + "). Перевірте останній чек на терміналі";
+        REPORT_ERROR(text);
+        SetError(CodeToInt("PARTIAL_REVERSAL_UNKNOWN"), text, "bank", env.deviceCode,
+                 nlohmann::json{ {"invoiceNumber", invoice}, {"rrn", PayloadStr(env, "rrn")},
+                                 {"approvedAmount", approved}, {"requestedAmount", PayloadStr(env, "requestedAmount")},
+                                 {"cancelCode", ""} });
+        return false;
+    }
     if (env.ok) { ClearError(); return true; }
     SetErrorFromEnv(env);
     return false;
