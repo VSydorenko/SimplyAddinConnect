@@ -88,7 +88,9 @@ if ($missing.Count -gt 0) {
 # Дані — лише закомічене. Перелік бере git, а не файлова система.
 Push-Location $root
 try {
-    $dataFiles = @(git ls-files -- 'tests/data/certs' 'tests/data/test-diia.p12' 'tests/data/prro_fs')
+    # Службові файли git (.gitattributes тощо) у набір не кладемо.
+    $dataFiles = @(git ls-files -- 'tests/data/certs' 'tests/data/test-diia.p12' 'tests/data/prro_fs' |
+                   Where-Object { (Split-Path $_ -Leaf) -notlike '.*' })
 } finally { Pop-Location }
 if (-not ($dataFiles -contains 'tests/data/test-diia.p12')) { Fail 'tests/data/test-diia.p12 не закомічено' }
 if (-not ($dataFiles | Where-Object { $_ -like 'tests/data/certs/*' })) { Fail 'tests/data/certs порожній у git' }
@@ -136,10 +138,10 @@ try {
 
 | Тека | Що це | Як запускати | Опис |
 |---|---|---|---|
-| ``ecr-terminal/`` | емулятор платіжного термінала ПриватБанку (JSON по TCP) | ``ecr_terminal_emulator_x64.exe [port]`` (за замовчуванням 2000); команди — у консолі, ``help`` | [$docBase/ecr-privatjson.md]($docBase/ecr-privatjson.md), розділ 6 |
-| ``label-printer/`` | емулятор принтера етикеток, захоплює ZPL | ``label_printer_emulator_x64.exe [port]`` | [$docBase/label_printer.md]($docBase/label_printer.md), розділ 8 |
-| ``dps-fiscal-server/`` | імітація фіскального сервера ДПС зі станом і керованими збоями | ``run_x64.cmd [port]`` (за замовчуванням 8099; адреса ``http://127.0.0.1:8099/fs``) | [$docBase/uapki.md]($docBase/uapki.md), розділ 9.2 |
-| ``signature-oracle/`` | HTTP-оракул ЕЦП: перевіряє підпис із 1С і повертає підписану квитанцію | ``run_x64.cmd [port]`` (за замовчуванням 8099) | [$docBase/uapki.md]($docBase/uapki.md), розділ 9.1 |
+| ``ecr-terminal/`` | емулятор платіжного термінала ПриватБанку (JSON по TCP) | ``ecr_terminal_emulator_x64.exe [port]`` (за замовчуванням 2000); команди — у консолі, ``help`` | [ecr-privatjson.md]($docBase/ecr-privatjson.md), розділ 6 |
+| ``label-printer/`` | емулятор принтера етикеток, захоплює ZPL | ``label_printer_emulator_x64.exe [port]`` | [label_printer.md]($docBase/label_printer.md), розділ 8 |
+| ``dps-fiscal-server/`` | імітація фіскального сервера ДПС зі станом і керованими збоями | ``run_x64.cmd [port]`` (за замовчуванням 8099; адреса ``http://127.0.0.1:8099/fs``) | [uapki.md]($docBase/uapki.md), розділ 9.2 |
+| ``signature-oracle/`` | HTTP-оракул ЕЦП: перевіряє підпис із 1С і повертає підписану квитанцію | ``run_x64.cmd [port]`` (за замовчуванням 8099) | [uapki.md]($docBase/uapki.md), розділ 9.1 |
 | ``1c/`` | тестова зовнішня обробка з кнопками під усі компоненти | відкрити в 1С | — |
 
 Емулятори ДПС і підписів запускайте **через ``run_x64.cmd`` / ``run_x86.cmd``**. Файл
@@ -173,6 +175,14 @@ if ($Smoke) {
                 if ($LASTEXITCODE -ne 0) { Fail "$($t.Dir) $a --self-test з набору: код $LASTEXITCODE" }
                 Write-Ok "$($t.Dir) $a --self-test з копії набору"
             }
+            # Контроль, що вміє впасти: на машині збірки впаяний HOST_DATA_DIR ІСНУЄ, тож
+            # зелений прогін сам по собі не доводить, що дані беруться з набору. З порожньою
+            # текою даних емулятор мусить упасти — інакше --data ігнорується.
+            $empty = Join-Path $probe "_empty_data_$($t.Dir)"
+            New-Item -ItemType Directory -Path $empty | Out-Null
+            & (Join-Path $probe "$($t.Dir)\$($t.Exe)_x64.exe") --data $empty --self-test *> $null
+            if ($LASTEXITCODE -eq 0) { Fail "$($t.Dir): з порожнім --data self-test зелений — дані беруться не з набору" }
+            Write-Ok "$($t.Dir): з порожнім --data падає (код $LASTEXITCODE) — дані беруться з набору"
         }
     }
     finally {
