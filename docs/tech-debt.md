@@ -96,10 +96,10 @@ snapshot'а, а не з релізного tarball. Реліз curl 8.21.0 (2026
 
 ## TD-6. `АварийнаяОтменаОперации` (`EmergencyVoid`) в `ECRPrivatJSON` — чесна відмова там, де УНФ кличе її автоматично
 
-**Де:** `src/components/AcquiringFacadeBase.cpp:69-83` (`RunEmergencyVoid` → дефолт
+**Де:** `src/components/AcquiringFacadeBase.cpp:154-168` (`RunEmergencyVoid` → дефолт
 `IAcquiringDriver::EmergencyVoid` → `UNSUPPORTED`), `src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.h:27`
 (свідомо не перевизначено — протокол ПриватБанку власного скасування не має, задокументовано в
-`docs/architecture/ecrprivatjson.md` §7). Реєстрація `:262-266` — один параметр `ИДУстройства`; це
+`docs/architecture/ecrprivatjson.md` §7). Реєстрація `:347-351` — один параметр `ИДУстройства`; це
 збігається з контрактом конфігурації (`docs/architecture/bpo-contract.md:240`; сесія розширення
 підтвердила по коду базової конфігурації `ПодключаемоеОборудованиеДрайверКлиент.АварийнаяОтменаОперации:2280`,
 2026-09-14 — розходження арності немає; **в українській УНФ той самий один параметр**:
@@ -122,7 +122,7 @@ snapshot'а, а не з релізного tarball. Реліз curl 8.21.0 (2026
 Чесна відмова краща за це. Виправлення рухає гроші у випущеній компоненті — **рішення за користувачем**.
 
 **Що зробити (кандидат, без оверінженірингу).** На рівні фасаду, драйвер-незалежно, дзеркально до вже
-наявного відкату `VoidAsRefund` (`RunVoid` → `RunRefund`, `AcquiringFacadeBase.cpp:49-68`):
+наявного відкату `VoidAsRefund` (`RunVoid` → `RunRefund`, `AcquiringFacadeBase.cpp:134-152`):
 - `RunPurchase` при успіху запам'ятовує `lastSale_{amount, rrn}` **власної** щойно проведеної оплати
   (RRN — з `env.payload["rrn"]`, як беруть його `AcquiringBpo3004/4000.cpp:43/38`);
 - будь-яка наступна фінансова команда (успішна чи ні) і `CloseDevice` стирають `lastSale_`;
@@ -144,7 +144,7 @@ snapshot'а, а не з релізного tarball. Реліз curl 8.21.0 (2026
 
 ## TD-7. На БПО-шляху журнал компоненти за замовчуванням не пишеться нікуди — і два `Caption` ховають наслідок
 
-**Де:** `src/components/BpoFacadeBase.cpp:249-251` — `EnableComponentLogging` викликається **лише** при
+**Де:** `src/components/BpoFacadeBase.cpp:334-336` — `EnableComponentLogging` викликається **лише** при
 непорожньому `LogPath`; `src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.cpp:98` — `LogPath` з
 `DefaultValue=""`, наслідок написано лише в `Description` («Порожньо — журнал не пишеться у файл»); `:82` —
 `VoidAsRefund` з `Caption="Скасування виконувати поверненням"`.
@@ -155,7 +155,7 @@ snapshot'а, а не з релізного tarball. Реліз curl 8.21.0 (2026
 наслідок порожнього поля лише навівши мишу. Тож у типовій установці **журналу немає зовсім**, а разом із ним
 немає й останнього сліду знімка долі операції (спека 2026-09-05, §4.3 крок 6 і §9 п.7): `NEUTRAL_REPORT_WARN`
 без файлового сінка йде лише у відладочний вивід. Другий `Caption` читається як вибір техніки, а вимикає
-**саму можливість** скасування (`RunVoid` → `UNSUPPORTED`, `AcquiringFacadeBase.cpp:60`). Знайдено боком 1С
+**саму можливість** скасування (`RunVoid` → `UNSUPPORTED`, `AcquiringFacadeBase.cpp:145`). Знайдено боком 1С
 під час звірки спеки життєвого циклу.
 
 **Чому відкладено.** Зміна дефолту `LogPath` зачіпає всі БПО-фасади (і LabelPrinter), додає запис на диск у
@@ -164,7 +164,7 @@ snapshot'а, а не з релізного tarball. Реліз curl 8.21.0 (2026
 заповненому «Файл журналу».
 
 **Що зробити (рекомендація).** (1) Дефолт `LogPath` — не порожній: `%LOCALAPPDATA%\SimplyAddinConnect\<компонента>.log`
-з ротацією за розміром; одне місце — `BpoFacadeBase.cpp:249` (порожньо → дефолтний шлях); для явного
+з ротацією за розміром; одне місце — `BpoFacadeBase.cpp:334` (порожньо → дефолтний шлях); для явного
 вимкнення — окреме значення, а не порожній рядок. (2) Два `Caption` — наслідок замість способу:
 `VoidAsRefund` → «Дозволити скасування (через повернення за RRN)»; `LogPath` → «Файл журналу (порожньо —
 журнал не ведеться)» до зміни дефолту, після — «Файл журналу (за замовчуванням у %LOCALAPPDATA%)». Обидва —
@@ -178,10 +178,10 @@ snapshot'а, а не з релізного tarball. Реліз curl 8.21.0 (2026
 
 ## TD-8. Один об'єкт фасаду = один пристрій: два термінали одного класу на робочому місці мовчки ділять драйвер
 
-**Де:** `src/components/AcquiringFacadeBase.h:62` — один `driver_` на екземпляр компоненти;
-`AcquiringFacadeBase.cpp:121-131` — `OpenDevice` робить `Driver().Open(Params())` і віддає константний
-`deviceIdOut = "ECR-1"`; `BpoFacadeBase.cpp:256-258` — `Подключить` перезаписує єдиний `deviceId_`;
-`BpoFacadeBase.cpp:144-154` — `CheckDeviceId` звіряє лише з ним. Та сама модель у `AddinLabelPrinter`
+**Де:** `src/components/AcquiringFacadeBase.h:65` — один `driver_` на екземпляр компоненти;
+`AcquiringFacadeBase.cpp:206-216` — `OpenDevice` робить `Driver().Open(Params())` і віддає константний
+`deviceIdOut = "ECR-1"`; `BpoFacadeBase.cpp:339-341` — `Подключить` перезаписує єдиний `deviceId_`;
+`BpoFacadeBase.cpp:227-237` — `CheckDeviceId` звіряє лише з ним. Та сама модель у `AddinLabelPrinter`
 (`activeProfile_`) — там без грошей, але обмеження те саме.
 
 **Що не так.** За вивантаженням базової конфігурації ru УНФ 3.0.7.122 (сесія розширення
