@@ -13,52 +13,135 @@ BpoFacadeBase::~BpoFacadeBase() {
 
 // ============================ помилки ============================
 
-void BpoFacadeBase::SetError(int code, const std::string& description) {
+void BpoFacadeBase::SetError(int code, const std::string& description,
+                             const std::string& source, const std::string& deviceCode,
+                             const nlohmann::json& machine) {
     lastErrorCode_ = code;
     lastErrorDesc_ = description;
+    // Невідома категорія (-1): таблиця її не знає, тож і джерело не стверджуємо.
+    lastErrorName_ = code < 0 ? std::string("UNKNOWN") : CodeName(code);
+    lastErrorSource_ = (code < 0 || source.empty()) ? std::string("component") : source;
+    lastErrorDeviceCode_ = deviceCode;
+    lastErrorMachine_ = machine.is_object() ? machine : nlohmann::json::object();
 }
 
 void BpoFacadeBase::ClearError() {
     lastErrorCode_ = 0;
     lastErrorDesc_.clear();
+    lastErrorName_.clear();
+    lastErrorSource_.clear();
+    lastErrorDeviceCode_.clear();
+    lastErrorMachine_ = nlohmann::json::object();
 }
 
-// Числова таксономія для ПолучитьОшибку (LONG). Протокольний код термінала —
-// числовий, проходить як є; рядкові коди драйверів мапляться в стабільні числа.
+namespace {
+// Числова таксономія для ПолучитьОшибку (LONG): ЛИШЕ категорії компоненти. Сирий код
+// пристрою числом НЕ проходить (docs/architecture/bpo-contract.md §4.3): відмова банку "0017" інакше
+// стала б 17 = UNKNOWN_OUTCOME, і каса пішла б з'ясовувати долю операції, якої не було.
 // ⚠️ Таблиця ЄДИНА на всю компоненту: числа 0..11 — наявна нумерація еквайрингу
-// (ecr_native_host жорстко чекає 3 = UNSUPPORTED), 12..16 — коди принтера етикеток.
-// Нові коди дописувати з 17, наявні НЕ РУХАТИ.
+// (ecr_native_host жорстко чекає 3 = UNSUPPORTED), 12..16 — коди принтера етикеток,
+// 17..18 — доля операції, 19..24 — відповідь термінала й часткове схвалення.
+// Нові коди дописувати з 25, наявні НЕ РУХАТИ.
+struct CodeEntry { const char* name; int code; };
+constexpr CodeEntry kCodes[] = {
+    { "OK",                       0 },
+    { "NOT_CONNECTED",            1 },
+    { "DEVICE_BUSY",              2 },
+    { "UNSUPPORTED",              3 },
+    { "TIMEOUT",                  4 },
+    { "DISCONNECTED",             5 },
+    { "SEND_FAILED",              6 },
+    { "STOPPED",                  7 },
+    { "CONCURRENT",               8 },
+    { "DESYNC",                   9 },
+    { "BAD_RESPONSE",            10 },
+    { "EXCEPTION",               11 },
+    { "BAD_INPUT",               12 },
+    { "TRANSPORT_ERROR",         13 },
+    { "UNSUPPORTED_BARCODE",     14 },
+    { "BARCODE_TOO_WIDE",        15 },
+    { "RENDER_ERROR",            16 },
+    { "UNKNOWN_OUTCOME",         17 },
+    { "RECONNECTING",            18 },
+    { "BANK_DECLINED",           19 },
+    { "TERMINAL_ERROR",          20 },
+    { "CANCELLED_ON_TERMINAL",   21 },
+    { "PARTIAL_REVERSED",        22 },   // часткове схвалення скасовано, гроші не списано
+    { "PARTIAL_NOT_REVERSED",    23 },   // часткове схвалення, скасування однозначно відхилено: X списано
+    { "PARTIAL_REVERSAL_UNKNOWN", 24 },  // часткове схвалення, доля скасування невідома
+};
+
+// Текст-префікс категорії відповіді термінала: називає код пристрою (docs/architecture/bpo-contract.md §4.3).
+const char* DeviceCodeLead(const std::string& category) {
+    if (category == "BANK_DECLINED")         return "Банк відхилив операцію";
+    if (category == "TERMINAL_ERROR")        return "Помилка термінала";
+    if (category == "CANCELLED_ON_TERMINAL") return "Операцію скасовано на терміналі";
+    return nullptr;
+}
+}
+
 int BpoFacadeBase::CodeToInt(const std::string& code) {
-    if (code.empty()) return -1;
-    bool numeric = true;
-    for (char c : code) if (c < '0' || c > '9') { numeric = false; break; }
-    if (numeric) { try { return std::stoi(code); } catch (...) { return -1; } }
-    if (code == "OK")                  return 0;
-    if (code == "NOT_CONNECTED")       return 1;
-    if (code == "DEVICE_BUSY")         return 2;
-    if (code == "UNSUPPORTED")         return 3;
-    if (code == "TIMEOUT")             return 4;
-    if (code == "DISCONNECTED")        return 5;
-    if (code == "SEND_FAILED")         return 6;
-    if (code == "STOPPED")             return 7;
-    if (code == "CONCURRENT")          return 8;
-    if (code == "DESYNC")              return 9;
-    if (code == "BAD_RESPONSE")        return 10;
-    if (code == "EXCEPTION")           return 11;
-    if (code == "BAD_INPUT")           return 12;
-    if (code == "TRANSPORT_ERROR")     return 13;
-    if (code == "UNSUPPORTED_BARCODE") return 14;
-    if (code == "BARCODE_TOO_WIDE")    return 15;
-    if (code == "RENDER_ERROR")        return 16;
-    if (code == "UNKNOWN_OUTCOME")     return 17;
-    if (code == "RECONNECTING")        return 18;
-    return -1;   // невідомий нечисловий код
+    for (const CodeEntry& e : kCodes)
+        if (code == e.name) return e.code;
+    return -1;   // невідома категорія (зокрема сирий код пристрою)
+}
+
+std::string BpoFacadeBase::CodeName(int code) {
+    for (const CodeEntry& e : kCodes)
+        if (code == e.code) return e.name;
+    return std::string();
+}
+
+void BpoFacadeBase::SetErrorFromEnv(const ResultEnvelope& env) {
+    const int code = CodeToInt(env.code);
+    // Текст називає код пристрою: «Банк відхилив операцію (код 0005): <errorDescription>».
+    // Порожній errorDescription драйвер уже замінив цим самим префіксом - не дублюємо.
+    std::string text = env.description.empty() ? env.code : env.description;
+    const char* lead = DeviceCodeLead(env.code);
+    if (lead && !env.deviceCode.empty()) {
+        const std::string prefix = std::string(lead) + " (код " + env.deviceCode + ")";
+        text = (env.description.empty() || env.description == prefix) ? prefix : prefix + ": " + env.description;
+    }
+    // Машинні поля - лише для 22/23/24: їх кладе AcquiringFacadeBase у payload конверта.
+    nlohmann::json machine = nlohmann::json::object();
+    if (code >= 22 && code <= 24 && env.payload.is_object()) {
+        for (const char* key : { "invoiceNumber", "rrn", "approvedAmount", "requestedAmount", "cancelCode" })
+            machine[key] = PayloadStr(env, key);
+    }
+    SetError(code, text, env.source, env.deviceCode, machine);
 }
 
 bool BpoFacadeBase::MapEnvToBool(const ResultEnvelope& env) {
+    // Запобіжник: PARTIAL_APPROVED має ok:true, але БПО-фасад успіхом його не віддає ніколи.
+    // Оплату й повернення розбирає AcquiringFacadeBase (22/23/24); сюди він доходить лише з
+    // іншої операції. Там стан грошей неоднозначний, тож 24 («звірте чек»), а не 23 («X списано»).
+    if (env.code == "PARTIAL_APPROVED") {
+        const std::string invoice = PayloadStr(env, "invoiceNumber");
+        const std::string approved = PayloadStr(env, "approvedAmount");
+        const std::string text = "Термінал несподівано відповів частковим схваленням (код "
+            + env.deviceCode + ", сума " + approved + ", чек " + invoice
+            + "). Перевірте останній чек на терміналі";
+        REPORT_ERROR(text);
+        SetError(CodeToInt("PARTIAL_REVERSAL_UNKNOWN"), text, "bank", env.deviceCode,
+                 nlohmann::json{ {"invoiceNumber", invoice}, {"rrn", PayloadStr(env, "rrn")},
+                                 {"approvedAmount", approved}, {"requestedAmount", PayloadStr(env, "requestedAmount")},
+                                 {"cancelCode", ""} });
+        return false;
+    }
     if (env.ok) { ClearError(); return true; }
-    SetError(CodeToInt(env.code), env.description.empty() ? env.code : env.description);
+    SetErrorFromEnv(env);
     return false;
+}
+
+std::string BpoFacadeBase::LastErrorJson() const {
+    nlohmann::json j = {
+        {"code",        lastErrorCode_},
+        {"name",        lastErrorCode_ == 0 ? std::string("OK") : lastErrorName_},
+        {"source",      lastErrorSource_.empty() ? std::string("component") : lastErrorSource_},
+        {"deviceCode",  lastErrorDeviceCode_},
+        {"description", lastErrorDesc_}};
+    for (auto it = lastErrorMachine_.begin(); it != lastErrorMachine_.end(); ++it) j[it.key()] = it.value();
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 // ============================ хелпери ============================
@@ -312,6 +395,12 @@ void BpoFacadeBase::RegisterSystemMethods() {
             return lastErrorCode_;
         }),
         std::vector<ParamSpec>{ ParamSpec{ u"ErrorDescription", u"ОписаниеОшибки", false, {} } });
+
+    // Машинний вигляд тієї самої помилки: число, категорія, джерело, код пристрою, а для
+    // 22/23/24 - номер чека й суми часткової оплати. ІНВАРІАНТ: lastError НЕ чіпає (ні
+    // ClearError, ні SetError) - 1С читає його й ПолучитьОшибку в довільному порядку.
+    AddFunction(u"LastErrorJSON", u"ПоследняяОшибкаJSON",
+        Ret([this]() -> std::string { return LastErrorJson(); }));
 
     // Додаткові дії — пункти меню «Функції» форми налаштувань обладнання
     // (форма АДМІНІСТРАТОРА, не робоче місце касира).

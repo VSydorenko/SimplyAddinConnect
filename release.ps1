@@ -3,7 +3,11 @@
     Публікує реліз SimplyAddinConnect: збірка -> гейт -> тег -> GitHub Release.
 
 .DESCRIPTION
-    Один прохід від чистого робочого дерева до опублікованого релізу з артефактом.
+    Один прохід від чистого робочого дерева до опублікованого релізу з двома
+    артефактами: компонента (SimplyAddinConnectWin-<версія>.zip, іде в макет 1С) і
+    набір тестових інструментів для 1С-розробника (SimplyAddinConnect-TestKit-<версія>.zip,
+    скрипт scripts/package-testkit.ps1). Набір окремим файлом, бо архів компоненти
+    вкладається в макет обробки й роздуватися не повинен.
 
     Порядок навмисний: реліз фізично не створюється, якщо гейт червоний. Саме
     цього не може дати CI на чужому runner'і — рівні L2/L3 і L4-iit потребують
@@ -182,6 +186,17 @@ $zipContents = (Get-ChildItem $stage | Select-Object -ExpandProperty Name) -join
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 Write-Ok "архів повний: $zipContents"
 
+# Набір тестових інструментів для 1С-розробника — другий файл релізу. Будь-яка
+# відсутня частина (емулятори, провайдер, тестова обробка) — FAIL: реліз збирається
+# там, де є все, тож пропуск означає поломку збірки, а не «інше середовище».
+# -Smoke запускає UAPKI-емулятори з РОЗПАКОВАНОЇ копії: доводить, що набір працює
+# без репозиторію (впаяний шлях до тест-даних там не діє).
+Write-Step 'TestKit (тестові інструменти)'
+$kitPath = "$root\bin\Release\SimplyAddinConnect-TestKit.zip"
+& powershell -ExecutionPolicy Bypass -File "$root\scripts\package-testkit.ps1" -Version $fullVersion -OutFile $kitPath -Smoke
+if ($LASTEXITCODE -ne 0) { Fail "TestKit не зібрано (код $LASTEXITCODE) — реліз скасовано" }
+Write-Ok "TestKit зібрано й перевірено: $kitPath"
+
 # ---------------------------------------------------------------------------
 # 4. Гейт
 # ---------------------------------------------------------------------------
@@ -238,6 +253,7 @@ if ($stillDirty.Count -gt 0) {
 # 6. Тег і публікація
 # ---------------------------------------------------------------------------
 $artifact = Join-Path ([System.IO.Path]::GetTempPath()) "SimplyAddinConnectWin-$fullVersion.zip"
+$kitArtifact = Join-Path ([System.IO.Path]::GetTempPath()) "SimplyAddinConnect-TestKit-$fullVersion.zip"
 
 if ($DryRun) {
     Write-Step 'DryRun — публікація пропущена'
@@ -245,8 +261,9 @@ if ($DryRun) {
     Було б зроблено:
       git tag -a $tag -m "SimplyAddinConnect $fullVersion"
       git push origin $Branch --follow-tags
-      gh release create $tag $artifact
-    Артефакт: $zipPath
+      gh release create $tag $artifact $kitArtifact
+    Артефакти: $zipPath
+               $kitPath
 "@
     Write-Ok 'репетиція завершена без помилок'
     exit 0
@@ -264,8 +281,9 @@ Write-Step 'GitHub Release'
 # Копія під версіонованим іменем: у bin/Release ім'я стабільне (на нього
 # зав'язані тести), а користувач має качати файл, за яким видно версію.
 Copy-Item $zipPath $artifact -Force
+Copy-Item $kitPath $kitArtifact -Force
 
-$ghArgs = @('release', 'create', $tag, $artifact,
+$ghArgs = @('release', 'create', $tag, $artifact, $kitArtifact,
             '--title', "SimplyAddinConnect $fullVersion")
 if ($NotesFile) {
     if (-not (Test-Path $NotesFile)) { Fail "не знайдено файл нотаток: $NotesFile" }
@@ -280,7 +298,7 @@ if ($PreRelease) { $ghArgs += '--prerelease' }
 & gh @ghArgs
 if ($LASTEXITCODE -ne 0) { Fail "gh release create завершився з кодом $LASTEXITCODE" }
 
-Remove-Item $artifact -Force -ErrorAction SilentlyContinue
+Remove-Item $artifact, $kitArtifact -Force -ErrorAction SilentlyContinue
 
 Write-Host "`nРЕЛІЗ $tag ОПУБЛІКОВАНО ($fullVersion)" -ForegroundColor Green
 gh release view $tag --json url --jq '.url'

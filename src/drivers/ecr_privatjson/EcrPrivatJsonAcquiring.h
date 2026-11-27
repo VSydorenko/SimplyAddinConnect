@@ -22,6 +22,7 @@ public:
 
     ResultEnvelope Purchase(double amount) override;
     ResultEnvelope Refund(double amount, const std::string& rrn) override;
+    ResultEnvelope CancelByReceipt(const std::string& invoiceNumber) override;   ///< -> Withdrawal драйвера
     ResultEnvelope DayTotals() override;
     ResultEnvelope Audit() override;
     // Void/EmergencyVoid НЕ перевизначені: власних операцій протокол не має,
@@ -39,5 +40,13 @@ public:
 
 private:
     static std::string BuildConnectionString(const std::map<std::string, std::string>& params);
+    /// Валідація параметра MerchantIndex (docs/architecture/ecrprivatjson.md §6.9): порожній або ціле >= 1.
+    /// true - значення прийнято, `normalized` - канонічний запис ("" для порожнього).
+    static bool ParseMerchantIndex(const std::map<std::string, std::string>& params, std::string& normalized);
+    /// extra для платіжних запитів драйвера: {"merchantId": знімок}; порожній знімок - порожній об'єкт
+    /// (драйвер підставить "0", як і раніше).
+    nlohmann::json MerchantExtra() const;
+    /// Знімок MerchantIndex, зроблений в Open. Порожній = "0" на дроті. У TargetKey НЕ входить.
+    std::string merchantIndex_;
     EcrPrivatJsonDriver drv_;
 };

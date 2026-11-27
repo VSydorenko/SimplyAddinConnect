@@ -1,6 +1,8 @@
 #pragma once
+#include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <string>
 #include <chrono>
 #include <atomic>
@@ -34,6 +36,8 @@ struct OperationIntent {
     std::string amount;      ///< рядком, як пішло на дріт (MoneyToString)
     std::string rrn;         ///< для Refund; інакше порожньо
     std::string requestId;   ///< ИдентификаторЗапроса з 1С, прозорий; "" якщо не задано
+    std::string targetKey;       ///< ключ цілі НА СТАРТІ операції: відповідність мерчанта читається за ним, не за поточним (docs/architecture/ecrprivatjson.md §6.9)
+    std::string merchantIndex;   ///< індекс мерчанта на дроті (merchantId запиту); "" = "0"/не задано (docs/architecture/ecrprivatjson.md §6.9)
     std::chrono::system_clock::time_point startedAt{};
 };
 
@@ -85,6 +89,11 @@ public:
     // Синхронні операції (start+wait). Повертають ResultEnvelope (ok/code/description/payload).
     ResultEnvelope Execute(const std::string& method, const nlohmann::json& params, int timeoutMs);
 
+    /// Розбір результату запиту у конверт (правило успіху й категорії, docs/architecture/ecrprivatjson.md §6.5).
+    /// `method` потрібен лише для GetReceiptInfo (там responseCode - факт чека, а не результат методу).
+    /// Публічний для тесту матриці в ecr_privatjson_selftest.
+    static ResultEnvelope MapResult(const RequestResult& r, const std::string& method = std::string{});
+
     /// Увімкнути/вимкнути wire-трасування (діє з наступного Connect).
     void SetTrace(bool on) { traceEnabled_.store(on); }
 
@@ -95,6 +104,9 @@ public:
 
     ResultEnvelope Purchase(const std::string& amount, const nlohmann::json& extra = {});
     ResultEnvelope Refund(const std::string& amount, const std::string& rrn, const nlohmann::json& extra = {});
+    /// Скасування за номером чека (протокол §5.3, docs/architecture/ecrprivatjson.md §6.8). Порожній номер -
+    /// BAD_INPUT до дроту. НЕ фінансовий у сенсі IsFinancial (причина - коментар над IsFinancial у .cpp).
+    ResultEnvelope Withdrawal(const std::string& invoiceNumber);
     ResultEnvelope CheckConnection();
     ResultEnvelope GetReceiptInfo(const std::string& invoiceNumber);
     /// X-звіт (спека §5.17 "Audit. Він же X-balance") — підсумки без вилучення.
@@ -128,6 +140,11 @@ public:
     /// одноразово на вході наступної фінансової операції.
     void SetRequestId(std::string id);
 
+    /// Ключ цілі (TargetKey фасаду), під яким драйвер тримає відповідність «(ключ, індекс мерчанта) ->
+    /// номер мерчанта банку» (docs/architecture/ecrprivatjson.md §6.9). Ставить Open адаптера. Відповідність НЕ скидається
+    /// ні тут, ні в Connect/Disconnect: вона живе стільки, скільки драйвер.
+    void SetTargetKey(std::string key);
+
     /// Тестові шви (у продакшені не викликаються).
     using TransportFactory = std::function<std::unique_ptr<ITransport>(const EcrConnParams&)>;
     /// Підмінити фабрику транспорту (стаб Send<0 без закриття сокета). Ставити ДО Connect.
@@ -137,7 +154,8 @@ public:
     /// тесту №25, щоб джоб гарантовано ДІЙШОВ до backoff-сну, а не стояв у чеканні відповіді.
     void SetOutcomeTimingForTest(int idleWaitMs, int syncWaitMs, int pingTimeoutMs = -1);
     /// Зафіксувати намір БЕЗ старту джоба - модель вікна «Pending без виконавця» (спека §4.4).
-    void MarkPendingForTest(const std::string& method, const std::string& amount, const std::string& reason);
+    void MarkPendingForTest(const std::string& method, const std::string& amount, const std::string& reason,
+                            const std::string& merchantIndex = std::string{});
     /// Детермінований тест №23-біс (рев'ю Task 4, I1): хук викликається в EnsureReady МІЖ
     /// отриманням Response/Busy на Ping і SetLinkState(Ready, "", epoch) - у вікні, де тест сам
     /// рве з'єднання, епоха встигає піти вперед, і Ready записується зі СВІДОМО застарілим
@@ -147,6 +165,13 @@ public:
     /// Тестовий шов: зупинити ЛИШЕ сесію (усі pending -> Stopped), не чіпаючи драйвер.
     /// Моделює Stopped-тригер без session_.reset() під активним запитом.
     void StopSessionForTest();
+
+    /// Поставити Connecting БЕЗ старту відновлення - модель вікна «Connecting без виконавця»
+    /// (docs/architecture/ecrprivatjson.md §6.8: Connecting після таймауту Withdrawal ліг, коли джоб уже
+    /// поставив Ready і вийшов). Детерміновано відтворює те, що в живому коді - гонка потоків.
+    void MarkConnectingForTest();
+    /// Стан джоба відновлення - доказ «виконавця немає» в тесті самозцілення.
+    JobState RecoveryJobStateForTest() const;
 
 private:
     std::unique_ptr<ITransport> MakeTransport(const EcrConnParams& p) const;
@@ -158,7 +183,6 @@ private:
     std::string vendor_, model_;
     JobEngine job_;                            ///< одне активне асинхронне завдання
 
-    static ResultEnvelope MapResult(const RequestResult& r);
     static constexpr int kOperationTimeoutMs = 120000;   ///< до 120с на фінансову операцію
 
     /// Poller-цикл: під час активної primary-операції полить getLastStatMsgCode на
@@ -219,7 +243,7 @@ private:
     static constexpr int kReconnectDelayMs    = 1000;
     static constexpr int kReconnectMaxDelayMs = 15000;
 
-    static bool IsFinancial(const std::string& method);   ///< WHITELIST {Purchase, Refund}: гейт §4.6 + requestId + тригер Pending; новий фінансовий метод — сюди, інакше тихо випаде (див. .cpp)
+    static bool IsFinancial(const std::string& method);   ///< WHITELIST {Purchase, Refund}: гейт §4.6 + requestId + тригер Pending; новий фінансовий метод — сюди, інакше тихо випаде; Withdrawal свідомо поза ним (див. .cpp)
 
     /// Зафіксувати намір: state=Pending, generation++, reason. Повертає нове покоління.
     std::uint64_t MarkPending(const OperationIntent& intent, const std::string& reason);
@@ -237,9 +261,15 @@ private:
     /// з'ясування долі. code валідний ЛИШЕ при Response; інакше не чіпається.
     RequestStatus PollStatusOnce(int& code);
 
-    mutable std::mutex outcomeMutex_;   ///< lastOutcome_ + pendingRequestId_
+    mutable std::mutex outcomeMutex_;   ///< lastOutcome_ + pendingRequestId_ + targetKey_ + merchantNames_
     LastOutcome        lastOutcome_;
     std::string        pendingRequestId_;
+    std::string        targetKey_;      ///< ключ цілі для merchantNames_ (SetTargetKey)
+    /// (targetKey_, індекс мерчанта) -> номер мерчанта банку з params.merchant успішної Purchase
+    /// (docs/architecture/ecrprivatjson.md §6.9). Живе стільки, скільки драйвер: не чиститься в Connect/Disconnect.
+    std::map<std::pair<std::string, std::string>, std::string> merchantNames_;
+    /// Поповнити відповідність з успішної Purchase/StartPurchase; розбіжність видаляє запис (WARN).
+    void LearnMerchant(const std::string& targetKey, const std::string& merchantIndex, const std::string& merchantName);
 
     /// Єдина точка зміни стану зв'язку. Пишуть три потоки: dispatcher-хук, фоновий джоб
     /// і потік 1С. reason - для події; epoch береться до участі ЛИШЕ для Ready: Ping зі

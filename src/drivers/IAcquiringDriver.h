@@ -105,6 +105,11 @@ public:
     virtual ResultEnvelope Void(double amount, const std::string& rrn) {
         (void)amount; (void)rrn; return AcquiringUnsupported("Скасування");
     }
+    /// Скасування операції за номером чека термінала (invoiceNumber). Потрібне фасаду, щоб
+    /// скасувати часткове схвалення: протокол ПриватБанку вимагає для цього саме такий метод.
+    virtual ResultEnvelope CancelByReceipt(const std::string& invoiceNumber) {
+        (void)invoiceNumber; return AcquiringUnsupported("Скасування за чеком");
+    }
     virtual ResultEnvelope DayTotals()     { return AcquiringUnsupported("Підсумки дня по картах"); }
     virtual ResultEnvelope Audit()         { return AcquiringUnsupported("X-звіт"); }
     virtual ResultEnvelope EmergencyVoid() { return AcquiringUnsupported("Аварійне скасування"); }

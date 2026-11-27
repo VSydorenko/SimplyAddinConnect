@@ -57,6 +57,9 @@ protected:
 
 private:
     void RegisterAsyncExtensions();
+    /// Автоскасування часткового схвалення синхронної оплати (docs/architecture/bpo-contract.md §4.3):
+    /// одна спроба CancelByReceipt, результат - конверт 22/23/24 з машинними полями.
+    ResultEnvelope CancelPartialApproval(const ResultEnvelope& partial, double amount);
     bool VoidAsRefundEnabled() const { return ParamBool("VoidAsRefund", true); }
 
     mutable std::unique_ptr<IAcquiringDriver> driver_;   ///< лінива ініціалізація, див. Driver()

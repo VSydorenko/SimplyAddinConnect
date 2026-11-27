@@ -26,7 +26,9 @@
 // тобто це відмова хоста, а не аварія термінала. Саме така відмова й потрібна, щоб із 1С
 // дістати другий рядок таблиці рішень (§5.5): «facts наші, responseCode <> 0000 → операція
 // відхилена». Коди 10xx (error:true, скорочена відповідь) дали б натомість factsOk:false.
-static const char* const kDeclineCode = "05";
+static const char* const kDeclineCode = "05";           // стара пара для reject-soft (error:false + "05")
+static const char* const kProtocolDeclineCode = "0005"; // типовий код `reject` за протоколом (зразок, рядки 452-463)
+static const char* const kWithdrawFailCode = "1000";    // типовий код `withdraw-fail`: error:true, доля невідома
 
 // Останній «проведений» чек. Рядки читають і responder-и (кілька worker-потоків емулятора),
 // і консольний потік — тому лише під м'ютексом, копіями назовні.
@@ -41,6 +43,7 @@ struct Receipt {
     std::string txnType;
     std::string trnStatus;
     std::string pan;             ///< маскований номер картки, як у протоколі §5.30
+    std::string merchantId;      ///< індекс мерчанта із запиту (Purchase/Refund); Withdrawal успадковує
 };
 
 // Спільний стан емулятора: прогрес статусу операції, переривання, режими з консолі
@@ -52,12 +55,32 @@ struct EmuState {
     std::atomic<bool> interruptFlag{false};
 
     std::atomic<bool> silent{false};       // Ping без відповіді (сокет живий) → код 18 у 1С
-    std::atomic<bool> reject{false};       // Purchase/GetReceiptInfo віддають responseCode <> 0000
+    std::atomic<bool> reject{false};       // Purchase/Refund: error:true + rejectCode; GetReceiptInfo: error:false + rejectCode
+    std::atomic<bool> rejectSoft{false};   // стара пара error:false + "05" (порушення протоколу) у Purchase/Refund
+    std::atomic<bool> withdrawDrop{false}; // Withdrawal: обрив з'єднання замість відповіді
     std::atomic<int>  busyCode{-1};        // -1 = вимкнено; інакше утримуваний getLastStatMsgCode
     std::atomic<long long> invoiceSeq{1000};   // монотонний номер чека (перший буде 1001)
 
     mutable std::mutex mutex;
     Receipt receipt;
+    std::string rejectCode = kProtocolDeclineCode;  // під mutex
+    std::string partialAmount;                      // під mutex; порожньо = partial off
+    std::string withdrawFailCode;                   // під mutex; порожньо = Withdrawal успішний
+    std::string lastMerchantId;                     // під mutex; для status
+
+    std::string RejectCode() const { std::lock_guard<std::mutex> lk(mutex); return rejectCode; }
+    void SetRejectCode(const std::string& c) { std::lock_guard<std::mutex> lk(mutex); rejectCode = c; }
+    std::string Partial() const { std::lock_guard<std::mutex> lk(mutex); return partialAmount; }
+    void SetPartial(const std::string& a) { std::lock_guard<std::mutex> lk(mutex); partialAmount = a; }
+    std::string WithdrawFail() const { std::lock_guard<std::mutex> lk(mutex); return withdrawFailCode; }
+    void SetWithdrawFail(const std::string& c) { std::lock_guard<std::mutex> lk(mutex); withdrawFailCode = c; }
+    void NoteMerchant(const std::string& m) { std::lock_guard<std::mutex> lk(mutex); lastMerchantId = m; }
+    std::string LastMerchant() const { std::lock_guard<std::mutex> lk(mutex); return lastMerchantId; }
+    // Часткове схвалення: чек, який ПОТІМ віддасть GetReceiptInfo, мусить показувати схвалену суму.
+    void ApplyPartial(const std::string& amount) {
+        std::lock_guard<std::mutex> lk(mutex);
+        if (receipt.has) { receipt.responseCode = "0010"; receipt.amount = amount; }
+    }
 
     Receipt Snapshot() const { std::lock_guard<std::mutex> lk(mutex); return receipt; }
     void Store(const Receipt& r) { std::lock_guard<std::mutex> lk(mutex); receipt = r; }
@@ -84,7 +107,8 @@ static std::string Frame(const std::string& method, const nlohmann::json& params
 // (docs/ECR_Privat_JSON_Protokol.md, рядки 2115-2135): date = DD.MM.YYYY, time = HH:MM:SS.
 // ПІДЛЯГАЄ ЗВІРЦІ НА ЗАЛІЗІ (Task 10): у спеці §7 п.5 це відкрите питання разом із тим,
 // чи монотонний invoiceNumber на живому N950.
-static Receipt MakeReceipt(EmuState& st, const std::string& amount, const std::string& txnType) {
+static Receipt MakeReceipt(EmuState& st, const std::string& amount, const std::string& txnType,
+                           const std::string& merchantId = std::string{}) {
     const std::time_t t = std::time(nullptr);
     std::tm tmv{};
     localtime_s(&tmv, &t);
@@ -106,7 +130,8 @@ static Receipt MakeReceipt(EmuState& st, const std::string& amount, const std::s
     r.time          = tbuf;
     r.responseCode  = "0000";
     r.txnType       = txnType;
-    r.trnStatus     = "1";
+    r.trnStatus     = (txnType == "3") ? "4" : "1";   // Withdrawal: орієнтир із BPOS-переліку (протокол, ~599), на залізі не звірено
+    r.merchantId    = merchantId;
     // Маскований PAN за протоколом (§5.1 відповідь Purchase, §5.30 чек): ім'я поля саме
     // "pan", не "cardPAN" - останнього в специфікації немає взагалі. Маска як у прикладах
     // протоколу: перші 6 і останні 4 цифри відкриті. Останні 4 різні на кожну операцію,
@@ -121,14 +146,48 @@ static Receipt MakeReceipt(EmuState& st, const std::string& amount, const std::s
 // відповіді (а не на момент фіксації) — так Purchase і GetReceiptInfo завжди узгоджені
 // між собою, у якому б порядку тестувальник не вмикав режим.
 static std::string CodeNow(const EmuState& st, const Receipt& r) {
-    return st.reject.load() ? std::string(kDeclineCode) : r.responseCode;
+    if (st.reject.load())     return st.RejectCode();
+    if (st.rejectSoft.load()) return kDeclineCode;
+    return r.responseCode;
+}
+
+// merchantId із запиту: індекс мерчанта термінала (протокол, рядки 492, 633). Рядок або число.
+static std::string MerchantOf(const nlohmann::json& q) {
+    if (!q.contains("params") || !q["params"].is_object() || !q["params"].contains("merchantId")) return "<немає>";
+    const auto& v = q["params"]["merchantId"];
+    return v.is_string() ? v.get<std::string>() : v.dump();
+}
+
+// Номер мерчанта банку, який термінал віддає в полі `merchant` (протокол, рядок 562):
+// емулятор будує його з індексу, щоб тестувальник бачив, який мерчант дійшов.
+static std::string MerchantNumber(const std::string& merchantId) { return "EMU0000" + merchantId; }
+
+// Відповідь фінансової операції. Відмова за протоколом (reject): error:true, responseCode, чек і
+// errorDescription - як у зразку рядків 452-463. reject-soft лишає error:false (порушення протоколу).
+static std::string FinancialFrame(const EmuState& st, const char* method, const Receipt& cur) {
+    const std::string code = CodeNow(st, cur);
+    nlohmann::json p = {
+        {"responseCode",  code},
+        {"invoiceNumber", cur.invoiceNumber},
+        {"rrn",           cur.rrn},
+        {"amount",        cur.amount},
+        {"pan",           cur.pan},
+        {"date",          cur.date},
+        {"time",          cur.time},
+        {"merchant",      MerchantNumber(cur.merchantId)}};
+    if (st.reject.load()) {
+        p["receipt"] = "ЕМУЛЯТОР\nАВТОРИЗАЦІЮ ВІДХИЛЕНО!\nКОД " + code;
+        return Frame(method, p, true, "ВІДХИЛЕНО! (емулятор, код " + code + ")");
+    }
+    return Frame(method, p);
 }
 
 static void PrintReceipt(const char* prefix, const Receipt& r) {
     if (!r.has) { std::printf("%s чека ще не було\n", prefix); std::fflush(stdout); return; }
-    std::printf("%s amount=%s invoiceNumber=%s rrn=%s pan=%s date=%s time=%s responseCode=%s\n",
+    std::printf("%s amount=%s invoiceNumber=%s rrn=%s pan=%s date=%s time=%s responseCode=%s txnType=%s merchantId=%s\n",
                 prefix, r.amount.c_str(), r.invoiceNumber.c_str(), r.rrn.c_str(), r.pan.c_str(),
-                r.date.c_str(), r.time.c_str(), r.responseCode.c_str());
+                r.date.c_str(), r.time.c_str(), r.responseCode.c_str(), r.txnType.c_str(),
+                r.merchantId.empty() ? "-" : r.merchantId.c_str());
     std::fflush(stdout);
 }
 
@@ -143,21 +202,40 @@ static void PrintHelp() {
         "                  RECONNECTING. ⚠️ ВМИКАТИ ПІСЛЯ Подключить: хендшейк теж іде\n"
         "                  Ping-ом, і при silent on підключення просто не відбудеться.\n"
         "                  Код 18 видно після реконекту, тобто зв'язка: silent on -> drop\n"
-        "  reject on|off   Purchase і ПолучитьЧек віддають responseCode=%s (відмова хоста)\n"
-        "                  замість 0000 - другий рядок таблиці рішень каси (§5.5)\n"
+        "  reject [код]    відмова хоста ЗА ПРОТОКОЛОМ (типово %s): Purchase/Refund -> error:true,\n"
+        "                  responseCode, чек, errorDescription; ПолучитьЧек -> error:false + той\n"
+        "                  самий код (§5.5, рядок 2). Код, напр. 0017 - перевірка колізії з 1С\n"
+        "  reject off      зняти відмову (reject on = reject без коду)\n"
+        "  reject-soft on|off  стара пара error:false + \"%s\" у Purchase/Refund: НАВМИСНЕ порушення\n"
+        "                  протоколу, щоб побачити protocolViolation у компоненті\n"
+        "  partial <сума>  Purchase віддає 0010, error:false, amount=<сума> (часткове схвалення,\n"
+        "                  напр. partial 50.00); компонента скасовує через Withdrawal\n"
+        "  partial off     зняти часткове схвалення\n"
+        "  withdraw-fail [код]  Withdrawal відповідає відмовою: без коду error:true + 1000 (доля\n"
+        "                  невідома -> 24), з кодом 1..999 - відмова банку (напр. 5 -> 0005 -> 23)\n"
+        "  withdraw-fail off    Withdrawal знову успішний (чек txnType 3, trnStatus 4, 0000)\n"
+        "  withdraw-drop on|off Withdrawal: обрив з'єднання замість відповіді (-> 24)\n"
+        "  merchantId      останній merchantId із Purchase/Refund/Audit/Verify (також у status);\n"
+        "                  у відповідях поле merchant = EMU0000<індекс>\n"
         "  busy <код>      утримувати getLastStatMsgCode = <код> (напр. busy 3);\n"
         "  busy off        зняти утримання - статус знову йде за ходом операції\n"
         "  status          поточні режими й останній чек\n"
         "  help            цей список\n"
-        "  quit            вихід\n\n", kDeclineCode);
+        "  quit            вихід\n\n", kProtocolDeclineCode, kDeclineCode);
     std::fflush(stdout);
 }
 
 static void PrintStatus(const EmuState& st) {
-    std::printf("Режими: silent=%s reject=%s busy=%s\n",
+    const std::string partial = st.Partial(), wf = st.WithdrawFail(), merch = st.LastMerchant();
+    std::printf("Режими: silent=%s reject=%s(%s) reject-soft=%s busy=%s partial=%s withdraw-fail=%s withdraw-drop=%s\n",
                 st.silent.load() ? "on" : "off",
-                st.reject.load() ? "on" : "off",
-                st.busyCode.load() < 0 ? "off" : std::to_string(st.busyCode.load()).c_str());
+                st.reject.load() ? "on" : "off", st.RejectCode().c_str(),
+                st.rejectSoft.load() ? "on" : "off",
+                st.busyCode.load() < 0 ? "off" : std::to_string(st.busyCode.load()).c_str(),
+                partial.empty() ? "off" : partial.c_str(),
+                wf.empty() ? "off" : wf.c_str(),
+                st.withdrawDrop.load() ? "on" : "off");
+    std::printf("Останній merchantId: %s\n", merch.empty() ? "-" : merch.c_str());
     PrintReceipt("Останній чек:", st.Snapshot());
 }
 
@@ -166,6 +244,20 @@ static bool ParseOnOff(const std::string& arg, bool& value) {
     if (arg == "on" || arg == "1")  { value = true;  return true; }
     if (arg == "off" || arg == "0") { value = false; return true; }
     return false;
+}
+
+// Рядок із minLen..maxLen цифр.
+static bool IsDigits(const std::string& s, size_t minLen, size_t maxLen) {
+    if (s.size() < minLen || s.size() > maxLen) return false;
+    for (char c : s) if (c < '0' || c > '9') return false;
+    return true;
+}
+
+// Сума протоколу: цифри, за потреби крапка й 1-2 цифри копійок ("50", "50.00").
+static bool IsAmount(const std::string& s) {
+    const size_t dot = s.find('.');
+    if (dot == std::string::npos) return IsDigits(s, 1, 12);
+    return IsDigits(s.substr(0, dot), 1, 12) && IsDigits(s.substr(dot + 1), 1, 2);
 }
 
 int main(int argc, char** argv) {
@@ -202,7 +294,9 @@ int main(int argc, char** argv) {
         // ФАКТИ ЧЕКА ФІКСУЄМО ТУТ, ДО ЦИКЛУ. При обриві в польоті відповідь Purchase до каси
         // не дійде НІКОЛИ, а термінал операцію вже веде - саме це й моделюємо. Після реконекту
         // GetReceiptInfo віддасть ці самі amount/rrn, і звірка каси зійдеться.
-        const Receipt rec = MakeReceipt(st, amount, "1");
+        const std::string merchantId = MerchantOf(q);
+        st.NoteMerchant(merchantId);
+        const Receipt rec = MakeReceipt(st, amount, "1", merchantId);
         st.Store(rec);
         PrintReceipt("[ЧЕК] Purchase зафіксовано:", rec);
 
@@ -219,32 +313,61 @@ int main(int argc, char** argv) {
             }
         }
         st.statusCode.store(0);
-        const Receipt cur = st.Snapshot();       // режими могли змінитись за ці ~4с
-        return Frame("Purchase", nlohmann::json{
-            {"responseCode",  CodeNow(st, cur)},
-            {"invoiceNumber", cur.invoiceNumber},
-            {"rrn",           cur.rrn},
-            {"amount",        cur.amount},
-            {"pan",           cur.pan},
-            {"date",          cur.date},
-            {"time",          cur.time}});
+        // Режими могли змінитись за ці ~4с, тому partial читаємо тут. Часткове схвалення (протокол,
+        // рядок 449: RC=10 -> error:false) ховається за відмовою: reject/reject-soft старші.
+        const std::string partial = st.Partial();
+        if (!partial.empty() && !st.reject.load() && !st.rejectSoft.load()) {
+            st.ApplyPartial(partial);
+            PrintReceipt("[ЧЕК] Purchase: часткове схвалення:", st.Snapshot());
+        }
+        return FinancialFrame(st, "Purchase", st.Snapshot());
     });
     // Refund фіксує чек так само, як Purchase (txnType "2" - протокол §5.2): інакше після
     // обриву на поверненні GetReceiptInfo віддав би чек ПОПЕРЕДНЬОЇ оплати, і каса вирішила б
     // «чек не наш» там, де гроші реально пішли.
     emu.OnRequest("Refund", [&st](const nlohmann::json& q) -> std::string {
         std::string amount = q.contains("params") ? q["params"].value("amount", std::string{}) : std::string{};
-        const Receipt rec = MakeReceipt(st, amount, "2");
+        const std::string merchantId = MerchantOf(q);
+        st.NoteMerchant(merchantId);
+        const Receipt rec = MakeReceipt(st, amount, "2", merchantId);
         st.Store(rec);
         PrintReceipt("[ЧЕК] Refund зафіксовано:", rec);
-        return Frame("Refund", nlohmann::json{
-            {"responseCode",  CodeNow(st, rec)},
+        return FinancialFrame(st, "Refund", rec);
+    });
+    // Withdrawal (протокол §5.3): скасування за invoiceNumber, мерчанта в запиті немає. Успіх фіксує
+    // чек txnType "3" (§5.30) із сумою скасовуваного чека, trnStatus "4" і віддає 0000. Емулятор тримає
+    // один чек, тож скасовує завжди його суму (як GetReceiptInfo - лише останній); про розбіжність кажемо.
+    emu.OnRequest("Withdrawal", [&st, &emu](const nlohmann::json& q) -> std::string {
+        const std::string asked = q.contains("params") ? q["params"].value("invoiceNumber", std::string{}) : std::string{};
+        const Receipt last = st.Snapshot();
+        std::printf("[Withdrawal] invoiceNumber=%s (останній чек емулятора: %s)\n", asked.c_str(),
+                    last.has ? last.invoiceNumber.c_str() : "-");
+        std::fflush(stdout);
+        if (st.withdrawDrop.load()) {
+            std::printf("  -> withdraw-drop: розриваю з'єднання замість відповіді\n");
+            std::fflush(stdout);
+            emu.DropConnection();
+            return std::string{};
+        }
+        const std::string failCode = st.WithdrawFail();
+        if (!failCode.empty()) {
+            std::printf("  -> withdraw-fail: error:true, responseCode=%s\n", failCode.c_str());
+            std::fflush(stdout);
+            return Frame("Withdrawal", nlohmann::json{{"responseCode", failCode}}, true,
+                         "Withdrawal відхилено (емулятор, код " + failCode + ")");
+        }
+        const Receipt rec = MakeReceipt(st, last.has ? last.amount : std::string("0.00"), "3", last.merchantId);
+        st.Store(rec);
+        PrintReceipt("[ЧЕК] Withdrawal зафіксовано:", rec);
+        return Frame("Withdrawal", nlohmann::json{
+            {"responseCode",  "0000"},
             {"invoiceNumber", rec.invoiceNumber},
             {"rrn",           rec.rrn},
             {"amount",        rec.amount},
             {"pan",           rec.pan},
             {"date",          rec.date},
-            {"time",          rec.time}});
+            {"time",          rec.time},
+            {"merchant",      MerchantNumber(rec.merchantId)}});
     });
     // GetReceiptInfo — відлуння останньої фінансової операції. Поля за протоколом §5.30.
     emu.OnRequest("GetReceiptInfo", [&st](const nlohmann::json& q) -> std::string {
@@ -276,8 +399,20 @@ int main(int argc, char** argv) {
             {"trnStatus",     r.trnStatus}});
     });
     // Звіти (спека §5.17/§5.18): X-звіт і Звірка — receipt як у реального термінала.
-    emu.OnRequest("Audit",  [](const nlohmann::json&){ return R"({"method":"Audit","step":0,"params":{"receipt":"[ X БАЛАНС ] ТЕРМ. EMU00001 Загальні підсумки: 0.00 ГРН","responseCode":"0000"},"error":false,"errorDescription":""})"; });
-    emu.OnRequest("Verify", [](const nlohmann::json&){ return R"({"method":"Verify","step":0,"params":{"receipt":"[ Z БАЛАНС ] ТЕРМ. EMU00001 ПІДСУМКИ ВИЛУЧЕНІ","responseCode":"0000"},"error":false,"errorDescription":""})"; });
+    emu.OnRequest("Audit",  [&st](const nlohmann::json& q){
+        const std::string m = MerchantOf(q);
+        st.NoteMerchant(m);
+        std::printf("[Audit] merchantId=%s\n", m.c_str()); std::fflush(stdout);
+        return Frame("Audit", nlohmann::json{
+            {"receipt", "[ X БАЛАНС ] ТЕРМ. EMU00001 Загальні підсумки: 0.00 ГРН"},
+            {"responseCode", "0000"}, {"merchant", MerchantNumber(m)}}); });
+    emu.OnRequest("Verify", [&st](const nlohmann::json& q){
+        const std::string m = MerchantOf(q);
+        st.NoteMerchant(m);
+        std::printf("[Verify] merchantId=%s\n", m.c_str()); std::fflush(stdout);
+        return Frame("Verify", nlohmann::json{
+            {"receipt", "[ Z БАЛАНС ] ТЕРМ. EMU00001 ПІДСУМКИ ВИЛУЧЕНІ"},
+            {"responseCode", "0000"}, {"merchant", MerchantNumber(m)}}); });
 
     if (!emu.Start(port)) { std::printf("Не вдалося зайняти порт %d\n", port); return 1; }
     std::printf("ECR terminal emulator слухає 127.0.0.1:%d — help для списку команд, quit/Ctrl-C для виходу\n", emu.Port());
@@ -310,10 +445,42 @@ int main(int argc, char** argv) {
             else { st.silent.store(v); std::printf("silent=%s (Ping %s)\n", v ? "on" : "off",
                                                    v ? "лишається без відповіді" : "відповідає штатно"); }
         } else if (cmd == "reject") {
+            // reject | reject on | reject <код з 4 цифр> | reject off
+            bool v = true;
+            if (arg.empty() || arg == "on" || arg == "1") { st.SetRejectCode(kProtocolDeclineCode); st.reject.store(true); }
+            else if (ParseOnOff(arg, v) && !v) { st.reject.store(false); }
+            else if (IsDigits(arg, 4, 4)) { st.SetRejectCode(arg); st.reject.store(true); }
+            else { std::printf("Очікую: reject [on] | reject <код з 4 цифр> | reject off\n"); std::fflush(stdout); continue; }
+            if (st.reject.load()) std::printf("reject=on (протокол: error:true, responseCode %s)\n", st.RejectCode().c_str());
+            else                  std::printf("reject=off\n");
+        } else if (cmd == "reject-soft") {
             bool v = false;
-            if (!ParseOnOff(arg, v)) { std::printf("Очікую: reject on | reject off\n"); }
-            else { st.reject.store(v); std::printf("reject=%s (responseCode %s)\n", v ? "on" : "off",
-                                                   v ? kDeclineCode : "0000"); }
+            if (!ParseOnOff(arg, v)) { std::printf("Очікую: reject-soft on | reject-soft off\n"); }
+            else {
+                st.rejectSoft.store(v);
+                if (v) std::printf("reject-soft=on (error:false + \"%s\" - порушення протоколу)\n", kDeclineCode);
+                else   std::printf("reject-soft=off\n");
+            }
+        } else if (cmd == "partial") {
+            if (arg == "off" || arg.empty()) { st.SetPartial(""); std::printf("partial off\n"); }
+            else if (!IsAmount(arg)) { std::printf("Очікую: partial <сума, напр. 50.00> | partial off\n"); }
+            else { st.SetPartial(arg); std::printf("partial=%s (Purchase -> 0010, error:false, amount=%s)\n", arg.c_str(), arg.c_str()); }
+        } else if (cmd == "withdraw-fail") {
+            if (arg == "off") { st.SetWithdrawFail(""); std::printf("withdraw-fail off - Withdrawal успішний\n"); }
+            else if (arg.empty()) { st.SetWithdrawFail(kWithdrawFailCode); std::printf("withdraw-fail=%s (error:true, доля невідома)\n", kWithdrawFailCode); }
+            else if (IsDigits(arg, 1, 3) && std::atoi(arg.c_str()) >= 1) {
+                char buf[8] = {0};
+                std::snprintf(buf, sizeof(buf), "%04d", std::atoi(arg.c_str()));
+                st.SetWithdrawFail(buf);
+                std::printf("withdraw-fail=%s (error:true, відмова банку)\n", buf);
+            } else { std::printf("Очікую: withdraw-fail [1..999] | withdraw-fail off\n"); }
+        } else if (cmd == "withdraw-drop") {
+            bool v = false;
+            if (!ParseOnOff(arg, v)) { std::printf("Очікую: withdraw-drop on | withdraw-drop off\n"); }
+            else { st.withdrawDrop.store(v); std::printf("withdraw-drop=%s\n", v ? "on" : "off"); }
+        } else if (cmd == "merchantId") {
+            const std::string m = st.LastMerchant();
+            std::printf("Останній merchantId: %s\n", m.empty() ? "-" : m.c_str());
         } else if (cmd == "busy") {
             if (arg == "off" || arg.empty()) { st.busyCode.store(-1); std::printf("busy знято - статус іде за операцією\n"); }
             else {

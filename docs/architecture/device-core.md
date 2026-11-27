@@ -42,7 +42,8 @@ COM/TCP. У кожному протоколі повторюються одні 
                         │  делегує
 ┌───────────────────────▼──────────────────────────────────────────┐
 │ ПЛАТФОРМА-КАРКАС  src/platform/                                    │
-│   ResultEnvelope   {ok, code, description, payload}               │
+│   ResultEnvelope   {ok, code, description, payload,               │
+│                     deviceCode, source}                           │
 │   JobEngine        одне асинхронне завдання (worker-потік)        │
 ├───────────────────────────────────────────────────────────────────┤
 │ ДРАЙВЕР (протокол-специфіка)  src/drivers/<name>/                 │
@@ -300,10 +301,12 @@ virtual Classification Classify(const PendingView& pending, const std::vector<ui
 ```cpp
 struct ResultEnvelope {
     bool ok = false;
-    std::string code;          // машинний код ("OK", "TIMEOUT", протокольний код…)
+    std::string code;          // ЛИШЕ категорія компоненти ("OK", "TIMEOUT", "BANK_DECLINED"…), не код пристрою
     std::string description;   // людиночитний опис
     nlohmann::json payload;    // корисне навантаження операції
-    nlohmann::json ToJson() const;                          // {ok, code, description, payload} — для 1С
+    std::string deviceCode;    // сирий код пристрою як прийшов ("0005"); порожній, коли результат дала компонента
+    std::string source;        // звідки результат: "bank" / "terminal" / "component"
+    nlohmann::json ToJson() const;                          // {ok, code, description, payload, deviceCode, source} — для 1С
     static ResultEnvelope Ok(payload = {});
     static ResultEnvelope Fail(code, description);
 };

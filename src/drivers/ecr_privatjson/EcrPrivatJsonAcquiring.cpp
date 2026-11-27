@@ -33,12 +33,50 @@ std::string EcrPrivatJsonAcquiring::BuildConnectionString(
     return host.empty() ? std::string() : ("tcp://" + host + ":" + port);
 }
 
+// MerchantIndex: порожнє або ціле число >= 1 (docs/architecture/ecrprivatjson.md §6.9). 0 означає «усі мерчанти» у протоколі звітів,
+// тож явний нуль у записі обладнання закрив би пакети всіх організацій - відхиляється, як і нечислове.
+bool EcrPrivatJsonAcquiring::ParseMerchantIndex(const std::map<std::string, std::string>& params,
+                                                std::string& normalized) {
+    normalized.clear();
+    auto it = params.find("MerchantIndex");
+    if (it == params.end()) return true;
+    std::string v = it->second;
+    const char* ws = " \t\r\n";
+    const size_t b = v.find_first_not_of(ws);
+    if (b == std::string::npos) return true;   // лише пробіли = порожнє
+    v = v.substr(b, v.find_last_not_of(ws) - b + 1);
+    if (v.empty()) return true;
+    if (v.size() > 9) return false;   // індекс мерчанта - мала кількість; довшим числам тут не місце
+    // Строго ^[1-9][0-9]{0,8}$: провідний нуль ("007", "00", "0") - неоднозначний ввід для індексу, що веде
+    // на гроші іншої організації; відхиляється, а не нормалізується.
+    if (v[0] < '1' || v[0] > '9') return false;
+    for (char c : v) if (c < '0' || c > '9') return false;
+    normalized = v;
+    return true;
+}
+
+nlohmann::json EcrPrivatJsonAcquiring::MerchantExtra() const {
+    nlohmann::json extra = nlohmann::json::object();
+    if (!merchantIndex_.empty()) extra["merchantId"] = merchantIndex_;
+    return extra;
+}
+
 ResultEnvelope EcrPrivatJsonAcquiring::Open(const std::map<std::string, std::string>& params) {
     const std::string conn = BuildConnectionString(params);
     if (conn.empty())
         return ResultEnvelope::Fail("BAD_INPUT", "Не задано параметри підключення до термінала");
+    // Знімок мерчанта: валідується й запам'ятовується тут; операції беруть його, а не поточні параметри.
+    std::string merchant;
+    if (!ParseMerchantIndex(params, merchant))
+        return ResultEnvelope::Fail("BAD_INPUT",
+            "Індекс мерчанта (MerchantIndex) має бути порожнім або цілим числом від 1; 0 і нечислові значення не допускаються");
     if (!drv_.Connect(conn))
         return ResultEnvelope::Fail("NOT_CONNECTED", "Не вдалося підключитися до термінала: " + conn);
+    // Мерчант і ключ цілі - лише ПІСЛЯ успішного Connect: невдалий Connect може лишити живою стару
+    // сесію (docs/tech-debt.md), і наступна оплата пішла б на старий термінал з новим merchantId, а
+    // навчання відповідності записало б номер старого мерчанта під новим ключем.
+    merchantIndex_ = merchant;
+    drv_.SetTargetKey(TargetKey(params));
     return ResultEnvelope::Ok({ { "connection", conn } });
 }
 
@@ -77,6 +115,11 @@ std::string EcrPrivatJsonAcquiring::SettingsXml() const {
         "<Parameter Name=\"ComPort\" Caption=\"COM-порт\" TypeValue=\"String\" DefaultValue=\"\""
         " Description=\"Лише для транспорту com, напр. COM4\"/>"
         "<Parameter Name=\"Baud\" Caption=\"Швидкість COM\" TypeValue=\"Number\" DefaultValue=\"115200\"/>"
+        "</Group>"
+        "<Group Caption=\"Мерчант\">"
+        "<Parameter Name=\"MerchantIndex\" Caption=\"Індекс мерчанта термінала\" TypeValue=\"String\" DefaultValue=\"\""
+        " Description=\"Порожньо — як зараз (усі мерчанти, merchantId 0). Ціле число від 1 — оплати, повернення,"
+        " X-звіт і звірка цієї каси йдуть лише на цього мерчанта. Для спільного термінала: свій індекс на кожну касу\"/>"
         "</Group>"
         "<Group Caption=\"Поведінка операцій\">"
         "<Parameter Name=\"VoidAsRefund\" Caption=\"Скасування виконувати поверненням\""
@@ -130,7 +173,7 @@ ResultEnvelope EcrPrivatJsonAcquiring::Probe() {
 }
 
 ResultEnvelope EcrPrivatJsonAcquiring::Purchase(double amount) {
-    try { return drv_.Purchase(MoneyToString(amount)); }
+    try { return drv_.Purchase(MoneyToString(amount), MerchantExtra()); }
     catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка Purchase: ") + e.what());
         return ResultEnvelope::Fail("EXCEPTION", e.what());
@@ -138,16 +181,24 @@ ResultEnvelope EcrPrivatJsonAcquiring::Purchase(double amount) {
 }
 
 ResultEnvelope EcrPrivatJsonAcquiring::Refund(double amount, const std::string& rrn) {
-    try { return drv_.Refund(MoneyToString(amount), rrn); }
+    try { return drv_.Refund(MoneyToString(amount), rrn, MerchantExtra()); }
     catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка Refund: ") + e.what());
         return ResultEnvelope::Fail("EXCEPTION", e.what());
     }
 }
 
+ResultEnvelope EcrPrivatJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber) {
+    try { return drv_.Withdrawal(invoiceNumber); }
+    catch (const std::exception& e) {
+        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка CancelByReceipt: ") + e.what());
+        return ResultEnvelope::Fail("EXCEPTION", e.what());
+    }
+}
+
 ResultEnvelope EcrPrivatJsonAcquiring::DayTotals() {
     // ИтогиДняПоКартам = підсумки на хост для звірки = Verify драйвера (спека §5.18).
-    try { return drv_.Verify("0"); }
+    try { return drv_.Verify(merchantIndex_.empty() ? std::string("0") : merchantIndex_); }
     catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка DayTotals: ") + e.what());
         return ResultEnvelope::Fail("EXCEPTION", e.what());
@@ -155,7 +206,7 @@ ResultEnvelope EcrPrivatJsonAcquiring::DayTotals() {
 }
 
 ResultEnvelope EcrPrivatJsonAcquiring::Audit() {
-    try { return drv_.Audit("0"); }
+    try { return drv_.Audit(merchantIndex_.empty() ? std::string("0") : merchantIndex_); }
     catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка Audit: ") + e.what());
         return ResultEnvelope::Fail("EXCEPTION", e.what());
@@ -163,10 +214,10 @@ ResultEnvelope EcrPrivatJsonAcquiring::Audit() {
 }
 
 bool EcrPrivatJsonAcquiring::StartPurchase(double amount) {
-    return drv_.StartPurchase(MoneyToString(amount));
+    return drv_.StartPurchase(MoneyToString(amount), MerchantExtra());
 }
 bool EcrPrivatJsonAcquiring::StartRefund(double amount, const std::string& rrn) {
-    return drv_.StartRefund(MoneyToString(amount), rrn);
+    return drv_.StartRefund(MoneyToString(amount), rrn, MerchantExtra());
 }
 int  EcrPrivatJsonAcquiring::OperationState() const { return static_cast<int>(drv_.OperationState()); }
 bool EcrPrivatJsonAcquiring::TryGetOperationResult(ResultEnvelope& out) const {
