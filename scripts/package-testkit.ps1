@@ -165,6 +165,10 @@ finally {
 
 # ---- smoke: набір працює без репозиторію ----
 if ($Smoke) {
+    # Нативні exe можуть писати в stderr: у Windows PowerShell 5.1 за 'Stop' перенаправлений
+    # stderr нативної програми стає завершальною помилкою (NativeCommandError) і зупинив би
+    # скрипт хибно-червоним. Рішення тут приймаємо лише за $LASTEXITCODE.
+    $ErrorActionPreference = 'Continue'
     $probe = Join-Path ([System.IO.Path]::GetTempPath()) ("sac_kit_smoke_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
     Expand-Archive -Path $OutFile -DestinationPath $probe -Force
     try {

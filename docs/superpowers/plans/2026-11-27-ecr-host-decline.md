@@ -136,7 +136,7 @@
 ## Задача 4
 
 **Що:** спека §5.6.
-- `MerchantIndex` у `SettingsXml` і знімок + валідація в `Open` (`EcrPrivatJsonAcquiring.cpp:36`, `BAD_INPUT` для `0`/нечислового).
+- `MerchantIndex` у `SettingsXml` і знімок + валідація в `Open` (`EcrPrivatJsonAcquiring.cpp:36`, `BAD_INPUT` для `0`/нечислового (уточнено: `^[1-9][0-9]{0,8}$` після обрізки пробілів, провідні нулі відхиляються)).
 - Передача на всі сім шляхів спеки §3 B6, заміна `Audit("0")`/`Verify("0")` (`:148-160`); у `TargetKey` не входить.
 - Відповідність мерчанта (Р4): поповнення лише з успішних `Purchase`/`StartPurchase`, розбіжність видаляє запис з `WARN`.
 - `intent.merchantIndex` і `merchantCheck` у знімку (`OutcomeSnapshotJson`).
