@@ -1932,7 +1932,9 @@ static void TestConnectingSelfHeals() {
 static void TestMerchantCheck() {
     struct Shared { std::mutex m; std::string purchaseMerchant = "TSTTTTTT"; std::string factsMerchant = "TSTTTTTT"; } sh;
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
-    emu.OnRequest("Purchase", [&sh](const nlohmann::json&) {
+    std::atomic<bool> silentPurchase{ false };   // Purchase мовчить -> Timeout -> знімок долі зі справжнім наміром
+    emu.OnRequest("Purchase", [&sh, &silentPurchase](const nlohmann::json&) {
+        if (silentPurchase.load()) return std::string{};
         std::lock_guard<std::mutex> lk(sh.m);
         return std::string(R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"1","rrn":"1","merchant":")")
              + sh.purchaseMerchant + R"("},"error":false})";
@@ -2012,6 +2014,23 @@ static void TestMerchantCheck() {
     drv.SetTargetKey(conn);
     oc = resolveFor("2");
     CHECK(factsMerchant(oc) == "CHANGED0" && check(oc) == "match", "MerchantCheck: відповідність пережила Close/Open -> match");
+
+    // Ключ відповідності прив'язаний до ОПЕРАЦІЇ, а не до поточної цілі (рев'ю фікс-раунд 1): знімок наміру,
+    // створеного під ціллю conn, після зміни цілі лишається match. Доказ стану - попередній CHECK: знімок
+    // resolved, match, намір під conn.
+    drv.SetTargetKey("tcp://other-terminal:2000");
+    oc = OutcomeOf(drv);
+    CHECK(oc.value("state", std::string{}) == "resolved" && check(oc) == "match",
+          "MerchantCheck: зміна цілі після операції не міняє знімок наміру (ключ з наміру) -> match");
+    drv.SetTargetKey(conn);
+
+    // Робочий шлях intent.merchantIndex: справжня Purchase з merchantId 2, що обривається, без MarkPendingForTest.
+    silentPurchase.store(true);
+    auto lost = drv.Execute("Purchase",
+        nlohmann::json{{"amount","10.00"},{"discount",""},{"merchantId","2"},{"facepay","false"}}, 1500);
+    CHECK(!lost.ok && lost.code == "UNKNOWN_OUTCOME"
+          && OutcomeObj(lost).value("intent", nlohmann::json::object()).value("merchantIndex", std::string{}) == "2",
+          "MerchantCheck: обірвана Purchase merchantId 2 -> intent.merchantIndex=2 у знімку");
 
     drv.Disconnect();
     emu.Stop();

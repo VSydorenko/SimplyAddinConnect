@@ -36,6 +36,7 @@ struct OperationIntent {
     std::string amount;      ///< рядком, як пішло на дріт (MoneyToString)
     std::string rrn;         ///< для Refund; інакше порожньо
     std::string requestId;   ///< ИдентификаторЗапроса з 1С, прозорий; "" якщо не задано
+    std::string targetKey;       ///< ключ цілі НА СТАРТІ операції: відповідність мерчанта читається за ним, не за поточним (спека §5.6)
     std::string merchantIndex;   ///< індекс мерчанта на дроті (merchantId запиту); "" = "0"/не задано (спека §5.6)
     std::chrono::system_clock::time_point startedAt{};
 };
@@ -268,7 +269,7 @@ private:
     /// (спека §5.6, рішення Р4). Живе стільки, скільки драйвер: не чиститься в Connect/Disconnect.
     std::map<std::pair<std::string, std::string>, std::string> merchantNames_;
     /// Поповнити відповідність з успішної Purchase/StartPurchase; розбіжність видаляє запис (WARN).
-    void LearnMerchant(const std::string& merchantIndex, const std::string& merchantName);
+    void LearnMerchant(const std::string& targetKey, const std::string& merchantIndex, const std::string& merchantName);
 
     /// Єдина точка зміни стану зв'язку. Пишуть три потоки: dispatcher-хук, фоновий джоб
     /// і потік 1С. reason - для події; epoch береться до участі ЛИШЕ для Ready: Ping зі

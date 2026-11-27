@@ -482,9 +482,14 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
     // Відбитий виклик до термінала не дійшов - його id помирає разом із ним; інакше він
     // прилип би до наступної фінансової операції без сеттера (тест №26).
     std::string requestId;
-    if (financial) {
+    // Ключ цілі береться тут же, на старті: Open адаптера міняє targetKey_, поки StartPurchase старої
+    // цілі ще допрацьовує в Connect->Disconnect->job_.Join(), і навчання під ПОТОЧНИМ ключем записало б
+    // номер старого термінала під новий (спека §5.6, відповідність прив'язана до операції).
+    std::string opTargetKey;
+    {
         std::lock_guard<std::mutex> lk(outcomeMutex_);
-        requestId = std::exchange(pendingRequestId_, std::string{});
+        opTargetKey = targetKey_;
+        if (financial) requestId = std::exchange(pendingRequestId_, std::string{});
     }
     const auto startedAt = std::chrono::system_clock::now();
 
@@ -562,6 +567,7 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         intent.rrn       = params.is_object() ? params.value("rrn", std::string{}) : std::string{};
         intent.requestId = requestId;
         intent.merchantIndex = WireMerchantIndex(params);
+        intent.targetKey = opTargetKey;
         intent.startedAt = startedAt;
         // Після Timeout primary супервізор DeviceSession негайно робить connected_=false і
         // Close->Open (DeviceSession.cpp:436-447), навіть якщо TCP був живий. Отже «зв'язок є»
@@ -601,7 +607,7 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
             && env.payload["merchant"].is_string()) {
             const std::string idx = WireMerchantIndex(params);
             const std::string name = env.payload["merchant"].get<std::string>();
-            if (!idx.empty() && !name.empty()) LearnMerchant(idx, name);
+            if (!idx.empty() && !name.empty()) LearnMerchant(opTargetKey, idx, name);
         }
     }
     // Завершення операції → у 1С (фінальний результат: approved/declined/помилка).
@@ -833,12 +839,13 @@ void EcrPrivatJsonDriver::SetTargetKey(std::string key) {
     targetKey_ = std::move(key);
 }
 
-void EcrPrivatJsonDriver::LearnMerchant(const std::string& merchantIndex, const std::string& merchantName) {
+void EcrPrivatJsonDriver::LearnMerchant(const std::string& targetKey, const std::string& merchantIndex,
+                                        const std::string& merchantName) {
     bool mismatch = false;
     std::string previous;
     {
         std::lock_guard<std::mutex> lk(outcomeMutex_);
-        const auto key = std::make_pair(targetKey_, merchantIndex);
+        const auto key = std::make_pair(targetKey, merchantIndex);
         auto it = merchantNames_.find(key);
         if (it == merchantNames_.end()) {
             merchantNames_[key] = merchantName;
@@ -869,6 +876,7 @@ void EcrPrivatJsonDriver::MarkPendingForTest(const std::string& method, const st
     intent.method    = method;
     intent.amount    = amount;
     intent.merchantIndex = merchantIndex;
+    { std::lock_guard<std::mutex> lk(outcomeMutex_); intent.targetKey = targetKey_; }
     intent.startedAt = std::chrono::system_clock::now();
     MarkPending(intent, reason);
 }
@@ -910,7 +918,7 @@ nlohmann::json EcrPrivatJsonDriver::OutcomeSnapshotJson() {
         && lastOutcome_.facts.payload.is_object() && lastOutcome_.facts.payload.contains("merchant")
         && lastOutcome_.facts.payload["merchant"].is_string()) {
         const std::string factsMerchant = lastOutcome_.facts.payload["merchant"].get<std::string>();
-        auto it = merchantNames_.find(std::make_pair(targetKey_, lastOutcome_.intent.merchantIndex));
+        auto it = merchantNames_.find(std::make_pair(lastOutcome_.intent.targetKey, lastOutcome_.intent.merchantIndex));
         if (!factsMerchant.empty() && it != merchantNames_.end())
             merchantCheck = (it->second == factsMerchant) ? "match" : "mismatch";
     }
