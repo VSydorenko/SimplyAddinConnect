@@ -332,6 +332,7 @@ localhost і віддають скриптовані відповіді.
 | Компонента | Клас компоненти 1С | Призначення | Інструкція |
 |---|---|---|---|
 | AddinUAPKIConnect | `AddinUAPKIConnect` | Електронний підпис/шифрування (UAPKI) | [uapki.md](uapki.md) |
+| SimplyPRRODriverInfo | `SimplyPRRODriverInfo` | Паспорт драйвера ПРРО simplyConnect для картки «Драйверы оборудования» (версія, опис), без обладнання | [prro-driver-info.md](prro-driver-info.md) |
 
 > Це **не** БПО-драйвер: із спільних механізмів застосовні лише підключення DLL (§2) і логування
 > (§3.1). Уніфікований `ResultEnvelope`, синхр./асинхр. форми, події `ВнешнееСобытие` та емулятори
@@ -348,4 +349,6 @@ localhost і віддають скриптовані відповіді.
   оборудование», тип `LabelPrinter`): реєстрація, XML-контракт `LabelsTable`, символіки, деплой.
 - [uapki.md](uapki.md) — крипто-компонента `AddinUAPKIConnect` (ЕЦП/КЕП через UAPKI): єдина точка
   входу `ВызватьUAPKI`, цикл `INIT→OPEN→SELECT_KEY→SIGN→VERIFY`, самодоставка провайдера, ПРРО.
+- [prro-driver-info.md](prro-driver-info.md) — `SimplyPRRODriverInfo`: версія й опис драйвера ПРРО
+  на картці драйвера 1С, дві форми `ПолучитьОписание`.
 - [docs/architecture/](../architecture/README.md) — внутрішня будова компоненти (для C++-розробника).

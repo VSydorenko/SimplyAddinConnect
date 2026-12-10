@@ -42,6 +42,7 @@ set(HEADER_FILES
     src/components/AcquiringBpo4000.h
     src/components/EcrPrivatBpo3004.h
     src/components/EcrPrivatBpo4000.h
+    src/components/SimplyPRRODriverInfo.h
 )
 
 ## @var SOURCE_FILES
@@ -72,6 +73,7 @@ set(SOURCE_FILES
     src/components/AcquiringBpo4000.cpp
     src/components/EcrPrivatBpo3004.cpp
     src/components/EcrPrivatBpo4000.cpp
+    src/components/SimplyPRRODriverInfo.cpp
 )
 
 ## @var RESOURCE_FILES
@@ -375,6 +377,20 @@ target_compile_definitions(ecr_bpo_facade_component PRIVATE _WINDOWS UNICODE _UN
 add_dependencies(ecr_bpo_facade_component base_component spdlog nlohmann_json helpers_component
     driver_ecr_privatjson_component platform_component bpo_facade_component acquiring_facade_component)
 
+## @var prro_driver_info_component
+## @brief Опис драйвера ПРРО simplyConnect для карток драйвера 1С (SimplyPRRODriverInfo, issue #38).
+##        Обладнання й БПО-фасаду немає — лише паспорт драйвера, тож від bpo_facade_component не залежить.
+add_library(prro_driver_info_component OBJECT
+    src/components/SimplyPRRODriverInfo.h
+    src/components/SimplyPRRODriverInfo.cpp
+)
+set_target_properties(prro_driver_info_component PROPERTIES
+    POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_include_directories(prro_driver_info_component PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src
+    ${SPDLOG_INCLUDE_DIR} ${NLOHMANN_JSON_INCLUDE_DIR})
+target_compile_definitions(prro_driver_info_component PRIVATE _WINDOWS UNICODE _UNICODE)
+add_dependencies(prro_driver_info_component base_component spdlog nlohmann_json helpers_component)
 
 ## @var uapki_helper_component
 ## @brief Вспомогательный компонент для работы с библиотекой UAPKI
@@ -478,6 +494,7 @@ add_library(${TARGET} SHARED
     $<TARGET_OBJECTS:bpo_facade_component>
     $<TARGET_OBJECTS:acquiring_facade_component>
     $<TARGET_OBJECTS:ecr_bpo_facade_component>
+    $<TARGET_OBJECTS:prro_driver_info_component>
     # $<TARGET_OBJECTS:ecrcommx_component>
     # $<TARGET_OBJECTS:posapi_component>
 

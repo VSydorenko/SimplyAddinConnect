@@ -403,6 +403,78 @@ int main() {
     }
 
     pDestroyObject(&comp);
+
+    // 7) SimplyPRRODriverInfo (#38) — паспорт драйвера ПРРО для картки драйвера 1С. Тут, бо цей
+    //    харнес і так перевіряє контракт БПО через головну DLL без UAPKI. Перевіряється ЄДИНЕ
+    //    неочевидне: дві форми ПолучитьОписание під одним іменем. Платформа завжди передає
+    //    всі 7 параметрів: пропущені в 1С заповнює з GetParamDefValue порожнім значенням
+    //    (VTYPE_EMPTY). Так їх і подаємо тут. ⚠️ Цю умову тест ЗАДАЄ сам — що платформа робить
+    //    так само, тест не доводить (гіпотеза, prro-driver-info.md §3).
+    {
+        IComponentBase* info = nullptr;
+        pGetClassObject(L"SimplyPRRODriverInfo", &info);
+        CHECK(info != nullptr, "#38: компонента SimplyPRRODriverInfo створена через DLL");
+        if (info) {
+            CHECK(info->Init((void*)&conn) && info->setMemManager((void*)&mem), "#38: Init + setMemManager");
+            auto freeStr = [](tVariant& v) { if (v.vt == VTYPE_PWSTR && v.pwstrVal) { free(v.pwstrVal); v.pwstrVal = nullptr; } };
+            auto version = [&]() -> std::string {
+                tVariant ret; tVarInit(&ret);
+                info->CallAsFunc(info->FindMethod(L"ПолучитьНомерВерсии"), &ret, nullptr, 0);
+                std::string s = outStr(ret); freeStr(ret); return s;
+            };
+            const long idxD = info->FindMethod(L"ПолучитьОписание");
+            CHECK(idxD >= 0 && info->GetNParams(idxD) == 7, "#38: ПолучитьОписание має 7 параметрів");
+
+            // Однопараметрова форма: ПолучитьОписание(ОписаниеДрайвераXML) — [0] = XML.
+            tVariant p[7];
+            for (auto& v : p) tVarInit(&v);
+            tVariant ret; tVarInit(&ret);
+            info->CallAsFunc(idxD, &ret, p, 7);
+            const std::string xml = outStr(p[0]);
+            for (auto& v : p) freeStr(v);
+            std::printf("  1-форма [0]: %s\n", xml.c_str());
+            CHECK(ret.vt == VTYPE_BOOL && ret.bVal, "#38: 1-форма повертає Истина");
+            CHECK(xml.rfind("<?", 0) == 0, "#38: 1-форма — [0] починається з \"<?\" (так БПО розпізнає XML)");
+            CHECK(xml.find(u8"EquipmentType=\"ФискальныйРегистратор\"") != std::string::npos,
+                  "#38: EquipmentType=ФискальныйРегистратор");
+            CHECK(xml.find("IntegrationComponentVersion=\"\"") != std::string::npos,
+                  "#38/#37: IntegrationComponentVersion порожній");
+            CHECK(xml.find("DriverVersion=\"" + version() + "\"") != std::string::npos,
+                  "#38: DriverVersion у XML = ПолучитьНомерВерсии");
+
+            // Семипараметрова форма — ті значення, які передає картка ua перед викликом.
+            for (auto& v : p) tVarInit(&v);
+            setInStr(p[0], L""); setInStr(p[1], L""); setInStr(p[2], L"");
+            p[3].vt = VTYPE_I4; p[3].lVal = 2005;
+            p[4].vt = VTYPE_BOOL; p[4].bVal = false;
+            p[5].vt = VTYPE_BOOL; p[5].bVal = false;
+            setInStr(p[6], L"");
+            tVarInit(&ret);
+            info->CallAsFunc(idxD, &ret, p, 7);
+            const std::string n0 = outStr(p[0]), n2 = outStr(p[2]);
+            const long rev = (p[3].vt == VTYPE_I4) ? p[3].lVal : -1;
+            const bool integ = p[4].vt == VTYPE_BOOL && p[4].bVal;
+            const bool mainInst = p[5].vt == VTYPE_BOOL && p[5].bVal;
+            for (auto& v : p) freeStr(v);
+            std::printf("  7-форма: [0]=%s [2]=%s [3]=%ld [4]=%d [5]=%d\n", n0.c_str(), n2.c_str(), rev, integ, mainInst);
+            CHECK(n0 == "simplyPRRO", "#38: 7-форма — [0] = Наименование, а не XML");
+            CHECK(n2 == u8"ФискальныйРегистратор", "#38: 7-форма — [2] = ТипОборудования");
+            CHECK(rev == 3000, "#38: 7-форма — [3] = ревізія 3000");
+            CHECK(!integ && mainInst, "#38: 7-форма — ИнтеграционныйКомпонент=Ложь, ОсновнойДрайверУстановлен=Истина");
+
+            // Версію задає 1С (драйвер ПРРО — код розширення, а не компонента).
+            const long idxSet = info->FindMethod(L"УстановитьПараметр");
+            tVariant sp[2];
+            setInStr(sp[0], L"DriverVersion"); setInStr(sp[1], L"1.2.3.4");
+            tVarInit(&ret);
+            info->CallAsFunc(idxSet, &ret, sp, 2);   // callBool кличе comp, а не info
+            freeStr(sp[0]); freeStr(sp[1]);
+            CHECK(idxSet >= 0 && ret.vt == VTYPE_BOOL && ret.bVal, "#38: УстановитьПараметр(DriverVersion)");
+            CHECK(version() == "1.2.3.4", "#38: ПолучитьНомерВерсии віддає задану 1С версію");
+            pDestroyObject(&info);
+        }
+    }
+
     FreeLibrary(h);
     emu.Stop();
 

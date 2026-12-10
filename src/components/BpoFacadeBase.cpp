@@ -274,7 +274,10 @@ void BpoFacadeBase::RegisterSystemMethods() {
                     "IntegrationComponent=\"false\" "
                     "MainDriverInstalled=\"true\" "
                     "DriverVersion=\"" + ver + "\" "
-                    "IntegrationComponentVersion=\"" + ver + "\" "
+                    // Окремого інтеграційного компонента немає (IntegrationComponent="false"),
+                    // а картка драйвера 1С дописує "/" + це поле, коли воно непорожнє:
+                    // версія інакше показується двічі (#37, bpo-contract.md §4.2).
+                    "IntegrationComponentVersion=\"\" "
                     "IsEmulator=\"false\" "
                     "LocalizationSupported=\"false\" "
                     "LogIsEnabled=\"" + (info.logEnabled ? "true" : "false") + "\" "

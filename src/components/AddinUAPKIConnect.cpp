@@ -107,8 +107,13 @@ bool AddinUAPKIConnect::CallUapki(const std::string& method, const std::string& 
                 REPORT_DEBUG("Успешное выполнение команды UAPKI: " + method + ", ответ=" + jsonResponse);
             }
         } else {
-            // Если результат с ошибкой - логируем
-            REPORT_ERROR("Ошибка выполнения ExecuteUapkiCommand: " + jsonResponse);
+            // Ошибка уже в JSON-ответе (errorCode + error) — только в лог, БЕЗ AddError.
+            // Контракт (docs/integration-1c/uapki.md §7): успех 1С определяет по errorCode и
+            // сама решает, что показать человеку. REPORT_ERROR вызвал бы AddError, и 1С
+            // показала бы дубль сообщением на штатных отказах: CERT_INFO на файле ключа
+            // (4145), CLOSE без OPEN (4121), неверный пароль в OPEN. AddError остаётся
+            // только для исключений C++ ниже и в лямбде RegisterMethods.
+            REPORT_WARN("Команда UAPKI " + method + " вернула ошибку: " + jsonResponse);
         }
         
         return result;
