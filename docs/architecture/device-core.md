@@ -380,7 +380,7 @@ virtual Classification Classify(const PendingView& pending, const std::vector<ui
   → за потреби worker+poller і async-API поверх `JobEngine`.
 - **`AddIn<Name>`** (`src/components/`) — тонкий фасад, клас компоненти 1С: успадковує
   `AddInNative`, реєструє методи (`REGISTER_COMPONENT`), делегує драйверу. Як додати компоненту й конвенції
-  методів — див. [AGENTS.md](../../AGENTS.md) «Як додати компоненту» і [core.md](core.md).
+  методів — див. [AGENTS.md](../../AGENTS.md) «Як додати клас компоненти» і [core.md](core.md).
 
 ---
 

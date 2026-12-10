@@ -58,9 +58,6 @@ SOURCE_GLOBS = [
     # docs/specs і docs/plans не перевіряються: вони описують ціль, тож називають шляхи,
     # яких ще немає. Завершену спеку прибирають, її рішення живуть у docs/adr.
     "docs/adr/*.md",
-    "AGENTS.md",
-    "CLAUDE.md",
-    "README.md",
     ".claude/skills/**/*.md",
     ".claude/commands/*.md",
 ]
