@@ -1,45 +1,82 @@
 # SimplyAddinConnect
 
-Нативна зовнішня компонента для **1С:Підприємство** (Windows, C++17). Збирається в одну DLL
-(окремо x86 і x64), що реєструє **кілька компонент**, кожна доступна в 1С під власним іменем:
+Нативна зовнішня компонента для **1С:Підприємство** (Windows, C++17). Одна DLL на архітектуру (x86 і
+x64) реєструє кілька **класів компоненти**; кожен клас 1С створює як `Новый("AddIn.<Имя>.<Клас>")`.
 
-| Ім'я в 1С | Призначення |
-|---|---|
-| **AddinUAPKIConnect** | ЕЦП/криптографія за українськими стандартами (ДСТУ 4145, ДСТУ 7564 «Купина») через [UAPKI](https://github.com/specinfo-ua/UAPKI) |
-| **ECRPrivatJSON** | драйвер платіжного термінала ПриватБанк (JSON поверх TCP/COM) |
-| **ECRPrivatBPO3004** | той самий термінал через штатну підсистему 1С «Обладнання, що підключається», ревізія інтерфейсу 3004 |
-| **ECRPrivatBPO4000** | те саме, ревізія інтерфейсу 4000 |
-| **LabelPrinter** | драйвер принтера етикеток (ZPL): растр, штрихкоди, XML-макети |
-| **SimplyAddinConnect** | демо/приклад реєстрації (також доступна як `AddInNative`, `SimplyConnect`) |
+| Клас | Призначення | Документ |
+|---|---|---|
+| **AddinUAPKIConnect** | ЕЦП/криптографія за українськими стандартами (ДСТУ 4145, ДСТУ 7564 «Купина») через [UAPKI](https://github.com/specinfo-ua/UAPKI); підпис документів ПРРО | [uapki.md](docs/integration-1c/uapki.md) |
+| **ECRPrivatJSON** | драйвер платіжного термінала ПриватБанк (JSON поверх TCP/COM), прямий API | [ecr-privatjson.md](docs/integration-1c/ecr-privatjson.md) |
+| **ECRPrivatBPO3004** / **ECRPrivatBPO4000** | той самий термінал через штатну підсистему «Подключаемое оборудование» (БПО), ревізії інтерфейсу 3004 і 4000 | [ecr-privatjson.md](docs/integration-1c/ecr-privatjson.md) |
+| **LabelPrinter** | принтер етикеток (ZPL) через БПО: растр, штрихкоди, XML-макети | [label_printer.md](docs/integration-1c/label_printer.md) |
+| **SimplyPRRODriverInfo** | паспорт драйвера ПРРО simplyConnect (версія, опис) для картки «Драйверы оборудования»; без обладнання | [prro-driver-info.md](docs/integration-1c/prro-driver-info.md) |
+| **SimplyAddinConnect** | демо/приклад реєстрації (також `AddInNative`, `SimplyConnect`) | — |
 
-> Чому для одного термінала два БПО-фасади: `ПолучитьРевизиюИнтерфейса()` визначає, **якою
-> сигнатурою** конфігурація кличе операції — на тій самій позиції там стоїть різне за змістом.
-> Одне ім'я методу = одна арність, тож кожне сімейство сигнатур потребує власного фасаду.
-> Деталі — [docs/architecture/bpo-contract.md](docs/architecture/bpo-contract.md).
+Актуальний склад класів конкретної збірки — `component-info.txt` у ZIP. Два класи БПО для одного
+термінала — бо ревізія інтерфейсу визначає розкладку параметрів: [bpo-contract.md](docs/architecture/bpo-contract.md).
 
-Компоненти стоять на спільному ядрі-мості до SDK 1С (`src/core/AddInNative`). Драйвери обладнання
-будуються на спільному фундаменті **device-core** (`src/transport/`) + платформі-каркасі
-(`src/platform/`); кожен драйвер додає лише свою протокол-специфіку.
+## Збірка
 
-## Швидкий старт
+Вимоги: Visual Studio 2022 (C++ desktop), CMake ≥ 3.16; для `-WithUAPKI` — Windows SDK 10.0.26100+.
 
 ```powershell
 git submodule update --init --recursive
 powershell -ExecutionPolicy Bypass -File build_project.ps1 [-WithUAPKI] [-WithTests]
 ```
 
-Результат — `bin/Release/SimplyAddinConnectWin.zip` (обидві DLL + `manifest.xml`), готовий до
-підключення в 1С як зовнішня нативна компонента. Вимоги: Visual Studio 2022 (C++ desktop),
-CMake ≥ 3.16.
+Результат — `bin/Release/SimplyAddinConnectWin.zip`: обидві DLL (з версією в імені файлу), `manifest.xml`,
+`component-info.txt`, `THIRD-PARTY-NOTICES.md`; з `-WithUAPKI` — ще провайдери `cm-pkcs12_x86.dll` /
+`cm-pkcs12_x64.dll`. `-WithTests` збирає тестові exe з `tests/`. Деталі —
+[build-and-packaging.md](docs/architecture/build-and-packaging.md).
+
+## Тестування
+
+```powershell
+powershell -File run_tests.ps1 [x64|x86] [-NoUapki]
+```
+
+Гейт ганяє рівні від інваріантів DLL до незалежного арбітра підпису й друкує таблицю PASS/FAIL/SKIP;
+ненульовий exit — є провал. `run_tests.ps1` не перезбирає — перевіряє те, що лежить у `bin/Release`.
+`-NoUapki` — швидкий гейт без крипто-стеку. Правила написання перевірок —
+[testing-rules.md](docs/architecture/testing-rules.md).
+
+Для тесту з живої 1С без обладнання є ручні інструменти (`-WithTests`): емулятор термінала
+`ecr_terminal_emulator`, емулятор принтера етикеток `label_printer_emulator`, HTTP-оракул ЕЦП
+`uapki_fiscal_emulator`, імітація фіскального сервера ДПС `prro_fs_emulator`. Як ними користуватись — у
+документі відповідного класу в [docs/integration-1c/](docs/integration-1c/README.md).
+
+## Реліз
+
+```powershell
+powershell -ExecutionPolicy Bypass -File release.ps1 [-DryRun] [-SkipGate] [-NotesFile <файл>] [-Draft] [-PreRelease]
+```
+
+Один прохід: збірка → гейт x64 і x86 → тег → GitHub Release із двома ZIP — компонента й TestKit (набір
+ручних інструментів для 1С-розробника, `scripts/package-testkit.ps1`). Тег — повна чотиричленна версія
+(`v3.3.0.259`), та сама, що в імені DLL. Гейт локальний (CI немає): рівні з еталонами ДПС, 32-бітною
+бібліотекою ІІТ і збіркою `.epf` потребують середовища розробника. Версія — `VERSION.txt`
+(`MAJOR.MINOR.REVISION`); `BUILD` інкрементує кожна збірка у `version.h`.
 
 ## Документація
 
 | Кому | Де |
 |---|---|
-| **1С-розробнику** (користуюсь готовою компонентою) | [docs/integration-1c/](docs/integration-1c/README.md) — методи компонент, приклади коду, тестування проти емуляторів |
-| **C++-розробнику** (розвиваю компоненту) | [docs/architecture/](docs/architecture/README.md) — архітектура по підсистемах (ядро, device-core, драйвери, UAPKI, збірка) |
-| **Coding-агенту** | [AGENTS.md](AGENTS.md) — збірка, конвенції коду, як додати компоненту, тести |
-| Специфікації протоколів | `docs/ECR_Privat_JSON_Protokol.md`; протокол UAPKI — `extern/uapki/doc/UAPKI-PM-2.0.16.md` |
+| **1С-розробнику** (користуюсь готовою компонентою) | [docs/integration-1c/](docs/integration-1c/README.md) — методи класів, приклади коду, тестування проти емуляторів |
+| **C++-розробнику** (розвиваю компоненту) | [docs/architecture/](docs/architecture/README.md) — архітектура по підсистемах |
+| Терміни й рішення | [docs/GLOSSARY.md](docs/GLOSSARY.md), [docs/adr/](docs/adr/README.md) |
+| Відоме відкладене | [docs/tech-debt.md](docs/tech-debt.md) і [issues](https://github.com/VSydorenko/SimplyAddinConnect/issues) |
+| **Coding-агенту** | [AGENTS.md](AGENTS.md), [CLAUDE.md](CLAUDE.md), скіли в `.claude/skills/` |
+| Специфікації протоколів | [docs/ECR_Privat_JSON_Protokol.md](docs/ECR_Privat_JSON_Protokol.md); UAPKI — `extern/uapki/doc/UAPKI-PM-2.0.16.md`; довідково під майбутні драйвери — `docs/ECRCommXBPOS1_Protokol.md`, `docs/POSAPI_Protokol.md` |
+
+## Безпека
+
+Як повідомити про вразливість — [SECURITY.md](SECURITY.md).
+
+**Тестові дані.** `tests/data/` містить опубліковані еталони ЦЗО (czo.gov.ua) і КНЕДП «Дія».
+Ключ `tests/data/test-diia.p12` — офіційний **тестовий** ключ ДП «ДІЯ» (`CN=ДП ДІЯ (Тестування)`),
+прострочений 2024-04-05; його пароль навмисно публічний — `testpassword`. Продуктивних ключів
+у репозиторії немає й бути не може: локальний конфіг реальних КЕП (`tests/data/local-keys.json`)
+у `.gitignore`.
 
 ## Ліцензія
 
@@ -55,17 +92,3 @@ CMake ≥ 3.16.
 
 UAPKI і spdlog лінкуються **статично**, тому `THIRD-PARTY-NOTICES.md` входить до архіву
 поставки разом із DLL — вимога зберігати текст ліцензії стосується бінарника, не лише репозиторію.
-
-**Тестові дані.** `tests/data/` містить опубліковані еталони ЦЗО (czo.gov.ua) і КНЕДП «Дія».
-Ключ `tests/data/test-diia.p12` — офіційний **тестовий** ключ ДП «ДІЯ» (`CN=ДП ДІЯ (Тестування)`),
-прострочений 2024-04-05; його пароль навмисно публічний — `testpassword`. Продуктивних ключів
-у репозиторії немає й бути не може: локальний конфіг реальних КЕП (`tests/data/local-keys.json`)
-у `.gitignore`.
-
-## Репозиторій
-
-`github.com/VSydorenko/SimplyAddinConnect`. Версія — `VERSION.txt` + `version.h`
-(перегенерується `build_project.ps1` при кожній збірці; руками не редагується).
-
-Відомий технічний борг — свідомо відкладене, з причиною й критерієм перевірки —
-у [docs/tech-debt.md](docs/tech-debt.md).

@@ -1,0 +1,21 @@
+# Архітектурні рішення (ADR)
+
+Одне рішення — один файл. Формат: контекст, рішення, причини, відхилені варіанти, наслідки. Поле `Spec:` вказує
+живий документ, де рішення видно як стан.
+
+| № | Рішення | Статус |
+|---|---|---|
+| [0001](0001-own-drivers-wire-first.md) | Драйвери — власні аналоги вендорських бібліотек; компонента завжди клієнт; wire-first | accepted |
+| [0002](0002-own-addinnative-core.md) | Ядро `AddInNative` — власна реалізація; публічний контракт заморожено | accepted |
+| [0003](0003-uapki-thin-passthrough.md) | `AddinUAPKIConnect` — тонкий passthrough; логіка ключа й часу підпису — в 1С | accepted |
+| [0004](0004-void-falls-back-to-refund-only-on-unsupported.md) | Скасування відкочується на повернення лише при `UNSUPPORTED` | accepted |
+| [0005](0005-iit-arbiter.md) | Незалежний арбітр підпису — нативна `EUSignCP.dll` ІІТ | accepted |
+| [0006](0006-reconnecting-returns-immediately.md) | Поки термінал не підтвердив готовність, операції повертають `RECONNECTING` (18) негайно | accepted |
+| [0007](0007-request-id-setter.md) | `ИдентификаторЗапроса` — сеттером прямого API, прозорий одноразовий рядок | accepted |
+| [0008](0008-ecr-call-thread-model.md) | Модель потоків виклику ECR: один потік 1С; `Disconnect()` не з хука | accepted |
+| [0009](0009-provider-refcount-in-provider.md) | Облік посилань `provider_init` — у провайдері, а не в обгортці | accepted |
+| [0010](0010-init-policy-in-wrapper.md) | Політика `INIT` в обгортці: нуль провайдерів = помилка; повторний `INIT` ідемпотентний за виміром | accepted |
+| [0011](0011-dps-imitation-standalone-tool.md) | Імітація ДПС — окремий інструмент зі станом, спільний `UapkiOracle` | accepted |
+| [0012](0012-one-facade-object-one-device.md) | Один об'єкт фасаду БПО = один пристрій (#33 — not planned) | accepted |
+| [0013](0013-duplicate-payment-guard-in-1c.md) | Захист від повторної оплати після 23/24 — на боці 1С | accepted |
+| [0014](0014-logging-on-spdlog.md) | Логування лишається на spdlog | accepted |
