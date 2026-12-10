@@ -148,8 +148,8 @@ add_library(transport_component OBJECT
 )
 
 ## @var wire_component
-## @brief Device-facing ядро драйверів (framer/classifier/session — §4 дизайну).
-## @note Фундамент device-core для майбутніх драйверів; входить у фінальну DLL.
+## @brief Device-facing ядро драйверів (framer/classifier/session).
+## @note Фундамент device-core для драйверів (docs/architecture/device-core.md); входить у фінальну DLL.
 add_library(wire_component OBJECT
     src/transport/RequestTypes.h
     src/transport/IFramer.h
@@ -467,8 +467,7 @@ set_target_properties(transport_component PROPERTIES
 )
 
 # Добавляем пути включения для транспортного компонента
-# ${CMAKE_SOURCE_DIR} прибрано разом з TransportWSClient: від кореня інклюдив
-# лише він ("extern/ixwebsocket/..."), решта транспортів — відносними шляхами.
+# ${CMAKE_SOURCE_DIR} тут не потрібен: транспорти підключають заголовки відносними шляхами.
 target_include_directories(transport_component PRIVATE
     include
     src

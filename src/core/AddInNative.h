@@ -96,7 +96,7 @@ protected:
 		VariantHelper(tVariant* pvar, AddInNative* addin, const MethDesc* meth, long number) :pvar(pvar), addin(addin), meth(meth), number(number) {}
 		VariantHelper& operator<<(const VariantHelper& va) { pvar = va.pvar; addin = va.addin; prop = va.prop; meth = va.meth; number = va.number; return *this; }
 		// Рибіндинг result: копіювальне присвоєння лишається ЗАБОРОНЕНИМ — навмисний
-		// guard Етапу 0 (без нього this->result = f(...) у WrapRet міг би мовчки
+		// навмисний guard (без нього this->result = f(...) у WrapRet міг би мовчки
 		// рибіндити result замість присвоїти значення). Рибіндинг — лише через operator<<.
 		VariantHelper& operator=(const VariantHelper& va) = delete;
 
@@ -267,7 +267,7 @@ public:
 	static std::wstring   upper(std::wstring& str);
 
 	// Конвертації між UTF-8 і UTF-16. Довжина скрізь передається ЯВНО — саме це
-	// зберігає вбудований  ; обгортки ServiceTools::Safe* стоять поверх них.
+	// зберігає вбудований \0; обгортки ServiceTools::Safe* стоять поверх них.
 	static std::string    WCHAR2MB(std::basic_string_view<WCHAR_T> src);
 	static std::wstring   WCHAR2WC(std::basic_string_view<WCHAR_T> src);
 	static std::u16string MB2WCHAR(std::string_view src);
@@ -319,7 +319,7 @@ private:
 	bool CallMethod(MethFunction* function, tVariant* paParams, MethDesc* meth, const long lSizeArray);
 
 	// Спільне тіло CallAsProc/CallAsFunc: межі індексу методу, ValidateParams (наш
-	// механізм, ДО try — як і раніше) і виклик CallMethod у try/catch. CallAsFunc
+	// механізм, ДО try) і виклик CallMethod у try/catch. CallAsFunc
 	// НЕ будується поверх CallAsProc (той відв'язує result на самому вході — така
 	// композиція стерла б прив'язку до комірки повернення); замість цього обидва
 	// entry point у .cpp самі керують result навколо виклику Dispatch.
@@ -327,8 +327,7 @@ private:
 
 	// Спільна обгортка винятків для точок входу IComponentBase: std::u16string ->
 	// AddError + false, будь-що інше -> тихий false. Один екземпляр ланцюга —
-	// GetPropVal/SetPropVal/GetParamDefValue/Dispatch раніше тримали по своїй
-	// дослівній копії того самого семирядкового try/catch; тепер лише викликають
+	// GetPropVal/SetPropVal/GetParamDefValue/Dispatch лише викликають
 	// Guarded з тілом-лямбдою. Шаблон — member, щоб AddError у catch-гілках
 	// резолвився на this без явної передачі.
 	template <typename Body>
@@ -358,10 +357,10 @@ private:
 		auto handler = std::get_if<MethFunctionN<N>>(function);
 		if (!handler) return false;
 		if (lSizeArray < static_cast<long>(N)) {
-			// 1С передала менше параметрів, ніж арність хендлера. Раніше тут летів
-			// голий std::bad_function_call(), який зовнішній catch(...) мовчки гасив
+			// 1С передала менше параметрів, ніж арність хендлера. Голий
+			// std::bad_function_call() зовнішній catch(...) мовчки гасив би
 			// у false — без жодного AddError 1С-розробнику. Явна перевірка з іменем
-			// методу лишає той самий false, але з діагностикою — локаль-залежним
+			// методу дає false з діагностикою — локаль-залежним
 			// іменем, як і сусідній ValidateParams (той самий alias ? ru : en), з тим
 			// самим запасним варіантом на порожнє nameRu, що й у GetMethodName.
 			const std::u16string& mname = alias

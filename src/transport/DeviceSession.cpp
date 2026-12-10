@@ -6,7 +6,7 @@
 #include <chrono>
 #include <string>
 
-// Мапінг classifier-локального RejectReason у публічний RequestStatus (§4.3, §7).
+// Мапінг classifier-локального RejectReason у публічний RequestStatus.
 static RequestStatus MapReject(RejectReason reason) {
     return reason == RejectReason::Unsupported ? RequestStatus::Unsupported
                                                : RequestStatus::Busy;
@@ -14,16 +14,15 @@ static RequestStatus MapReject(RejectReason reason) {
 
 /**
  * @file DeviceSession.cpp
- * @brief Реалізація device-сесії (§4.4, §5, §6, §7 дизайну).
+ * @brief Реалізація device-сесії. Інваріанти — docs/architecture/device-core.md §5.6.
  *
- * У ЦІЙ фазі (Task 4-5) реалізовано: каркас; Start (Open + підписка колбеків +
- * dispatcher-потік); Stop (базовий teardown §6 кроки 1-6); RequestPrimary/
- * RequestService (алгоритм §5 — send→wait→precedence) через спільний DoRequest;
- * OnBytes — усі гілки Classify: PrimaryResponse/ServiceResponse (дві доріжки,
- * service паралельно primary), RejectPrimary/RejectService (мапінг RejectReason→
- * RequestStatus негайно, без таймауту), RejectBoth (обидві доріжки + desync +
- * reconnectRequested_), Unsolicited (кадр у dispatch-чергу). Реконект, таймаут-desync,
- * epoch-guard проти stale, повний reentrancy-teardown — дороблюються в Task 6-7.
+ * Start (Open + підписка колбеків + dispatcher-потік); Stop (teardown у фіксованому
+ * порядку); RequestPrimary/RequestService (send→wait→precedence) через спільний
+ * DoRequest; OnBytes — усі гілки Classify: PrimaryResponse/ServiceResponse (дві
+ * доріжки, service паралельно primary), RejectPrimary/RejectService (мапінг
+ * RejectReason→RequestStatus негайно, без таймауту), RejectBoth (обидві доріжки +
+ * desync + reconnectRequested_), Unsolicited (кадр у dispatch-чергу). Реконект,
+ * таймаут-desync, epoch-guard проти stale, reentrancy-безпечний teardown.
  */
 
 DeviceSession::DeviceSession(std::unique_ptr<ITransport> transport,
@@ -34,14 +33,14 @@ DeviceSession::DeviceSession(std::unique_ptr<ITransport> transport,
       framer_(std::move(framer)),
       classifier_(std::move(classifier)),
       cfg_(cfg) {
-    // §4.4/§14: під'єднати ліміт буфера кадрувальника з конфіга сесії (#L).
+    // Під'єднати ліміт буфера кадрувальника з конфіга сесії.
     if (framer_) framer_->SetMaxBufferedBytes(cfg_.maxBufferedBytes);
 }
 
 DeviceSession::~DeviceSession() {
     Stop();  // ідемпотентний
     // Фінальний join dispatcher-а — на випадок, якщо Stop() викликано з dispatcher-потоку
-    // (self-join там свідомо пропущено; §6 крок 5).
+    // (self-join там свідомо пропущено).
     if (dispatcher_.joinable() &&
         std::this_thread::get_id() != dispatcher_.get_id()) {
         dispatcher_.join();
@@ -97,7 +96,7 @@ bool DeviceSession::Start() {
 }
 
 void DeviceSession::Stop() {
-    // §6 крок 1: під m_ — stopping_, усі pending → Stopped, розбудити очікувачів.
+    // Крок 1: під m_ — stopping_, усі pending → Stopped, розбудити очікувачів.
     {
         std::lock_guard<std::mutex> lk(m_);
         if (stopping_) return;  // ідемпотентність
@@ -108,23 +107,23 @@ void DeviceSession::Stop() {
         supervisorCv_.notify_all();   // розбудити супервізора на завершення
     }
 
-    // §6 крок 2: розбудити+join супервізор (повний реконект — Task 6).
+    // Крок 2: розбудити+join супервізор.
     if (supervisor_.joinable() &&
         std::this_thread::get_id() != supervisor_.get_id()) {
         supervisor_.join();
     }
 
-    // §6 крок 3: закрити транспорт (без m_; контракт §4.1 — колбеків далі нема).
+    // Крок 3: закрити транспорт (без m_; після Close колбеків транспорту нема).
     if (transport_) transport_->Close();
 
-    // §6 крок 4: від'єднати транспортні колбеки.
+    // Крок 4: від'єднати транспортні колбеки.
     if (transport_) {
         transport_->SetDataReceivedCallback(nullptr);
         transport_->SetConnectionStateCallback(nullptr);
         transport_->SetErrorCallback(nullptr);
     }
 
-    // §6 крок 5: зупинити dispatcher. Self-join заборонено (Stop із dispatcher-потоку) —
+    // Крок 5: зупинити dispatcher. Self-join заборонено (Stop із dispatcher-потоку) —
     // тоді фінальний join робить ~DeviceSession з іншого потоку.
     {
         std::lock_guard<std::mutex> lk(dispatchMutex_);
@@ -136,7 +135,7 @@ void DeviceSession::Stop() {
         dispatcher_.join();
     }
 
-    // §6 крок 6: скинути кадрувальник.
+    // Крок 6: скинути кадрувальник.
     {
         std::lock_guard<std::mutex> fl(framerMutex_);
         if (framer_) framer_->Reset();
@@ -167,7 +166,7 @@ RequestResult DeviceSession::DoRequest(Pending& pending, bool isPrimary,
 
     std::uint64_t myEpoch = 0;
 
-    // §5.1: під m_ — перевірки та резервація pending. Без мережі, якщо відмова.
+    // Під m_ — перевірки та резервація pending. Без мережі, якщо відмова.
     {
         std::unique_lock<std::mutex> lk(m_);
         if (stopping_)                     return { RequestStatus::Stopped, {} };
@@ -183,7 +182,7 @@ RequestResult DeviceSession::DoRequest(Pending& pending, bool isPrimary,
         myEpoch = epoch_;
     }
 
-    // §5.2: поза m_ — Wrap (під framerMutex_) → wire-trace(sendAttempt) → Send.
+    // Поза m_ — Wrap (під framerMutex_) → wire-trace(sendAttempt) → Send.
     std::vector<uint8_t> frame;
     {
         std::lock_guard<std::mutex> fl(framerMutex_);
@@ -192,7 +191,7 @@ RequestResult DeviceSession::DoRequest(Pending& pending, bool isPrimary,
     EnqueueWireTrace(/*sendAttempt=*/true, frame);
     const int sent = transport_->Send(frame);
 
-    // §5.3-5.4: під m_ — precedence + очікування результату.
+    // Під m_ — precedence + очікування результату.
     std::unique_lock<std::mutex> lk(m_);
     // SendFailed виставляємо ЛИШЕ якщо pending досі належить цьому запиту й не завершений
     // іншим джерелом (напр. state(false), викликаний Send'ом синхронно).
@@ -215,13 +214,13 @@ RequestResult DeviceSession::DoRequest(Pending& pending, bool isPrimary,
         // Справжній таймаут (з'єднання живе, не зупинено, відповіді нема).
         result = { RequestStatus::Timeout, {} };
         if (isPrimary) {
-            // §7: нема ID запиту — пізня відповідь могла б зматчитись на наступний primary,
+            // Нема ID запиту — пізня відповідь могла б зматчитись на наступний primary,
             // тож переходимо в desync (знімає лише MarkSynchronized) і просимо реконект.
             desynchronized_ = true;
             reconnectRequested_ = true;
             supervisorCv_.notify_all();
         } else {
-            // §7/§14/#H2: service-таймаут без desync, але карантинимо дискримінатор цього
+            // Service-таймаут без desync, але карантинимо дискримінатор цього
             // service — пізній дубль/reject проковтнути, щоб він не завершив новий service.
             // Карантин ОБМЕЖЕНИЙ і scoped: діє лише в межах вікна (~ один serviceTimeout)
             // і лише в поточній генерації; після вікна/зміни epoch кадр — легітимний.
@@ -241,7 +240,7 @@ RequestResult DeviceSession::DoRequest(Pending& pending, bool isPrimary,
 }
 
 void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
-    // §8: incoming-trace чанку — у чергу ДО unsolicited того ж чанку (FIFO).
+    // Incoming-trace чанку — у чергу ДО unsolicited того ж чанку (FIFO).
     EnqueueWireTrace(/*sendAttempt=*/false, chunk);
 
     std::vector<std::vector<uint8_t>> frames;
@@ -269,7 +268,7 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
             continue;
         }
 
-        // Guard проти stale-кадрів (§14): доріжку завершує лише відповідь ТІЄЇ Ж генерації.
+        // Guard проти stale-кадрів: доріжку завершує лише відповідь ТІЄЇ Ж генерації.
         // Кадр старого epoch (пізня відповідь до реконекту) не завершує новий запит.
         //
         // ПРИМІТКА про рівні захисту: `epoch == epoch_` тут — ВТОРИННий (belt-and-suspenders)
@@ -287,7 +286,7 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
         const bool serviceLive =
             pendingService_.active && !pendingService_.done && pendingService_.epoch == epoch_;
 
-        // #H2: карантин дискримінатора service — пізній дубль/reject таймаутнутого service
+        // Карантин дискримінатора service — пізній дубль/reject таймаутнутого service
         // проковтнути (щоб не завершив/десинхронізував новий), але ЛИШЕ поки карантин
         // ПЛАУЗИБЕЛЬНО належить таймаутнутому запиту: у межах вікна і тієї ж генерації.
         // Після вікна/зміни epoch — карантин знімаємо, кадр трактуємо як легітимний.
@@ -310,13 +309,13 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
             }
             break;
         case FrameClass::ServiceResponse:
-            // Карантин (§7/§14/#H2): пізній дубль timed-out service — проковтнути (bounded).
+            // Карантин: пізній дубль timed-out service — проковтнути (bounded).
             if (quarantineSwallowsService()) break;
             // Доріжка service серіалізована серед service, але паралельна primary.
             if (serviceLive) {
                 pendingService_.result = { RequestStatus::Response, frame };
                 pendingService_.done = true;
-                serviceQuarantine_ = 0;   // #H2: новий service завершено — карантин зняти
+                serviceQuarantine_ = 0;   // новий service завершено — карантин зняти
                 cv_.notify_all();
             }
             break;
@@ -329,21 +328,21 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
             }
             break;
         case FrameClass::RejectService:
-            // #H2: пізній reject таймаутнутого service не має завершити новий.
+            // Пізній reject таймаутнутого service не має завершити новий.
             if (quarantineSwallowsService()) break;
             if (serviceLive) {
                 pendingService_.result = { MapReject(cls.reason), {} };
                 pendingService_.done = true;
-                serviceQuarantine_ = 0;   // #H2: новий service завершено — карантин зняти
+                serviceQuarantine_ = 0;   // новий service завершено — карантин зняти
                 cv_.notify_all();
             }
             break;
         case FrameClass::RejectBoth:
-            // #H2: пізній reject таймаутнутого service не має ДЕСИНХРОНІЗУВАТИ/завершити
+            // Пізній reject таймаутнутого service не має ДЕСИНХРОНІЗУВАТИ/завершити
             // новий — якщо карантин плаузибельно ковтає цей кадр, трактуємо як старий (skip).
             if (quarantineSwallowsService()) break;
             // Неоднозначний reject при обох pending: немає причинного ID, який запит
-            // відхилено → завершити ОБИДВІ доріжки + перевести сесію в desync (§7).
+            // відхилено → завершити ОБИДВІ доріжки + перевести сесію в desync.
             if (primaryLive) {
                 pendingPrimary_.result = { MapReject(cls.reason), {} };
                 pendingPrimary_.done = true;
@@ -378,13 +377,13 @@ void DeviceSession::OnTransportState(bool up) {
         std::lock_guard<std::mutex> lk(m_);
         connected_ = up;
         if (!up) {
-            ++epoch_;                 // нова генерація — guard проти stale-кадрів (§14)
+            ++epoch_;                 // нова генерація — guard проти stale-кадрів
             serviceQuarantine_ = 0;   // карантин діє «до реконекту» — скидаємо
             // Обрив трактуємо як запит на реконект, ОКРІМ навмисного Close супервізора
             // (інакше після нашого ж Close залишився б хибний reconnectRequested_ → цикл).
             if (!expectedClose_) {
                 reconnectRequested_ = true;
-                reconnectGaveUp_ = false;   // #H3: новий намір реконекту — скинути give-up латч
+                reconnectGaveUp_ = false;   // новий намір реконекту — скинути give-up латч
             }
         }
         cv_.notify_all();
@@ -417,8 +416,8 @@ void DeviceSession::FinishPendingLocked(RequestStatus status) {
 void DeviceSession::ReconnectLoop() {
     // Супервізор реконекту. Предикат пробудження — desiredUp_ && autoReconnect &&
     // (reconnectRequested_ || !connected_): НЕ лише !connected_, бо після таймауту primary
-    // connected_ лишається true (§5). Успіх реконекту — ЛИШЕ state(true) у межах
-    // connectDeadlineMs (§4.1). Backoff cfg.reconnectDelayMs..reconnectMaxDelayMs.
+    // connected_ лишається true. Успіх реконекту — ЛИШЕ state(true) у межах
+    // connectDeadlineMs. Backoff cfg.reconnectDelayMs..reconnectMaxDelayMs.
     int backoff = cfg_.reconnectDelayMs;
     int tries = 0;
 
@@ -429,11 +428,11 @@ void DeviceSession::ReconnectLoop() {
                 return stopping_ ||
                        (desiredUp_ && cfg_.autoReconnect &&
                         (reconnectRequested_ ||
-                         (!connected_ && !reconnectGaveUp_)));   // #H3: give-up латч гасить цикл
+                         (!connected_ && !reconnectGaveUp_)));   // give-up латч гасить цикл
             });
             if (stopping_) return;
 
-            // #H3: свіжий намір реконекту (reconnectRequested_ від обриву/зовн.запиту) →
+            // Свіжий намір реконекту (reconnectRequested_ від обриву/зовн.запиту) →
             // новий бюджет спроб; продовження внутрішнього ретраю tries НЕ обнуляє.
             if (reconnectRequested_) {
                 tries = 0;
@@ -462,7 +461,7 @@ void DeviceSession::ReconnectLoop() {
             }
         }
 
-        // Спроба реконекту: Close → Open (без m_ — контракт §4.1, ніколи під локом).
+        // Спроба реконекту: Close → Open (без m_ — транспорт не викликають під локом).
         transport_->Close();
         const bool opened = transport_->Open();
 
@@ -481,12 +480,12 @@ void DeviceSession::ReconnectLoop() {
         if (ok) {
             backoff = cfg_.reconnectDelayMs;   // скинути backoff на майбутнє
             tries = 0;
-            // desynchronized_ НЕ знімаємо автоматично — лише MarkSynchronized() (§5).
+            // desynchronized_ НЕ знімаємо автоматично — лише MarkSynchronized().
         } else {
             // Невдача: збільшити backoff. Наступну спробу драйвить сам предикат супервізора
             // (!connected_ && !reconnectGaveUp_) — reconnectRequested_ тут НЕ ставимо, інакше
             // «свіжий-намір → tries=0» обнуляв би бюджет спроб щоітерації, і maxTries ніколи
-            // б не досягався (#H3).
+            // б не досягався.
             backoff = (std::min)(backoff * 2, cfg_.reconnectMaxDelayMs);
             ++tries;
             if (cfg_.reconnectMaxTries > 0 && tries >= cfg_.reconnectMaxTries) {
@@ -504,8 +503,8 @@ void DeviceSession::DispatchLoop() {
     std::unique_lock<std::mutex> lk(dispatchMutex_);
     for (;;) {
         dispatchCv_.wait(lk, [this] { return dispatchStop_ || !dispatchQueue_.empty(); });
-        // #H4: внутрішній drain перевіряє dispatchStop_ — реентрантний Stop() з першого
-        // хендлера чанку не має пропускати наступні колбеки (§14 «нуль колбеків», §6 крок 5).
+        // Внутрішній drain перевіряє dispatchStop_ — реентрантний Stop() з першого
+        // хендлера чанку не має пропускати наступні колбеки («нуль колбеків» після Stop).
         while (!dispatchStop_ && !dispatchQueue_.empty()) {
             auto fn = std::move(dispatchQueue_.front());
             dispatchQueue_.pop_front();
@@ -518,7 +517,7 @@ void DeviceSession::DispatchLoop() {
             lk.lock();
         }
         if (dispatchStop_) {
-            dispatchQueue_.clear();   // #H4: недоставлені події скинути — після Stop колбеків нема
+            dispatchQueue_.clear();   // недоставлені події скинути — після Stop колбеків нема
             return;
         }
     }

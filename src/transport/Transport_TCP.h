@@ -82,7 +82,7 @@ private:
     // Инициализация WSA
     bool InitializeWinsock();
 
-    // state(false) ровно один раз на разрыв (контракт §4.1 п.5).
+    // state(false) ровно один раз на разрыв (device-core.md §3.1 п.5).
     void EmitStateDown();
 
     // Приватные переменные
@@ -93,7 +93,7 @@ private:
     // Флаги состояния
     std::atomic<bool> m_isOpen;
     std::atomic<bool> m_readThreadRunning;
-    // #T-sym: гейт симметрии state(true)/state(false). Ставится true прямо перед
+    // Гейт симметрии state(true)/state(false). Ставится true прямо перед
     // доставкой state(true); EmitStateDown эмитит state(false) ТОЛЬКО если up был
     // доставлен (exchange даёт и гейт, и exactly-once). Неудачный Open/reader-fail
     // (без state(true)) не даёт фантомный state(false).
@@ -101,7 +101,7 @@ private:
 
     // Потоки и синхронизация
     std::thread m_readThread;
-    std::mutex m_sendMutex;   // сериализует Send и защищает Close-порядок (§4.1 п.2)
+    std::mutex m_sendMutex;   // сериализует Send и защищает Close-порядок (device-core.md §3.1 п.2)
 
     // Обратные вызовы
     DataReceivedCallback m_dataReceivedCallback;

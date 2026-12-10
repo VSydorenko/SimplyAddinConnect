@@ -18,18 +18,19 @@
 
 /**
  * @file DeviceSession.h
- * @brief Сесія запит/відповідь над байтовим транспортом (§4.4 дизайну).
+ * @brief Сесія запит/відповідь над байтовим транспортом.
  *
  * Єдиний власник байтового потоку: reader → framer → classifier →
  * {primary|service|reject|unsolicited}; дві доріжки RequestPrimary/RequestService;
  * user-колбеки лише на dispatcher-потоці; супервізор реконекту; desync-логіка.
+ * Інваріанти — docs/architecture/device-core.md §5.6.
  *
- * Потокове правило (§6, наскрізне): усі user-колбеки — ЛИШЕ на dispatcher-потоці,
+ * Потокове правило (наскрізне): усі user-колбеки — ЛИШЕ на dispatcher-потоці,
  * ніколи під m_, ніколи на reader/caller/supervisor-потоці. m_ тримати коротко,
  * ніколи під Send/Close/user-колбеком.
  */
 
-/// Конфіг сесії з живими дефолтами (§4.4). timeoutMs<0 у запиті → відповідний дефолт.
+/// Конфіг сесії з живими дефолтами. timeoutMs<0 у запиті → відповідний дефолт.
 struct SessionConfig {
     int  primaryTimeoutMs   = 30000;   ///< дефолт таймауту primary, коли Request timeout не заданий
     int  serviceTimeoutMs   = 5000;    ///< дефолт таймауту service
@@ -56,7 +57,7 @@ public:
     /// true — з'єднання встановлено (state(true) у межах connectDeadlineMs).
     bool Start();
 
-    /// Безпечна зупинка з БУДЬ-ЯКОГО потоку, у т.ч. dispatcher (§6). Ідемпотентна.
+    /// Безпечна зупинка з БУДЬ-ЯКОГО потоку, у т.ч. dispatcher. Ідемпотентна.
     void Stop();
 
     bool IsConnected() const;
@@ -81,12 +82,12 @@ private:
     void OnBytes(const std::vector<uint8_t>&);
     void OnTransportState(bool);
     void OnTransportError(const std::string&, int);
-    // Супервізор реконекту (повна логіка — Task 6).
+    // Супервізор реконекту.
     void ReconnectLoop();
     // Dispatcher-потік user-подій.
     void DispatchLoop();
 
-    // Спільна реалізація обох доріжок запиту (§5).
+    // Спільна реалізація обох доріжок запиту.
     struct Pending;
     RequestResult DoRequest(Pending& pending, bool isPrimary,
                             const std::vector<uint8_t>& payload,
@@ -125,11 +126,11 @@ private:
     bool stopping_ = false;
     bool desynchronized_ = false;
     bool reconnectRequested_ = false;
-    bool reconnectGaveUp_ = false;    ///< латч: реконект вичерпав reconnectMaxTries (§H3)
+    bool reconnectGaveUp_ = false;    ///< латч: реконект вичерпав reconnectMaxTries
     bool desiredUp_ = false;          ///< сесія хоче бути на зв'язку (Start..Stop)
     bool expectedClose_ = false;      ///< супервізор навмисне Close (не трактувати як обрив)
     int  serviceQuarantine_ = 0;      ///< скільки наступних service-кадрів проковтнути (bounded)
-    std::chrono::steady_clock::time_point serviceQuarantineDeadline_{};  ///< вікно карантину (§H2)
+    std::chrono::steady_clock::time_point serviceQuarantineDeadline_{};  ///< вікно карантину
     std::uint64_t serviceQuarantineEpoch_ = 0;   ///< генерація, до якої прив'язаний карантин
     std::uint64_t epoch_ = 0;         ///< генерація з'єднання (guard проти stale-кадрів)
 
@@ -142,7 +143,7 @@ private:
     std::deque<std::function<void()>> dispatchQueue_;
     bool dispatchStop_ = false;
 
-    // Супервізор реконекту (Task 6).
+    // Супервізор реконекту.
     std::thread supervisor_;
 
     // User-колбеки (встановлюються до Start).

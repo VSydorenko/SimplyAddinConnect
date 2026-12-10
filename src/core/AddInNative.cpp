@@ -84,8 +84,8 @@ AddInNative::AddInNative(void) : result(nullptr, this) {
 			}
 			catch (...) { return false; }
 		}),
-		// Явный тип: после появления перегрузки с vector<ParamSpec> (Task 6)
-		// braced-list без типа может стать неоднозначным
+		// Явный тип: из-за перегрузки с vector<ParamSpec>
+		// braced-list без типа неоднозначен
 		MethDefaults{ {0, DefaultHelper(u"info")}, {1, DefaultHelper(u"")} });
 }
 
@@ -181,8 +181,7 @@ long AddInNative::FindProp(const WCHAR_T* wsPropName)
 
 // Пам'ять під рядок виділяє МЕНЕДЖЕР 1С — інакше платформа не зможе її звільнити.
 // Аліас: 0 -> англійське ім'я, 1 -> національне (за порожнього — англійське),
-// будь-що інше -> nullptr. Платформа за межі 0..1 не ходить; старе ядро на
-// аліасі >= 2 робило std::next по 2-елементному вектору, тобто виходило за межі.
+// будь-що інше -> nullptr. Платформа за межі 0..1 не ходить.
 const WCHAR_T* AddInNative::GetPropName(long lPropNum, long lPropAlias)
 {
 	if (lPropNum < 0 || lPropNum >= static_cast<long>(props_.size())) return nullptr;
@@ -206,9 +205,9 @@ bool AddInNative::IsPropWritable(const long lPropNum)
 
 bool AddInNative::GetPropVal(const long lPropNum, tVariant* pvarPropVal)
 {
-	// null-guard на комірку — свідоме посилення, а не збереження поведінки: старий
-	// код за pvarPropVal == nullptr виконував геттер і повертав true (Set<T> при
-	// порожньому pvar тихо виходить). 1С порожню комірку не передає.
+	// null-guard на комірку: без нього геттер виконувався б при pvarPropVal == nullptr
+	// і повертав true (Set<T> при порожньому pvar тихо виходить). 1С порожню комірку
+	// не передає.
 	if (!IsPropReadable(lPropNum) || !pvarPropVal) return false;
 	PropDesc& p = props_[lPropNum];
 	return Guarded([&] { p.getter(VA(pvarPropVal, &p)); return true; });
@@ -344,9 +343,8 @@ void AddInNative::SetLocale(const WCHAR_T* locale)
 }
 
 std::u16string AddInNative::getComponentNames() {
-	// Порожній реєстр -> порожній рядок, а не UB: старий код будував рядок
-	// через ostream_iterator і завжди відрізав останній символ pop_back()-ом,
-	// що на порожньому контейнері читає з-за меж рядка. Тут роздільник
+	// Порожній реєстр -> порожній рядок, а не UB: відрізання останнього символу
+	// pop_back()-ом на порожньому контейнері читало б з-за меж рядка. Тут роздільник
 	// додається ПЕРЕД кожним іменем, крім першого, — трейлінгового символу
 	// просто немає, і pop_back() не потрібен.
 	std::u16string joined;
@@ -376,9 +374,8 @@ void AddInNative::AddProperty(const std::u16string& nameEn, const std::u16string
 	const long pos = static_cast<long>(props_.size());
 	props_.push_back(PropDesc{ nameEn, nameRu, getter, setter });
 	// Дублікат імені -> перше зареєстроване визначає позицію: try_emplace не
-	// перезаписує вже наявний ключ. Стара лінійна FindProp теж віддавала перший
-	// збіг, окрім одного виродженого випадку — двох імен, що різняться лише
-	// регістром (вона мала окремий прохід точного збігу перед згорткою регістру).
+	// перезаписує вже наявний ключ. Два імені, що різняться лише регістром,
+	// резолвляться на перше зареєстроване (проходу «точний збіг» немає).
 	propIndex_.try_emplace(NormalizeName(nameEn), pos);
 	if (!nameRu.empty()) propIndex_.try_emplace(NormalizeName(nameRu), pos);
 }
@@ -577,10 +574,9 @@ bool AddInNative::AddError(const std::u16string& descr, long scode)
 }
 
 // Людські назви типів для тексту помилки. Пара {EN, RU} на тип — рядки НЕ
-// змінюються при переписуванні (їх бачить 1С-розробник у власному коді);
-// змінюється лише структура (таблиця замість switch). Цілочисельні різновиди
-// 1С показує користувачеві однаково — «Целое число»; невідомий тип, як і
-// раніше, віддає Undefined/Неопределено.
+// змінюємо (їх бачить 1С-розробник у власному коді). Цілочисельні різновиди
+// 1С показує користувачеві однаково — «Целое число»; невідомий тип
+// віддає Undefined/Неопределено.
 static std::u16string TypeName(TYPEVAR vt, bool alias)
 {
 	static const std::map<TYPEVAR, std::pair<const char16_t*, const char16_t*>> table = {

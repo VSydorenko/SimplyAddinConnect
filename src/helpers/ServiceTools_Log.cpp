@@ -83,7 +83,7 @@ static spdlog::level::level_enum ConvertLogLevel(LogLevel level) {
 // діагностика старту DLL не губилась мовчки. msvc_sink_mt(false): БЕЗ перевірки
 // IsDebuggerPresent — інакше DebugView (який читає буфер DBWIN, але відладчиком
 // не є) не бачив жодного рядка, і зібрати діагностику без Visual Studio було
-// неможливо (інцидент 2026-08-29).
+// неможливо.
 static std::shared_ptr<spdlog::logger> GetFallbackLogger() {
     static std::shared_ptr<spdlog::logger> fallback = [] {
         auto sink = std::make_shared<spdlog::sinks::msvc_sink_mt>(false);
@@ -169,7 +169,7 @@ bool InitLogging(const std::string& componentName, LogLevel level, const std::st
 
         // info+ (Connect/Disconnect/помилки) — скидати на диск ОДРАЗУ: інакше хвіст
         // лога сидить у буфері spdlog, і файл, скопійований при живому процесі 1С,
-        // бреше про останні події (інцидент 2026-08-29 — «Отключить без сліду»).
+        // бреше про останні події («Отключить без сліду»).
         // trace/debug (wire-дамп, байти) лишаються буферизованими до наступного
         // info+ або Shutdown — спільний sink скидає їх разом.
         logger->flush_on(spdlog::level::info);

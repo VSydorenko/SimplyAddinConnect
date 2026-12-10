@@ -51,13 +51,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# docs/tasks/ і docs/superpowers/ навмисно ПОЗА перевіркою: це історичні звіти, спеки й
-# плани — вони фіксують стан на момент написання. Посилання на видалені відтоді файли там
-# не помилка, а слід історії; «виправляти» їх означало б переписувати звіт заднім числом.
 SOURCE_GLOBS = [
     "docs/*.md",
     "docs/architecture/*.md",
     "docs/integration-1c/*.md",
+    # docs/specs і docs/plans не перевіряються: вони описують ціль, тож називають шляхи,
+    # яких ще немає. Завершену спеку прибирають, її рішення живуть у docs/adr.
+    "docs/adr/*.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "README.md",
     ".claude/skills/**/*.md",
     ".claude/commands/*.md",
 ]
@@ -190,12 +193,10 @@ def resolve_doc(name: str, src: Path) -> Path | None:
         src.parent.parent / stripped,
         ROOT / "docs/architecture" / stripped,
         ROOT / "docs/integration-1c" / stripped,
-        ROOT / "docs/tasks" / stripped,
         ROOT / "docs" / stripped,
         ROOT / stripped,
         ROOT / "docs/architecture" / Path(stripped).name,
         ROOT / "docs/integration-1c" / Path(stripped).name,
-        ROOT / "docs/tasks" / Path(stripped).name,
     ):
         if cand.exists():
             return cand
