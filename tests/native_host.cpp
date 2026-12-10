@@ -155,14 +155,18 @@ public:
     }
 };
 
-// Мінімальна реалізація IAddInDefBase: AddError друкує джерело+опис, решта —
+// Мінімальна реалізація IAddInDefBase: AddError друкує джерело+опис і запам'ятовує
+// опис (кейс 18 перевіряє, ЧИ показала компонента помилку 1С), решта —
 // нейтральні заглушки (true/no-op/0), достатні для життєвого циклу компоненти.
 class HostConnect : public IAddInDefBase {
 public:
+    std::vector<std::string> addErrors;   // описи всіх AddError у порядку надходження
+
     bool ADDIN_API AddError(unsigned short wcode, const WCHAR_T* source,
                             const WCHAR_T* descr, long scode) override {
         printf("  [AddError] wcode=%u scode=%ld src=%s descr=%s\n",
                (unsigned)wcode, scode, wz2u8(source).c_str(), wz2u8(descr).c_str());
+        addErrors.push_back(wz2u8(descr));
         return true;
     }
     bool ADDIN_API Read(WCHAR_T* /*wszPropName*/, tVariant* /*pVal*/,
@@ -1371,10 +1375,10 @@ static bool case10_selectByCertId(const std::wstring& binDir, const std::wstring
     // тобто саме ту гілку, де страховка працює; для CMS з ідентифікацією за keyId і без
     // вкладеного сертифіката перевірки не буде взагалі, і підпис пройшов би тихо.
     // Тест фіксує ГІЛКУ, а не «властивість SIGN».
-    // Компонента законно зареєструє помилку для 1С через REPORT_ERROR, тож у вивід
-    // піде рядок [AddError] — ЦЕ ОЧІКУВАНО. Попереджаємо В САМОМУ ЛОЗІ, а не лише
+    // Помилку UAPKI компонента повертає лише у JSON (без AddError — кейс 18), тож
+    // errorCode 4109 у виводі — ЦЕ ОЧІКУВАНО. Попереджаємо В САМОМУ ЛОЗІ, а не лише
     // коментарем: хибно прочитає це той, хто дивиться ВИВІД ГЕЙТА, а не вихідний код.
-    printf("  ОЧІКУВАНО ДАЛІ: [AddError] і errorCode 4109 — це НЕГАТИВНА частина кейса\n");
+    printf("  ОЧІКУВАНО ДАЛІ: errorCode 4109 — це НЕГАТИВНА частина кейса\n");
     r = c.call("SIGN", buildSign());
     printf("  SIGN шифрувальним ключем: %s\n", r.c_str());
     const long ecBadUsage = errCode(r, j);
@@ -1960,11 +1964,80 @@ static bool case17_initConfigMismatch(const std::wstring& binDir) {
 }
 
 // ========================================================================
+// КЕЙС 18 — помилка UAPKI, повернена у JSON-відповіді, НЕ показується 1С.
+// Контракт (docs/integration-1c/uapki.md §7): успіх 1С визначає за errorCode, а що
+// показати людині — вирішує сама. AddError на таку відповідь — дубль, який 1С
+// виводить повідомленням: форма ПРРО пробує кожен файл як сертифікат (CERT_INFO на
+// .pfx -> 4145 очікувано) і безумовно закриває сховище (CLOSE без OPEN -> 4121).
+// AddError лишається для винятку C++ у компоненті — це контроль, що вміє впасти.
+// ========================================================================
+static bool case18_jsonErrorNotShownTo1C(const std::wstring& binDir, const std::wstring& dataDir) {
+    printf("== Case 18: помилка UAPKI у JSON не дає AddError ==\n");
+    const std::wstring dllPath = binDir + L"\\SimplyAddinConnectWin" + ARCH_W + L".dll";
+    Component c;
+    if (!c.load(dllPath)) return false;
+
+    json a; a["offline"] = true;
+    json j;
+    CHECK(errCode(c.call("INIT", a.dump()), j) == 0, "INIT errorCode == 0");
+    CHECK(c.conn.addErrors.empty(), "після успішного INIT AddError немає");
+
+    // CERT_INFO на контейнері .pfx — точно той вхід, що й у формі ПРРО.
+    std::vector<unsigned char> p12;
+    CHECK(readFileBytes(dataDir + L"\\test-diia.p12", p12) && !p12.empty(), "test-diia.p12 прочитано");
+    json ci; ci["bytes"] = b64encode(p12);
+    std::string r = c.call("CERT_INFO", ci.dump());
+    printf("  CERT_INFO(.p12): %s\n", r.c_str());
+    CHECK(errCode(r, j) == 4145, "CERT_INFO на не-сертифікаті -> 4145");
+    CHECK(j.value("error", std::string()) == "INVALID_STRUCT", "error == INVALID_STRUCT (відповідь не змінено)");
+
+    r = c.call("CLOSE", "");
+    printf("  CLOSE без OPEN: %s\n", r.c_str());
+    CHECK(errCode(r, j) == 4121, "CLOSE без OPEN -> 4121");
+    CHECK(j.value("error", std::string()) == "STORAGE_NOT_OPEN", "error == STORAGE_NOT_OPEN");
+
+    CHECK(c.conn.addErrors.empty(),
+          "помилки UAPKI повернуто лише у JSON — жодного AddError (було: [CallUapki] Ошибка выполнения ...)");
+
+    // Контроль, що вміє впасти: виняток C++ у компоненті й далі показується 1С.
+    // Не-рядковий «метод» кидає TypeError під час перетворення VH -> std::string усередині
+    // try лямбди CallUapki. TypeError і сам кличе AddError (AddInNative.cpp, TypeError) —
+    // тому шукаємо ТЕКСТ саме з catch лямбди, а не просто «AddError був».
+    tVariant params[2];
+    tVarInit(&params[0]);
+    params[0].vt    = VTYPE_BOOL;
+    params[0].bVal  = true;
+    std::wstring empty;
+    tVarInit(&params[1]);
+    params[1].vt       = VTYPE_PWSTR;
+    params[1].pwstrVal = (WCHAR_T*)empty.c_str();
+    params[1].wstrLen  = 0;
+    tVariant ret;
+    tVarInit(&ret);
+    c.comp->CallAsFunc(c.callIdx, &ret, params, 2);
+    std::string exResp;
+    if (ret.vt == VTYPE_PWSTR && ret.pwstrVal) {
+        exResp = u16to8(reinterpret_cast<const wchar_t*>(ret.pwstrVal), ret.wstrLen);
+        free(ret.pwstrVal);
+    }
+    printf("  CallUapki(BOOL, ...): %s\n", exResp.c_str());
+    CHECK(errCode(exResp, j) == 500, "виняток C++ -> errorCode 500 у відповіді");
+    bool shown = false;
+    for (const auto& e : c.conn.addErrors)
+        if (e.find(u8"Исключение C++ при вызове UAPKI") != std::string::npos) shown = true;
+    CHECK(shown, "виняток C++ показано 1С через AddError з catch лямбди CallUapki");
+
+    c.call("DEINIT", "");
+    c.unload();
+    return true;
+}
+
+// ========================================================================
 // main / CLI
 // ========================================================================
 static void usage() {
     printf(
-        "native_host <case 1..17> [mainDll] [dataDir] [binDir] [prroDir] [outSig]\n"
+        "native_host <case 1..18> [mainDll] [dataDir] [binDir] [prroDir] [outSig]\n"
         "  case     : номер сценарію (окремий процес на кейс — INIT раз на процес)\n"
         "  mainDll  : шлях до головної DLL (деф.: <binDir>/SimplyAddinConnectWin"
 #ifdef _WIN64
@@ -1991,7 +2064,7 @@ int main() {
 
     if (argc < 2) { usage(); LocalFree(wargv); return 2; }
     int kase = _wtoi(wargv[1]);
-    if (kase < 1 || kase > 17) { printf("Невідомий кейс: %s\n", w2u8(wargv[1]).c_str()); usage(); LocalFree(wargv); return 2; }
+    if (kase < 1 || kase > 18) { printf("Невідомий кейс: %s\n", w2u8(wargv[1]).c_str()); usage(); LocalFree(wargv); return 2; }
 
     std::wstring binDir  = argAt(4)[0] ? std::wstring(argAt(4)) : u8to16(HOST_BIN_DIR);
     std::wstring dataDir = argAt(3)[0] ? std::wstring(argAt(3)) : u8to16(HOST_DATA_DIR);
@@ -2039,6 +2112,7 @@ int main() {
             case 15: pass = case15_idempotentInit(binDir);                     break;
             case 16: pass = case16_exitWithLoadedDll(binDir);                  break;
             case 17: pass = case17_initConfigMismatch(binDir);                 break;
+            case 18: pass = case18_jsonErrorNotShownTo1C(binDir, dataDir);     break;
         }
     } catch (const std::exception& e) {
         printf("FATAL: незловлений виняток: %s\n", e.what());
