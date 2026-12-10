@@ -617,7 +617,7 @@ int main() {
                 }
             }
 
-            // ---- Таксономія 19..24 і автоскасування часткового схвалення (спека ecr-host-decline §5.3) ----
+            // ---- Таксономія 19..24 і автоскасування часткового схвалення (docs/architecture/bpo-contract.md §4.3) ----
             // Стоїть ДО блоку обриву з 17: там лишається намір, гейт якого відбив би оплати тут.
             if (idxPay >= 0 && !deviceId.empty()) {
                 long idxLastErr = bpo->FindMethod(L"GetLastError");
@@ -821,8 +821,8 @@ int main() {
                                        R"("amount":"100.50","receiptText":"ПОВЕРНЕННЯ"},"error":false})");
                 });
 
-                // ---- B6 «Мерчант» (#34, спека ecr-host-decline §5.6): merchantId на дроті для семи шляхів ----
-                // Обробники in-process запам'ятовують merchantId запиту (рішення Р1 плану). Стоїть ДО блоку обриву з 17.
+                // ---- Мерчант (#34, docs/architecture/ecrprivatjson.md §6.9): merchantId на дроті для семи шляхів ----
+                // Обробники in-process запам'ятовують merchantId запиту (тест не залежить від консольного емулятора). Стоїть ДО блоку обриву з 17.
                 {
                     std::mutex mm;
                     std::map<std::string, std::string> seen;   // метод -> merchantId останнього запиту
@@ -1013,7 +1013,7 @@ int main() {
                 if (p[0].vt == VTYPE_PWSTR && p[0].pwstrVal) free(p[0].pwstrVal);
                 CHECK(ret.vt == VTYPE_BOOL && ret.bVal == false, "L3-bpo: оплата при обриві -> Ложь");
                 // OUT-параметри (СсылочныйНомер/КодАвторизации/ТекстСлипЧека) лишаються порожні:
-                // класти туди поля чужого чека - та сама підміна іншим каналом (спека §4.7).
+                // класти туди поля чужого чека - та сама підміна іншим каналом (docs/architecture/ecrprivatjson.md §6.7).
                 bool outEmpty = true;
                 for (int i = 3; i < 7; ++i)
                     if (p[i].vt == VTYPE_PWSTR && p[i].wstrLen > 0) outEmpty = false;
@@ -1046,7 +1046,7 @@ int main() {
                     const auto oc = (payload.is_object() && payload.contains("outcome") &&
                                       payload["outcome"].is_object())
                         ? payload["outcome"] : nlohmann::json::object();
-                    // contains("state") ОБОВ'ЯЗКОВИЙ (рев'ю Task 7): без нього предикат вакуумно
+                    // contains("state") ОБОВ'ЯЗКОВИЙ: без нього предикат вакуумно
                     // істинний — при повністю відсутньому outcome value() дає "", а "" != "none",
                     // і CHECK проходить, нічого не довівши. Текст CHECK-а обіцяє «знімок має стан»,
                     // тож він і мусить падати, коли знімка немає.
@@ -1058,7 +1058,7 @@ int main() {
                     CHECK(intent.value("requestId", std::string{}) == "req-42",
                           "L3-bpo: ИдентификаторЗапроса пройшов крізь усі шари");
                 }
-                // Інваріант §4.7: знімок НЕ чіпає lastError - 1С може читати ПолучитьОшибку() і ПІСЛЯ нього.
+                // Інваріант (ecrprivatjson.md §7.0): знімок НЕ чіпає lastError - 1С може читати ПолучитьОшибку() і ПІСЛЯ нього.
                 // Той самий виклик GetLastError, що вище (свіжі tVariant - OUT-рядок першого виклику не перевикористовуємо).
                 {
                     tVariant ep2, eret2; tVarInit(&ep2); tVarInit(&eret2);

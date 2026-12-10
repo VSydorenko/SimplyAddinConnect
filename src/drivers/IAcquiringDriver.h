@@ -126,7 +126,7 @@ public:
     virtual int  LastStatus() const { return -1; }
     virtual void CancelOperation() {}
 
-    /// Доля останньої фінансової операції у вигляді конверта (спека ECR §4.7). Мережею не
+    /// Доля останньої фінансової операції у вигляді конверта (ecrprivatjson.md §6.7). Мережею не
     /// ходить. Дефолт - чесна відмова: драйвер, який цього не вміє, лишається чесним.
     virtual ResultEnvelope InquireLastOutcome() { return AcquiringUnsupported("Доля останньої операції"); }
     /// Correlation id каси (ИдентификаторЗапроса БПО), що має пройти у знімок прозорим

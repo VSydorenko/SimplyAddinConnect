@@ -8,7 +8,7 @@
 ///
 /// Реалізує контракт «Подключаемое оборудование» (docs/architecture/bpo-contract.md §2):
 /// системна половина — у BpoFacadeBase, тут лише гачки під тип обладнання плюс два
-/// функціональні методи. Ревізія — 3004 (§3.4 спеки): гілок за ревізією для друку
+/// функціональні методи. Ревізія — 3004 (docs/architecture/label_printer.md §8): гілок за ревізією для друку
 /// етикеток у конфігурації немає, а з 4000 1С починає кликати УстановитьЛокализацию,
 /// якого ми не реалізуємо.
 ///
@@ -31,7 +31,7 @@ protected:
     bool OpenDevice(std::string& deviceIdOut) override;
     void CloseDevice() override;
     bool ProbeDevice(std::string& resultOut, bool& demoOut) override;
-    // BuildActionsXml/RunAction — дефолтні: додаткових дій у принтера немає (§3.5 спеки).
+    // BuildActionsXml/RunAction — дефолтні: додаткових дій у принтера немає.
 
 private:
     void RegisterPrinterMethods();
