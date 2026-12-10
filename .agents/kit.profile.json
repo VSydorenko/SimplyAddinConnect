@@ -1,0 +1,31 @@
+{
+  "pr": {
+    "base": "main",
+    "mergeMethod": "merge"
+  },
+  "workspace": {
+    "mode": "shared"
+  },
+  "docs": {
+    "specs": "docs/specs",
+    "plans": "docs/plans",
+    "adr": "docs/adr",
+    "glossary": "docs/GLOSSARY.md",
+    "docs": "docs"
+  },
+  "research": {
+    "corpus": [
+      "AGENTS.md",
+      "CLAUDE.md",
+      "README.md",
+      "docs/**/*.md",
+      ".claude/skills/*/SKILL.md"
+    ]
+  },
+  "review": {
+    "exclude": [
+      "**/ConfigDumpInfo.xml",
+      "**/DumpFilesIndex.txt"
+    ]
+  }
+}
