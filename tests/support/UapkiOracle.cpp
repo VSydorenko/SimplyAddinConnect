@@ -1,6 +1,6 @@
 // UapkiOracle — реалізація. Опис — у UapkiOracle.h.
-// Код перенесено ДОСЛІВНО з tests/uapki_fiscal_emulator.cpp (main 93761f5);
-// змінено лише імена й сигнатури (позначено «БУЛО:»).
+// Крипто-частина тестових оракулів. Логіка перенесена з uapki_fiscal_emulator.cpp без змін
+// (критерій прийняття VERIFY — в одному місці).
 // УВАГА: pch.h НЕ підключається (правило tests/).
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
@@ -48,7 +48,7 @@ std::wstring g_workDir;
 // який ОС інжектує в процес. Серіалізуємо доступ окремим замком.
 std::mutex   g_workDirMtx;
 
-// Абсолютний шлях для JSON: forward-slashes (дослівно зі старого файлу, рядки 106-111).
+// Абсолютний шлях для JSON: forward-slashes.
 std::string fwd(const std::wstring& w) {
     std::string s = w2u8(w);
     for (char& c : s) if (c == '\\') c = '/';
@@ -192,7 +192,6 @@ bool b64decode(const std::string& b64, std::string& out) {
     return true;
 }
 
-// БУЛО: static void removeWorkDir()  (рядки 304-311, тіло без змін)
 // Прибирання temp-копії сертів. Викликається при штатному завершенні й з ctrl-хендлера,
 // а ctrl-хендлер виконується в ОКРЕМОМУ потоці, тож:
 //   1) спершу чекаємо завершення in-flight process() (g_uapkiMtx) — інакше знесемо
@@ -211,9 +210,6 @@ void Shutdown() {
     removeDirRec(dir);
 }
 
-// БУЛО: static bool cryptoBootstrap(const Config& cfg)  (рядки 355-409).
-// Тіло ДОСЛІВНО; параметр тепер OracleConfig з тими самими іменами полів
-// (providersDir, dataDir, keyPath, pass), тож рядки тіла не змінюються.
 bool Init(const OracleConfig& cfg) {
     if (!prepareWorkDir(cfg.dataDir)) return false;
 
@@ -240,7 +236,7 @@ bool Init(const OracleConfig& cfg) {
         return false;
     }
 
-    // OPEN: параметри (і пароль) у трейс НЕ виводимо (спека §3.5).
+    // OPEN: параметри (і пароль) у трейс НЕ виводимо.
     json op;
     op["provider"] = "PKCS12";
     op["storage"]  = fwd(cfg.keyPath);
@@ -270,7 +266,6 @@ bool Init(const OracleConfig& cfg) {
     return true;
 }
 
-// БУЛО: static VerifyOutcome verifyCms(const std::string& derBytes)  (рядки 432-486, тіло без змін)
 VerifyOutcome Verify(const std::string& derBytes) {
     VerifyOutcome o;
     // try/catch навколо розбору: сюди приходить довільне тіло HTTP-запиту, а
@@ -327,7 +322,6 @@ VerifyOutcome Verify(const std::string& derBytes) {
     return o;
 }
 
-// БУЛО: static std::string signData(const std::string& rawBytes)  (рядки 489-519, тіло без змін)
 std::string Sign(const std::string& rawBytes) {
     try {
         json sp;

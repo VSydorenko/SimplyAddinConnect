@@ -17,7 +17,7 @@
 //   GET  /ping                                — живість
 //   POST /doc      тіло = DER CMS             — VERIFY + підписана квитанція (DER CMS)
 //   POST /verify   тіло = DER CMS             — VERIFY, відповідь JSON (завжди)
-//   GET  /reference?type=check|zrep|ticket    — еталонний підписаний документ (DER CMS)
+//   GET  /reference?type=check|zrep|ticket    — підписаний зразок: каркас або еталон ДПС (DER CMS)
 //
 // CLI: uapki_fiscal_emulator [port] [--key <p12>] [--pass <pwd>] [--providers <dir>]
 //                            [--data <dir>] [--samples <dir>] [--canned] [--self-test]
@@ -71,11 +71,11 @@ static const wchar_t* SAMPLES_SUBDIR =
 // Дані позитивного self-test (шукаються всередині DER, щоб точково зіпсувати вміст).
 static const char* SELFTEST_DATA = "hello world";
 
-// Ліміт тіла запиту (спека §3.2: норматив ЄВПЕЗ обмежує пакет 200 КБ, беремо із запасом).
+// Ліміт тіла запиту (норматив ЄВПЕЗ обмежує пакет 200 КБ, беремо із запасом).
 static const size_t MAX_BODY_BYTES = 1024 * 1024;
 
 // ============================================================================
-// Крипто — у спільному модулі tests/support/UapkiOracle (спека prro_fs_emulator §9).
+// Крипто — у спільному модулі tests/support/UapkiOracle (спільний із prro_fs_emulator, логіка не змінювалась).
 // Перехідники зберігають імена, під якими крипто кличеться в цьому файлі.
 // ============================================================================
 using oracle::VerifyOutcome;
@@ -270,7 +270,7 @@ static int judgeByIit(const std::string& cms) {
     // PID + монотонний лічильник процесу: self-test кличе цю функцію мінімум двічі
     // (good/bad) з ОДНОГО процесу, а x86- і x64-варіанти оракула самостійні процеси
     // з різними PID, тож цього досить для унікальності імені без COM/GUID-залежності.
-    // Фіксоване ім'я тут уже кусало гонкою на паралельних прогонах (нотатка в брифі).
+    // Фіксоване ім'я тут уже кусало гонкою на паралельних прогонах x86/x64.
     static volatile LONG s_seq = 0;
     const LONG seq = InterlockedIncrement(&s_seq);
     const std::wstring tmp = std::wstring(tmpDir) + L"sac_judge_"
@@ -312,7 +312,7 @@ static int judgeByIit(const std::string& cms) {
     // Таймаут 120 с (як у tests/support/IitStore.cpp — холодний старт арбітра тягне
     // бандл ЦЗО ~9 с, запас достатній). На таймауті TerminateProcess ОБОВ'ЯЗКОВИЙ:
     // інакше завислий дочірній процес тримає tmp відкритим, і DeleteFileW нижче
-    // мовчки провалиться, лишивши тимчасовий файл (пастка вже ловилась у задачі 7).
+    // мовчки провалиться, лишивши тимчасовий файл (пастка вже ловилась).
     int rc = 3;
     if (WaitForSingleObject(pi.hProcess, 120000) == WAIT_TIMEOUT) {
         TerminateProcess(pi.hProcess, 1);
@@ -543,7 +543,7 @@ int main() {
         if (!root.empty()) cfg.samplesDir = root + SAMPLES_SUBDIR;
     }
 
-    // Пароль і параметри OPEN у трейс НЕ потрапляють (спека §3.5).
+    // Пароль і параметри OPEN у трейс НЕ потрапляють (секрети не друкуємо).
     std::printf("uapki_fiscal_emulator\n  port=%d\n  data=%s\n  key=%s\n  providers=%s\n"
                 "  samples=%s\n  canned=%s\n",
                 cfg.port, w2u8(cfg.dataDir).c_str(), w2u8(cfg.keyPath).c_str(),
@@ -663,7 +663,7 @@ int main() {
                 return httpResp(o.accepted ? 200 : 422, "application/json; charset=utf-8", out.dump());
             }
 
-            // --- GET /reference: еталонний підписаний документ ---
+            // --- GET /reference: підписаний зразок (каркас; з --canned — еталон ДПС) ---
             if (req.method == "GET" && path == "/reference") {
                 std::string type = queryValue(query, "type");
                 if (type.empty()) type = "check";

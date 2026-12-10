@@ -1,7 +1,7 @@
 //
 // @file tests/prro_fs_emulator.cpp
 // @brief Імітація фіскального сервера ДПС для наскрізних тестів ПРРО
-//        (спека docs/superpowers/specs/2026-09-23-prro-fs-emulator-design.md).
+//        (опис, ендпоінти й межі — docs/integration-1c/uapki.md §9.2).
 //        Ендпоінти: GET /ping; POST /fs/doc; POST /fs/cmd; POST /control; GET /control/state.
 //        Базова адреса для споживача — http://127.0.0.1:<port>/fs.
 // CLI: prro_fs_emulator [port] [--key <p12>] [--pass <pwd>] [--providers <dir>] [--data <dir>] [--self-test]

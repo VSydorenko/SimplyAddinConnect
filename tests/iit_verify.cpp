@@ -25,7 +25,7 @@
 /// Інакше офлайн-режим і файлове сховище цього тесту приземлилися б на ІНСТАЛЯЦІЮ
 /// ІІТ КОРИСТУВАЧА: ми змінили б чужий софт побічним ефектом власного прогону.
 ///
-/// КОДИ ВИХОДУ (контракт для задач 8-11, не міняти):
+/// КОДИ ВИХОДУ (контракт для споживачів — матриці гейта в run_tests.ps1 і self-test оракула, не міняти):
 ///   0 — підпис валідний | 1 — підпис невалідний | 2 — помилка використання/внутрішня
 ///   3 — SKIP (немає ІІТ або сховища довіри).
 /// stdout — РІВНО ОДИН рядок JSON, у двох формах:
@@ -92,7 +92,7 @@ typedef DWORD (WINAPI *PFN_SetSettingsRegPath)(DWORD, char*);
 typedef void  (WINAPI *PFN_SetUIMode)(BOOL);        // настанова ІІТ: VOID; FALSE = без діалогів
 typedef DWORD (WINAPI *PFN_Initialize)(void);       // настанова ІІТ: DWORD, без аргументів
 typedef DWORD (WINAPI *PFN_SetModeSettings)(BOOL);  // настанова ІІТ: DWORD; TRUE = офлайн
-// Групи мережевих служб. Прототипи — настанова АТ «ІІТ» (звірено контролером),
+// Групи мережевих служб. Прототипи — настанова АТ «ІІТ» (звірено з настановою),
 // експорти на місці (dumpbin: EUSetLDAPSettings ord 223, EUSetOCSPSettings 229,
 // EUSetProxySettings 22C, EUSetTSPSettings 234). Кількість аргументів у кожного
 // РІЗНА (6 / 4 / 3 / 7) — при __stdcall помилка тут псує стек мовчки:
@@ -118,7 +118,7 @@ typedef DWORD (WINAPI *PFN_SetProxySettings)(BOOL, BOOL, char*, char*, char*, ch
 // випадкове число тут неприйнятне.
 typedef DWORD (WINAPI *PFN_SetFileStoreSettings)(char*, BOOL, BOOL, BOOL, BOOL, BOOL, BOOL, DWORD);
 // Настанова ІІТ: EUSaveCertificates(PBYTE pbCertificates, DWORD dwCertificatesLength).
-// Імпорт бандла сертифікатів (P7B) у файлове сховище — задача 7.
+// Імпорт бандла сертифікатів (P7B) у файлове сховище.
 typedef DWORD (WINAPI *PFN_SaveCertificates)(BYTE*, DWORD);
 // Настанова ІІТ: EUVerifyDataInternal(PSTR pszSignedData, PBYTE pbSignedData,
 //   DWORD dwSignedDataLength, PBYTE* ppbData, PDWORD pdwDataLength, PEU_SIGN_INFO).
@@ -135,8 +135,8 @@ typedef void  (WINAPI *PFN_FreeMemory)(BYTE*);            // настанова 
 typedef void  (WINAPI *PFN_FreeSignInfo)(EU_SIGN_INFO*);  // настанова ІІТ: VOID
 typedef void  (WINAPI *PFN_Finalize)(void);               // настанова ІІТ: VOID, не DWORD
 
-/// Прив'язана бібліотека ІІТ. Перелік експортів живе РІВНО ТУТ: задачі 6 і 7
-/// беруть уже прив'язані вказівники й bindEu більше не правлять.
+/// Прив'язана бібліотека ІІТ. Перелік експортів живе РІВНО ТУТ: решта коду
+/// бере вже прив'язані вказівники, bindEu їх не править.
 struct Eu {
     HMODULE      h = nullptr;
     std::wstring dir;                    // каталог, з якого завантажено DLL (для діагностики)
@@ -189,7 +189,7 @@ static std::string toUtf8Loose(const char* s) {
     return w2u8(w);
 }
 
-/// UTF-8 -> ANSI для PSTR-аргументів ІІТ. Задача 7 віддає каталог сховища в UTF-8,
+/// UTF-8 -> ANSI для PSTR-аргументів ІІТ. Каталог сховища приходить у UTF-8,
 /// але PSTR у не-Unicode API означає САМЕ ANSI: на профілі з кириличним іменем
 /// користувача (`C:\Users\Петро\...` — для української аудиторії звичайний випадок,
 /// не екзотика) бібліотека дістала б спотворений шлях. Контракт IitStore.h не
@@ -220,7 +220,7 @@ static bool u8ToAnsi(const std::string& u8, std::string& out) {
 }
 
 /// Екранування рядка для JSON: шляхи Windows містять зворотні слеші, а вони
-/// без екранування зробили б вивід невалідним JSON — і гейт (задача 9) мовчки
+/// без екранування зробили б вивід невалідним JSON — і гейт (матриця вердиктів у run_tests.ps1) мовчки
 /// не розібрав би вердикт арбітра.
 static std::string jsonEscape(const std::string& s) {
     std::string o;
@@ -382,7 +382,7 @@ static bool bindEu(Eu& eu, std::string& err) {
             FreeLibrary(eu.h); eu.h = nullptr;                                   \
             return false;                                                        \
         }
-    BIND(SetSettingsRegPath,   "EUSetSettingsRegPath")   // ізоляція налаштувань (задача 6)
+    BIND(SetSettingsRegPath,   "EUSetSettingsRegPath")   // ізоляція налаштувань
     BIND(SetUIMode,            "EUSetUIMode")
     BIND(Initialize,           "EUInitialize")
     BIND(SetModeSettings,      "EUSetModeSettings")
@@ -391,9 +391,9 @@ static bool bindEu(Eu& eu, std::string& err) {
     BIND(SetTSPSettings,       "EUSetTSPSettings")      //   не працює взагалі
     BIND(SetProxySettings,     "EUSetProxySettings")    //   (вимір — у main)
     BIND(SetFileStoreSettings, "EUSetFileStoreSettings")
-    BIND(SaveCertificates,     "EUSaveCertificates")     // імпорт бандла довіри (задача 7)
+    BIND(SaveCertificates,     "EUSaveCertificates")     // імпорт бандла довіри
     BIND(VerifyDataInternal,   "EUVerifyDataInternal")
-    BIND(GetErrorLangDesc,     "EUGetErrorLangDesc")     // людський опис коду помилки (задача 6)
+    BIND(GetErrorLangDesc,     "EUGetErrorLangDesc")     // людський опис коду помилки
     BIND(FreeMemory,           "EUFreeMemory")
     BIND(FreeSignInfo,         "EUFreeSignInfo")
     BIND(Finalize,             "EUFinalize")
@@ -407,7 +407,7 @@ int main() {
     ConsoleUtf8Guard cpGuard;
 
     // char** argv на Windows приходить у системному ANSI-кодуванні, тож кириличні
-    // шляхи (а задача 9 подає сюди шляхи з Get-ChildItem) спотворювались би.
+    // шляхи (а гейт подає сюди шляхи з Get-ChildItem) спотворювались би.
     // Беремо широкі аргументи напряму — як у native_host.cpp.
     int argc = 0;
     LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &argc);

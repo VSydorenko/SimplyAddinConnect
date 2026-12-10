@@ -2,7 +2,7 @@
 // @file tests/prro_fs_state_selftest.cpp
 // @brief Рівень L-f1 гейта: чиста логіка імітації фіскального сервера ДПС (стан,
 //        нумерація, підсумки, збої) і диспозиції MiniHttpServer. Без UAPKI, без 1С.
-//        Спека: docs/superpowers/specs/2026-09-23-prro-fs-emulator-design.md §10.1.
+//        Опис рівня L-f1 — AGENTS.md (таблиця цілей), docs/integration-1c/uapki.md §9.2.
 //        Критерій гейта — exit 0; кожна перевірка друкує [PASS]/[FAIL].
 //
 #ifndef WIN32_LEAN_AND_MEAN
@@ -86,10 +86,10 @@ static void TestParsing() {
     CHECK(d.totalSum == 15000 && d.pays.size() == 2 && !d.pays.empty() && d.pays[0].name == "ГОТІВКА",
           "CHECKTOTAL і CHECKPAY розібрано, PAYFORMNM у UTF-8");
     CHECK(d.taxes.size() == 1 && !d.taxes[0].sign && d.taxes[0].turnoverDiscount == d.taxes[0].turnover,
-          "відсутні SIGN=false і TURNOVERDISCOUNT=TURNOVER (припущення §4.7)");
+          "відсутні SIGN=false і TURNOVERDISCOUNT=TURNOVER (припущення імітації: зразки ДПС цих полів не містять)");
 
     prrofs::ParsedDoc u;
-    CHECK(prrofs::ParseDocument(Fx("check_sale_utf8.xml", 3), u, err), "UTF-8 з BOM перед декларацією розібрано (Review Focus 4)");
+    CHECK(prrofs::ParseDocument(Fx("check_sale_utf8.xml", 3), u, err), "UTF-8 з BOM перед декларацією розібрано (так лежать зразки ДПС)");
     CHECK(u.taxes.size() == 1 && u.taxes[0].sign && u.taxes[0].turnoverDiscount == 9000,
           "наявні SIGN і TURNOVERDISCOUNT узято з документа");
 
@@ -334,7 +334,7 @@ static void TestTransport() {
     CHECK(b.connected && !b.responded, "Abort: з'єднання було, відповіді немає");
     CHECK(b.rst && !b.timedOut, "Abort: клієнт бачить розрив (RST), а не таймаут");
 
-    // Правило 3: утримання 2 с, клієнтський таймаут 1 с. Числа в звіті задачі — з виміру.
+    // Правило 3: утримання 2 с, клієнтський таймаут 1 с. Числа — з виміру.
     minihttp::ClientResult c = minihttp::Fetch(port, "GET", "/hold", "", "", 1000);
     CHECK(!c.responded && c.timedOut, "HoldThenAbort: клієнт із таймаутом 1 с не отримав нічого");
     minihttp::ClientResult d = minihttp::Fetch(port, "GET", "/hold", "", "", 5000);

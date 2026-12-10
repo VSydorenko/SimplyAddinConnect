@@ -26,8 +26,8 @@ inline std::string LoadFixture(const std::string& dir, const std::string& name,
 
 // Останнє число в тексті (для «…повинен дорівнювати N»); -1 — чисел немає.
 // Тестовий хелпер, не фікстура — тримається тут (не статичною функцією в
-// tests/prro_fs_state_selftest.cpp), щоб Task 5 могла взяти його з цього
-// заголовка, а не дублювати (архітекторське рішення, Task 3).
+// tests/prro_fs_state_selftest.cpp), щоб його брали і L-f1, і L-f2 самотести,
+// а не дублювали.
 inline long long LastNumber(const std::string& s) {
     const size_t e = s.find_last_of("0123456789");
     if (e == std::string::npos) return -1;

@@ -1,8 +1,8 @@
 #pragma once
 // FiscalServerState — стан імітації фіскального сервера ДПС: ПРРО, зміни, локальна й
 // фіскальна нумерація, збережені документи, підсумки змін; розбір XML документа.
-// Чиста логіка: без HTTP і без крипто (спека
-// docs/superpowers/specs/2026-09-23-prro-fs-emulator-design.md §4).
+// Чиста логіка: без HTTP і без крипто — тому її перевіряє гейт без UAPKI (рівень L-f1).
+// Модель стану — docs/integration-1c/uapki.md §9.2.
 // НЕ потокобезпечний: викликач (PrroFsService) тримає власний м'ютекс.
 #include <cstdint>
 #include <string>
@@ -54,7 +54,7 @@ struct ShiftTotals {
     int64_t serviceInput = 0, serviceOutput = 0;
 };
 
-// Розібраний документ: заголовок + суми, потрібні для підсумків (§4.7).
+// Розібраний документ: заголовок + суми, потрібні для підсумків.
 struct ParsedDoc {
     DocClass    klass = DocClass::Check;
     int         docType = 0;        // DOCTYPE (CHECK)
@@ -137,7 +137,7 @@ public:
     static constexpr long long kFirstFiscalNum = 100000001;
 
     void Reset(const std::vector<RegistrarSeed>& seeds);
-    // Рішення по документу (§4.4) і, якщо прийнято, реєстрація (§4.5).
+    // Рішення по документу (порядок перевірок — у .cpp) і, якщо прийнято, реєстрація.
     SubmitResult Submit(const ParsedDoc& doc, const std::string& originalXml,
                         const std::string& nowIso, long long nowEpoch);
 
