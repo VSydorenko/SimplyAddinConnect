@@ -463,8 +463,8 @@ static std::string upperAscii(std::string s) {
 }
 
 // Друк відповіді SELECT_KEY без ВМІСТУ сертифіката: сам сертифікат — особистий
-// документ розробника, а вивід гейта потрапляє у звіти. Усе, заради чого спека §9
-// п.4 вимагає сирий друк (перелік полів і наявність certId), лишається видимим.
+// документ розробника, а вивід гейта потрапляє у звіти. Усе, заради чого потрібен
+// сирий друк (перелік полів і наявність certId), лишається видимим.
 static std::string elideCert(const std::string& resp) {
     json j;
     try { j = json::parse(resp); } catch (...) { return resp; }
@@ -1152,8 +1152,7 @@ static bool case8_kupynaSign(const std::wstring& binDir, const std::wstring& dat
 // ========================================================================
 // КЕЙС 9 — вердикт НАШОГО VERIFY по одному файлу (для матриці двох двигунів)
 // ========================================================================
-// Еталони ЦЗО лежать у репозиторії з 2026-09-01 і ЖОДНОГО разу не проганялися
-// через нашу перевірку. Вердикт ІІТ для них відомий (code=51, "Сертифікат не
+// Еталони ЦЗО лежать у репозиторії (tests/data/czo). Вердикт ІІТ для них відомий (code=51, "Сертифікат не
 // знайдено") -> будуємо матрицю: кожен файл отримує ДВА незалежні вердикти.
 // Мета — НЕ в тому, щоб обидва двигуни сказали "валідно" (еталони ЦЗО від
 // тестового ЦСК, "невалідно" від обох — очікувано), а в тому, щоб вони не
@@ -1259,7 +1258,7 @@ static bool case10_selectByCertId(const std::wstring& binDir, const std::wstring
         certIds.push_back(id);
     }
 
-    // ТВЕРДЖЕННЯ 2. Класифікуємо за keyUsage, а НЕ за порядком у added[]: порядок —
+    // Класифікуємо за keyUsage, а НЕ за порядком у added[]: порядок —
     // деталь реалізації, а ознака призначення — контракт. keyUsage лежить у розширенні
     // 2.5.29.15; UAPKI кладе в decoded.value ЛИШЕ виставлені біти
     // (extension-helper-json.cpp:410-418), тож відсутність digitalSignature == false.
@@ -1309,7 +1308,7 @@ static bool case10_selectByCertId(const std::wstring& binDir, const std::wstring
     CHECK(errCode(r, j) == 0, "KEYS errorCode == 0");
     CHECK(j["result"].contains("keys") && j["result"]["keys"].is_array()
           && j["result"]["keys"].size() == 2, "контейнер двоключовий (keys.size() == 2)");
-    // ТВЕРДЖЕННЯ 1. Це не діагностика, а CHECK: якщо в KEYS колись з'явиться ознака
+    // Це не діагностика, а CHECK: якщо в KEYS колись з'явиться ознака
     // розрізнення (keyUsage у cm-pkcs12, різні signAlgo), кейс почервоніє — і ми
     // дізнаємось, що міркування «сертифікат — єдине джерело правди» застаріло,
     // а не продовжимо спиратися на нього мовчки.
@@ -1331,7 +1330,7 @@ static bool case10_selectByCertId(const std::wstring& binDir, const std::wstring
           && k0["signAlgo"] == k1["signAlgo"],
           "signAlgo[] обох ключів ОДНАКОВИЙ");
 
-    // ТВЕРДЖЕННЯ 3. CHECK не на саму НАЯВНІСТЬ certId, а на РІВНІСТЬ запитаному:
+    // CHECK не на саму НАЯВНІСТЬ certId, а на РІВНІСТЬ запитаному:
     // у test-diia keys[0] — підписний, тож кейс лишився б зеленим і тоді, коли
     // механізм ігнорує сертифікат і бере перший-ліпший ключ.
     { json p; p["certId"] = certIdSign;
@@ -1398,7 +1397,7 @@ static bool case10_selectByCertId(const std::wstring& binDir, const std::wstring
 // ========================================================================
 // КЕЙС 11 — jks-kupyna: SELECT_KEY(certId) знімає пастку 4161 за побудовою
 // ========================================================================
-// Кейс 10 твердження 4 довести не може: test-diia старої схеми, SKI там рахований
+// Кейс 10 не доводить, що пастка 4161 знімається: test-diia старої схеми, SKI там рахований
 // ГОСТом і збігається з key.id — пастці немає де спрацювати. Тут контейнер нового
 // зразка з КУПИННИМ SKI, тобто пастка жива (саме її кейс 8 обходить через keyId2).
 // Доводиться, що шлях через certId робить обхід НЕПОТРІБНИМ.
@@ -1446,7 +1445,7 @@ static bool case11_jksSelectByCertId(const std::wstring& binDir, const std::wstr
     CHECK(errCode(r, j) == 0, "OPEN errorCode == 0");
 
     // Сирий KEYS друкуємо ПОВНІСТЮ: скільки ключів UAPKI бачить у цьому JKS — не міряно
-    // ніде, а відповідь потрібна сусідній сесії (спека §7 крок 2, §9 критерій 4).
+    // ніде, а відповідь потрібна споживачеві (кількість ключів у JKS).
     r = c.call("KEYS", "");
     printf("  KEYS (сирий result): %s\n", r.c_str());
     CHECK(errCode(r, j) == 0, "KEYS errorCode == 0");
@@ -1536,11 +1535,11 @@ static bool case11_jksSelectByCertId(const std::wstring& binDir, const std::wstr
     { json p; p["certId"] = candidates[0]; r = c.call("SELECT_KEY", p.dump()); }
     printf("  SELECT_KEY фаза 2 (за certId): %s\n", elideCert(r).c_str());
     CHECK(errCode(r, j) == 0, "SELECT_KEY фаза 2 errorCode == 0");
-    CHECK(j["result"].contains("certId"), "фаза 2 повернула certId (ТВЕРДЖЕННЯ 4)");
+    CHECK(j["result"].contains("certId"), "фаза 2 повернула certId");
     CHECK(j["result"].value("certId", std::string()) == candidates[0],
           "повернутий certId == запитаному");
 
-    // ТВЕРДЖЕННЯ 4 — ПРЯМИЙ вимір, а не висновок із того, що фаза 1 не дала certId.
+    // Прямий вимір купинності SKI, а не висновок із того, що фаза 1 не дала certId.
     // Пастка за визначенням: SKI сертифіката дорівнює КУПИННОМУ ідентифікатору ключа
     // (keyId2), а не ГОСТ-івському (id) — тому пошук за `id` його й не знаходить.
     // На test-diia (кейс 10) те саме порівняння дало б протилежне: SKI == id.
@@ -1648,7 +1647,7 @@ static std::vector<std::wstring> loadedModulePaths(const std::wstring& baseName)
 // зеленів би, нічого не довівши. Тому провайдер — з явного СПІЛЬНОГО
 // cmProviders.dir, а перепис модулів доводить передумову ДО перевірки.
 //
-// До C1: другий INIT дає countCmProviders == 0.
+// До виправлення обліку посилань у провайдері: другий INIT дає countCmProviders == 0.
 // ========================================================================
 static bool case12_twoInstances(const std::wstring& mainDllSrc, const std::wstring& binDir) {
     printf("== Case 12: два екземпляри головної DLL, один модуль провайдера ==\n");
@@ -1704,7 +1703,7 @@ static bool case12_twoInstances(const std::wstring& mainDllSrc, const std::wstri
 
     // --- Власне перевірка -------------------------------------------------
     CHECK(jB["result"]["countCmProviders"].get<long>() == 1,
-          "B: countCmProviders == 1 <- ЦЕ Й Є ДЕФЕКТ до C1");
+          "B: countCmProviders == 1 <- ЦЕ Й Є ДЕФЕКТ без обліку посилань");
 
     // Лічильник, що піднявся, ще не означає робочого провайдера. Друга ознака:
     // OPEN у ДРУГОМУ екземплярі не впирається в 4102 UNKNOWN_PROVIDER.
@@ -1727,11 +1726,11 @@ static bool case12_twoInstances(const std::wstring& mainDllSrc, const std::wstri
 // ========================================================================
 // КЕЙС 13 — безпека вивантаження головної DLL.
 // Дві речі одним прогоном:
-//   (а) чи не зависає/падає FreeLibrary головної DLL після INIT — з C2
-//       деструктор статика UAPKI кличе FreeLibrary провайдера з-під
-//       DLL_PROCESS_DETACH, тобто під loader lock;
+//   (а) чи не зависає/падає FreeLibrary головної DLL після INIT — при
+//       володінні проксі через unique_ptr деструктор статика UAPKI кличе
+//       FreeLibrary провайдера з-під DLL_PROCESS_DETACH, тобто під loader lock;
 //   (б) чи лишається cm-pkcs12_xNN.dll у процесі після вивантаження —
-//       ДО C2 лишається (витік сирого вказівника), ПІСЛЯ C2 має зникнути.
+//       при сирому вказівнику лишається (витік), при unique_ptr має зникнути.
 // ========================================================================
 static bool case13_unloadSafety(const std::wstring& mainDllSrc, const std::wstring& binDir) {
     printf("== Case 13: безпека вивантаження головної DLL ==\n");
@@ -1770,12 +1769,12 @@ static bool case13_unloadSafety(const std::wstring& mainDllSrc, const std::wstri
     HMODULE stillThere = GetModuleHandleW(provName.c_str());
     printf("  після вивантаження GetModuleHandleW('%ls') = %p\n", provName.c_str(), (void*)stillThere);
     CHECK(stillThere == nullptr,
-          "провайдера в процесі БІЛЬШЕ НЕМАЄ (витік закрито) <- ЦЕ ЧЕРВОНЕ до C2");
+          "провайдера в процесі БІЛЬШЕ НЕМАЄ (витік закрито) <- ЧЕРВОНЕ при сирому вказівнику");
     return true;
 }
 
 // ========================================================================
-// КЕЙС 14 — нуль провайдерів є ПОМИЛКОЮ для 1С (політика C4).
+// КЕЙС 14 — нуль провайдерів є ПОМИЛКОЮ для 1С (політика нуля провайдерів, ADR-0010).
 // INIT із єдиним свідомо неіснуючим провайдером: бібліотека віддасть
 // errorCode 0 з countCmProviders 0, а обгортка мусить перетворити це на 502
 // і зберегти відповідь бібліотеки цілою в uapkiResponse.
@@ -1833,7 +1832,7 @@ static bool case14_zeroProvidersIsError(const std::wstring& binDir) {
 }
 
 // ========================================================================
-// КЕЙС 15 — повторний INIT у ТОМУ САМОМУ екземплярі (політика C5).
+// КЕЙС 15 — повторний INIT у ТОМУ САМОМУ екземплярі (ідемпотентний INIT, ADR-0010).
 // UAPKI віддає 4106 ALREADY_INITIALIZED із порожнім результатом; обгортка
 // мусить зміряти живий стан через PROVIDERS і віддати 1С успіх із реальним
 // числом провайдерів і ознакою alreadyInitialized.
@@ -1858,7 +1857,7 @@ static bool case15_idempotentInit(const std::wstring& binDir) {
     std::string r2 = c.call("INIT", buildInit(true));
     printf("  INIT #2 resp: %s\n", r2.c_str());
     json j2;
-    CHECK(errCode(r2, j2) == 0, "INIT #2 errorCode == 0 <- ЧЕРВОНЕ до C5 (буде 4106)");
+    CHECK(errCode(r2, j2) == 0, "INIT #2 errorCode == 0 <- ЧЕРВОНЕ без ідемпотентного INIT (буде 4106)");
     CHECK(j2["result"].contains("alreadyInitialized")
           && j2["result"]["alreadyInitialized"].get<bool>(),
           "INIT #2 несе alreadyInitialized == true");
@@ -1894,9 +1893,9 @@ static bool case15_idempotentInit(const std::wstring& binDir) {
 // Кейс 13 міряє явний FreeLibrary. Але 1С може завершитись, не вивантаживши
 // компоненту: тоді статики UAPKI руйнуються на DLL_PROCESS_DETACH під час
 // завершення процесу. Порядок detach — зворотний до завантаження: провайдер
-// (завантажений пізніше) отримує DETACH РАНІШЕ за нашу DLL. З C2 деструктор
-// статика кличе provider_deinit і FreeLibrary вже після DETACH провайдера.
-// Без C2 цей шлях не виконувався (витік).
+// (завантажений пізніше) отримує DETACH РАНІШЕ за нашу DLL. При RAII-володінні
+// проксі деструктор статика кличе provider_deinit і FreeLibrary вже після
+// DETACH провайдера. При сирому вказівнику цей шлях не виконувався (витік).
 // Вердикт — ЛИШЕ exit-код процесу: падіння на завершенні дасть код винятку
 // (напр. 0xC0000005), а зависання — таймаут, а не 0.
 // ========================================================================
@@ -1919,7 +1918,7 @@ static bool case16_exitWithLoadedDll(const std::wstring& binDir) {
 }
 
 // ========================================================================
-// КЕЙС 17 — повторний INIT з ІНШОЮ конфігурацією (спека §8.4).
+// КЕЙС 17 — повторний INIT з ІНШОЮ конфігурацією (ADR-0010).
 // Та сама конфігурація -> alreadyInitialized (кейс 15). Інша -> 4106 з
 // переліком ключів, що різняться: тиха підміна конфігурації — брехня про
 // успіх (для ПРРО: офлайн замість онлайну з TSP).
@@ -1944,7 +1943,7 @@ static bool case17_initConfigMismatch(const std::wstring& binDir) {
     json b = a; b["validationByCrl"] = true;
     std::string rb = c.call("INIT", b.dump());
     printf("  INIT(B) resp: %s\n", rb.c_str());
-    CHECK(errCode(rb, j) == 4106, "INIT(B) errorCode == 4106 <- ЧЕРВОНЕ до Task 12 (буде 0)");
+    CHECK(errCode(rb, j) == 4106, "INIT(B) errorCode == 4106 <- ЧЕРВОНЕ, якщо інша конфігурація проходить мовчки (буде 0)");
     CHECK(j["result"].value("alreadyInitialized", false), "INIT(B) несе alreadyInitialized");
     bool mentions = false;
     if (j["result"].contains("configMismatch") && j["result"]["configMismatch"].is_array())
