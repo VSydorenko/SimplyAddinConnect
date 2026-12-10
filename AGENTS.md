@@ -12,6 +12,8 @@
 - **ECRPrivatJSON** — драйвер платіжного термінала ПриватБанк (перший драйвер обладнання);
 - **LabelPrinter** — драйвер принтера етикеток (ZPL, БПО-фасад, XML) — другий драйвер обладнання,
   див. `docs/architecture/label_printer.md` / `docs/integration-1c/label_printer.md`;
+- **SimplyPRRODriverInfo** — лише паспорт драйвера ПРРО simplyConnect для картки драйвера 1С
+  (версія, опис), без обладнання. Див. `docs/integration-1c/prro-driver-info.md`;
 - **TestComponent** — демо/приклад реєстрації.
 
 Усі компоненти стоять на спільному ядрі-мості до SDK 1С (`src/core/AddInNative`). **Драйвери

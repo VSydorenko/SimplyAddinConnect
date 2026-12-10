@@ -107,6 +107,7 @@ if (NOT UNIX)
     target_compile_options(bpo_facade_component PRIVATE /utf-8)
     target_compile_options(acquiring_facade_component PRIVATE /utf-8)
     target_compile_options(ecr_bpo_facade_component PRIVATE /utf-8)
+    target_compile_options(prro_driver_info_component PRIVATE /utf-8)
     # target_compile_options(ecrcommx_component PRIVATE /utf-8)
     # target_compile_options(posapi_component PRIVATE /utf-8)
 
