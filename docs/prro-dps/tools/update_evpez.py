@@ -12,10 +12,13 @@
   2. .docx конвертує pandoc'ом у Markdown (gfm), назву .md бере з правил DOCX_RULES.
   3. .zip розпаковує (імена файлів у UTF-8 або cp866) і дзеркалить у папку з ZIP_RULES:
      файли, яких немає в архіві, видаляються (ДПС прибирає приклади).
-  4. .xml/.xsd зберігає в UTF-8 з BOM. Текст, зокрема декларацію encoding="windows-1251",
-     не змінює: репозиторій є еталоном для звірки в інших проєктах.
-     Інші файли (.signed, .bin, .pdf) копіює байт-у-байт.
-  5. Оброблені файли переносить у _incoming/_processed/<час>/.
+  4. .xml/.xsd зберігає в UTF-8 з BOM — щоб їх було видно в git. Текст, зокрема декларацію
+     encoding="windows-1251", не змінює. Інші файли (.signed, .bin, .pdf) копіює байт-у-байт.
+  5. Той самий вміст архівів дзеркалить ще й в originals/ — байт-у-байт, як в архіві ДПС
+     (windows-1251, CRLF, без BOM), за тим самим відносним шляхом, що й у теці документації:
+     originals/Схеми XSD/…, originals/Приклади/…. Це еталон для тестів (SMP_SimplyConnect
+     будує з нього макети й звіряє байти).
+  6. Оброблені файли переносить у _incoming/_processed/<час>/.
 
 Що невідоме, не вгадує: невизначений файл або підозріле ім'я в архіві зупиняють конвеєр.
 Потрібен pandoc (PANDOC_VERSION); шукається в PATH, у змінній PANDOC або в %LOCALAPPDATA%\\pandoc.
@@ -37,6 +40,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 INCOMING = REPO / "_incoming"
 DOCS = REPO / "Єдине вікно подання електронної звітності"
+# Оригінали архівів ДПС байт-у-байт; шлях стабільний — від нього залежить скрипт SMP_SimplyConnect.
+ORIGINALS = REPO / "originals"
 LUA_FILTER = Path(__file__).resolve().parent / "docx2md.lua"
 
 # Версія pandoc, якою зроблено поточні .md. Інша версія дасть форматний шум у diff.
@@ -188,8 +193,9 @@ class Changes:
         self.paths.add(path)
         if path.exists():
             current = path.read_bytes()
-            if path.suffix.lower() in TEXT_EXT | {".md"}:
-                # робоча копія може мати CRLF (core.autocrlf=true) — для git це той самий файл
+            if path.suffix.lower() in TEXT_EXT | {".md"} and not path.is_relative_to(ORIGINALS):
+                # робоча копія може мати CRLF (core.autocrlf=true) — для git це той самий файл.
+                # Оригінали порівнюються побайтово: у них CRLF — частина еталона.
                 current = current.replace(b"\r\n", b"\n")
             if current == data:
                 return
@@ -220,22 +226,26 @@ class Changes:
 
 
 def mirror_zip(path: Path, entries, target_dir: Path, ch: Changes):
+    """Дзеркалить архів двічі: у теку документації (XML/XSD перекодовано для git) і в
+    originals/ за тим самим відносним шляхом (усе байт-у-байт, як в архіві ДПС)."""
     zf = zipfile.ZipFile(path)
-    wanted = set()
-    root = target_dir.resolve()
-    for name, info in entries:
-        dest = target_dir / name
-        if not dest.resolve().is_relative_to(root):
-            raise Stop(f"{path.name}: файл з архіву виходить за межі {target_dir.name}: {name!r}")
-        data = zf.read(info)
-        if dest.suffix.lower() in TEXT_EXT:
-            data = to_utf8_bom(data)
-        ch.write(dest, data)
-        wanted.add(dest.resolve())
-    if target_dir.exists():
-        for f in sorted(target_dir.rglob("*")):
-            if f.is_file() and f.resolve() not in wanted:
-                ch.remove(f)
+    originals_dir = ORIGINALS / target_dir.relative_to(DOCS)
+    for out_dir, recode in ((target_dir, True), (originals_dir, False)):
+        wanted = set()
+        root = out_dir.resolve()
+        for name, info in entries:
+            dest = out_dir / name
+            if not dest.resolve().is_relative_to(root):
+                raise Stop(f"{path.name}: файл з архіву виходить за межі {out_dir.name}: {name!r}")
+            data = zf.read(info)
+            if recode and dest.suffix.lower() in TEXT_EXT:
+                data = to_utf8_bom(data)
+            ch.write(dest, data)
+            wanted.add(dest.resolve())
+        if out_dir.exists():
+            for f in sorted(out_dir.rglob("*")):
+                if f.is_file() and f.resolve() not in wanted:
+                    ch.remove(f)
 
 
 def changelog_message() -> str:

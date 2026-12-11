@@ -677,15 +677,16 @@ else {
     }
 
     # Кейс 5 — крос-валідація ПРРО, лише за наявності еталонів.
-    # Еталони лежать у цьому репо, у docs/prro-dps (документація ДПС, docs/prro-dps/README.md).
-    # Порядок пошуку: 1) PRRO_DOCS_DIR — перевизначення; 2) docs/prro-dps цього репо.
+    # Еталони — оригінали ДПС у docs/prro-dps/originals (docs/prro-dps/README.md). Саме оригінали,
+    # а не всю теку: перекодована частина містить ті самі *.signed, рекурсивний пошук задвоїв би їх.
+    # Порядок пошуку: 1) PRRO_DOCS_DIR — перевизначення; 2) docs/prro-dps/originals цього репо.
     $prro = $env:PRRO_DOCS_DIR
     if (-not $prro) {
-        $prroInRepo = Join-Path $PSScriptRoot 'docs\prro-dps'
+        $prroInRepo = Join-Path $PSScriptRoot 'docs\prro-dps\originals'
         if (Test-Path $prroInRepo) { $prro = $prroInRepo }
     }
     if (-not $prro) {
-        Add-Result 'L2/L3' 'native_host case 5' 'SKIP' 'немає еталонів ПРРО: немає docs/prro-dps і не виставлено PRRO_DOCS_DIR'
+        Add-Result 'L2/L3' 'native_host case 5' 'SKIP' 'немає еталонів ПРРО: немає docs/prro-dps/originals і не виставлено PRRO_DOCS_DIR'
     }
     else {
         $argList = @('5', "`"$MainDll`"", "`"$DataDir`"", "`"$BinRelease`"", "`"$prro`"")
@@ -978,7 +979,7 @@ else {
 #
 # Каталог еталонів обчислюється НЕЗАЛЕЖНО від блоку L2/L3 (там $prro — локальна змінна
 # власної гілки скрипту, тягнути її звідти крихко): та сама логіка — $env:PRRO_DOCS_DIR,
-# інакше docs/prro-dps цього репо.
+# інакше docs/prro-dps/originals цього репо.
 #
 # Свідомо БЕЗ автоматичного вироку — та сама причина, що й у матриці корпусу ЦЗО: правило
 # "яка розбіжність є дефектом, а яка властивістю вхідних даних" — рішення за людиною
@@ -989,7 +990,7 @@ Section 'ЕТАП L4-iit: еталони ДПС очима двох двигун
 
 $prroDocsDir = $env:PRRO_DOCS_DIR
 if (-not $prroDocsDir) {
-    $prroInRepo = Join-Path $PSScriptRoot 'docs\prro-dps'
+    $prroInRepo = Join-Path $PSScriptRoot 'docs\prro-dps\originals'
     if (Test-Path $prroInRepo) { $prroDocsDir = $prroInRepo }
 }
 # @(...) обовʼязково — та сама пастка PS 5.1, що й у корпусі ЦЗО вище: Get-ChildItem на
@@ -1003,7 +1004,7 @@ if ($NoUapki) {
     Add-Result 'L4-iit' 'еталони ДПС × 2 двигуни' 'SKIP' 'режим -NoUapki: крипто-стек UAPKI не збирається'
 }
 elseif (-not $prroDocsDir -or -not (Test-Path $prroDocsDir)) {
-    Add-Result 'L4-iit' 'еталони ДПС × 2 двигуни' 'SKIP' 'немає еталонів ПРРО: немає docs/prro-dps і не виставлено PRRO_DOCS_DIR'
+    Add-Result 'L4-iit' 'еталони ДПС × 2 двигуни' 'SKIP' 'немає еталонів ПРРО: немає docs/prro-dps/originals і не виставлено PRRO_DOCS_DIR'
 }
 elseif ($prroSigned.Count -eq 0) {
     Add-Result 'L4-iit' 'еталони ДПС × 2 двигуни' 'SKIP' "у $prroDocsDir немає *.signed"

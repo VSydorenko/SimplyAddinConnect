@@ -63,10 +63,10 @@ using nlohmann::json;
 #  define HOST_DATA_DIR ""
 #endif
 
-// Підкаталог зі зразками ПРРО всередині docs/prro-dps (кирилиця у wide-літералі коректна
-// завдяки /utf-8: MSVC читає вихідник як UTF-8 і кодує L"" в UTF-16).
+// Підкаталог зі зразками ПРРО всередині docs/prro-dps/originals — оригіналів ДПС (кирилиця
+// у wide-літералі коректна завдяки /utf-8: MSVC читає вихідник як UTF-8 і кодує L"" в UTF-16).
 static const wchar_t* SAMPLES_SUBDIR =
-    L"\\Єдине вікно подання електронної звітності\\Приклади\\Приклади з КЕП";
+    L"\\Приклади\\Приклади з КЕП";
 
 // Дані позитивного self-test (шукаються всередині DER, щоб точково зіпсувати вміст).
 static const char* SELFTEST_DATA = "hello world";
@@ -446,7 +446,7 @@ static void usage() {
         "  --providers каталог із cm-pkcs12_*.dll (деф. каталог цього exe)\n"
         "  --data      каталог тест-даних certs/ + crls/ (деф. compile-time tests/data)\n"
         "  --samples   каталог зразків ПРРО (.signed) для --canned\n"
-        "              (деф. %%PRRO_DOCS_DIR%% або docs\\prro-dps цього репозиторію)\n"
+        "              (деф. %%PRRO_DOCS_DIR%% або docs\\prro-dps\\originals цього репозиторію)\n"
         "  --canned    /reference віддає канонічний .signed замість свіжо-підписаного\n"
         "  --self-test прогнати вбудовані перевірки (сервер НЕ піднімається) і вийти\n");
 }
@@ -522,8 +522,8 @@ int main() {
     if (cfg.keyPath.empty())      cfg.keyPath      = cfg.dataDir + L"\\test-diia.p12";
     if (cfg.providersDir.empty()) cfg.providersDir = exeDir();
     if (!samplesSet) {
-        // Зразки ПРРО лежать у цьому репо, у docs/prro-dps.
-        // Порядок: 1) PRRO_DOCS_DIR; 2) docs/prro-dps — exe лежить у
+        // Зразки ПРРО — оригінали ДПС у цьому репо, у docs/prro-dps/originals.
+        // Порядок: 1) PRRO_DOCS_DIR; 2) docs/prro-dps/originals — exe лежить у
         // <repo>/bin/Release, тож корінь репо це два рівні вгору. Фолбек
         // best-effort: якщо exe кудись скопіювали, спрацює лише змінна оточення.
         std::wstring root;
@@ -535,7 +535,7 @@ int main() {
         else {
             const std::wstring dir = exeDir();
             if (!dir.empty()) {
-                const std::wstring inRepo = dir + L"\\..\\..\\docs\\prro-dps";
+                const std::wstring inRepo = dir + L"\\..\\..\\docs\\prro-dps\\originals";
                 if (dirExists(inRepo)) root = inRepo;
             }
         }
