@@ -1,6 +1,6 @@
 #define VER_FILENAME SimplyAddinConnect
-#define VERSION_FULL 3.3.0.265
+#define VERSION_FULL 3.3.0.266
 #define VERSION_MAJOR     3
 #define VERSION_MINOR     3
 #define VERSION_REVISION  0
-#define VERSION_BUILD     265
+#define VERSION_BUILD     266
