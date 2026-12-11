@@ -9,6 +9,20 @@ namespace {
 const char* const kDriverName        = "simplyPRRO";
 const char* const kDriverDescription = "Програмний реєстратор розрахункових операцій simplyConnect";
 const char* const kEquipmentType     = "ФискальныйРегистратор";
+// Значення за замовчуванням параметрів 2..7 ПолучитьОписание. Платформа приймає пропущений
+// параметр лише тоді, коли компонента дає СПРАВЖНЄ значення за замовчуванням: порожнє
+// (VTYPE_EMPTY) вона читає як «немає» і кидає «Недостаточно фактических параметров» ще до
+// виклику (виміряно: BAS УНФ 2.0.1.3, 8.3.27.2342, компонента 3.3.0.266). Тому — маркер;
+// семипараметрова форма передає в [1] порожній рядок, з маркером не плутається.
+// Одне джерело маркера: і для DefaultHelper (UTF-16), і для порівняння (ASCII-копія нижче).
+// Маркер мусить лишатися ASCII — копія робиться посимвольним звуженням.
+constexpr char16_t kOmittedU[] = u"SimplyPRRODriverInfo:omitted";
+
+std::string OmittedAscii() {
+    std::string s;
+    for (const char16_t* c = kOmittedU; *c; ++c) s.push_back(static_cast<char>(*c));
+    return s;
+}
 
 std::string XmlEscape(const std::string& s) {
     std::string out;
@@ -84,22 +98,21 @@ void SimplyPRRODriverInfo::RegisterMethods() {
         Ret([this]() -> std::string { return DriverVersion(); }));
 
     // ⚠️ ДВІ форми під одним іменем. Одне ім'я методу = одна арність, тому метод
-    // зареєстровано з 7 параметрами, а 2..7 — необов'язкові без значення за замовчуванням.
-    // Пропущені в 1С параметри платформа заповнює з GetParamDefValue, тобто порожнім
-    // значенням (VTYPE_EMPTY) — ГІПОТЕЗА з контракту Native API, на живій 1С не виміряно
-    // (prro-driver-info.md §3). Звідси й розрізнення форм (розкладку звірено з кодом
-    // конфігурацій ua і ru):
-    //  - однопараметрова: ПолучитьОписание(ОписаниеДрайвераXML[OUT]) — 2..7 порожні;
+    // зареєстровано з 7 параметрами, а 2..7 мають значення за замовчуванням — маркер kOmittedU.
+    // Пропущені в 1С параметри платформа заповнює з GetParamDefValue. Звідси й розрізнення
+    // форм (розкладку звірено з кодом конфігурацій ua і ru):
+    //  - однопараметрова: ПолучитьОписание(ОписаниеДрайвераXML[OUT]) — у [1] маркер;
     //  - семипараметрова (ревізія ≥ 2005): (Наименование, Описание, ТипОборудования, РевизияИнтерфейса,
     //    ИнтеграционныйКомпонент, ОсновнойДрайверУстановлен, URLЗагрузкиДрайвера). Усі сім 1С читає
     //    як OUT і передає НЕпорожніми ("", Ложь, число ревізії).
     // Позиція 0 у двох формах означає різне (XML проти Наименование). Тому форму визначає
-    // фактично передане, а не вміст позиції 0. Спільні модулі БПО додатково розпізнають
+    // маркер у позиції 1, а не вміст позиції 0. Спільні модулі БПО додатково розпізнають
     // XML за префіксом "<?" у [0] — однопараметрова форма його дає.
     AddFunction(u"GetDescription", u"ПолучитьОписание",
         Ret([this](VH p0, VH p1, VH p2, VH p3, VH p4, VH p5, VH p6) -> bool {
             try {
-                const bool sevenForm = p1.type() != VTYPE_EMPTY || p3.type() != VTYPE_EMPTY;
+                static const std::string kOmitted = OmittedAscii();
+                const bool sevenForm = VariantToString(p1) != kOmitted;
                 if (!sevenForm) {
                     p0 = DescriptionXml();
                     return true;
@@ -119,12 +132,12 @@ void SimplyPRRODriverInfo::RegisterMethods() {
         }),
         std::vector<ParamSpec>{
             ParamSpec{ u"DriverDescription", u"ОписаниеДрайвера", false, {} },
-            ParamSpec{ u"Description", u"Описание", false, {} },
-            ParamSpec{ u"EquipmentType", u"ТипОборудования", false, {} },
-            ParamSpec{ u"InterfaceRevision", u"РевизияИнтерфейса", false, {} },
-            ParamSpec{ u"IntegrationComponent", u"ИнтеграционныйКомпонент", false, {} },
-            ParamSpec{ u"MainDriverInstalled", u"ОсновнойДрайверУстановлен", false, {} },
-            ParamSpec{ u"DownloadURL", u"URLЗагрузкиДрайвера", false, {} } });
+            ParamSpec{ u"Description", u"Описание", false, DefaultHelper(kOmittedU) },
+            ParamSpec{ u"EquipmentType", u"ТипОборудования", false, DefaultHelper(kOmittedU) },
+            ParamSpec{ u"InterfaceRevision", u"РевизияИнтерфейса", false, DefaultHelper(kOmittedU) },
+            ParamSpec{ u"IntegrationComponent", u"ИнтеграционныйКомпонент", false, DefaultHelper(kOmittedU) },
+            ParamSpec{ u"MainDriverInstalled", u"ОсновнойДрайверУстановлен", false, DefaultHelper(kOmittedU) },
+            ParamSpec{ u"DownloadURL", u"URLЗагрузкиДрайвера", false, DefaultHelper(kOmittedU) } });
 
     // Обладнання немає — параметрів підключення теж. Порожня форма налаштувань, щоб
     // обгортки БПО (УстановитьПараметрыДрайвера / ПараметрыДрайвера) не падали.

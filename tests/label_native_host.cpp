@@ -406,10 +406,11 @@ int main() {
 
     // 7) SimplyPRRODriverInfo (#38) — паспорт драйвера ПРРО для картки драйвера 1С. Тут, бо цей
     //    харнес і так перевіряє контракт БПО через головну DLL без UAPKI. Перевіряється ЄДИНЕ
-    //    неочевидне: дві форми ПолучитьОписание під одним іменем. Платформа завжди передає
-    //    всі 7 параметрів: пропущені в 1С заповнює з GetParamDefValue порожнім значенням
-    //    (VTYPE_EMPTY). Так їх і подаємо тут. ⚠️ Цю умову тест ЗАДАЄ сам — що платформа робить
-    //    так само, тест не доводить (гіпотеза, prro-driver-info.md §3).
+    //    неочевидне: дві форми ПолучитьОписание під одним іменем. Пропущені в 1С параметри
+    //    платформа бере з GetParamDefValue компоненти — і лише коли там СПРАВЖНЄ значення:
+    //    порожнє (VTYPE_EMPTY) вона читає як «немає» і кидає «Недостаточно фактических
+    //    параметров» (виміряно на BAS УНФ 2.0.1.3, 8.3.27.2342). Тест емулює саме це: бере
+    //    значення з GetParamDefValue і перевіряє, що воно не порожнє.
     {
         IComponentBase* info = nullptr;
         pGetClassObject(L"SimplyPRRODriverInfo", &info);
@@ -426,8 +427,14 @@ int main() {
             CHECK(idxD >= 0 && info->GetNParams(idxD) == 7, "#38: ПолучитьОписание має 7 параметрів");
 
             // Однопараметрова форма: ПолучитьОписание(ОписаниеДрайвераXML) — [0] = XML.
+            // Параметри 1..6 — як платформа: з GetParamDefValue.
             tVariant p[7];
             for (auto& v : p) tVarInit(&v);
+            bool allDefaults = true;
+            for (long i = 1; i < 7; ++i) {
+                if (!info->GetParamDefValue(idxD, i, &p[i]) || p[i].vt == VTYPE_EMPTY) allDefaults = false;
+            }
+            CHECK(allDefaults, "#38: параметри 2..7 мають справжні значення за замовчуванням (інакше 1С не прийме пропуск)");
             tVariant ret; tVarInit(&ret);
             info->CallAsFunc(idxD, &ret, p, 7);
             const std::string xml = outStr(p[0]);
