@@ -675,7 +675,7 @@ uapki_fiscal_emulator [port] [--key <p12>] [--pass <pwd>] [--providers <dir>]
 | `--pass` | пароль контейнера | `testpassword` |
 | `--providers` | каталог із `cm-pkcs12_*.dll` | каталог самого exe (`bin/Release`) |
 | `--data` | каталог тест-даних `certs/` + `crls/` | compile-time `tests/data` |
-| `--samples` | каталог еталонів ДПС (`.signed`) для `--canned` | `%PRRO_DOCS_DIR%` або `docs/prro-dps` цього репозиторію |
+| `--samples` | каталог еталонів ДПС (`.signed`) для `--canned` | `%PRRO_DOCS_DIR%\Приклади\Приклади з КЕП` або `docs/prro-dps/originals/Приклади/Приклади з КЕП` цього репозиторію |
 | `--canned` | `/reference` віддає еталон ДПС (`.signed`) замість свіжопідписаного каркаса | вимкнено |
 | `--self-test` | прогнати вбудовані перевірки (сервер НЕ піднімається) і вийти | вимкнено |
 
