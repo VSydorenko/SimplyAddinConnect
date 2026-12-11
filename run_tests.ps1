@@ -677,16 +677,15 @@ else {
     }
 
     # Кейс 5 — крос-валідація ПРРО, лише за наявності еталонів.
-    # Еталони лежать в ОКРЕМОМУ репозиторії github.com/VSydorenko/prro_docs (він публічний).
-    # Порядок пошуку: 1) PRRO_DOCS_DIR; 2) каталог prro_docs ПОРУЧ із цим репо — типова
-    # розкладка, коли обидва клоновано в один батьківський каталог.
+    # Еталони лежать у цьому репо, у docs/prro-dps (документація ДПС, docs/prro-dps/README.md).
+    # Порядок пошуку: 1) PRRO_DOCS_DIR — перевизначення; 2) docs/prro-dps цього репо.
     $prro = $env:PRRO_DOCS_DIR
     if (-not $prro) {
-        $prroSibling = Join-Path (Split-Path $PSScriptRoot -Parent) 'prro_docs'
-        if (Test-Path $prroSibling) { $prro = $prroSibling }
+        $prroInRepo = Join-Path $PSScriptRoot 'docs\prro-dps'
+        if (Test-Path $prroInRepo) { $prro = $prroInRepo }
     }
     if (-not $prro) {
-        Add-Result 'L2/L3' 'native_host case 5' 'SKIP' 'немає еталонів ПРРО: виставте PRRO_DOCS_DIR або клонуйте github.com/VSydorenko/prro_docs поруч із цим репозиторієм'
+        Add-Result 'L2/L3' 'native_host case 5' 'SKIP' 'немає еталонів ПРРО: немає docs/prro-dps і не виставлено PRRO_DOCS_DIR'
     }
     else {
         $argList = @('5', "`"$MainDll`"", "`"$DataDir`"", "`"$BinRelease`"", "`"$prro`"")
@@ -979,7 +978,7 @@ else {
 #
 # Каталог еталонів обчислюється НЕЗАЛЕЖНО від блоку L2/L3 (там $prro — локальна змінна
 # власної гілки скрипту, тягнути її звідти крихко): та сама логіка — $env:PRRO_DOCS_DIR,
-# фолбек на каталог prro_docs поруч із цим репозиторієм.
+# інакше docs/prro-dps цього репо.
 #
 # Свідомо БЕЗ автоматичного вироку — та сама причина, що й у матриці корпусу ЦЗО: правило
 # "яка розбіжність є дефектом, а яка властивістю вхідних даних" — рішення за людиною
@@ -990,8 +989,8 @@ Section 'ЕТАП L4-iit: еталони ДПС очима двох двигун
 
 $prroDocsDir = $env:PRRO_DOCS_DIR
 if (-not $prroDocsDir) {
-    $prroSibling = Join-Path (Split-Path $PSScriptRoot -Parent) 'prro_docs'
-    if (Test-Path $prroSibling) { $prroDocsDir = $prroSibling }
+    $prroInRepo = Join-Path $PSScriptRoot 'docs\prro-dps'
+    if (Test-Path $prroInRepo) { $prroDocsDir = $prroInRepo }
 }
 # @(...) обовʼязково — та сама пастка PS 5.1, що й у корпусі ЦЗО вище: Get-ChildItem на
 # єдиному збігу віддав би скаляр, а не масив з одним елементом.
@@ -1004,7 +1003,7 @@ if ($NoUapki) {
     Add-Result 'L4-iit' 'еталони ДПС × 2 двигуни' 'SKIP' 'режим -NoUapki: крипто-стек UAPKI не збирається'
 }
 elseif (-not $prroDocsDir -or -not (Test-Path $prroDocsDir)) {
-    Add-Result 'L4-iit' 'еталони ДПС × 2 двигуни' 'SKIP' 'немає еталонів ПРРО: виставте PRRO_DOCS_DIR або клонуйте github.com/VSydorenko/prro_docs поруч із цим репозиторієм'
+    Add-Result 'L4-iit' 'еталони ДПС × 2 двигуни' 'SKIP' 'немає еталонів ПРРО: немає docs/prro-dps і не виставлено PRRO_DOCS_DIR'
 }
 elseif ($prroSigned.Count -eq 0) {
     Add-Result 'L4-iit' 'еталони ДПС × 2 двигуни' 'SKIP' "у $prroDocsDir немає *.signed"

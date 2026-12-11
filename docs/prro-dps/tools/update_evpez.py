@@ -1,10 +1,11 @@
 """Конвеєр оновлення документації ЄВПЕЗ із файлів, скачаних із сайту ДПС.
 
-Використання (з кореня репозиторію):
+Використання (з кореня репозиторію; шляхи рахуються від розташування скрипта, тож
+корінь теки документації — docs/prro-dps, на рівень вище за tools/):
 
-    python tools/update_evpez.py            # обробити _incoming/
-    python tools/update_evpez.py --dry-run  # лише показати, що буде зроблено
-    python tools/update_evpez.py --commit   # обробити й закомітити з повідомленням зі «Змісту оновлення»
+    python docs/prro-dps/tools/update_evpez.py            # обробити docs/prro-dps/_incoming/
+    python docs/prro-dps/tools/update_evpez.py --dry-run  # лише показати, що буде зроблено
+    python docs/prro-dps/tools/update_evpez.py --commit   # обробити й закомітити з повідомленням зі «Змісту оновлення»
 
 Що робить:
   1. Визначає кожен файл у _incoming/ за вмістом (назви на сайті ДПС числові).

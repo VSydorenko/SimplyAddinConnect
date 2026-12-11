@@ -67,6 +67,7 @@ powershell -ExecutionPolicy Bypass -File release.ps1 [-DryRun] [-SkipGate] [-Not
 | Відоме відкладене | [docs/tech-debt.md](docs/tech-debt.md) і [issues](https://github.com/VSydorenko/SimplyAddinConnect/issues) |
 | **Coding-агенту** | [AGENTS.md](AGENTS.md), [CLAUDE.md](CLAUDE.md), скіли в `.claude/skills/` |
 | Специфікації протоколів | [docs/ECR_Privat_JSON_Protokol.md](docs/ECR_Privat_JSON_Protokol.md); UAPKI — `extern/uapki/doc/UAPKI-PM-2.0.16.md`; довідково під майбутні драйвери — `docs/ECRCommXBPOS1_Protokol.md`, `docs/POSAPI_Protokol.md` |
+| **Документація ПРРО від ДПС** (неофіційна копія) | [docs/prro-dps/](docs/prro-dps/README.md) — протокол ЄВПЕЗ фіскального сервера ДПС, схеми XSD, приклади й еталони `*.signed` для гейта; оновлюється конвеєром з файлів сайту ДПС. Раніше — репозиторій `prro_docs` (в архіві), issues — з міткою `prro-dps` |
 
 ## Безпека
 

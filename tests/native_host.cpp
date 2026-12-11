@@ -744,7 +744,7 @@ static bool case4_fullChain(const std::wstring& binDir, const std::wstring& data
 // ========================================================================
 // КЕЙС 5 — L3.1 крос-валідація на еталонах ДФС (опційно)
 // ========================================================================
-// Рекурсивний збір *.signed. Еталони ДПС лежать НЕ в корені prro_docs, а трьома рівнями
+// Рекурсивний збір *.signed. Еталони ДПС лежать НЕ в корені docs/prro-dps, а трьома рівнями
 // глибше («…/Єдине вікно…/Приклади/Приклади з КЕП»), тож нерекурсивний пошук у корені завжди
 // давав порожній список -> «SKIP» -> exit 0 -> гейт малював PASS. Порожня перевірка читалась
 // як покриття, тому пошук тепер рекурсивний, а «нічого не знайдено» — окремий статус (skipped).
@@ -772,14 +772,14 @@ static bool case5_crossValidatePrro(const std::wstring& binDir, const std::wstri
     printf("== Case 5: L3.1 крос-валідація еталонів ДПС ==\n");
     skipped = false;
     if (prroDir.empty() || !pathExists(prroDir)) {
-        printf("SKIP (prro_docs недоступний)\n");
+        printf("SKIP (каталог еталонів ДПС недоступний)\n");
         skipped = true;
         return true; // не провал, але й НЕ покриття
     }
     std::vector<std::wstring> files;
     collectSignedRec(prroDir, files);
     if (files.empty()) {
-        printf("SKIP (prro_docs без *.signed файлів)\n");
+        printf("SKIP (у каталозі еталонів ДПС немає *.signed)\n");
         skipped = true;
         return true;
     }

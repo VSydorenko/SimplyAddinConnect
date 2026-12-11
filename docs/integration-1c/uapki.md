@@ -675,7 +675,7 @@ uapki_fiscal_emulator [port] [--key <p12>] [--pass <pwd>] [--providers <dir>]
 | `--pass` | пароль контейнера | `testpassword` |
 | `--providers` | каталог із `cm-pkcs12_*.dll` | каталог самого exe (`bin/Release`) |
 | `--data` | каталог тест-даних `certs/` + `crls/` | compile-time `tests/data` |
-| `--samples` | каталог еталонів ДПС (`.signed`) для `--canned` | `%PRRO_DOCS_DIR%` або каталог `prro_docs` поруч із репозиторієм (github.com/VSydorenko/prro_docs) |
+| `--samples` | каталог еталонів ДПС (`.signed`) для `--canned` | `%PRRO_DOCS_DIR%` або `docs/prro-dps` цього репозиторію |
 | `--canned` | `/reference` віддає еталон ДПС (`.signed`) замість свіжопідписаного каркаса | вимкнено |
 | `--self-test` | прогнати вбудовані перевірки (сервер НЕ піднімається) і вийти | вимкнено |
 
@@ -790,7 +790,7 @@ UAPKI (не вдалось підписати квитанцію/каркас).
 ДПС і з **керованими збоями**. Чому окремий інструмент зі спільним крипто-модулем, а не
 розширення `uapki_fiscal_emulator` — [ADR-0011](../adr/0011-dps-imitation-standalone-tool.md).
 Позначки джерел: **[Опис]** — «Опис АРІ фіскального сервера контролюючого органу (ЄВПЕЗ)»
-(репозиторій `github.com/VSydorenko/prro_docs`); **[споживач]** — рішення або вимір команди
+(`docs/prro-dps`, [README](../prro-dps/README.md)); **[споживач]** — рішення або вимір команди
 `SMP_SimplyConnect`, у цьому репо неперевірюване; **[припущення]** — Опис не задає, обрано свідомо.
 
 **Запуск:** `prro_fs_emulator_x64.exe [port] [--key <p12>] [--pass <pwd>] [--providers <dir>] [--data <dir>] [--self-test]`.
