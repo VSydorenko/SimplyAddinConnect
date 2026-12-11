@@ -14,7 +14,15 @@ const char* const kEquipmentType     = "ФискальныйРегистрато
 // (VTYPE_EMPTY) вона читає як «немає» і кидає «Недостаточно фактических параметров» ще до
 // виклику (виміряно: BAS УНФ 2.0.1.3, 8.3.27.2342, компонента 3.3.0.266). Тому — маркер;
 // семипараметрова форма передає в [1] порожній рядок, з маркером не плутається.
-const char* const kOmitted = "SimplyPRRODriverInfo:omitted";
+// Одне джерело маркера: і для DefaultHelper (UTF-16), і для порівняння (ASCII-копія нижче).
+// Маркер мусить лишатися ASCII — копія робиться посимвольним звуженням.
+constexpr char16_t kOmittedU[] = u"SimplyPRRODriverInfo:omitted";
+
+std::string OmittedAscii() {
+    std::string s;
+    for (const char16_t* c = kOmittedU; *c; ++c) s.push_back(static_cast<char>(*c));
+    return s;
+}
 
 std::string XmlEscape(const std::string& s) {
     std::string out;
@@ -90,7 +98,7 @@ void SimplyPRRODriverInfo::RegisterMethods() {
         Ret([this]() -> std::string { return DriverVersion(); }));
 
     // ⚠️ ДВІ форми під одним іменем. Одне ім'я методу = одна арність, тому метод
-    // зареєстровано з 7 параметрами, а 2..7 мають значення за замовчуванням — маркер kOmitted.
+    // зареєстровано з 7 параметрами, а 2..7 мають значення за замовчуванням — маркер kOmittedU.
     // Пропущені в 1С параметри платформа заповнює з GetParamDefValue. Звідси й розрізнення
     // форм (розкладку звірено з кодом конфігурацій ua і ru):
     //  - однопараметрова: ПолучитьОписание(ОписаниеДрайвераXML[OUT]) — у [1] маркер;
@@ -103,6 +111,7 @@ void SimplyPRRODriverInfo::RegisterMethods() {
     AddFunction(u"GetDescription", u"ПолучитьОписание",
         Ret([this](VH p0, VH p1, VH p2, VH p3, VH p4, VH p5, VH p6) -> bool {
             try {
+                static const std::string kOmitted = OmittedAscii();
                 const bool sevenForm = VariantToString(p1) != kOmitted;
                 if (!sevenForm) {
                     p0 = DescriptionXml();
@@ -123,12 +132,12 @@ void SimplyPRRODriverInfo::RegisterMethods() {
         }),
         std::vector<ParamSpec>{
             ParamSpec{ u"DriverDescription", u"ОписаниеДрайвера", false, {} },
-            ParamSpec{ u"Description", u"Описание", false, DefaultHelper(u"SimplyPRRODriverInfo:omitted") },
-            ParamSpec{ u"EquipmentType", u"ТипОборудования", false, DefaultHelper(u"SimplyPRRODriverInfo:omitted") },
-            ParamSpec{ u"InterfaceRevision", u"РевизияИнтерфейса", false, DefaultHelper(u"SimplyPRRODriverInfo:omitted") },
-            ParamSpec{ u"IntegrationComponent", u"ИнтеграционныйКомпонент", false, DefaultHelper(u"SimplyPRRODriverInfo:omitted") },
-            ParamSpec{ u"MainDriverInstalled", u"ОсновнойДрайверУстановлен", false, DefaultHelper(u"SimplyPRRODriverInfo:omitted") },
-            ParamSpec{ u"DownloadURL", u"URLЗагрузкиДрайвера", false, DefaultHelper(u"SimplyPRRODriverInfo:omitted") } });
+            ParamSpec{ u"Description", u"Описание", false, DefaultHelper(kOmittedU) },
+            ParamSpec{ u"EquipmentType", u"ТипОборудования", false, DefaultHelper(kOmittedU) },
+            ParamSpec{ u"InterfaceRevision", u"РевизияИнтерфейса", false, DefaultHelper(kOmittedU) },
+            ParamSpec{ u"IntegrationComponent", u"ИнтеграционныйКомпонент", false, DefaultHelper(kOmittedU) },
+            ParamSpec{ u"MainDriverInstalled", u"ОсновнойДрайверУстановлен", false, DefaultHelper(kOmittedU) },
+            ParamSpec{ u"DownloadURL", u"URLЗагрузкиДрайвера", false, DefaultHelper(kOmittedU) } });
 
     // Обладнання немає — параметрів підключення теж. Порожня форма налаштувань, щоб
     // обгортки БПО (УстановитьПараметрыДрайвера / ПараметрыДрайвера) не падали.
