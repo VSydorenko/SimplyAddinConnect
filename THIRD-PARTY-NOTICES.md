@@ -46,6 +46,18 @@ rights holder. No ownership over them is claimed.
 The test key is an official **test** key issued by SE "DIIA", expired
 2024-04-05; its password is intentionally public.
 
+**4. `docs/prro-dps/*` — документація ПРРО від ДПС**
+
+Неофіційна копія документації, схем XSD і прикладів, опублікованих Державною
+податковою службою України (tax.gov.ua), конвертована в Markdown для читання й
+звірки. Першоджерело й правовласник — ДПС; MIT на ці матеріали не поширюється.
+Під MIT — лише власний конвеєр конвертації `docs/prro-dps/tools/`.
+
+Unofficial copy of PRRO documentation, XSD schemas and samples published by the
+State Tax Service of Ukraine (tax.gov.ua). The source and rights holder is the
+State Tax Service; MIT does not cover these materials, only the conversion
+tooling in `docs/prro-dps/tools/`.
+
 ---
 
 ## Зведення
