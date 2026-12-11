@@ -594,7 +594,7 @@
 	Возврат КодироватьJSON(П);
 КонецФункции
 
-// Холістичний вердикт VERIFY — signatureInfos[0].status (uapki.md §4.5); statusSignature НЕ критерій.
+// Критерій прийняття VERIFY — signatureInfos[0].status (docs/integration-1c/uapki.md §4.5); statusSignature НЕ критерій.
 &НаКлиенте
 Функция СтатусПодписиUAPKI(Знач Стр)
 	Инфо = ПервыйЭлемент(ПолеРезультатаUAPKI(Стр, "signatureInfos"));
