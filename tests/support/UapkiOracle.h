@@ -1,9 +1,9 @@
 #pragma once
 // UapkiOracle — крипто-частина тестових HTTP-оракулів (uapki_fiscal_emulator,
 // prro_fs_emulator): статично злінковане ядро UAPKI через process()/json_free().
-// Винесено з tests/uapki_fiscal_emulator.cpp БЕЗ зміни логіки (спека
-// docs/superpowers/specs/2026-09-23-prro-fs-emulator-design.md §9).
-// UAPKI — процесний singleton (одне сховище, один обраний ключ), тому модуль —
+// Винесено з tests/uapki_fiscal_emulator.cpp БЕЗ зміни логіки: критерій прийняття VERIFY
+// живе в одному місці, а не у двох копіях (docs/integration-1c/uapki.md §4.5).
+// У цьому exe ядро UAPKI — один екземпляр (одне сховище, один обраний ключ), тому модуль —
 // набір вільних функцій над внутрішнім станом, а не клас з екземплярами.
 // Усі функції потокобезпечні: process() серіалізується внутрішнім м'ютексом.
 #include <string>

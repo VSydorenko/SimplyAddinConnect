@@ -107,12 +107,12 @@ private:
     void StopReadThread();
 
     // state(false) ровно один раз на разрыв И только если ранее доставлен state(true)
-    // (контракт §4.1 п.5; гейт m_upDelivered против фантомного/раннего state(false)).
+    // (контракт транспорту, device-core.md §3.1 п.5; гейт m_upDelivered против фантомного/раннего state(false)).
     void EmitStateDown();
 
     // Приватные переменные
     std::string m_portName;
-    std::atomic<HANDLE> m_portHandle;   // атомарный: Close сбрасывает, reader читает (§4.1 п.3)
+    std::atomic<HANDLE> m_portHandle;   // атомарный: Close сбрасывает, reader читает (device-core.md §3.1 п.3)
     int m_baudRate;
     int m_dataBits;
     char m_parity;
@@ -121,14 +121,14 @@ private:
     // Флаги состояния
     std::atomic<bool> m_isOpen;
     std::atomic<bool> m_threadRunning;
-    // #C6/#C10: «state(true) доставлен в текущем цикле». Ставится РОВНО перед
+    // «state(true) доставлен в текущем цикле». Ставится РОВНО перед
     // callback(true); EmitStateDown эмитит state(false) только при exchange(false)==true,
-    // что даёт up-gate (нет state(false) без state(true)) и exactly-once (§4.1 п.5).
+    // что даёт up-gate (нет state(false) без state(true)) и exactly-once (device-core.md §3.1 п.5).
     std::atomic<bool> m_upDelivered;
 
     // Потоки и синхронизация
     std::thread m_readThread;
-    std::mutex m_writeMutex;   // сериализует Send и защищает Close-порядок (§4.1 п.2)
+    std::mutex m_writeMutex;   // сериализует Send и защищает Close-порядок (device-core.md §3.1 п.2)
 
     // Обратные вызовы
     DataReceivedCallback m_dataReceivedCallback;

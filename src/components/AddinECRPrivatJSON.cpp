@@ -36,7 +36,7 @@ void AddinECRPrivatJSON::RegisterMethods() {
             catch (const std::exception& e) { REPORT_ERROR(std::string("Помилка Disconnect: ") + e.what()); }
         })));
 
-    // Подключен = «термінал підтвердив готовність», а не «сокет відкритий» (спека §4.9.4):
+    // Подключен = «термінал підтвердив готовність», а не «сокет відкритий» (ecrprivatjson.md §5.2):
     // «сокет є, а термінал не чує» касі нічим не корисний.
     AddFunction(u"IsConnected", u"Подключен",
         Ret([this]() -> bool { return driver_.IsReady(); }));
@@ -86,7 +86,7 @@ void AddinECRPrivatJSON::RegisterMethods() {
         },
         std::vector<ParamSpec>{ ParamSpec{ u"invoiceNumber", u"НомерЧека", true, {} } });
 
-    // --- Звіти для звірки з обліковою системою (спека §5.17/§5.18) -----------
+    // --- Звіти для звірки з обліковою системою (протокол §5.17/§5.18) -----------
     // merchantId необов'язковий (дефолт "0" — усі мерчанти за замовчуванням).
     AddFunction(u"Audit", u"ХОтчет",
         [this, runSync](VH merchantId) {

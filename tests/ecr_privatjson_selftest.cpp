@@ -212,9 +212,9 @@ static void TestJobEngine() {
     CHECK(eng2.State() == JobState::Error, "JobEngine: виняток у op → Error");
 }
 
-// №12: два викликачі Start (ExecuteInternal і dispatcher-хук) на завершеному джобі.
+// Два викликачі Start (ExecuteInternal і dispatcher-хук) на завершеному джобі.
 // Без startMutex_ обидва пройдуть перевірку стану, обидва зроблять join того самого
-// потоку й присвоєння joinable-потоку -> std::terminate (спека §2.2).
+// потоку й присвоєння joinable-потоку -> std::terminate (ecrprivatjson.md §6.1).
 static void TestJobEngineStartRace() {
     for (int iter = 0; iter < 100; ++iter) {
         JobEngine eng;
@@ -332,7 +332,7 @@ static bool WaitFor(F cond, int timeoutMs = 15000) {
     return cond();
 }
 
-// Безпечний доступ до payload.outcome (рев'ю Task 5: діагностованість гейта).
+// Безпечний доступ до payload.outcome (діагностованість гейта нової оплати).
 // Прямий OutcomeObj(env).value(...) на конверті БЕЗ ключа "outcome" кидає
 // nlohmann::json::type_error 306, і main() його не ловить: процес падає ДО того, як
 // CHECK надрукує [FAIL] з іменем перевірки. Тобто регресія, що прибирає ключ, у гейті
@@ -349,7 +349,7 @@ static nlohmann::json OutcomeOf(EcrPrivatJsonDriver& drv) {
     return OutcomeObj(drv.InquireLastOutcome());
 }
 
-// №15: після реконекту Ready дає лише протокольний Ping, а не відкритий сокет.
+// Після реконекту Ready дає лише протокольний Ping, а не відкритий сокет.
 static void TestPingAfterReconnect() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     CHECK(emu.Start(), "PingReconnect: емулятор стартував");
@@ -381,7 +381,7 @@ static void TestPingAfterReconnect() {
     emu.Stop();
 }
 
-// №16: silence монополії - Подключен=Ложь весь час, операції відбиваються 18, Ping повторюється.
+// Silence монополії - Подключен=Ложь весь час, операції відбиваються 18, Ping повторюється.
 static void TestSilenceAfterReconnect() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     emu.OnRequest("Purchase", [&st](const nlohmann::json&) {
@@ -398,8 +398,7 @@ static void TestSilenceAfterReconnect() {
     const int purchasesBefore = st.purchases.load();
     emu.DropConnection();
     CHECK(WaitFor([&]{ return !drv.IsReady(); }), "Silence: Ready знято");
-    // ⚠️ Дефект брифу (виправлено за вказівкою координатора 2026-09-14): між обривом і
-    // Purchase() тут стояло лише очікування !IsReady() (~20 мс). Але DeviceSession-супервізор
+    // ⚠️ Між обривом і Purchase() недостатньо лише очікування !IsReady() (~20 мс): DeviceSession-супервізор
     // (ReconnectLoop, DeviceSession.cpp) робить БЕЗУМОВНИЙ backoff-сон
     // (cfg.reconnectDelayMs=1000 мс, DeviceSession.h:37) ПЕРЕД самою першою спробою Close->Open —
     // це не ретрай після невдачі, а затримка перед першою спробою. У момент виклику Purchase()
@@ -407,7 +406,7 @@ static void TestSilenceAfterReconnect() {
     // NOT_CONNECTED замість RECONNECTING - тест перевіряв би не той стан. Той самий механізм,
     // що вже врахований у TestThreeStatesThreeCodes (сценарій в) - тут застосовано той самий
     // рецепт: дочекатися реального перепідключення сокета, тоді перевіряти RECONNECTING.
-    // Доказ стану - ПАРА предикатів (спека §6.5): один лише !IsReady() правдивий і в
+    // Доказ стану - ПАРА предикатів (testing-rules.md, правило 2): один лише !IsReady() правдивий і в
     // Connecting, і в Disconnected - для Connecting потрібні ОБИДВА: IsConnected()==true
     // (сокет перепідключився) і !IsReady() (термінал мовчить, монополія).
     for (int i = 0; i < 1000 && !drv.IsConnected(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -426,7 +425,7 @@ static void TestSilenceAfterReconnect() {
     emu.Stop();
 }
 
-// №17: deviceBusy на Ping = «живий, зайнятий нашою операцією» -> теж Ready.
+// DeviceBusy на Ping = «живий, зайнятий нашою операцією» -> теж Ready.
 static void TestPingBusyIsReady() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     // Перший Ping після реконекту отримує deviceBusy (термінал веде операцію).
@@ -447,7 +446,7 @@ static void TestPingBusyIsReady() {
 }
 
 // Хендшейк Connect() приймає deviceBusy нарівні з Response - те саме рішення, що в EnsureReady
-// (рев'ю гілки, фінальний раунд). Сценарій оператора: каса дістала код 17, касир тисне
+// Сценарій оператора: каса дістала код 17, касир тисне
 // Отключить/Подключить, поки термінал ще тримає нерозв'язану транзакцію. EnsureReady такий
 // стан приймав («живий, зайнятий»), а Connect - ні, і ручне перепідключення провалювалось
 // цілком, хоча автоматичний реконект той самий стан проходив.
@@ -468,16 +467,14 @@ static void TestConnectAcceptsBusyHandshake() {
     emu.Stop();
 }
 
-// №23: Ready з мертвої епохи не записується - інакше прапорець завис би на мертвому сокеті.
-// №23: Ready з мертвої епохи не записується - інакше прапорець завис би на мертвому сокеті.
+// Ready з мертвої епохи не записується - інакше прапорець завис би на мертвому сокеті.
 //
-// ⚠️ Предикат ОНОВЛЕНО (рев'ю Task 4, спека §4.9.1/§4.9.2, 2026-09-14). Предикат першої редакції
-// «немає двох ready підряд» був істинний і З ДЕФЕКТОМ епохи, і без нього: із дефектом Ready на
-// мертвому сокеті просто ЗАСТРЯГАЄ (жодного НОВОГО ready взагалі не буде, up=true побачить
-// needReady==false і Ping на новому сокеті не зробить) - тому «двох підряд» і не траплялось.
-// Предикат не розрізняв нічого (40 прогонів без жодного FAIL - задокументовано в task-4-report.md).
+// ⚠️ Предикат «немає двох ready підряд» не годиться: він істинний і З дефектом епохи, і без
+// нього - із дефектом Ready на мертвому сокеті просто ЗАСТРЯГАЄ (жодного НОВОГО ready взагалі
+// не буде, up=true побачить needReady==false і Ping на новому сокеті не зробить), тому «двох
+// підряд» і не траплялось: такий предикат не розрізняв би нічого.
 //
-// Новий предикат архітектора: після обриву Ready настає ЛИШЕ ПІСЛЯ НОВОГО Ping НА НОВОМУ сокеті -
+// Правильний предикат: після обриву Ready настає ЛИШЕ ПІСЛЯ НОВОГО Ping НА НОВОМУ сокеті -
 // емулятор бачить >= 2 PingDevice, і фінальний ready іде СТРОГО після другого. Перший Ping отримує
 // відповідь і одразу вмирає (DropAfterNextResponse) - якщо Ready застряг би одразу після нього
 // (дефект епохи), другого Ping ніколи не буде, і ready лишиться "після першого" назавжди.
@@ -486,9 +483,8 @@ static void TestConnectAcceptsBusyHandshake() {
 // обидва порядки легальні. У порядку «джоб першим» обидва (старий і новий код) поводяться
 // однаково (короткий ready перед connecting, епоха коректно росте на виході з Ready - це НІКОЛИ
 // не було дефектом). Дефект проявляється ЛИШЕ в порядку «хук першим»: Connecting->Connecting
-// без інкременту епохи (стара редакція) дає застряглий Ready. Тому негативна верифікація тут,
-// як і зазначено в спеці, ІМОВІРНІСНА - детермінований варіант (№23-біс, шов
-// SetBeforeReadyHookForTest) заплановано в Task 5.
+// без інкременту епохи дає застряглий Ready. Тому негативна верифікація тут ІМОВІРНІСНА;
+// детермінований варіант - TestLinkEpochStaleReadyDeterministic (шов SetBeforeReadyHookForTest).
 static void TestLinkEpochRejectsStaleReady() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     CHECK(emu.Start(), "LinkEpoch: емулятор стартував");
@@ -518,13 +514,10 @@ static void TestLinkEpochRejectsStaleReady() {
     CHECK(st.pings.load() >= pingsAfterConnect + 2,
           "LinkEpoch: фінальний ready настав після ДРУГОГО PingDevice, не першого (мертвий сокет)");
 
-    // Замінює старий CHECK «немає двох ready підряд» (рев'ю Task 4, фікс-раунд 2): той нічого
-    // не доводив і за новим предикатом (сам архітектор упав на ньому в гейті - task-4-report.md,
-    // фікс-раунд 1). Новий інваріант - те, що ГАРАНТУЄ серіалізація linkEmitMutex_ (спека §4.9.3,
-    // фікс-раунд 2): порядок подій connection = порядок переходів, тож стан ОСТАННЬОЇ отриманої
-    // події відповідає ПОТОЧНОМУ стану - інверсія журналу (ready останнім при фактичному
-    // Connecting) неможлива. Негативна верифікація (без linkEmitMutex_) - імовірнісна, як і
-    // раніше: task-4-report.md фіксує спостережену частоту.
+    // Інваріант - те, що ГАРАНТУЄ серіалізація linkEmitMutex_ (ecrprivatjson.md §6.1): порядок
+    // подій connection = порядок переходів, тож стан ОСТАННЬОЇ отриманої події відповідає
+    // ПОТОЧНОМУ стану - інверсія журналу (ready останнім при фактичному Connecting) неможлива.
+    // Негативна верифікація (без linkEmitMutex_) - імовірнісна.
     {
         std::lock_guard<std::mutex> lk(evMutex);
         CHECK(!states.empty() && ((states.back() == "ready") == drv.IsReady()),
@@ -535,15 +528,14 @@ static void TestLinkEpochRejectsStaleReady() {
     emu.Stop();
 }
 
-// №23-біс: епоха зв'язку, ДЕТЕРМІНОВАНО (рев'ю Task 4, I1; рекомендація архітектора - шов
-// SetBeforeReadyHookForTest, спека design.md рядок 1027).
+// Епоха зв'язку, ДЕТЕРМІНОВАНО (шов SetBeforeReadyHookForTest).
 //
-// №23 ловить дефект I1 лише в переплетенні потоків «хук пише Connecting РАНІШЕ за джоб Ready» -
-// це один із ДВОХ легальних порядків, тест його не контролює (звідси 3 FAIL із 15 у негативній
-// верифікації I1, а не 15 із 15 - див. task-4-report.md). Тут переплетення ПРИМУШУЄМО хуком:
-// SetBeforeReadyHookForTest кличеться в EnsureReady МІЖ отриманням Response на Ping і
-// SetLinkState(Ready, "", epoch) - точнісінько у вікні, де стара редакція коду відкидала б
-// інкремент епохи (стан уже Connecting, друга транзиція Connecting->Connecting).
+// TestLinkEpochRejectsStaleReady ловить дефект епохи лише в переплетенні потоків «хук пише
+// Connecting РАНІШЕ за джоб Ready» - це один із ДВОХ легальних порядків, тест його не контролює
+// (негативна верифікація дефекту давала лише частину червоних прогонів). Тут переплетення
+// ПРИМУШУЄМО хуком: SetBeforeReadyHookForTest кличеться в EnsureReady МІЖ отриманням Response на
+// Ping і SetLinkState(Ready, "", epoch) - точнісінько у вікні, де код без інкременту епохи
+// на транзиції Connecting->Connecting пропустив би застарілий Ready.
 static void TestLinkEpochStaleReadyDeterministic() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     CHECK(emu.Start(), "LinkEpochBis: емулятор стартував");
@@ -559,12 +551,12 @@ static void TestLinkEpochStaleReadyDeterministic() {
 
     // Хук: точно в момент, коли відновлювальний Ping ЩОЙНО отримав відповідь (стан УСЕ ЩЕ
     // Connecting - SetLinkState(Ready, epoch) іще не викликано), тест сам рве з'єднання ЗНОВУ.
-    // Це друга, дефектна транзиція I1: Connecting -> Connecting (стан не змінюється, подія не
+    // Це друга, дефектна транзиція: Connecting -> Connecting (стан не змінюється, подія не
     // емітується - тому спостерігати її напряму через events нічим, лише через побічний ефект
     // на epoch).
     //
     // ⚠️ Чекаємо ЗМІНИ drv.LinkEpoch() - ТОГО САМОГО значення, яке guard у SetLinkState
-    // звіряє - а НЕ !drv.IsConnected() (рев'ю Task 4, фікс-раунд 2: щілина в детермінізмі).
+    // звіряє - а НЕ !drv.IsConnected() (інакше в детермінізмі лишається щілина).
     // IsConnected() відбиває СИНХРОННИЙ стан DeviceSession (reader-потік), тоді як виклик
     // нашого хука стану (а отже й ++linkEpoch_ у SetLinkState(Connecting)) лише СТАВИТЬСЯ
     // в чергу й виконується АСИНХРОННО на dispatcher-потоці. Запас у 3-4 порядки практично
@@ -585,11 +577,11 @@ static void TestLinkEpochStaleReadyDeterministic() {
     // інша, без жодного вікна гонки.
     CHECK(drv.LinkEpoch() != epochBeforeSecondDrop,
           "LinkEpochBis: епоха з'єднання просунулась (друга транзиція зареєстрована)");
-    // Ключова перевірка I1: одразу після виходу з ЦЬОГО циклу EnsureReady, Ready НЕ повинен
-    // бути записаний зі старою (знятою ДО хука) епохою - guard має її відкинути. Це і є
-    // дефект I1, зловлений детерміновано: без фіксу епоха не зрушила б, і Ready записався б
+    // Ключова перевірка: одразу після виходу з ЦЬОГО циклу EnsureReady, Ready НЕ повинен
+    // бути записаний зі старою (знятою ДО хука) епохою - guard має її відкинути. Це дефект
+    // епохи, зловлений детерміновано: без інкременту епоха не зрушила б, і Ready записався б
     // на вже мертвому сокеті.
-    CHECK(!drv.IsReady(), "LinkEpochBis: Ready НЕ записано зі старою епохою (дефект I1 відсутній)");
+    CHECK(!drv.IsReady(), "LinkEpochBis: Ready НЕ записано зі старою епохою (дефекту епохи немає)");
 
     // Зрештою (після реального реконекту й НОВОГО Ping на НОВОМУ сокеті) зв'язок відновлюється.
     drv.SetBeforeReadyHookForTest(nullptr);   // прибрати хук - далі звичайний потік без утручань
@@ -599,7 +591,7 @@ static void TestLinkEpochStaleReadyDeterministic() {
     emu.Stop();
 }
 
-// №6: SendFailed при ЖИВОМУ з'єднанні - з'ясування одразу, факти в тому ж виклику.
+// SendFailed при ЖИВОМУ з'єднанні - з'ясування одразу, факти в тому ж виклику.
 // Шов ламає рівно відправку Purchase (кодом, що НЕ закриває сокет), тож реконекту не буде
 // й хук стану ніколи б не спрацював - саме цей шлях і перевіряємо.
 static void TestSendFailedResolvesInline() {
@@ -643,7 +635,7 @@ static void TestSendFailedResolvesInline() {
     emu.Stop();
 }
 
-// №7: термінал не звільнився до ліміту - чесний TERMINAL_BUSY, канал усе одно відкрито.
+// Термінал не звільнився до ліміту - чесний TERMINAL_BUSY, канал усе одно відкрито.
 static void TestTerminalBusyUntilLimit() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     st.statusCode.store(10);                     // «виконується» - і так завжди
@@ -662,7 +654,7 @@ static void TestTerminalBusyUntilLimit() {
     CHECK(!env.ok && env.code == "UNKNOWN_OUTCOME", "TerminalBusy: операція -> код 17");
     CHECK(OutcomeObj(env).value("reason", std::string{}) == "TIMEOUT", "TerminalBusy: reason=TIMEOUT");
 
-    // Знімок читаємо ОКРЕМО, а не з env: Timeout ставить desync, тож за повним критерієм §4.2
+    // Знімок читаємо ОКРЕМО, а не з env: Timeout ставить desync, тож за повним критерієм (ecrprivatjson.md §6.7)
     // синхронного очікування немає - 17 повертається негайно, а з'ясування йде після реконекту
     // (крок 0 Ping -> крок 1 полінг). Ліміт спокою скорочено швом до 2 с.
     CHECK(WaitFor([&]{ return OutcomeOf(drv).value("state", std::string{}) == "resolved"; }, 30000),
@@ -680,7 +672,7 @@ static void TestTerminalBusyUntilLimit() {
     emu.Stop();
 }
 
-// №13: самозцілення - намір є, джоба немає, зв'язок живий; InquireLastOutcome запускає роботу.
+// Самозцілення - намір є, джоба немає, зв'язок живий; InquireLastOutcome запускає роботу.
 static void TestSelfHealingFromInquire() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     CHECK(emu.Start(), "SelfHeal: емулятор стартував");
@@ -688,7 +680,7 @@ static void TestSelfHealingFromInquire() {
     EcrPrivatJsonDriver drv;
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "SelfHeal: Connect");
 
-    // Вікно спеки §4.4: MarkPending без старту джоба (шов) - Pending, з якого нікому вийти.
+    // Вікно (ecrprivatjson.md §6.6): MarkPending без старту джоба (шов) - Pending, з якого нікому вийти.
     drv.MarkPendingForTest("Purchase", "100.51", "TIMEOUT");
     CHECK(OutcomeOf(drv).value("state", std::string{}) != "none", "SelfHeal: намір зафіксовано");
 
@@ -701,12 +693,11 @@ static void TestSelfHealingFromInquire() {
     emu.Stop();
 }
 
-// №13-біс: джоб відновлення з'ясовує НАМІР, ЩО ІСНУЄ НА МОМЕНТ ГОТОВНОСТІ (рев'ю гілки,
-// фінальний раунд). Гонка: обрив посеред оплати -> RAII-join поллера забирає до ~3.5 с ->
+// Джоб відновлення з'ясовує НАМІР, ЩО ІСНУЄ НА МОМЕНТ ГОТОВНОСТІ. Гонка: обрив посеред оплати -> RAII-join поллера забирає до ~3.5 с ->
 // супервізор устигає реконектитись раніше, і хук up=true стартує джоб ЩЕ ДО MarkPending. Джоб
 // стартує з поколінням 0 (наміру ще немає); потік операції фіксує намір поколінням 1, а його
-// EnsureRecoveryRunning() повертає false - джоб уже йде. Стара редакція звіряла покоління,
-// ЗАХОПЛЕНЕ НА СТАРТІ, бачила 1 != 0 і виходила Ok(): Pending лишався без виконавця, і каса
+// EnsureRecoveryRunning() повертає false - джоб уже йде. Джоб, що звіряв би покоління,
+// ЗАХОПЛЕНЕ НА СТАРТІ, бачив би 1 != 0 і виходив Ok(): Pending лишався без виконавця, і каса
 // діставала 17 зі state:"pending" замість готового знімка.
 //
 // Відтворюємо ДЕТЕРМІНОВАНО, без гонки потоків: хук SetBeforeReadyHookForTest виконується
@@ -735,8 +726,8 @@ static void TestRecoveryJobTakesCurrentIntent() {
 
     // Ключова перевірка. Чек у цьому тесті запитує ЛИШЕ CaptureOutcome (інших викликів немає),
     // тож лічильник емулятора - прямий доказ, що джоб узявся за СВІЖИЙ намір. Спостерігаємо
-    // саме його, а не InquireLastOutcome: той САМ запускає самозцілення (№13) і замаскував би
-    // дефект. На старій редакції джоб виходить Ok(), лічильник не рухається - CHECK падає.
+    // саме його, а не InquireLastOutcome: той САМ запускає самозцілення (TestSelfHealingFromInquire) і замаскував би
+    // дефект. Якщо джоб виходить Ok(), лічильник не рухається - CHECK падає.
     CHECK(WaitFor([&]{ return st.receipts.load() >= receiptsBefore + 1; }, 20000),
           "FreshIntent: джоб з'ясував долю свіжого наміру (чек запитано)");
     drv.SetBeforeReadyHookForTest(nullptr);
@@ -749,7 +740,7 @@ static void TestRecoveryJobTakesCurrentIntent() {
     emu.Stop();
 }
 
-// №25: Отключить під backoff-сном джоба. Без SleepInterruptible Disconnect висів би на
+// Отключить під backoff-сном джоба. Без SleepInterruptible Disconnect висів би на
 // recoveryJob_.Join() до кінця інтервалу (до 15 с) - саме в центральному сценарії монополії.
 //
 // ⚠️ Тест мусить зловити джоб САМЕ У СНІ. Якщо кликати Отключить одразу після першого Ping,
@@ -772,7 +763,7 @@ static void TestDisconnectInterruptsBackoff() {
     // ⚠️ Це НЕ друга ітерація ОДНОГО EnsureReady з backoff, подвоєним до 2000 мс, як
     // припускав план. Кожен Timeout Ping усередині EnsureReady сам по собі вмикає примусовий
     // реконект DeviceSession-супервізора (DoRequest виставляє reconnectRequested_=true на
-    // БУДЬ-ЯКОМУ primary-таймауті, включно з нашим власним Ping - DeviceSession.cpp:220-222).
+    // БУДЬ-ЯКОМУ primary-таймауті, включно з нашим власним Ping - DeviceSession::DoRequest).
     // Цей реконект рве з'єднання ПОСЕРЕД сну першого виклику: умова циклу IsConnected()
     // провалюється, виклик виходить (EXIT loop-cond false), а наступний up=true від хука
     // стартує СВІЖИЙ EnsureReady із backoff, знову скинутим на kReconnectDelayMs=1000 мс.
@@ -787,7 +778,7 @@ static void TestDisconnectInterruptsBackoff() {
     drv.Disconnect();
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - t0).count();
-    // Поріг 300 мс (не 1000, як у плані): Отключить кличеться приблизно на 60-й мс свіжого
+    // Поріг 300 мс, а не 1000: Отключить кличеться приблизно на 60-й мс свіжого
     // 1000-мілісекундного сну (див. коментар вище), тож БЕЗ SleepInterruptible лишається
     // чекати ще ~940 мс - це МЕНШЕ за 1000, і старий поріг тому не ловив дефект узагалі
     // (тест зеленів в обох станах). Виміряно емпірично (2026-09-14): з SleepInterruptible
@@ -797,7 +788,7 @@ static void TestDisconnectInterruptsBackoff() {
     emu.Stop();
 }
 
-// №2 + №3: обрив у польоті -> 17 негайно (pending, facts=null); після реконекту фоновий
+// Обрив у польоті -> 17 негайно (pending, facts=null); після реконекту фоновий
 // джоб дочікується спокою й робить знімок -> resolved, рівно одна подія outcome.
 static void TestOutcomeAfterReconnect() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
@@ -821,35 +812,35 @@ static void TestOutcomeAfterReconnect() {
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "OutcomeReconnect: Connect");
 
     ResultEnvelope env = drv.Purchase("100.51");
-    CHECK(!env.ok && env.code == "UNKNOWN_OUTCOME", "OutcomeReconnect(№2): 17 повернуто до реконекту");
+    CHECK(!env.ok && env.code == "UNKNOWN_OUTCOME", "OutcomeReconnect(до реконекту): 17 повернуто до реконекту");
     {
         const auto oc = OutcomeObj(env);
-        CHECK(oc.value("state", std::string{}) == "pending", "OutcomeReconnect(№2): state=pending");
-        CHECK(oc["facts"].is_null(), "OutcomeReconnect(№2): facts=null, поки доля невідома");
-        CHECK(oc.value("reason", std::string{}) == "DISCONNECTED", "OutcomeReconnect(№2): reason=DISCONNECTED");
-        CHECK(oc.value("channelConnected", true) == false, "OutcomeReconnect(№2): channelConnected=false");
+        CHECK(oc.value("state", std::string{}) == "pending", "OutcomeReconnect(до реконекту): state=pending");
+        CHECK(oc["facts"].is_null(), "OutcomeReconnect(до реконекту): facts=null, поки доля невідома");
+        CHECK(oc.value("reason", std::string{}) == "DISCONNECTED", "OutcomeReconnect(до реконекту): reason=DISCONNECTED");
+        CHECK(oc.value("channelConnected", true) == false, "OutcomeReconnect(до реконекту): channelConnected=false");
     }
 
     // Реконект -> Ping -> Ready -> полінг статусу. Відпускаємо термінал після кількох полінгів.
-    CHECK(WaitFor([&]{ return drv.IsReady(); }, 20000), "OutcomeReconnect(№3): зв'язок відновлено Ping-ом");
+    CHECK(WaitFor([&]{ return drv.IsReady(); }, 20000), "OutcomeReconnect(після реконекту): зв'язок відновлено Ping-ом");
     const int pollsAtReady = st.statusPolls.load();
     CHECK(WaitFor([&]{ return st.statusPolls.load() >= pollsAtReady + 2; }),
-          "OutcomeReconnect(№3): джоб полить статус");
+          "OutcomeReconnect(після реконекту): джоб полить статус");
     st.statusCode.store(0);                        // термінал звільнився
 
     CHECK(WaitFor([&]{ return OutcomeOf(drv).value("state", std::string{}) == "resolved"; }),
-          "OutcomeReconnect(№3): знімок зроблено (resolved)");
+          "OutcomeReconnect(після реконекту): знімок зроблено (resolved)");
     const auto oc = OutcomeOf(drv);
-    CHECK(oc.value("terminalIdle", false) == true, "OutcomeReconnect(№3): terminalIdle=true");
+    CHECK(oc.value("terminalIdle", false) == true, "OutcomeReconnect(після реконекту): terminalIdle=true");
     CHECK(oc["facts"].is_object() && oc["facts"].value("rrn", std::string{}) == "555000111",
-          "OutcomeReconnect(№3): факти чека у знімку");
-    CHECK(oc.value("generation", 0ull) == 1ull, "OutcomeReconnect(№3): generation=1 (перше питання)");
-    CHECK(outcomeEvents.load() == 1, "OutcomeReconnect(№3): подія outcome рівно одна");
+          "OutcomeReconnect(після реконекту): факти чека у знімку");
+    CHECK(oc.value("generation", 0ull) == 1ull, "OutcomeReconnect(після реконекту): generation=1 (перше питання)");
+    CHECK(outcomeEvents.load() == 1, "OutcomeReconnect(після реконекту): подія outcome рівно одна");
     drv.Disconnect();
     emu.Stop();
 }
 
-// №19: id каси проходить у знімок прозоро й забирається ОДНОРАЗОВО - друга операція
+// Id каси проходить у знімок прозоро й забирається ОДНОРАЗОВО - друга операція
 // без сеттера не має успадкувати чужий ключ (інакше 1С зшила б не ту транзакцію).
 static void TestRequestIdIsOneShot() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
@@ -896,7 +887,7 @@ static void TestRequestIdIsOneShot() {
     emu.Stop();
 }
 
-// №8: Отключить посеред Pending з активним джобом - без падінь і зависань; знімок переживає
+// Отключить посеред Pending з активним джобом - без падінь і зависань; знімок переживає
 // перепідключення (Connect НЕ скидає lastOutcome_: факти належать операції, не сесії).
 static void TestDisconnectDuringPending() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
@@ -928,7 +919,7 @@ static void TestDisconnectDuringPending() {
     emu.Stop();
 }
 
-// №9: повторний обрив УЖЕ під час з'ясування. Перший джоб виходить ABORTED саме через
+// Повторний обрив УЖЕ під час з'ясування. Перший джоб виходить ABORTED саме через
 // Disconnected від PollStatusOnce (покоління не мінялось, closing_ не ставився); після
 // другого реконекту хук бачить Pending -> джоб знову з кроку 0. Знімок один.
 static void TestSecondDropDuringCapture() {
@@ -968,7 +959,7 @@ static void TestSecondDropDuringCapture() {
     emu.Stop();
 }
 
-// №14: Stopped як тригер. Сесію зупиняє інший потік під час синхронної операції -
+// Stopped як тригер. Сесію зупиняє інший потік під час синхронної операції -
 // FinishPendingLocked завершує запит статусом Stopped, а термінал МІГ устигнути.
 static void TestStoppedIsTrigger() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
@@ -994,11 +985,11 @@ static void TestStoppedIsTrigger() {
     CHECK(OutcomeObj(env).value("reason", std::string{}) == "STOPPED", "Stopped: reason=STOPPED");
     CHECK(OutcomeObj(env).value("state", std::string{}) == "pending", "Stopped: state=pending");
 
-    // Ручний реконект із 1С (спека §4.4в): Connect бачить Pending і запускає з'ясування сам.
+    // Ручний реконект із 1С (ecrprivatjson.md §6.6): Connect бачить Pending і запускає з'ясування сам.
     drv.Disconnect();
     CHECK(drv.Connect(conn), "Stopped: повторний Connect");
     CHECK(WaitFor([&]{ return OutcomeOf(drv).value("state", std::string{}) == "resolved"; }),
-          "Stopped: після Connect джоб зробив знімок (§4.4в)");
+          "Stopped: після Connect джоб зробив знімок");
     drv.Disconnect();
     emu.Stop();
 }
@@ -1035,9 +1026,9 @@ static void TestDriverPurchaseHappy() {
     emu.Stop();
 }
 
-// ---- Реальний термінал строгий до складу params (інцидент 2026-08-29, Newland N950) ----
+// ---- Реальний термінал строгий до складу params (Newland N950) ----
 // Перша оплата на реальному N950 → {"code":"1000","description":"Введіть discount"}:
-// драйвер слав лише amount. Спека §5.1.1: запит Purchase містить amount+discount+
+// драйвер слав лише amount. Протокол §5.1.1: запит Purchase містить amount+discount+
 // merchantId+facepay; §5.2.1: Refund — amount+discount+merchantId+rrn. subMerchant
 // дозволено слати ЛИШЕ після реєстрації субмерчанта в банку — за замовчуванням
 // поля НЕ має бути. Емулятор тут валідує запит так само строго, як термінал.
@@ -1086,7 +1077,7 @@ static void TestDriverStrictTerminalParams() {
 }
 
 // ---- Звіти для звірки з обліковою системою: Audit (X-баланс) і Verify (Звірка/Z) ----
-// Спека §5.17/§5.18: обидва запити — {merchantId}; відповідь — {receipt, responseCode}.
+// Протокол §5.17/§5.18: обидва запити — {merchantId}; відповідь — {receipt, responseCode}.
 static void TestDriverReports() {
     TerminalEmulator emu;
     emu.OnRequest("PingDevice", [](const nlohmann::json&){ return R"({"method":"PingDevice","step":0,"params":{"responseCode":"0000"},"error":false,"errorDescription":""})"; });
@@ -1289,8 +1280,8 @@ static void TestDriverCancelNoWedge() {
     emu.Stop();
 }
 
-// Дефект 1.2 спеки: після desync драйвер віддавав результат ЧУЖОГО чека як результат
-// операції. Емулятор: Purchase мовчить (-> Timeout+desync), GetReceiptInfo віддає завідомо
+// Після desync результат ЧУЖОГО чека не повинен ставати результатом нашої операції.
+// Емулятор: Purchase мовчить (-> Timeout+desync), GetReceiptInfo віддає завідомо
 // іншу суму/RRN. Каса має отримати код 17, а не «успішну» чужу транзакцію.
 static void TestForeignReceiptNotCredited() {
     TerminalEmulator emu;
@@ -1330,8 +1321,8 @@ static void TestForeignReceiptNotCredited() {
     CHECK(env.payload.contains("outcome") && env.payload["outcome"].is_object(),
           "ForeignReceipt: payload.outcome присутній");
     const auto& oc = env.payload["outcome"];
-    // reason за таблицею 4.2: статус Timeout має пріоритет над IsDesynchronized(), тож "TIMEOUT".
-    // Значення навмисно збігається з тим, яке дасть повна таблиця в Task 2 — тест не переписується.
+    // reason за таблицею тригера (ecrprivatjson.md §6.7): статус Timeout має пріоритет над
+    // IsDesynchronized(), тож "TIMEOUT".
     const std::string state = oc.value("state", std::string{});
     CHECK((state == "resolved" || state == "pending") && oc.value("reason", std::string{}) == "TIMEOUT",
           "ForeignReceipt: outcome.state заповнено, outcome.reason=TIMEOUT");
@@ -1358,7 +1349,7 @@ static void TestForeignReceiptNotCredited() {
     emu.Stop();
 }
 
-// №10: нефінансовий метод при збої НЕ створює наміру - каса нічого не з'ясовує.
+// Нефінансовий метод при збої НЕ створює наміру - каса нічого не з'ясовує.
 static void TestNonFinancialNotTracked() {
     TerminalEmulator emu;
     emu.OnRequest("PingDevice", [](const nlohmann::json&){ return R"({"method":"PingDevice","params":{"responseCode":"0000"},"error":false})"; });
@@ -1384,7 +1375,7 @@ static void TestNonFinancialNotTracked() {
     emu.Stop();
 }
 
-// №11: ИсходПоследнейОперацииJSON без жодної операції - не помилка, а «нема про що питати».
+// ИсходПоследнейОперацииJSON без жодної операції - не помилка, а «нема про що питати».
 static void TestInquireNone() {
     EcrPrivatJsonDriver drv;                       // навіть без Connect
     ResultEnvelope env = drv.InquireLastOutcome();
@@ -1395,12 +1386,12 @@ static void TestInquireNone() {
     CHECK(OutcomeObj(env).value("channelConnected", true) == false,
           "InquireNone: channelConnected=false без сесії");
     // linkState має бути в КОЖНОМУ знімку, включно зі state=none: 1С полить той самий знімок
-    // і для індикатора зв'язку, тож поле не може з'являтися лише при Pending (спека §4.7).
+    // і для індикатора зв'язку, тож поле не може з'являтися лише при Pending (ecrprivatjson.md §6.7).
     CHECK(OutcomeObj(env).value("linkState", std::string{}) == "disconnected",
           "InquireNone: linkState=disconnected без сесії (поле є навіть при state=none)");
 }
 
-// №20: ручний Отключить під час Connecting -> подія disconnected(closed), не dropped.
+// Ручний Отключить під час Connecting -> подія disconnected(closed), не dropped.
 static void TestLinkStateOnDisconnect() {
     TerminalEmulator emu;
     emu.OnRequest("PingDevice", [](const nlohmann::json&){ return R"({"method":"PingDevice","params":{"responseCode":"0000"},"error":false})"; });
@@ -1442,10 +1433,10 @@ static void TestLinkStateOnDisconnect() {
     emu.Stop();
 }
 
-// №22: три стани - три різні коди. Без правильного порядку перевірок (а) і (б) дали б 18.
+// Три стани - три різні коди. Без правильного порядку перевірок (а) і (б) дали б 18.
 static void TestThreeStatesThreeCodes() {
     TerminalEmulator emu;
-    // Після реконекту термінал МОВЧИТЬ на Ping (модель монополії, §2.3): інакше в Task 4
+    // Після реконекту термінал МОВЧИТЬ на Ping (модель монополії, ecrprivatjson.md §5.1): інакше
     // фоновий джоб підняв би Ready за ~1 с після обриву, і крок (в) став би флакі -
     // оплата встигала б пройти замість RECONNECTING. Хендшейк кроку 1 Connect() при цьому
     // відповідає нормально: прапорець вмикається вже після успішного Connect.
@@ -1498,7 +1489,7 @@ static void TestThreeStatesThreeCodes() {
     emu.Stop();
 }
 
-// №24: повторний Connect() мусить давати Ready. Дефолтна епоха 0 у SetLinkState зробила б
+// Повторний Connect() мусить давати Ready. Дефолтна епоха 0 у SetLinkState зробила б
 // це мовчазним no-op (linkEpoch_ уже >= 1 після першого Отключить) - Ready не став би,
 // хук up=true запустив би зайвий Ping, і перша оплата зміни отримала б CONCURRENT.
 static void TestReconnectByHandKeepsReady() {
@@ -1666,7 +1657,7 @@ static void TestVoidFallbackOnlyOnUnsupported() {
     }
 }
 
-// №4 + №5: під Pending друга оплата не йде на дріт; після Resolved гейт знято.
+// Під Pending друга оплата не йде на дріт; після Resolved гейт знято.
 static void TestGateBlocksSecondPurchase() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     st.statusCode.store(10);                         // термінал зайнятий -> Pending триває
@@ -1684,28 +1675,28 @@ static void TestGateBlocksSecondPurchase() {
     CHECK(drv.Purchase("100.51").code == "UNKNOWN_OUTCOME", "Gate: перша оплата -> 17");
     CHECK(WaitFor([&]{ return drv.IsReady(); }, 20000), "Gate: зв'язок відновлено");
 
-    // №4: доля ще не з'ясована (термінал тримає 10) - друга оплата відбивається гейтом.
+    // Доля ще не з'ясована (термінал тримає 10) - друга оплата відбивається гейтом нової оплати.
     CHECK(OutcomeOf(drv).value("state", std::string{}) == "pending", "Gate: стан ще pending");
     const int purchasesBefore = st.purchases.load();
     ResultEnvelope second = drv.Purchase("100.51");
-    CHECK(!second.ok && second.code == "UNKNOWN_OUTCOME", "Gate(№4): друга оплата -> 17, не на дріт");
+    CHECK(!second.ok && second.code == "UNKNOWN_OUTCOME", "Gate(відбито): друга оплата -> 17, не на дріт");
     CHECK(second.description.find("попередньої") != std::string::npos,
-          "Gate(№4): опис пояснює, що з'ясовується доля попередньої операції");
-    CHECK(st.purchases.load() == purchasesBefore, "Gate(№4): емулятор другого Purchase не бачив");
+          "Gate(відбито): опис пояснює, що з'ясовується доля попередньої операції");
+    CHECK(st.purchases.load() == purchasesBefore, "Gate(відбито): емулятор другого Purchase не бачив");
 
-    // №5: термінал звільнився -> знімок -> гейт знято.
+    // Термінал звільнився -> знімок -> гейт знято.
     st.statusCode.store(0);
     CHECK(WaitFor([&]{ return OutcomeOf(drv).value("state", std::string{}) == "resolved"; }),
           "Gate: знімок зроблено");
     ResultEnvelope third = drv.Purchase("100.51");
-    CHECK(third.ok && third.code == "OK", "Gate(№5): після resolved оплата проходить");
+    CHECK(third.ok && third.code == "OK", "Gate(після resolved): оплата проходить");
     CHECK(firstDone.load() && st.purchases.load() == purchasesBefore + 1,
-          "Gate(№5): саме ця оплата дійшла до термінала");
+          "Gate(після resolved): саме ця оплата дійшла до термінала");
     drv.Disconnect();
     emu.Stop();
 }
 
-// №21: Pending і Connecting одночасно -> код 17 (гейт перший), а не 18.
+// Pending і Connecting одночасно -> код 17 (гейт перший), а не 18.
 static void TestGateBeforeReconnecting() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     st.statusCode.store(10);
@@ -1720,11 +1711,11 @@ static void TestGateBeforeReconnecting() {
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "GateOrder: Connect");
     st.silentPing.store(true);                       // після реконекту термінал мовчить -> Connecting
     CHECK(drv.Purchase("100.51").code == "UNKNOWN_OUTCOME", "GateOrder: перша оплата -> 17");
-    // ⚠️ Дефект брифу (той самий механізм, що в TestSilenceAfterReconnect/№16 і
-    // TestThreeStatesThreeCodes/№22): !IsReady() сам по собі правдивий і в Disconnected, і в
-    // Connecting - супервізор DeviceSession чекає reconnectDelayMs=1000мс ПЕРЕД першою спробою
-    // Close->Open (DeviceSession.cpp:456-462, DeviceSession.h:37), тож одразу після обриву стан
-    // - Disconnected, не Connecting. Доказ Connecting - ПАРА предикатів (спека §6.5):
+    // ⚠️ Той самий механізм, що в TestSilenceAfterReconnect і TestThreeStatesThreeCodes:
+    // !IsReady() сам по собі правдивий і в Disconnected, і в Connecting - супервізор DeviceSession
+    // чекає reconnectDelayMs=1000мс ПЕРЕД першою спробою Close->Open (DeviceSession::ReconnectLoop,
+    // SessionConfig у DeviceSession.h), тож одразу після обриву стан - Disconnected, не
+    // Connecting. Доказ Connecting - ПАРА предикатів (testing-rules.md, правило 2):
     // IsConnected()==true (сокет реально перепідключився) І !IsReady() (термінал мовчить).
     for (int i = 0; i < 200 && !drv.IsConnected(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     CHECK(drv.IsConnected() && !drv.IsReady(), "GateOrder: сокет перепідключився, Ready лишається false (Connecting)");
@@ -1732,12 +1723,12 @@ static void TestGateBeforeReconnecting() {
 
     ResultEnvelope p = drv.Purchase("100.51");
     CHECK(!p.ok && p.code == "UNKNOWN_OUTCOME",
-          "GateOrder(№21): Pending+Connecting -> 17 (гейт §4.6 першим), не RECONNECTING");
+          "GateOrder: Pending+Connecting -> 17 (гейт нової оплати першим), не RECONNECTING");
     drv.Disconnect();
     emu.Stop();
 }
 
-// №26: гейт СПОЖИВАЄ requestId відбитого виклику - id не прилипає до наступної операції без сеттера.
+// Гейт СПОЖИВАЄ requestId відбитого виклику - id не прилипає до наступної операції без сеттера.
 // Червоний у двох дефектних станах: без гейта (виклик 2.00 іде на дріт) і з гейтом при заборі
 // requestId ПІСЛЯ нього ("B" прилипає до оплати 3.00).
 static void TestGateConsumesRequestId() {
@@ -1752,7 +1743,7 @@ static void TestGateConsumesRequestId() {
 
     EcrPrivatJsonDriver drv;
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "GateRid: Connect");
-    drv.MarkPendingForTest("Purchase", "1.00", "TIMEOUT");   // Pending без джоба (як у №13)
+    drv.MarkPendingForTest("Purchase", "1.00", "TIMEOUT");   // Pending без джоба (як у TestSelfHealingFromInquire)
     drv.SetRequestId("B");
     const int before = st.purchases.load();
     CHECK(drv.Purchase("2.00").code == "UNKNOWN_OUTCOME", "GateRid: виклик із id B відбито гейтом");
@@ -1766,12 +1757,12 @@ static void TestGateConsumesRequestId() {
     const auto oc = OutcomeOf(drv);
     CHECK(oc["intent"].value("amount", std::string{}) == "3.00", "GateRid: знімок про нову операцію");
     CHECK(oc["intent"].value("requestId", std::string{}).empty(),
-          "GateRid(№26): id відбитого виклику НЕ прилип - requestId порожній, не \"B\"");
+          "GateRid: id відбитого виклику НЕ прилип - requestId порожній, не \"B\"");
     drv.Disconnect();
     emu.Stop();
 }
 
-// Матриця правила успіху й категорій (спека ecr-host-decline §5.1): сім рядків таблиці, нормалізація rc,
+// Матриця правила успіху й категорій (docs/architecture/ecrprivatjson.md §6.5): сім рядків таблиці, нормалізація rc,
 // гілка GetReceiptInfo. Інваріанти: ok:true неможливий при rc поза {0, 10, порожній}; сирий код у code не потрапляє.
 static RequestResult Frame(const std::string& rc, bool error, const std::string& desc = std::string{},
                            bool withRc = true) {
@@ -1810,7 +1801,7 @@ static void TestMapResultMatrix() {
           "MapResult р.5: 05 + error:true -> BANK_DECLINED без protocolViolation");
     r = EcrPrivatJsonDriver::MapResult(Frame("0010", true), "Purchase");
     CHECK(!r.ok && r.code == "BANK_DECLINED", "MapResult р.5: 0010 при error:true -> BANK_DECLINED (не часткове)");
-    // 5б. порушення протоколу: error:false з відмовою -> ok:false, protocolViolation (Р5)
+    // 5б. порушення протоколу: error:false з відмовою -> ok:false, protocolViolation
     r = EcrPrivatJsonDriver::MapResult(Frame("0005", false), "Purchase");
     CHECK(!r.ok && r.code == "BANK_DECLINED" && r.payload.value("protocolViolation", false),
           "MapResult р.5б: 0005 + error:false -> !ok, BANK_DECLINED, protocolViolation:true");
@@ -1857,7 +1848,7 @@ static void TestPurchasePartialRequestedAmount() {
     emu.Stop();
 }
 
-// Withdrawal (спека ecr-host-decline §5.2): на дріт іде invoiceNumber; порожній номер - BAD_INPUT без дроту.
+// Withdrawal (docs/architecture/ecrprivatjson.md §6.8): на дріт іде invoiceNumber; порожній номер - BAD_INPUT без дроту.
 static void TestWithdrawalWire() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     std::atomic<int> withdrawals{ 0 };
@@ -1933,7 +1924,7 @@ static void TestWithdrawalRejectBothIsDesync() {
     emu.Stop();
 }
 
-// Самозцілення Connecting без виконавця (спека §5.2, рядок інваріантів плану). Connecting, що ліг
+// Самозцілення Connecting без виконавця (docs/architecture/ecrprivatjson.md §6.8). Connecting, що ліг
 // ПІСЛЯ того, як джоб відновлення поставив Ready і вийшов, сам себе не лікує: хук up уже
 // відпрацював. У живому коді це гонка (таймаут Withdrawal проти Ping джоба), тут вікно
 // відтворюється детерміновано швом MarkConnectingForTest. Ліки - гілка RECONNECTING в
@@ -1971,7 +1962,7 @@ static void TestConnectingSelfHeals() {
     emu.Stop();
 }
 
-// Відповідність мерчанта (спека ecr-host-decline §5.6, Р4). Поповнюється лише з успішних Purchase/StartPurchase,
+// Відповідність мерчанта (docs/architecture/ecrprivatjson.md §6.9). Поповнюється лише з успішних Purchase/StartPurchase,
 // Refund її не поповнює, розбіжність видаляє запис (не перезаписує), відповідність переживає Close/Open.
 // Захищає гроші: чек іншої каси спільного термінала не має зараховуватись як наш (match лише за збігу номера).
 static void TestMerchantCheck() {
@@ -2060,7 +2051,7 @@ static void TestMerchantCheck() {
     oc = resolveFor("2");
     CHECK(factsMerchant(oc) == "CHANGED0" && check(oc) == "match", "MerchantCheck: відповідність пережила Close/Open -> match");
 
-    // Ключ відповідності прив'язаний до ОПЕРАЦІЇ, а не до поточної цілі (рев'ю фікс-раунд 1): знімок наміру,
+    // Ключ відповідності прив'язаний до ОПЕРАЦІЇ, а не до поточної цілі: знімок наміру,
     // створеного під ціллю conn, після зміни цілі лишається match. Доказ стану - попередній CHECK: знімок
     // resolved, match, намір під conn.
     drv.SetTargetKey("tcp://other-terminal:2000");

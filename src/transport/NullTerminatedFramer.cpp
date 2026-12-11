@@ -4,7 +4,7 @@
 
 /**
  * @file NullTerminatedFramer.cpp
- * @brief Реалізація кадрувальника з термінатором 0x00 (§4.2 дизайну).
+ * @brief Реалізація кадрувальника з термінатором 0x00.
  */
 
 NullTerminatedFramer::NullTerminatedFramer(std::size_t maxBufferedBytes)

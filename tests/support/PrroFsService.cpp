@@ -29,7 +29,7 @@ using nlohmann::json;
 namespace prrofs {
 namespace {
 
-const size_t kMinBody = 10;        // [споживач] вимір на бойовому ДПС (§5)
+const size_t kMinBody = 10;        // [споживач] вимір на бойовому ДПС: порожній POST дає 416
 const size_t kMaxBody = 512000;
 const char*  kSubjectKeyId = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -117,7 +117,7 @@ minihttp::Response Json(int code, const json& j) {
     return r;
 }
 
-// Спека §6.4: спільні поля КОЖНОЇ 200 JSON-відповіді /fs/cmd — UID і Timestamp.
+// Спільні поля КОЖНОЇ 200 JSON-відповіді /fs/cmd — UID і Timestamp.
 // Єдина точка, що їх додає (не для 204/NoContent і не для 400/ErrorResponse — там
 // інший формат тіла). body — решта полів конкретної команди; UID/Timestamp сюди
 // не кладуть — CmdJson їх виставляє сама, перезаписуючи, якщо випадково вже є.
@@ -173,7 +173,7 @@ json OrderJson(const OrderTypeTotals& o) {
              { "TotalCurrencyCost", 0 }, { "PayForm", pf }, { "Tax", tx } };
 }
 
-// Totals — ЗАВЖДИ повної форми (§4.7): друк споживача звертається до ключів прямо.
+// Totals — ЗАВЖДИ повної форми: друк споживача звертається до ключів прямо.
 json TotalsJson(const ShiftTotals& t) {
     return { { "Real", OrderJson(t.real) }, { "Ret", OrderJson(t.ret) }, { "Cash", nullptr },
              { "Currency", nullptr }, { "ServiceInput", Money(t.serviceInput) },
@@ -204,11 +204,12 @@ std::string Visualization(const StoredDoc& d) {
 
 }  // namespace
 
-// Розгортання тіла /fs/cmd — ОДНОРАЗОВЕ й ЛІНИВЕ (Task 6, amendment A): і лямбда
+// Розгортання тіла /fs/cmd — ОДНОРАЗОВЕ й ЛІНИВЕ: і лямбда
 // CommandNameOf, передана в faults_.Take(...), і HandleCmd отримують посилання на
 // той самий локальний UnwrappedCmd із Handle; повторний виклик UnwrapCmd — no-op.
-// Для цілей "doc" і generic "cmd" ця функція взагалі не викликається (§8.2): тіло
-// лишається неторканим до спрацювання.
+// Для цілей "doc" і generic "cmd" ця функція взагалі не викликається: тіло
+// лишається неторканим до спрацювання, тож «до реєстрації» означає «стан не змінено»,
+// а не «тіло не розбиралось».
 struct UnwrappedCmd {
     bool        done            = false;   // обчислено (успішно чи ні)
     bool        ok              = false;   // розгорнуто й розпарсено як JSON-об'єкт
@@ -228,7 +229,7 @@ void UnwrapCmd(const std::string& body, UnwrappedCmd& m) {
         const oracle::VerifyOutcome v = oracle::Verify(body);
         std::string content;
         if (!v.accepted || !oracle::b64decode(v.contentB64, content)) { m.signatureFailed = true; return; }
-        // Amendment B: без другого StripJsonPrefix і без перевірки першого символу тут —
+        // Без другого StripJsonPrefix і без перевірки першого символу тут —
         // лексер nlohmann сам пропускає BOM/пробіли (extern/nlohmann_json/include/nlohmann/
         // detail/input/lexer.hpp:1495-1516); власного механізму на цьому шляху нема.
         text = std::move(content);
@@ -347,10 +348,10 @@ minihttp::Response PrroFsService::Handle(const minihttp::Request& req) {
     if (!isDoc && !isCmd) return Text(404, "unknown endpoint");
 
     // Розгортання тіла — ЛІНИВЕ: memo лишається порожнім, доки CommandNameOf (лише коли
-    // взведено "cmd:<Команда>") чи HandleCmd його не торкнуться (Task 6, amendment A).
+    // взведено "cmd:<Команда>") чи HandleCmd його не торкнуться.
     UnwrappedCmd memo;
 
-    // Збій береться під замком; пауза й утримання — БЕЗ замка (Review Focus 1).
+    // Збій береться під замком; пауза й утримання — БЕЗ замка (інваріант: утримання не блокує інші запити).
     Fault f;
     bool faulted = false;
     {
@@ -450,7 +451,7 @@ minihttp::Response PrroFsService::HandleCmd(const std::string& body, UnwrappedCm
         return Text(416, "Недопустимий розмір повідомлення: " + std::to_string(body.size()) + " байт (допустимо 10…512000)");
     try {
         // memo — та сама структура, яку (можливо) уже торкнулась CommandNameOf у Handle
-        // (Task 6, amendment A): UnwrapCmd повторно не розбирає, якщо done уже true.
+        // UnwrapCmd повторно не розбирає, якщо done уже true.
         UnwrapCmd(body, memo);
         if (memo.signatureFailed) return ErrorResponse(kDocumentValidationError, "Підпис команди не пройшов перевірку");
         if (!memo.ok) return ErrorResponse(kInvalidQueryParameter, "Запит не є JSON-об'єктом");
@@ -482,7 +483,7 @@ minihttp::Response PrroFsService::HandleCmd(const std::string& body, UnwrappedCm
                 { "OpenShiftFiscalNum", r->shiftOpen ? json(r->openShiftFiscalNum) : json(nullptr) },
                 { "ZRepPresent", r->zRepPresent },
                 { "Testing", r->testing },
-                // Спека §4.2 «Name — CASHIER документа відкриття; нема — стала»: "нема"
+                // Name — CASHIER документа відкриття, а за його відсутності стала «Тестовий касир»: "нема"
                 // означає відсутність CASHIER У ДОКУМЕНТІ ВІДКРИТТЯ (це вже обробляє
                 // Submit — див. r->name), а не "зміни ще не було". До першої зміни
                 // оператора не існує взагалі, тож тут null (споживач читає r->name лише

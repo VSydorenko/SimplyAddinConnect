@@ -39,7 +39,7 @@ namespace {
 
 namespace {
     // Параметри INIT, що СПРАВДІ ініціалізував бібліотеку в цьому модулі (після
-    // автоінʼєкції). Час життя = статики UAPKI того самого модуля. Спека §8.4.
+    // автоінʼєкції). Час життя = статики UAPKI того самого модуля. ADR-0010.
     std::mutex     g_initMutex;
     bool           g_hasInitParams = false;
     nlohmann::json g_initParams;
@@ -852,7 +852,7 @@ bool UAPKIConnectHelper::ExecuteUapkiCommand(const std::string& method, const st
             // після заміни відповіді вона вже несе реальний countCmProviders.
             if (methodUpper == "INIT") {
                 // Справжня ініціалізація (бібліотека сама відповіла 0) — запам'ятати
-                // параметри, з якими підняли бібліотеку в цьому модулі (спека §8.4).
+                // параметри, з якими підняли бібліотеку в цьому модулі (ADR-0010).
                 if (isSuccess) {
                     std::lock_guard<std::mutex> lock(g_initMutex);
                     g_initParams    = paramsJson;

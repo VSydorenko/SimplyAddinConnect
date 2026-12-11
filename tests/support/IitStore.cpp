@@ -228,7 +228,7 @@ bool ensureIitStore(std::string& outDirUtf8, std::wstring& outBundlePath, bool& 
     }
 
     outNeedImport = needImport;
-    if (needImport) outBundlePath = dst;   // потрібен лише тоді, коли задача 6 читатиме байти для SaveCertificates
+    if (needImport) outBundlePath = dst;   // потрібен лише тоді, коли викликач читатиме байти для SaveCertificates
     return true;
 }
 

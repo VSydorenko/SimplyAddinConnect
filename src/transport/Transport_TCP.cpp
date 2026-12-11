@@ -87,7 +87,7 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
     }
 
     // 2) Имя хоста → DNS с дедлайном через cancellable GetAddrInfoExW.
-    // #T8: корректная конвертация UTF-8 → wide через ServiceTools (наивное
+    // Корректная конвертация UTF-8 → wide через ServiceTools (наивное
     // widening m_host.begin()..end() ломало non-ASCII/IDN-хосты). Порт — ASCII.
     std::wstring wHost = ServiceTools::U16StringToWString(ServiceTools::SafeMB2WCHAR(m_host.c_str()));
     std::wstring wPort(portStr.begin(), portStr.end());
@@ -240,7 +240,7 @@ bool TransportTCP::ConnectAsClient()
 
     m_socket = sock;
 
-    // TCP keepalive - ЗАВЖДИ, без опції (спека §4.9.5). Протокол вимагає тримати з'єднання
+    // TCP keepalive - ЗАВЖДИ, без опції (docs/architecture/ecrprivatjson.md §5.2). Протокол вимагає тримати з'єднання
     // відкритим (еталонна схема, крок 6 «keepalive»), а тихий обрив інакше не виявити:
     // ні FIN, ні RST не буде, reader висітиме в recv. Нуль протокольного трафіку - термінал
     // не турбуємо, працює й під час операції.
@@ -260,7 +260,7 @@ bool TransportTCP::ConnectAsClient()
         }
     }
 
-    // #T7: идемпотентность reader-lifecycle. Reader предыдущего соединения при
+    // Идемпотентность reader-lifecycle. Reader предыдущего соединения при
     // remote-close НЕ сбрасывает m_readThreadRunning; дожинаем завершившийся поток
     // (StopReadThread по m_readThread.joinable() задоинит его и сбросит флаг) ДО
     // запуска нового reader, иначе повторный Open() без Close() увидел бы
@@ -282,7 +282,7 @@ bool TransportTCP::ConnectAsClient()
 
     NEUTRAL_REPORT_INFO("TransportTCP", "Успешно подключено к: " + m_host + ":" + portStr);
 
-    // Уведомляем о изменении состояния соединения. #T-sym: помечаем «up доставлен»
+    // Уведомляем о изменении состояния соединения. Помечаем «up доставлен»
     // РОВНО перед доставкой state(true), чтобы EmitStateDown эмитил парный state(false)
     // только для реально поднятого соединения (StartReadThread уже успел — фейл выше
     // ушёл в Close ещё до этой пометки, без ложного state(false)).
@@ -297,11 +297,11 @@ bool TransportTCP::ConnectAsClient()
 
 bool TransportTCP::Close()
 {
-    // Контракт §4.1: идемпотентный; освобождает ресурсы ПО ВАЛИДНОСТИ (сокет/поток),
+    // Контракт (device-core.md §3.1): идемпотентный; освобождает ресурсы ПО ВАЛИДНОСТИ (сокет/поток),
     // а НЕ по флагу m_isOpen — чтобы дочистить сокет и после remote-close.
 
-    // 1) Синхронизация с Send (§4.1 п.2): под тем же m_sendMutex обнуляем дескриптор,
-    //    чтобы не закрыть сокет посреди активной отправки. Порядок §4.1 п.3:
+    // 1) Синхронизация с Send (§3.1 п.2): под тем же m_sendMutex обнуляем дескриптор,
+    //    чтобы не закрыть сокет посреди активной отправки. Порядок (§3.1 п.3):
     //    exchange(socket→INVALID) → shutdown(SD_BOTH) → closesocket → (потом join).
     SOCKET sock;
     {
@@ -319,8 +319,8 @@ bool TransportTCP::Close()
     // 2) Останавливаем reader (recv уже разблокирован закрытием сокета) и join.
     StopReadThread();
 
-    // 3) state(false) ровно один раз (§4.1 п.5): если reader уже сообщил разрыв —
-    //    здесь no-op; после возврата Close колбеков больше нет (§4.1 п.4).
+    // 3) state(false) ровно один раз (§3.1 п.5): если reader уже сообщил разрыв —
+    //    здесь no-op; после возврата Close колбеков больше нет (§3.1 п.4).
     EmitStateDown();
 
     NEUTRAL_REPORT_INFO("TransportTCP", "TCP-соединение закрыто");
@@ -329,9 +329,9 @@ bool TransportTCP::Close()
 
 void TransportTCP::EmitStateDown()
 {
-    // #T-sym: state(false) ровно один раз И только если ранее доставлен state(true).
+    // state(false) ровно один раз И только если ранее доставлен state(true).
     // exchange(false) даёт и гейт «up был доставлен», и exactly-once (лишь один
-    // вызывающий увидит true) — симметрия контракта §4.1 п.5. Неудачный первый
+    // вызывающий увидит true) — симметрия контракта (§3.1 п.5). Неудачный первый
     // Open / reader-fail до пометки m_upDelivered не породит фантомный state(false).
     if (m_upDelivered.exchange(false))
     {
@@ -356,7 +356,7 @@ int TransportTCP::Send(const std::vector<uint8_t>& data)
     }
 
     bool needClose = false;      // фатальный обрыв: Close() ПОСЛЕ снятия m_sendMutex
-    // #T5: колбек ошибки НЕ вызываем из-под m_sendMutex (§4.1 «колбеки не из-под
+    // Колбек ошибки НЕ вызываем из-под m_sendMutex (§3.1 п.7 «колбеки не из-под
     // внутреннего лока»), иначе реентрантный Close/Send из колбека → self-deadlock
     // (Close берёт тот же m_sendMutex). Зеркалим needClose-deferral: под локом лишь
     // сохраняем сообщение/код + флаг, вызываем колбек ПОСЛЕ выхода из скоупа.
@@ -365,7 +365,7 @@ int TransportTCP::Send(const std::vector<uint8_t>& data)
     int cbErrorCode = 0;
     int result = -1;
     {
-        // Блокируем mutex: сериализация Send и синхронизация с Close (§4.1 п.2).
+        // Блокируем mutex: сериализация Send и синхронизация с Close (§3.1 п.2).
         std::lock_guard<std::mutex> lock(m_sendMutex);
 
         SOCKET sock = m_socket.load();
@@ -379,7 +379,7 @@ int TransportTCP::Send(const std::vector<uint8_t>& data)
         }
         else
         {
-            // ALL-OR-ERROR (§4.1, §14): дописываем остаток в цикле; partial → продолжаем,
+            // ALL-OR-ERROR (§3.1 п.6): дописываем остаток в цикле; partial → продолжаем,
             // любая ошибка → -1 (никогда не «успех» на частичной записи).
             const char* buf = reinterpret_cast<const char*>(data.data());
             const size_t total = data.size();
@@ -399,7 +399,7 @@ int TransportTCP::Send(const std::vector<uint8_t>& data)
                     if (error == WSAECONNRESET || error == WSAECONNABORTED)
                     {
                         NEUTRAL_REPORT_WARN("TransportTCP", "Соединение разорвано удаленной стороной");
-                        needClose = true;   // синхронный обрыв — детект в вызове (§5.3 precedence)
+                        needClose = true;   // синхронный обрыв — детект в вызове (precedence вердиктів, device-core.md §5.6 п.3)
                     }
                     failed = true;
                     break;
@@ -415,7 +415,7 @@ int TransportTCP::Send(const std::vector<uint8_t>& data)
         }
     }
 
-    // Колбеки — ВНЕ m_sendMutex (§4.1). Порядок: сначала errorCallback, затем Close;
+    // Колбеки — ВНЕ m_sendMutex (§3.1 п.7). Порядок: сначала errorCallback, затем Close;
     // оба безопасны для реентрантного Close/Send из колбека (лок уже снят).
     if (needErrorCb && m_errorCallback)
     {
@@ -566,7 +566,7 @@ void TransportTCP::ReadThreadFunction()
             int error = WSAGetLastError();
             
             // Игнорируем ошибку, если поток был остановлен извне.
-            // #T9 (TOCTOU): локальный Close закрывает сокет и сбрасывает m_isOpen
+            // TOCTOU: локальный Close закрывает сокет и сбрасывает m_isOpen
             // ПОД m_sendMutex, а m_readThreadRunning — позже (в StopReadThread).
             // recv на уже закрытом сокете вернёт ошибку раньше, чем сбросится
             // m_readThreadRunning → фантомный m_errorCallback(WSAENOTSOCK) для
@@ -604,7 +604,7 @@ void TransportTCP::ReadThreadFunction()
     }
     
     // Выход из цикла = разрыв/ошибка/локальный Close. Помечаем соединение закрытым
-    // и сообщаем state(false) РОВНО один раз (§4.1 п.5): при локальном Close это уже
+    // и сообщаем state(false) РОВНО один раз (§3.1 п.5): при локальном Close это уже
     // сделал Close (EmitStateDown идемпотентен), при remote-close — здесь.
     m_isOpen = false;
     EmitStateDown();

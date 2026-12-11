@@ -37,8 +37,8 @@ description: How to build, package and deliver a 1C native (external) component 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
 <bundle xmlns="http://v8.1c.ru/8.2/addin/bundle">
-    <component type="native" os="Windows" arch="i386"   path="SimplyAddinConnectWin_x86.dll" />
-    <component type="native" os="Windows" arch="x86_64" path="SimplyAddinConnectWin_x64.dll" />
+    <component type="native" os="Windows" arch="i386"   path="SimplyAddinConnectWin32_<версія>.dll" />
+    <component type="native" os="Windows" arch="x86_64" path="SimplyAddinConnectWin64_<версія>.dll" />
 </bundle>
 ```
 
@@ -151,10 +151,10 @@ namespace { auto& _forceAddinUAPKIConnectNames = AddinUAPKIConnect::names; }
 
 ### ZIP + MANIFEST.XML
 
-Компонента постачається одним ZIP, у корені якого лежать `MANIFEST.XML` і всі бінарні файли, перелічені в маніфесті. **Приклад SimplyAddinConnect** (`build_project.ps1`): збираються Release-конфігурації для Win32 і x64, потім `bin/Release/*.dll` + `manifest.xml` пакуються `Compress-Archive` у `SimplyAddinConnectWin.zip`. Очікуваний склад архіву:
+Компонента постачається одним ZIP, у корені якого лежать `MANIFEST.XML` і всі бінарні файли, перелічені в маніфесті. **Приклад SimplyAddinConnect** (`build_project.ps1`): збираються Release-конфігурації для Win32 і x64, потім `bin/Release/*.dll` + `manifest.xml` пакуються `Compress-Archive` у `SimplyAddinConnectWin.zip`. Склад архіву:
 
-- без опції UAPKI — **3 файли**: 2 головні DLL (`_x86`/`_x64`) + `manifest.xml`;
-- з UAPKI — **5 файлів**: додатково 2 провайдери `cm-pkcs12_x86.dll`/`cm-pkcs12_x64.dll` (провайдери в самому маніфесті **не** описані).
+- завжди: 2 головні DLL під версіонованими іменами (`SimplyAddinConnectWin32_<версія>.dll`, `SimplyAddinConnectWin64_<версія>.dll`) + `manifest.xml` + `component-info.txt` + `THIRD-PARTY-NOTICES.md`;
+- з UAPKI — додатково 2 провайдери `cm-pkcs12_x86.dll`/`cm-pkcs12_x64.dll` (провайдери в самому маніфесті **не** описані).
 
 ### ExtCompT — доведені емпіричні факти
 
@@ -165,7 +165,7 @@ namespace { auto& _forceAddinUAPKIConnectNames = AddinUAPKIConnect::names; }
 3. **Розпаковка відбувається в `%APPDATA%\1C\1cv8\ExtCompT\`.** Цей каталог належить самій платформі; компонента туди нічого не повинна дописувати.
 4. **Місце розпаковки залежить від способу підключення** (перевірено оглядом завантажених модулів процесу `1cv8`):
    - `УстановитьВнешнююКомпоненту` (встановлення в базу) → `%APPDATA%\1C\1cv8\ExtCompT\<path з маніфесту>`, **постійно**; поруч платформа веде `registry.xml` (namespace `http://v8.1c.ru/8.2/addin/registry`) — список `<component path="…" type="native"/>` уже розпакованих імен;
-   - `ПодключитьВнешнююКомпонентуАсинх(Адреса, Ім'я, ТипВнешнейКомпоненты.Native)` **без** встановлення → `%TEMP%\v8_<сесія>_c.<path з маніфесту>` (напр. `v8_1104_c.MyAddInWin_3_0_2_115_x64.dll`), тимчасово; `ExtCompT` при цьому **не задіяний узагалі**. Шукати такий файл треба з урахуванням префікса `v8_<сесія>_c.` — маска за самим лише іменем компоненти нічого не знайде.
+   - `ПодключитьВнешнююКомпонентуАсинх(Адреса, Ім'я, ТипВнешнейКомпоненты.Native)` **без** встановлення → `%TEMP%\v8_<сесія>_c.<path з маніфесту>` (напр. `v8_1104_c.MyAddInWin_3_0_2_115_x64.dll`), тимчасово; `ExtCompT` при цьому **не задіяний узагалі**. Шукати такий файл треба з урахуванням префікса `v8_<сесія>_c.` — маска за самим лише іменем компоненти нічого не знайде. **Тонкий клієнт** (процес `1cv8c`, а не `1cv8`; виміряно на платформі 8.3.27, компонента 3.2.1.230) кладе тимчасову копію як `%TEMP%\<сесія RDP>\v8_<hex>_<n>.tmp` — без імені компоненти й без `_c.`: розпізнавати її треба за ресурсом версії модуля, а не за іменем. Кожне відкриття зовнішньої обробки з макетом дає **новий** модуль головної DLL.
 5. **Кеш ВСТАНОВЛЕНОЇ компоненти ідентифікує її ЛИШЕ за іменем файлу з `<component path="…">`.** Формат `<bundle>` не має поля версії, вміст і дата не звіряються, тож **при незмінному імені 1С вантажить ПЕРШУ розпаковану збірку**; перезапуск клієнта кеш не чистить. Симптоми: стара `Версия`, «Тип не определен» для нових класів, старі результати нових методів.
 
 > **Діагностична розвилка.** Якщо 1С показує стару компоненту, спершу з'ясуйте спосіб підключення. При **сеансному** підключенні кеш ні до чого — шукайте застарілий **вміст джерела** (ZIP на диску або ZIP, вбудований у макет обробки). При **встановленні** — це кеш `ExtCompT`.

@@ -197,7 +197,7 @@ ResultEnvelope EcrPrivatJsonAcquiring::CancelByReceipt(const std::string& invoic
 }
 
 ResultEnvelope EcrPrivatJsonAcquiring::DayTotals() {
-    // ИтогиДняПоКартам = підсумки на хост для звірки = Verify драйвера (спека §5.18).
+    // ИтогиДняПоКартам = підсумки на хост для звірки = Verify драйвера (протокол §5.18).
     try { return drv_.Verify(merchantIndex_.empty() ? std::string("0") : merchantIndex_); }
     catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка DayTotals: ") + e.what());

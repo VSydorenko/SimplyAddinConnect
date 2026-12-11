@@ -83,7 +83,7 @@ bool TransportCOM::Open()
         return false;
     }
 
-    // #C7 (симметрия с TCP #T7): идемпотентность reader-lifecycle. Reader предыдущего
+    // Симметрия с TCP: идемпотентность reader-lifecycle. Reader предыдущего
     // цикла при обрыве порта НЕ сбрасывает m_threadRunning (сброс в reader ломал бы
     // гейт StopReadThread `if (!m_threadRunning) return;` — тот пропустил бы join
     // завершившегося, но ещё joinable-потока → std::terminate при переприсваивании/
@@ -93,7 +93,7 @@ bool TransportCOM::Open()
     // задоинит его и сбросит флаг. Первый Open (потока нет) — no-op.
     StopReadThread();
 
-    // Устанавливаем флаг "открыт". #C10: m_upDelivered сбрасываем в false ЗДЕСЬ (новый
+    // Устанавливаем флаг "открыт". m_upDelivered сбрасываем в false ЗДЕСЬ (новый
     // цикл соединения) — до этой точки неудачный Open (CreateFileW успел, но
     // ConfigurePort/SetTimeouts провалились → Close → EmitStateDown) НЕ породит
     // фантомный state(false), т.к. state(true) ещё не доставлялся.
@@ -110,7 +110,7 @@ bool TransportCOM::Open()
 
     NEUTRAL_REPORT_INFO("TransportCOM", "Порт успешно открыт: " + m_portName);
 
-    // Уведомляем о изменении состояния соединения. #C6: помечаем «up доставлен»
+    // Уведомляем о изменении состояния соединения. Помечаем «up доставлен»
     // РОВНО перед доставкой state(true), чтобы EmitStateDown эмитил парный state(false)
     // только для реально поднятого соединения. Это исключает и фантомный state(false),
     // и возможность state(false) до/вокруг state(true) (гейт m_upDelivered в EmitStateDown).
@@ -125,11 +125,11 @@ bool TransportCOM::Open()
 
 bool TransportCOM::Close()
 {
-    // Контракт §4.1: идемпотентный; освобождает ресурсы ПО ВАЛИДНОСТИ хендла,
+    // Контракт (device-core.md §3.1): идемпотентный; освобождает ресурсы ПО ВАЛИДНОСТИ хендла,
     // а НЕ по флагу m_isOpen — чтобы дочистить порт и после ошибки в reader.
 
-    // 1) Синхронизация с Send (§4.1 п.2): под тем же m_writeMutex сбрасываем хендл,
-    //    чтобы не закрыть его посреди активной записи. Порядок §4.1 п.3:
+    // 1) Синхронизация с Send (§3.1 п.2): под тем же m_writeMutex сбрасываем хендл,
+    //    чтобы не закрыть его посреди активной записи. Порядок (§3.1 п.3):
     //    сбросить handle → прервать read-цикл → join → закрыть хендл.
     HANDLE handle;
     {
@@ -165,8 +165,8 @@ bool TransportCOM::Close()
         }
     }
 
-    // 3) state(false) ровно один раз (§4.1 п.5): если reader уже сообщил разрыв —
-    //    здесь no-op; после возврата Close колбеков больше нет (§4.1 п.4).
+    // 3) state(false) ровно один раз (§3.1 п.5): если reader уже сообщил разрыв —
+    //    здесь no-op; после возврата Close колбеков больше нет (§3.1 п.4).
     EmitStateDown();
 
     NEUTRAL_REPORT_INFO("TransportCOM", "Порт закрыт: " + m_portName);
@@ -175,9 +175,9 @@ bool TransportCOM::Close()
 
 void TransportCOM::EmitStateDown()
 {
-    // #C6/#C10: state(false) РОВНО один раз И только если ранее доставлен state(true).
+    // state(false) РОВНО один раз И только если ранее доставлен state(true).
     // exchange(false) даёт и гейт «up был доставлен», и exactly-once (лишь один
-    // вызывающий увидит true) — симметрия контракта §4.1 п.5. Неудачный первый Open
+    // вызывающий увидит true) — симметрия контракта (§3.1 п.5). Неудачный первый Open
     // (до пометки m_upDelivered) или reader-fail до state(true) не породит фантомный
     // state(false); state(false) никогда не предшествует state(true).
     if (m_upDelivered.exchange(false))
@@ -369,7 +369,7 @@ int TransportCOM::Send(const std::vector<uint8_t>& data)
         return 0;
     }
 
-    // #C-sym (§4.1): колбек ошибки НЕ вызываем из-под m_writeMutex («колбеки не из-под
+    // (§3.1 п.7): колбек ошибки НЕ вызываем из-под m_writeMutex («колбеки не из-под
     // внутреннего лока»), иначе реентрантный Close/Send из колбека → self-deadlock
     // (Close берёт тот же m_writeMutex). Зеркалим TCP-deferral: под локом лишь
     // фиксируем сообщение/код + флаг и сохраняем return-значение, вызываем колбек
@@ -379,7 +379,7 @@ int TransportCOM::Send(const std::vector<uint8_t>& data)
     int cbErrorCode = 0;
     int result = -1;
     {
-        // Блокируем mutex: сериализация Send и синхронизация с Close (§4.1 п.2) —
+        // Блокируем mutex: сериализация Send и синхронизация с Close (§3.1 п.2) —
         // хендл проверяем и используем под тем же локом, что сбрасывает его Close.
         std::lock_guard<std::mutex> lock(m_writeMutex);
 
@@ -394,7 +394,7 @@ int TransportCOM::Send(const std::vector<uint8_t>& data)
         }
         else
         {
-            // ALL-OR-ERROR (§4.1, §14): дописываем остаток в цикле; partial → продолжаем,
+            // ALL-OR-ERROR (§3.1 п.6): дописываем остаток в цикле; partial → продолжаем,
             // любая ошибка/нулевая запись → -1 (никогда не «успех» на частичной записи).
             const uint8_t* buf = data.data();
             const size_t total = data.size();
@@ -437,7 +437,7 @@ int TransportCOM::Send(const std::vector<uint8_t>& data)
         }
     }
 
-    // Колбек ошибки — ВНЕ m_writeMutex (§4.1); безопасен для реентрантного Close/Send
+    // Колбек ошибки — ВНЕ m_writeMutex (§3.1 п.7); безопасен для реентрантного Close/Send
     // из колбека (лок уже снят). Семантика сохранена: -1 при любой ошибке, ==size при успехе.
     if (needErrorCb && m_errorCallback)
     {
@@ -541,7 +541,7 @@ void TransportCOM::ReadThreadFunction()
                 break;
             }
 
-            // Неустранимая ошибка/обрыв порта: сообщаем и завершаем reader (§9.1).
+            // Неустранимая ошибка/обрыв порта: сообщаем и завершаем reader.
             // Выход из цикла → state(false) ниже разбудит супервизор ровно один раз.
             std::string errorMsg = "Ошибка чтения из порта: " + m_portName +
                                   ". Ошибка: " + std::to_string(error);
@@ -569,7 +569,7 @@ void TransportCOM::ReadThreadFunction()
     }
 
     // Выход = разрыв/ошибка/локальный Close. Помечаем закрытым и сообщаем
-    // state(false) РОВНО один раз (§4.1 п.5): при локальном Close его уже сделает
+    // state(false) РОВНО один раз (§3.1 п.5): при локальном Close его уже сделает
     // Close (EmitStateDown идемпотентен), при обрыве — здесь (будит супервизор).
     m_isOpen = false;
     EmitStateDown();

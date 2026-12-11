@@ -342,7 +342,7 @@ static void TestReInitLoggingAfterShutdown() {
 // До фіксу NEUTRAL_REPORT_* писали в логер "General", який ніде не реєструвався:
 // уся діагностика Connect/TransportTCP ішла у fallback (OutputDebugString) і НЕ
 // досягала файлу, увімкненого через ИспользоватьЛогирование, — з 1С неможливо
-// було зрозуміти, чому Подключить() повернув Ложь (інцидент 2026-08-29).
+// було зрозуміти, чому Подключить() повернув Ложь.
 static void TestNeutralReportReachesFile() {
     const char* tempDir = std::getenv("TEMP");
     std::string path = std::string(tempDir ? tempDir : ".") + "\\core_selftest_neutral.log";
@@ -366,7 +366,7 @@ static void TestNeutralReportReachesFile() {
     ServiceTools::ShutdownLogging("NeutralProbe");
 }
 
-// ---- info+ скидається на диск ОДРАЗУ, без Shutdown (інцидент 2026-08-29 №2) ----
+// ---- info+ скидається на диск ОДРАЗУ, без Shutdown ----
 // Користувач копіював лог при живому процесі 1С: файл обривався посеред рядка, а
 // записи Disconnect сиділи в буфері spdlog — «останній» лог брехав про стан.
 // Вимога: рядок рівня info+ (Connect/Disconnect/помилки) видно у файлі одразу
@@ -521,7 +521,7 @@ static void TestFallbackLogging() {
     CHECK(true, "fallback logging does not crash");
 }
 
-// ==== Характеристичні тести межових випадків (перед переписуванням ядра) ====
+// ==== Межові випадки ядра ====
 
 // Межові дані конвертацій: саме тут ламаються самописні реалізації.
 // Порожній рядок, кирилиця, символи поза BMP (сурогатна пара), вбудований \0.
@@ -575,8 +575,7 @@ static void TestCaseInsensitiveLookup() {
 }
 
 // GetParamDefValue живить механізм необов'язкових параметрів 1С.
-// Спека (docs/superpowers/specs/2026-09-07-core-rewrite-design.md §7) вимагає покриття
-// «для всіх типів дефолту (рядок, ціле, дійсне, булеве, дата, порожній)». Дата серед
+// Покриття — для всіх типів дефолту (рядок, ціле, дійсне, булеве, дата, порожній). Дата серед
 // альтернатив DefaultHelper::variant відсутня (EmptyValue/u16string/int64_t/double/bool —
 // рівно 5, контракт заморожений), тож дату НЕ покриваємо; решту — так, і саме через
 // TV_VT (тип), а не лише через значення, бо збіг вмісту union'а міг би пройти випадково.
@@ -584,7 +583,7 @@ static void TestParamDefaultsAllTypes() {
     class Probe : public AddInNative {
     public:
         Probe() {
-            // Параметр 4 навмисно БЕЗ запису в MethDefaults — «порожній» дефолт зі спеки.
+            // Параметр 4 навмисно БЕЗ запису в MethDefaults — «порожній» дефолт.
             AddFunction(u"F", u"Ф",
                         Ret([](VH a, VH b, VH c, VH d, VH e) {
                             (void)a; (void)b; (void)c; (void)d; (void)e;
@@ -630,7 +629,7 @@ static void TestParamDefaultsAllTypes() {
     CHECK(TV_VT(&v) == VTYPE_BOOL, "Дефолт bool має тип VTYPE_BOOL");
     CHECK(TV_BOOL(&v) == true, "Дефолт bool == true");
 
-    // Без дефолту (index 4): true + VTYPE_EMPTY — «порожній» тип зі спеки §7
+    // Без дефолту (index 4): true + VTYPE_EMPTY — «порожній» тип
     memset(&v, 0, sizeof(v));
     CHECK(p.GetParamDefValue(m, 4, &v), "Параметр без дефолту -> true");
     CHECK(TV_VT(&v) == VTYPE_EMPTY, "Параметр без дефолту лишає VTYPE_EMPTY");

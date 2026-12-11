@@ -15,17 +15,17 @@
 
 namespace {
 constexpr int kHandshakeTimeoutMs = 5000;   // Ping/Identify — з запасом (Verifone 3-5с)
-constexpr int kPostPingPauseMs    = 1000;   // пауза 1с після Ping (спека §3.4)
+constexpr int kPostPingPauseMs    = 1000;   // пауза 1с після Ping (протокол §3, приклад клієнта)
 
 // Дефолт pingTimeoutMs_ у заголовку продубльовано числом (константа живе в анонімному
 // namespace цього .cpp і в .h не видима) - тримаємо їх у синхроні перевіркою компілятора.
 static_assert(kHandshakeTimeoutMs == 5000, "pingTimeoutMs_ у .h ініціалізовано 5000 — оновити разом");
 
-// Обов'язковий склад params оплати/повернення (спека §5.1.1/§5.2.1): реальні
-// термінали (Newland N950, інцидент 2026-08-29) без discount/merchantId відбивають
+// Обов'язковий склад params оплати/повернення (протокол §5.1.1/§5.2.1): реальні
+// термінали (Newland N950) без discount/merchantId відбивають
 // запит кодом 1000 "Введіть discount" — еталонна каса ПриватБанк ці поля шле завжди.
 // Дефолти НЕ перетирають значення, передані викликачем через extra. subMerchant
-// свідомо НЕ додаємо: спека дозволяє поле лише після реєстрації субмерчанта в банку.
+// свідомо НЕ додаємо: протокол дозволяє поле лише після реєстрації субмерчанта в банку.
 void FillPaymentDefaults(nlohmann::json& p, bool withFacepay) {
     if (!p.contains("discount"))   p["discount"] = "";
     if (!p.contains("merchantId")) p["merchantId"] = "0";
@@ -95,7 +95,7 @@ bool EcrPrivatJsonDriver::ParseConnString(const std::string& s, EcrConnParams& o
         auto colon = s.find(':');
         out.kind = EcrConnParams::Kind::Com;
         out.comPort = (colon == std::string::npos) ? s : s.substr(0, colon);
-        out.baud = 115200;   // дефолт; формат кадру завжди 8N1 (спека §3.1), хвіст після baud ігнор
+        out.baud = 115200;   // дефолт; формат кадру завжди 8N1 (протокол §1), хвіст після baud ігнор
         if (colon != std::string::npos) {
             auto tail = s.substr(colon + 1);           // "115200,8,N,1"
             const std::string baudStr = tail.substr(0, tail.find(','));
@@ -174,7 +174,7 @@ bool EcrPrivatJsonDriver::Connect(const std::string& connString) {
         // операцією», а не «зв'язку немає». Інакше ручний Отключить/Подключить під час
         // нерозв'язаної транзакції провалював би Connect цілком - тоді як автоматичний
         // реконект той самий стан обробляє правильно. Після коду 17 касир тисне
-        // «перепідключити» саме в цьому стані (рев'ю гілки, фінальний раунд).
+        // «перепідключити» саме в цьому стані.
         if (r.status != RequestStatus::Response && r.status != RequestStatus::Busy) {
             NEUTRAL_REPORT_ERROR("ECRPrivatJSON", "Хендшейк PingDevice не вдався");
             return false;
@@ -204,14 +204,14 @@ bool EcrPrivatJsonDriver::Connect(const std::string& connString) {
     session_ = MakeSession(params_);
     session_->SetConnectionStateHandler([this](bool up) {
         // Хук іде на dispatcher-потоці сесії: сигналізуємо й повертаємось, у мережу не ходимо
-        // (блокуючий виклик звідси заморозив би dispatcher - спека §2.1).
+        // (блокуючий виклик звідси заморозив би dispatcher: він один, черга FIFO).
         if (up) { EnsureRecoveryRunning(); return; }   // TCP є -> Ping до готовності (крок 0)
         SetLinkState(LinkState::Connecting, "dropped");
     });
     // Ready ставимо ДО Start(): хендшейк-Ping пройшов секунду тому (крок 1), а хук up=true
     // після Start уже стоїть у черзі dispatcher-а. Якби Ready ставився після Start(), хук
-    // побачив би Connecting і Task 4 запустив би зайвий Ping рівно тоді, коли 1С після
-    // Подключить одразу кличе Оплату -> CONCURRENT на першій оплаті зміни (спека §4.9.1).
+    // побачив би Connecting і запустив би зайвий Ping рівно тоді, коли 1С після
+    // Подключить одразу кличе Оплату -> CONCURRENT на першій оплаті зміни (ecrprivatjson.md §5.2).
     //
     // ⚠️ З ЯВНОЮ ЕПОХОЮ. Дефолтна 0 тут не годиться: Connect() починається з Disconnect(),
     // після якого linkEpoch_ >= 1, і SetLinkState(Ready, "") мовчки відкинувся б - Ready не
@@ -220,13 +220,13 @@ bool EcrPrivatJsonDriver::Connect(const std::string& connString) {
     SetLinkState(LinkState::Ready, "", LinkEpoch());
     if (!session_->Start()) {
         NEUTRAL_REPORT_ERROR("ECRPrivatJSON", "Постійний режим: не вдалося відкрити зв'язок");
-        // Не "closed": це аварія підключення, а не прохання каси відключитись (спека §4.9.3).
+        // Не "closed": це аварія підключення, а не прохання каси відключитись (ecrprivatjson.md §5.2).
         SetLinkState(LinkState::Disconnected, "connect_failed");
-        // Stop() ПЕРЕД reset() (рев'ю Task 4): при opened==false Start() лишає dispatcher і
+        // Stop() ПЕРЕД reset(): при opened==false Start() лишає dispatcher і
         // супервізор живими, хук уже стоїть - без Stop() хук міг би виконати EnsureRecoveryRunning()
         // над знищеною сесією (use-after-free у вікні до першої спроби реконекту).
         session_->Stop();
-        // recoveryJob_.Join() ТУТ ЖЕ (рев'ю Task 4) - для симетрії з Disconnect():
+        // recoveryJob_.Join() ТУТ ЖЕ - для симетрії з Disconnect():
         // Stop() нічого не знає про recoveryJob_ і не приєднує його. Практично вікно перекрите
         // таймінгом супервізора (хук не встигає стартувати джоб до Stop), але це побічний ефект
         // конфігурації, а не гарантія - Join() тут прибирає залежність від таймінгу.
@@ -298,7 +298,7 @@ std::uint64_t EcrPrivatJsonDriver::LinkEpoch() const {
 }
 
 void EcrPrivatJsonDriver::SetLinkState(LinkState target, const char* reason, std::uint64_t epoch) {
-    // Спека §4.9.3: порядок подій "connection" = порядок переходів, остання отримана подія
+    // Порядок подій "connection" (ecrprivatjson.md §6.1) = порядок переходів, остання отримана подія
     // відповідає поточному стану. Без цього лока джоб (ставить Ready, витісняється) і хук
     // (ставить Connecting, емітить одразу) можуть емітити "ready" ПІСЛЯ "connecting", хоча
     // фактичний стан УЖЕ Connecting - 1С побачила б ready останнім при живому Connecting.
@@ -307,17 +307,17 @@ void EcrPrivatJsonDriver::SetLinkState(LinkState target, const char* reason, std
     // тепер ще й ПІД linkEmitMutex_. Порядок узяття - ЗАВЖДИ linkEmitMutex_ -> linkMutex_ і
     // linkEmitMutex_ -> eventMutex_ (усередині EmitEvent), НІКОЛИ навпаки: жоден обробник
     // події не кличе SetLinkState, дедлоку це не додає. НЕ прибирай цей лок - саме він і є
-    // фіксом інверсії журналу подій (рев'ю Task 4).
+    // фіксом інверсії журналу подій.
     std::lock_guard<std::mutex> emitLk(linkEmitMutex_);
     {
         std::lock_guard<std::mutex> lk(linkMutex_);
         // Ping приніс Ready з епохи, яка вже мертва (сокет упав одразу після відповіді) - ігноруємо:
         // інакше Ready лишився б на мертвому сокеті, і наступний up=true його не полагодив би.
         if (target == LinkState::Ready && epoch != linkEpoch_) return;
-        // linkEpoch_ - ПОКОЛІННЯ З'ЄДНАННЯ (спека §4.9.1, дефект першої редакції, рев'ю Task 4):
-        // росте на КОЖНОМУ записі не-Ready, ДО перевірки «той самий стан». Перша редакція
-        // інкрементувала лише на виході з Ready - і в гонці «Ping відповіли, сокет упав» стан уже
-        // Connecting (джоб у EnsureReady), хук виходив без інкременту, Ready проходив guard.
+        // linkEpoch_ - ПОКОЛІННЯ З'ЄДНАННЯ (ecrprivatjson.md §5.2):
+        // росте на КОЖНОМУ записі не-Ready, ДО перевірки «той самий стан». Інкремент лише на
+        // виході з Ready не годиться: в гонці «Ping відповіли, сокет упав» стан уже Connecting
+        // (джоб у EnsureReady), хук вийшов би без інкременту, і Ready пройшов би guard.
         if (target != LinkState::Ready) ++linkEpoch_;
         if (linkState_ == target) return;                    // без події: стан не змінився
         linkState_ = target;
@@ -374,7 +374,7 @@ ResultEnvelope EcrPrivatJsonDriver::MapResult(const RequestResult& r, const std:
         return env;
     }
 
-    // Рядки таблиці §5.1 перевіряються згори вниз.
+    // Рядки таблиці правила успіху (ecrprivatjson.md §6.5) перевіряються згори вниз.
     env.deviceCode = rc;
     if (pr.error == false && (rc.empty() || (rcNumeric && rcNum == 0))) {
         env.ok = true; env.code = "OK"; env.source = rc.empty() ? "terminal" : "bank";
@@ -478,9 +478,9 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
                                                     const nlohmann::json& params, int timeoutMs) {
     const bool financial = IsFinancial(method);
     // requestId забирається ОДНОРАЗОВО на самому вході фінансової операції - ДО всіх гейтів
-    // (17 / NOT_CONNECTED / RECONNECTING), під тим самим м'ютексом, що й SetRequestId (спека §4.7).
+    // (17 / NOT_CONNECTED / RECONNECTING), під тим самим м'ютексом, що й SetRequestId (ecrprivatjson.md §6.7).
     // Відбитий виклик до термінала не дійшов - його id помирає разом із ним; інакше він
-    // прилип би до наступної фінансової операції без сеттера (тест №26).
+    // прилип би до наступної фінансової операції без сеттера (TestRequestIdIsOneShot).
     std::string requestId;
     // Ключ цілі береться тут же, на старті: Open адаптера міняє targetKey_, поки StartPurchase старої
     // цілі ще допрацьовує в Connect->Disconnect->job_.Join(), і навчання під ПОТОЧНИМ ключем записало б
@@ -493,20 +493,20 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
     }
     const auto startedAt = std::chrono::system_clock::now();
 
-    // Гейт §4.6: поки доля попередньої фінансової операції невідома, нову на дріт не пускаємо.
+    // Гейт нової оплати (ecrprivatjson.md §6.7): поки доля попередньої фінансової операції невідома, нову на дріт не пускаємо.
     // Саме тут закривається найімовірніший шлях до подвійного списання (касир тисне «Оплата»
     // ще раз, поки фоновий GetReceiptInfo іде) і конкуренція за єдину primary-доріжку.
     // ПЕРЕД перевірками стану зв'язку: при незавершеному намірі касир має бачити 17 із
-    // поясненням, а не NOT_CONNECTED/RECONNECTING. requestId цього виклику вже забрано вище
-    // (Task 2 крок 6) - відбитий виклик його споживає.
+    // поясненням, а не NOT_CONNECTED/RECONNECTING. requestId цього виклику вже забрано вище -
+    // відбитий виклик його споживає.
     if (financial) {
         bool pending = false;
         { std::lock_guard<std::mutex> lk(outcomeMutex_); pending = lastOutcome_.state == OutcomeState::Pending; }
         if (pending) {
-            EnsureRecoveryRunning();               // самозцілення §4.4
+            EnsureRecoveryRunning();               // самозцілення (ecrprivatjson.md §6.6)
             ResultEnvelope env = BuildUnknownOutcome();
-            // Текст - для КАСИРА: штатний код 1С показує саме description (спека §4.6).
-            // Імен методів компоненти тут не буває. Обидва варіанти містять «попередньої» (тест №4).
+            // Текст - для КАСИРА: штатний код 1С показує саме description (ecrprivatjson.md §6.7).
+            // Імен методів компоненти тут не буває. Обидва варіанти містять «попередньої» (тест гейта нової оплати).
             env.description = IsConnected()
                 ? "Доля попередньої карткової операції ще з'ясовується; зачекайте кілька секунд і повторіть"
                 : "Зв'язку з терміналом немає; доля попередньої карткової операції з'ясується після підключення";
@@ -514,7 +514,7 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         }
     }
 
-    // Три різні стани - три різні коди, саме в цій послідовності (спека §4.9.4).
+    // Три різні стани - три різні коди, саме в цій послідовності (ecrprivatjson.md §6.5).
     // !IsReady() без IsConnected() перед ним перекрив би NOT_CONNECTED для всіх викликів
     // до Connect() і після Отключить - каса чекала б реконекту, якого нікому робити.
     if (!IsConnected()) return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не підключено");
@@ -546,7 +546,7 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         r = session_->RequestPrimary(req, timeoutMs);
     }   // poller зупинено+join тут
 
-    // Тригер «доля невідома» (спека §4.2): чотири статуси АБО desync. Порядок перевірки
+    // Тригер «доля невідома» (ecrprivatjson.md §6.7): чотири статуси АБО desync. Порядок перевірки
     // саме такий - статус має пріоритет над desync. Busy/Unsupported/Concurrent без
     // desync відомі однозначно й тригером не є.
     const bool desync = session_ && session_->IsDesynchronized();
@@ -572,15 +572,15 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         intent.targetKey = opTargetKey;
         intent.startedAt = startedAt;
         // Після Timeout primary супервізор DeviceSession негайно робить connected_=false і
-        // Close->Open (DeviceSession.cpp:436-447), навіть якщо TCP був живий. Отже «зв'язок є»
+        // Close->Open (DeviceSession::ReconnectLoop), навіть якщо TCP був живий. Отже «зв'язок є»
         // тут - гонка; чесний стан - Connecting, а знімок зробить джоб після реконекту (крок 0).
         if (r.status == RequestStatus::Timeout || desync)
-            SetLinkState(LinkState::Connecting, "timeout");        // Task 3, крок 6-біс
+            SetLinkState(LinkState::Connecting, "timeout");
         const std::uint64_t gen = MarkPending(intent, reason);
         EnsureRecoveryRunning();
-        // §4.2 п.2, ПОВНИЙ критерій: «зв'язок є» = сокет живий І сесія не в desync. Друга
+        // ПОВНИЙ критерій: «зв'язок є» = сокет живий І сесія не в desync. Друга
         // умова - не формальність: після Timeout primary супервізор негайно рве й перевідкриває
-        // сесію (DeviceSession.cpp:436-447), тож IsConnected() у цю мить - гонка. При desync
+        // сесію (DeviceSession::ReconnectLoop), тож IsConnected() у цю мить - гонка. При desync
         // іде шлях (б): 17 негайно, знімок - після реконекту через хук, крок 0 (Ping), крок 1.
         // «Зараз» де-факто лишається для SendFailed без закриття транспорту: там з'єднання
         // справді живе, desync не ставиться, реконекту не буде, і хук ніколи б не спрацював.
@@ -594,8 +594,8 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         // виконавця. Без pending джоб відновлює лише готовність, з'ясування долі не запускає. Стоїть
         // тут, а не в обгортці Withdrawal(), щоб Execute("Withdrawal", ...) ішов тим самим шляхом.
         // ⚠️ Навмисно НЕ покрито тестом, але рядки не мертві: вікно між поверненням DoRequest
-        // (Timeout ставить desync і будить супервізор, DeviceSession.cpp:216-222) і захопленням m_
-        // супервізором (connected_ = false, DeviceSession.cpp:438-445) тестом не відтворюється.
+        // (Timeout ставить desync і будить супервізор в DeviceSession::DoRequest) і захопленням m_
+        // супервізором (connected_ = false в DeviceSession::ReconnectLoop) тестом не відтворюється.
         // Вимір: 30 прогонів мутації (без SetLinkState), 0 червоних - Purchase щоразу отримувала
         // NOT_CONNECTED (#35). Без цього фіксу Purchase, що влізла у вікно, стала б pending.
         if (method == "Withdrawal" && (r.status == RequestStatus::Timeout || desync)) {
@@ -647,21 +647,21 @@ void EcrPrivatJsonDriver::EnsureRecoveryRunning() {
         needOutcome = lastOutcome_.state == OutcomeState::Pending;
     }
     if (!needReady && !needOutcome) return;
-    // Покоління джобу НЕ передаємо (рев'ю гілки, фінальний раунд): див. коментар у RecoveryJob.
+    // Покоління джобу НЕ передаємо: див. коментар у RecoveryJob.
     // false = джоб уже йде; це нормальний, найчастіший результат.
     recoveryJob_.Start([this] { return RecoveryJob(); });
 }
 
 ResultEnvelope EcrPrivatJsonDriver::RecoveryJob() {
     // Крок 0: спершу термінал має підтвердити, що чує нас. Полінг статусу в тишу монополії
-    // дав би хибний TERMINAL_BUSY (спека §4.4).
+    // дав би хибний TERMINAL_BUSY (ecrprivatjson.md §6.6).
     if (!EnsureReady()) return ResultEnvelope::Fail("ABORTED", "Зв'язок не підтверджено");
-    // Покоління читаємо ТУТ, а не беремо захоплене на СТАРТІ джоба (рев'ю гілки, фінальний
-    // раунд). Джоб міг стартувати з хука up=true ще ДО того, як потік операції зафіксував
+    // Покоління читаємо ТУТ, а не беремо захоплене на СТАРТІ джоба.
+    // Джоб міг стартувати з хука up=true ще ДО того, як потік операції зафіксував
     // намір (MarkPending): RAII-join поллера забирає до ~3.5 с, і супервізор встигає
     // реконектитись раніше. Порівняння зі "своїм" поколінням тоді давало "намір не мій",
     // джоб виходив Ok(), а свіжий Pending лишався без виконавця - рівно той клас, під який
-    // спека §4.4 будувала самозцілення. З'ясовуємо намір, що існує НА МОМЕНТ ГОТОВНОСТІ.
+    // самозцілення (ecrprivatjson.md §6.6) мало закрити. З'ясовуємо намір, що існує НА МОМЕНТ ГОТОВНОСТІ.
     std::uint64_t current = 0;
     bool pending = false;
     {
@@ -681,27 +681,27 @@ bool EcrPrivatJsonDriver::EnsureReady() {
         const std::uint64_t epoch = LinkEpoch();     // епоха, в якій шлемо цей Ping
         auto ping = EcrJsonCodec::BuildRequest("PingDevice", 0, nullptr);
         RequestResult r;
-        // Спека §4.9.2 «desync і Ping»: до ДВОХ спроб на ітерацію - другу БЕЗ backoff.
+        // Desync і Ping (ecrprivatjson.md §5.2): до ДВОХ спроб на ітерацію - другу БЕЗ backoff.
         // Desynchronized недосяжний після MarkSynchronized нижче; лишається лише вузьке вікно
-        // RejectBoth між зняттям і відправкою (DeviceSession.cpp:355). Обмежуємо повтор ОДНИМ
-        // разом (не нескінченним continue, як у першій редакції коду): при потоці RejectBoth
+        // RejectBoth між зняттям і відправкою (DeviceSession::OnBytes). Обмежуємо повтор ОДНИМ
+        // разом (не нескінченним continue): при потоці RejectBoth
         // нескінченний continue дав би цикл Ping-ів ~10 Гц (єдиний гальмівник - GateSend, 100 мс).
         for (int attempt = 0; attempt < 2; ++attempt) {
             GateSend();
-            // ПЕРЕД КОЖНИМ Ping знімаємо desync (спека §4.9.2 «desync і Ping»): після таймауту
-            // primary DoRequest відбиває будь-який primary до дроту (DeviceSession.cpp:175) - Ping
+            // ПЕРЕД КОЖНИМ Ping знімаємо desync (ecrprivatjson.md §5.2): після таймауту
+            // primary DoRequest відбиває будь-який primary до дроту (DeviceSession::DoRequest) - Ping
             // теж, а Timeout самого Ping ставить desync знову. Гроші тут не захищає desync, а гейт
-            // §4.6: MarkPending уже стоїть, фінансові виклики отримують 17, нефінансові - 18.
+            // нової оплати (§6.7): MarkPending уже стоїть, фінансові виклики отримують 17, нефінансові - 18.
             session_->MarkSynchronized();
             // Той самий Ping, що в Connect: провідний 0x00 «закриває» півкадр, що міг лишитись
-            // у буфері термінала після обриву посеред передачі (спека §2.3).
+            // у буфері термінала після обриву посеред передачі (протокол, процедура хендшейку).
             r = session_->RequestPrimary(ping, pingTimeoutMs_.load(),
                                          FrameOptions{ /*leadingDelimiter=*/true });
             if (r.status != RequestStatus::Desynchronized) break;
             NEUTRAL_REPORT_WARN("ECRPrivatJSON", "EnsureReady: Desynchronized після MarkSynchronized - повтор");
         }
         if (r.status == RequestStatus::Response || r.status == RequestStatus::Busy) {
-            // Тестовий шов №23-біс (I1): МІЖ Response і SetLinkState тест сам рве з'єднання,
+            // Тестовий шов (SetBeforeReadyHookForTest): МІЖ Response і SetLinkState тест сам рве з'єднання,
             // щоб детерміновано (без гонки потоків) відтворити «epoch пішла вперед, поки Ready
             // ще не записаний». У продакшені хук не встановлюється (nullptr) - без ефекту.
             if (beforeReadyHookForTest_) beforeReadyHookForTest_();
@@ -713,8 +713,8 @@ bool EcrPrivatJsonDriver::EnsureReady() {
         if (r.status == RequestStatus::Disconnected || r.status == RequestStatus::Stopped)
             return false;                            // сокет упав знову - перезапустить хук
         // Timeout тут (або Desynchronized ЩЕ РАЗ після повтору вище - вкрай малоймовірно) -
-        // не аварія, а очікуваний стан «термінал ще тримає стару сесію» (монополія, спека
-        // §2.3), тож повторюємо з backoff без обмеження кількості циклів.
+        // не аварія, а очікуваний стан «термінал ще тримає стару сесію» (монополія,
+        // ecrprivatjson.md §5.1), тож повторюємо з backoff без обмеження кількості циклів.
         SleepInterruptible(backoff);
         const int next = backoff * 2;
         backoff = (next > kReconnectMaxDelayMs) ? kReconnectMaxDelayMs : next;
@@ -742,7 +742,7 @@ ResultEnvelope EcrPrivatJsonDriver::CaptureOutcome(std::uint64_t generation) {
             return ResultEnvelope::Fail("ABORTED", "Зв'язок обірвався під час з'ясування");
         if (st == RequestStatus::Response && code >= 0) {
             lastStatus_.store(code);
-            if (code == 0) { idle = true; break; }   // термінал у спокої (спека §6.5)
+            if (code == 0) { idle = true; break; }   // термінал у спокої (ecrprivatjson.md §6.2)
         }
         SleepInterruptible(kPollIntervalMs);
     }
@@ -770,8 +770,8 @@ ResultEnvelope EcrPrivatJsonDriver::CaptureOutcome(std::uint64_t generation) {
         snapIntent = lastOutcome_.intent;
         snapReason = lastOutcome_.reason;
     }
-    // Єдиний слід знімка, якщо каса його не забрала, а наступний Pending затер (спека §4.3 крок 6,
-    // §9 п.7). БЕЗ pan і без тексту чека. Конкатенація, без printf-стилю (AGENTS.md). Обидва часи -
+    // Єдиний слід знімка, якщо каса його не забрала, а наступний Pending затер (ecrprivatjson.md §6.6
+    // крок 6). БЕЗ pan і без тексту чека. Конкатенація, без printf-стилю (AGENTS.md). Обидва часи -
     // startedAt і capturedAt - на прохання боку 1С: спільний якір із їхнім реєстром при розборі.
     {
         const auto fp = [&](const char* key) {
@@ -813,7 +813,7 @@ void EcrPrivatJsonDriver::WaitOutcomeBounded(std::uint64_t generation) {
 
 ResultEnvelope EcrPrivatJsonDriver::RequestReceiptFacts(const std::string& invoiceNumber) {
     if (!session_) return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не підключено");
-    // Таймаут операційний, не хендшейковий: під авторизацією на хості 5с не вистачає (спека §1.3).
+    // Таймаут операційний, не хендшейковий: під авторизацією на хості 5с не вистачає.
     auto req = EcrJsonCodec::BuildRequest("GetReceiptInfo", 0,
                                           nlohmann::json{{"invoiceNumber", invoiceNumber}});
     GateSend();
@@ -821,13 +821,13 @@ ResultEnvelope EcrPrivatJsonDriver::RequestReceiptFacts(const std::string& invoi
     return MapResult(r, "GetReceiptInfo");
 }
 
-// ⚠️ WHITELIST фінансових методів - на нього спираються і гейт §4.6, і наскрізний requestId,
+// ⚠️ WHITELIST фінансових методів - на нього спираються і гейт нової оплати, і наскрізний requestId,
 // і сам тригер Pending. Метод драйвера, що рухає гроші й не доданий сюди, ТИХО випаде з усіх
 // трьох: жодної помилки збірки, а дефект - про гроші. Це НЕ гіпотетично: протокол ПриватБанку
 // вже описує фінансові методи, яких драйвер поки не реалізує - Cashback (§5.16),
 // Preauthorization (§5.26), SaleCompletion (§5.27), WithdrawalPartly, ServiceRefund,
 // ServicePbP/ServiceRefPbP (docs/ECR_Privat_JSON_Protokol.md). Реалізуєш будь-який - додай сюди
-// й у тести тригера (Task 2).
+// й у тести тригера.
 //
 // СВІДОМИЙ ВІДСТУП: Withdrawal (скасування за чеком, docs/architecture/ecrprivatjson.md §6.8) реалізовано, але
 // сюди НЕ додано. Механізм з'ясування долі розрахований на операцію, яку замовила 1С: intent
@@ -957,7 +957,7 @@ nlohmann::json EcrPrivatJsonDriver::OutcomeSnapshotJson() {
         {"factsOk",   lastOutcome_.facts.ok},
         {"factsCode", lastOutcome_.facts.code},
         {"channelConnected", channel},
-        // Стан зв'язку рядком (спека §4.7, §9 п.5). Розрізняє те, чого channelConnected не
+        // Стан зв'язку рядком (ecrprivatjson.md §6.7). Розрізняє те, чого channelConnected не
         // розрізняє: "connecting" - сесія жива, супервізор перевідкриває канал, касі ЧЕКАТИ;
         // "disconnected" - сесії немає (хтось викликав Отключить - конфігурація після команди
         // або каса вручну), і без Подключить з'ясування не відновиться взагалі. Значення дає

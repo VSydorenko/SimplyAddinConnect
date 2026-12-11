@@ -4,8 +4,8 @@
 #include "../src/transport/NullTerminatedFramer.h"
 #include "../src/transport/IFrameClassifier.h"
 #include "../src/transport/Transport.h"
-#include "../src/transport/Transport_TCP.h"   // реальний транспорт для TCP-смоук (Task 8)
-#include "../src/transport/Transport_COM.h"   // реальний транспорт для COM-фіксів (Task 9)
+#include "../src/transport/Transport_TCP.h"   // реальний транспорт для TCP-смоук
+#include "../src/transport/Transport_COM.h"   // реальний транспорт для COM-фіксів
 #include "../src/transport/DeviceSession.h"
 #include <atomic>
 #include <chrono>
@@ -60,7 +60,7 @@ static void TestNullTerminatedFramer() {
       fo.Feed([]{ auto v=B("Z"); v.push_back(0); return v; }(), o2);
       CHECK(o2.size()==1 && o2[0]==B("Z"), "overflow: recovers on next valid frame"); }
 
-    // #L: SetMaxBufferedBytes — ліміт можна оновити після конструктора (саме так DeviceSession
+    // SetMaxBufferedBytes — ліміт можна оновити після конструктора (саме так DeviceSession
     // під'єднує SessionConfig::maxBufferedBytes); overflow-recovery діє за оновленим лімітом.
     { NullTerminatedFramer fs; std::vector<std::vector<uint8_t>> o3;
       fs.SetMaxBufferedBytes(4);
@@ -69,7 +69,7 @@ static void TestNullTerminatedFramer() {
       fs.Feed([]{ auto v=B("Z"); v.push_back(0); return v; }(), o3);
       CHECK(o3.size()==1 && o3[0]==B("Z"), "SetMaxBufferedBytes: recovers after setter-driven overflow"); }
 }
-// --- тестові подвійники IFrameClassifier (§4.3 дизайну) ---------------------
+// --- тестові подвійники IFrameClassifier ---------------------
 
 // EchoClassifier — PrimaryResponse, якщо вхідний кадр байт-у-байт збігається
 // з pending.primary; інакше Unsolicited (ігнорує все, що не матчиться).
@@ -124,13 +124,13 @@ static void TestClassifierDoubles() {
           "ScriptedClassifier: second scripted result");
 }
 
-// --- LoopbackTransport: детермінований подвійник ITransport (§4.1) ----------
+// --- LoopbackTransport: детермінований подвійник ITransport (device-core.md §3.1) ----------
 // Тестовий транспорт БЕЗ обладнання. Send захоплюється в sent_ (з сигналом
 // sendCv_ для бар'єра WaitForSend, щоб тест чекав ФАКТУ Send без sleep);
 // InjectRecv доставляє байти в DataReceived-колбек; стан ConnectionState
 // доставляється або з worker-потоку (async, режим Worker — модель реального
 // transport reader/ix-worker), або синхронно з Open/Close (режим Inline).
-// Контракт §4.1: state(true)/state(false) рівно раз на сесію; після Close
+// Контракт (device-core.md §3.1): state(true)/state(false) рівно раз на сесію; після Close
 // колбеків нема (гейт open_). Детермінізм — черги/mutex/CV, без std::sleep.
 enum class LoopbackStateMode { Worker, Inline };
 
@@ -155,7 +155,7 @@ public:
         openCv_.notify_all();
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            if (failAllOpens_) return false;                             // постійний фейл (§H3)
+            if (failAllOpens_) return false;                             // постійний фейл
             if (failNextOpen_) { failNextOpen_ = false; return false; }  // без state(true)
             if (open_) return true;                                       // ідемпотентність
             open_ = true;
@@ -173,7 +173,7 @@ public:
             open_ = false;
         }
         // Синхронно завершити доставку state(false) ДО повернення Close, щоб після
-        // Close жоден колбек не стартував (контракт §4.1, п.4-5).
+        // Close жоден колбек не стартував (контракт §3.1, п.4-5).
         if (emit) DeliverState(false);
         DrainWorker();
         return true;
@@ -189,7 +189,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (!open_) return -1;                 // закрито → помилка (all-or-error)
-            if (failNextSend_) {                   // скриптований провал відправки (§5.3)
+            if (failNextSend_) {                   // скриптований провал відправки
                 failNextSend_ = false;
                 fail = true;
                 failState = failNextSendState_;
@@ -226,7 +226,7 @@ public:
     void SetStateMode(LoopbackStateMode m) { mode_.store(m); }
     // Наступний Open провалиться (для тестів реконекту) — без state(true).
     void ScriptFailNextOpen() { std::lock_guard<std::mutex> lk(mtx_); failNextOpen_ = true; }
-    // Усі наступні Open провалюються (постійний фейл для maxTries, §H3) — без state(true).
+    // Усі наступні Open провалюються (постійний фейл для maxTries) — без state(true).
     void ScriptFailAllOpens() { std::lock_guard<std::mutex> lk(mtx_); failAllOpens_ = true; }
     // Скільки разів викликано Open() (успіх чи фейл) — для перевірки бюджету спроб реконекту.
     size_t OpenCount() { std::lock_guard<std::mutex> lk(openMtx_); return openCount_; }
@@ -237,7 +237,7 @@ public:
                                 [&] { return openCount_ >= n; });
     }
     // Наступний Send провалиться (<0). withSyncState=true → синхронно доставити state(false)
-    // ДО повернення Send (модель TCP-Send, що детектує обрив; §5.3 precedence).
+    // ДО повернення Send (модель TCP-Send, що детектує обрив; precedence вердиктів, device-core.md §5.6 п.3).
     void ScriptFailNextSend(bool withSyncState = false) {
         std::lock_guard<std::mutex> lk(mtx_);
         failNextSend_ = true;
@@ -334,7 +334,7 @@ private:
     bool failNextSendState_ = false;
     std::atomic<LoopbackStateMode> mode_{ LoopbackStateMode::Worker };
 
-    // Лічильник викликів Open() (для бюджету спроб реконекту, §H3).
+    // Лічильник викликів Open() (для бюджету спроб реконекту).
     std::mutex openMtx_;
     std::condition_variable openCv_;
     size_t openCount_ = 0;
@@ -429,7 +429,7 @@ static void TestLoopbackTransport() {
           "Loopback(Inline): Close delivers state(false) synchronously");
 }
 
-// --- DeviceSession над LoopbackTransport (§4.4/§5/§6 дизайну) ---------------
+// --- DeviceSession над LoopbackTransport (device-core.md §5) ---------------
 
 // Кадр із термінатором 0x00 (те, що доставляє транспорт у OnBytes → framer зніме 0x00).
 static std::vector<uint8_t> NT(const std::string& s) {
@@ -691,7 +691,7 @@ static void TestSecondPrimaryConcurrent() {
 }
 
 // Другий service під час активного першого → {Concurrent} (без відправки в мережу).
-// Дзеркало TestSecondPrimaryConcurrent для service-доріжки (§5.1: pending.active → Concurrent).
+// Дзеркало TestSecondPrimaryConcurrent для service-доріжки (pending.active → Concurrent).
 static void TestSecondServiceConcurrent() {
     auto transport = std::make_unique<LoopbackTransport>();
     LoopbackTransport* tp = transport.get();
@@ -777,7 +777,7 @@ struct StateWaiter {
     }
 };
 
-// Таймаут primary: мовчання пристрою → {Timeout} + сесія в desync (§7).
+// Таймаут primary: мовчання пристрою → {Timeout} + сесія в desync.
 static void TestPrimaryTimeout() {
     SessionConfig cfg;
     cfg.autoReconnect      = true;
@@ -797,7 +797,7 @@ static void TestPrimaryTimeout() {
     session.Stop();
 }
 
-// desync блокує primary, але НЕ service; MarkSynchronized() знімає (§7).
+// desync блокує primary, але НЕ service; MarkSynchronized() знімає.
 static void TestDesyncBlocksPrimaryNotService() {
     SessionConfig cfg;
     cfg.autoReconnect = false;   // без churn реконекту — спостерігаємо чистий desync
@@ -844,7 +844,7 @@ static void TestDesyncBlocksPrimaryNotService() {
 }
 
 // Stale-frame після таймауту+реконекту: пізня відповідь старого запиту не завершує
-// новий primary (§14). ЩО САМЕ доводить цей тест (див. коментар про рівні захисту
+// новий primary. ЩО САМЕ доводить цей тест (див. коментар про рівні захисту
 // в DeviceSession.cpp біля primaryLive): основний захист — це desync + звільнення
 // доріжки при таймауті + реконект. На момент прильоту STALE активного primary НЕМА
 // (таймаут звільнив доріжку, а desync блокує новий, поки драйвер не викличе
@@ -906,7 +906,7 @@ static void TestStaleFrameAfterReconnect() {
 }
 
 // Таймаут service: {Timeout} без desync, з карантином — пізній дубль не завершує
-// новий service (§7, §14).
+// новий service.
 static void TestServiceTimeoutQuarantine() {
     SessionConfig cfg;
     cfg.autoReconnect = false;
@@ -939,7 +939,7 @@ static void TestServiceTimeoutQuarantine() {
     session.Stop();
 }
 
-// #H2: карантин ОБМЕЖЕНИЙ — service таймаутить, пізнього дубля НЕ приходить; після вікна
+// Карантин ОБМЕЖЕНИЙ — service таймаутить, пізнього дубля НЕ приходить; після вікна
 // карантину новий service має завершитись СВОЄЮ відповіддю (а не бути проковтнутим назавжди).
 static void TestServiceQuarantineExpiresWithoutDuplicate() {
     SessionConfig cfg;
@@ -1023,7 +1023,7 @@ static void TestInitialOpenFailure() {
     session.Stop();
 }
 
-// #H3: reconnectMaxTries РЕАЛЬНО обмежує — при постійному фейлі Open супервізор робить
+// reconnectMaxTries РЕАЛЬНО обмежує — при постійному фейлі Open супервізор робить
 // РІВНО maxTries спроб реконекту, тоді ідлить (не крутить Close+Open вічно).
 static void TestReconnectMaxTries() {
     SessionConfig cfg;
@@ -1057,7 +1057,7 @@ static void TestReconnectMaxTries() {
     session.Stop();
 }
 
-// === §14 інваріанти: потокобезпека, precedence, reentrancy, quiescence, wire-trace ===
+// === Інваріанти сесії (device-core.md §5.6): потокобезпека, precedence, reentrancy, quiescence, wire-trace ===
 
 // Реентрантний Request з unsolicited-хендлера: хендлер (на dispatcher-потоці) кличе
 // RequestService. НЕ має вішати, бо dispatcher ≠ reader — відповідь класифікується на
@@ -1101,7 +1101,7 @@ static void TestReentrantRequestFromUnsolicited() {
 }
 
 // Stop() з unsolicited-хендлера (dispatcher-потік): має завершитись БЕЗ self-join
-// (§6 крок 5 — детект потоку; фінальний join у ~DeviceSession). Watchdog ловить дедлок.
+// (Stop, крок зупинки dispatcher — детект потоку; фінальний join у ~DeviceSession). Watchdog ловить дедлок.
 static void TestStopFromUnsolicited() {
     auto transport = std::make_unique<LoopbackTransport>();
     LoopbackTransport* tp = transport.get();
@@ -1133,8 +1133,8 @@ static void TestStopFromUnsolicited() {
     CHECK(true, "StopFromUnsolicited: destroyed cleanly (final join in dtor)");
 }
 
-// #H4: чанк із 2 unsolicited-кадрами; перший хендлер кличе Stop() з dispatcher-потоку —
-// ДРУГИЙ хендлер того ж drain-циклу НЕ має спрацювати (§14 «нуль колбеків», §6 крок 5).
+// Чанк із 2 unsolicited-кадрами; перший хендлер кличе Stop() з dispatcher-потоку —
+// ДРУГИЙ хендлер того ж drain-циклу НЕ має спрацювати («нуль колбеків» після Stop).
 static void TestStopFromUnsolicitedMidChunk() {
     auto transport = std::make_unique<LoopbackTransport>();
     LoopbackTransport* tp = transport.get();
@@ -1180,7 +1180,7 @@ static void TestStopFromUnsolicitedMidChunk() {
           "StopMidChunk: second unsolicited NOT delivered after reentrant Stop()");
 }
 
-// Precedence (§5.3): Send провалюється із СИНХРОННИМ state(false). pending має
+// Precedence вердиктів: Send провалюється із СИНХРОННИМ state(false). pending має
 // завершитись РІВНО одним джерелом. Без реконект-churn (autoReconnect=false) джерело —
 // precedence-блок RequestPrimary → SendFailed; disconnect зареєстровано (IsConnected=false),
 // але pending НЕ переписано вдруге.
@@ -1208,7 +1208,7 @@ static void TestSendFailedVsDisconnected() {
     session.Stop();
 }
 
-// Quiescence (§14): після Stop() — нуль НОВИХ колбеків; Stop не вішає (watchdog);
+// Quiescence: після Stop() — нуль НОВИХ колбеків; Stop не вішає (watchdog);
 // запит після Stop → {Stopped}; знищення без колбеків.
 static void TestCallbackQuiescenceAfterClose() {
     auto transport = std::make_unique<LoopbackTransport>();
@@ -1247,7 +1247,7 @@ static void TestCallbackQuiescenceAfterClose() {
           "Quiescence: no callback during destruction");
 }
 
-// Wire-trace порядок (§8): (A) sendAttempt ставиться в чергу ДО Send, тож присутній навіть
+// Wire-trace порядок: (A) sendAttempt ставиться в чергу ДО Send, тож присутній навіть
 // коли Send провалюється; (B) incoming-trace чанку — ПЕРЕД unsolicited того ж чанку (FIFO).
 static void TestWireTraceOrder() {
     // --- (A) sendAttempt присутній навіть при провалі Send ---
@@ -1314,7 +1314,7 @@ static void TestWireTraceOrder() {
     }
 }
 
-// === Task 8: смоук реального TransportTCP через DeviceSession (localhost-echo) ======
+// === Смоук реального TransportTCP через DeviceSession (localhost-echo) ======
 
 // RawTcpEchoServer — in-process ехо-сервер на СИРОМУ Winsock (НЕ серверний режим
 // TransportTCP, який видалено). bind(127.0.0.1:0)+getsockname → ефемерний порт;
@@ -1471,7 +1471,7 @@ static void TestTcpPartialSend() {
     server.Stop();
 }
 
-// === Task 9: фікси реального TransportCOM =========================================
+// === Фікси реального TransportCOM =========================================
 // COM round-trip проти реального обладнання неможливий у CI (немає порту/com0com),
 // тому логіку Send (all-or-error) і Close-cleanup перевіряємо через тестові шви:
 //  • m_writeFn (SetWriteFunctionForTest) моделює partial/failed WriteFile;
@@ -1530,11 +1530,11 @@ static void TestComCloseCleansHandle() {
     CHECK(!com.IsOpen(), "ComCloseCleansHandle: не open після невдалого ConfigurePort");
     CHECK(com.GetHandleForTest() == INVALID_HANDLE_VALUE,
           "ComCloseCleansHandle: хендл звільнено (без витоку) після невдалого Open");
-    // Ідемпотентність Close (§4.1 п.1): повторний Close на вже прибраному — no-op.
+    // Ідемпотентність Close (device-core.md §3.1 п.1): повторний Close на вже прибраному — no-op.
     CHECK(com.Close(), "ComCloseCleansHandle: повторний Close ідемпотентний");
 }
 
-// #C6/#C10 (регрес): невдалий Open (CreateFileW успіх, але ConfigurePort провалюється
+// Регрес: невдалий Open (CreateFileW успіх, але ConfigurePort провалюється
 // на не-comm девайсі "NUL") НЕ повинен дати фантомний state(false) без попереднього
 // state(true). До фіксу перший Close у Open-fail-шляху емітив фантомний state(false)
 // (m_stateDownEmitted стартував false); тепер гейтить m_upDelivered (ставиться РІВНО
@@ -1587,9 +1587,9 @@ static int ProbeFreePort() {
 }
 
 
-// === Task 8b: регресії код-рев'ю TransportTCP (#T5/#T7/#T9/#T-sym) ================
+// === Регресії TransportTCP ================
 
-// #T5: колбек помилки Send викликається ПОЗА m_sendMutex. Реентрантний Close із
+// Колбек помилки Send викликається ПОЗА m_sendMutex. Реентрантний Close із
 // error-колбека НЕ повинен self-deadlock (до фіксу колбек ішов з-під m_sendMutex,
 // а Close бере той самий мьютекс). Транспорт не відкрито → Send бʼє closed-гілку.
 // Watchdog RunGuarded ловить дедлок як FAIL.
@@ -1695,7 +1695,7 @@ private:
     int port_ = 0;
 };
 
-// #T7: re-Open БЕЗ Close після remote-close має знову підняти reader. До фіксу
+// Re-Open БЕЗ Close після remote-close має знову підняти reader. До фіксу
 // reader при remote-close не скидав m_readThreadRunning → StartReadThread бачив
 // running==true й не стартував приймач → приймання після reopen тихо не працювало.
 static void TestTcpReopenReaderReset() {
@@ -1747,7 +1747,7 @@ static void TestTcpReopenReaderReset() {
     server.Stop();
 }
 
-// #T9: чистий локальний Close НЕ породжує фантомний error-колбек. Reader висить у
+// Чистий локальний Close НЕ породжує фантомний error-колбек. Reader висить у
 // recv; Close закриває сокет і скидає m_isOpen (m_readThreadRunning — пізніше). Гейт
 // у reader'і (додано !m_isOpen) глушить recv-помилку на щойно закритому сокеті.
 static void TestTcpCleanCloseNoPhantomError() {
@@ -1781,7 +1781,7 @@ static void TestTcpCleanCloseNoPhantomError() {
     server.Stop();
 }
 
-// #T-sym: невдалий Open (порт без слухача) НЕ повинен дати state(false) без
+// Невдалий Open (порт без слухача) НЕ повинен дати state(false) без
 // попереднього state(true). До фіксу наступний Close/деструктор емітив фантомний
 // state(false) (m_stateDownEmitted стартував false). Тепер гейтить m_upDelivered.
 static void TestTcpStateUpGate() {
@@ -1806,7 +1806,7 @@ static void TestTcpStateUpGate() {
 
 // Keepalive увімкнено завжди: без нього тихий обрив у простої не виявляється ніколи
 // (recv висить, FIN/RST не буде). Перевіряємо сам факт увімкнення - виявлення мертвої
-// лінії за ~20 с перевіряється лише на залізі (спека §7).
+// лінії за ~20 с перевіряється лише на залізі (ecrprivatjson.md §9.2).
 static void TestTcpKeepAliveEnabled() {
     RawTcpEchoServer server;
     CHECK(server.Start(/*echoEnabled=*/true), "TcpKeepAlive: echo server started");

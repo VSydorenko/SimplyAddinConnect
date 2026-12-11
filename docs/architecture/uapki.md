@@ -2,8 +2,6 @@
 
 Документ описує підсистему криптографії та ЕЦП зовнішньої компоненти 1С
 **SimplyAddinConnect** — від виклику з 1С до завантаження провайдера НКІ у рантаймі.
-Матеріал звірено з кодом.
-
 Повний JSON-протокол UAPKI (методи, параметри, коди помилок) — авторитетна настанова бібліотеки
 [`extern/uapki/doc/UAPKI-PM-2.0.16.md`](../../extern/uapki/doc/UAPKI-PM-2.0.16.md) (є й англійська
 версія `UAPKI-PM-2.0.16.en.md`). Прикладна інтеграція з 1С —
@@ -12,14 +10,14 @@
 
 ---
 
-## 1. Ланцюг виконання: компонента → хелпер → `process()` / `json_free()`
+## 1. Ланцюг виконання: клас компоненти → хелпер → `process()` / `json_free()`
 
-Стек будується на трьох ланках. Компонента `AddinUAPKIConnect` — тонкий фасад для 1С;
+Стек будується на трьох ланках. Клас компоненти `AddinUAPKIConnect` — passthrough для 1С;
 уся логіка зосереджена в статичному хелпері, який спілкується з ядром UAPKI через
 C-API `process()` / `json_free()`.
 
 ```
-AddinUAPKIConnect  (компонента: методи CallUapki / ВызватьUAPKI, EnableLogging)
+AddinUAPKIConnect  (клас компоненти: методи CallUapki / ВызватьUAPKI, EnableLogging)
         │
         ▼
 UAPKIConnectHelper::ExecuteUapkiCommand  (static)
@@ -32,17 +30,17 @@ cm-pkcs12_x86.dll / cm-pkcs12_x64.dll     (окрема самодостатня
 ```
 
 **Точка входу.** Усі методи UAPKI надходять з 1С через єдину точку — `CallUapki` /
-`ВызватьUAPKI` компоненти `AddinUAPKIConnect`
-(`src/components/AddinUAPKIConnect.cpp`). Компонента передає назву методу та параметри
+`ВызватьUAPKI` класу компоненти `AddinUAPKIConnect`
+(`src/components/AddinUAPKIConnect.cpp`). Клас передає назву методу та параметри
 у статичний метод `UAPKIConnectHelper::ExecuteUapkiCommand`.
 
 **Формування запиту.** Хелпер збирає JSON-запит формату `{method, parameters}` через
 `nlohmann::json`: `requestJson["method"] = method`, `requestJson["parameters"] = paramsJson`
-(`UAPKIConnectHelper.cpp:748, 800`). Параметри можуть надходити або як JSON, або
+(у `ExecuteUapkiCommand`). Параметри можуть надходити або як JSON, або
 у плоскому форматі `ключ=значение,...` (розбирається через `ParseParamsString`).
 
 **Виклик C-API.** Оголошення функцій ядра — під `WITH_UAPKI`
-(`UAPKIConnectHelper.cpp:21-29`):
+(блок `#ifdef WITH_UAPKI` на початку `UAPKIConnectHelper.cpp`):
 
 ```cpp
 extern "C" {
@@ -52,40 +50,39 @@ extern "C" {
 ```
 
 Далі хелпер викликає `char* response = ::process(requestStr.c_str())`
-(`UAPKIConnectHelper.cpp:827`). Згідно з протоколом (Таблиця 3 настанови
+(у `ExecuteUapkiCommand`). Згідно з протоколом (Таблиця 3 настанови
 [`UAPKI-PM-2.0.16.md`](../../extern/uapki/doc/UAPKI-PM-2.0.16.md)), `process()` повертає
 нуль-термінований JSON у UTF-8, пам'ять якого **має завжди звільнятися** функцією `json_free()`.
 
 **Звільнення пам'яті — до аналізу.** Хелпер копіює відповідь у `std::string responseJson`
-(`UAPKIConnectHelper.cpp:832`) і **одразу** звільняє буфер: `::json_free(response)`
-(`UAPKIConnectHelper.cpp:837`). Порядок навмисний — коментар у коді пояснює: звільнення
-до будь-якого аналізу копії гарантує відсутність витоків на всіх гілках нижче
-(`UAPKIConnectHelper.cpp:834-835`).
+і **одразу** звільняє буфер: `::json_free(response)` (обидва — у `ExecuteUapkiCommand`).
+Порядок навмисний — коментар у коді пояснює: звільнення до будь-якого аналізу копії
+гарантує відсутність витоків на всіх гілках нижче.
 
 **Детекція успіху.** Успішність визначається за полем `errorCode` відповіді
-(`IsOperationSuccess`, `UAPKIConnectHelper.cpp:676-738`): поле обов'язкове й має бути
+(`UAPKIConnectHelper::IsOperationSuccess`): поле обов'язкове й має бути
 цілим, успіх — коли `errorCode == 0`, інакше формується діагностика з `error`/`method`.
 Це узгоджено з форматом відповіді протоколу (обов'язкове ціле `errorCode`; `method`/`result`/`error`).
 
 Межа цієї детекції — рівень протоколу: `errorCode == 0` каже лише, що метод відпрацював без
 помилки, і **не** гарантує, що в `result` є потрібне викликачеві поле. Хелпер про це судити не може
-й навмисно не намагається (компонента — passthrough); прикладні наслідки й місця, де саме це
+й навмисно не намагається (клас компоненти — passthrough, [ADR-0003](../adr/0003-uapki-thin-passthrough.md)); прикладні наслідки й місця, де саме це
 кусається, — §6 (`countCmProviders`) і §9.1 (`SELECT_KEY` без `certId`).
 
 **Спеціальна обробка `INIT`.** Метод `INIT` (регістронезалежно) — єдиний, що має
 спеціальну обробку: перед відправкою хелпер автоматично інжектить конфігурацію
-провайдерів (`InjectProviderConfig`, `UAPKIConnectHelper.cpp:791-797`), а після виклику
-звіряє фактичну кількість завантажених провайдерів (`ProvidersLoadedOrFail`,
-`UAPKIConnectHelper.cpp:508-580`; нуль провайдерів при непорожньому запиті — `errorCode: 502`,
-недобір — лише `WARN`) і робить повторний `INIT` ідемпотентним для 1С (`HandleAlreadyInitialized`,
-`UAPKIConnectHelper.cpp:586-672` — деталі §10). Решта методів (OPEN, SELECT_KEY, SIGN, VERIFY, CLOSE,
+провайдерів (`InjectProviderConfig`), а після виклику
+звіряє фактичну кількість завантажених провайдерів (`ProvidersLoadedOrFail`;
+нуль провайдерів при непорожньому запиті — `errorCode: 502`,
+недобір — лише `WARN`) і робить повторний `INIT` ідемпотентним для 1С (`HandleAlreadyInitialized`
+— деталі §10). Решта методів (OPEN, SELECT_KEY, SIGN, VERIFY, CLOSE,
 DEINIT та інші) проходять тим самим універсальним шляхом без спецобробки.
 
 ---
 
 ## 2. Гібридна збірка: статичне ядро + самодостатній провайдер окремою DLL
 
-Ключове збіркове рішення — **гібридна схема**: ядро UAPKI лінкується статично в головну
+Ключове збіркове рішення — **гібридна збірка**: ядро UAPKI лінкується статично в головну
 DLL, а провайдер `cm-pkcs12` збирається як окрема самодостатня SHARED-DLL. Це визначено
 в `CMake/uapki_full_static.cmake`.
 
@@ -97,9 +94,9 @@ DLL, а провайдер `cm-pkcs12` збирається як окрема с
 головної DLL:
 
 - `add_library(uapki STATIC ...)` лінкує `uapkic stacktrace uapkif asn1 ba-utils parson
-  dirent-internal` (`uapki_full_static.cmake:208-229`);
+  dirent-internal` (ціль `uapki` у `uapki_full_static.cmake`);
 - `add_library(uapki_full_static STATIC ...)` — WIN32-гілка додає системні `wldap32
-  crypt32 ws2_32 winmm bcrypt normaliz iphlpapi` (`uapki_full_static.cmake:296-322`).
+  crypt32 ws2_32 winmm bcrypt normaliz iphlpapi` (блок `if(WIN32)` після цілі `uapki`).
   `normaliz` (IDN-нормалізація) і `iphlpapi` (`if_nametoindex`) потрібні прибудованому
   libcurl 8.21.0 з upstream v2.0.16 — той самий перелік має і власний
   `library/uapki/CMakeLists.txt` UAPKI; без них лінк ядра падає з unresolved;
@@ -108,38 +105,41 @@ DLL, а провайдер `cm-pkcs12` збирається як окрема с
   (так у Windows SDK 10.0.26100+ реалізовано `SecureZeroMemory`). У старіших SDK файлу
   немає й фінальний лінк головної DLL падає з `LNK1104`, тому збірка сама шукає його в
   усіх встановлених Windows Kits і лінкує повним шляхом
-  (`uapki_full_static.cmake:249-286`);
+  (блок «volatileaccessu.lib» у `uapki_full_static.cmake`);
 - `add_library(uapki_bundle INTERFACE)` → `target_link_libraries(uapki_bundle INTERFACE
-  uapki_full_static)` (`uapki_full_static.cmake:341-346`);
+  uapki_full_static)` (кінець `uapki_full_static.cmake`);
 - підключення до головної цілі: `include(CMake/uapki_full_static.cmake)` +
   `target_link_libraries(${TARGET} PRIVATE uapki_bundle)` під `BUILD_WITH_UAPKI`
-  (`CMake/components.cmake:357-359`).
+  (у `CMake/components.cmake`).
 
 Статична збірка вмикається `*_STATIC`-дефайнами (`BA_STATIC`, `ASN1_STATIC`,
 `DRBG_STATIC`, `UAPKIC_STATIC`, `UAPKIF_STATIC`, `UAPKI_STATIC`, `CURL_STATICLIB`), які
-вимикають `dllimport`; `BUILD_SHARED_LIBS` — `OFF` (`CMake/options.cmake:6-15`).
+вимикають `dllimport`; `BUILD_SHARED_LIBS` — `OFF` (обидва — у `CMake/options.cmake`).
 
 ### 2.2. Провайдер `cm-pkcs12` — окрема SHARED-DLL
 
 Провайдер **не лінкується статично в головну DLL** — це окрема самодостатня SHARED-DLL,
 яка вантажиться ядром у рантаймі через `LoadLibrary` і не має символьних залежностей від
-головної DLL (`uapki_full_static.cmake:131-135`):
+головної DLL (коментар перед ціллю `cm-pkcs12-provider` у `uapki_full_static.cmake`):
 
-- `add_library(cm-pkcs12-provider SHARED ...)` (`uapki_full_static.cmake:143`);
+- `add_library(cm-pkcs12-provider SHARED ...)`;
 - усередину провайдера лінкуються **статичні** `uapkic uapkif asn1 parson ba-utils
   byte-array stacktrace dirent-internal` плюс системні `bcrypt crypt32 ws2_32`
-  (`uapki_full_static.cmake:171-175`); `curl` навмисно не лінкується — він потрібен лише
-  ядру `uapki`;
+  (`target_link_libraries(cm-pkcs12-provider ...)`); `curl` навмисно не лінкується — він
+  потрібен лише ядру `uapki`;
 - ім'я виходу несе арх-суфікс: `OUTPUT_NAME "cm-pkcs12_x64"` (64-біт) /
-  `"cm-pkcs12_x86"` (32-біт), вихід у `bin/Release` (`uapki_full_static.cmake:183-191`).
+  `"cm-pkcs12_x86"` (32-біт), вихід у `bin/Release` (`set_target_properties` цілі
+  `cm-pkcs12-provider`).
 
 **Чисті експорти.** Провайдер експортує рівно 7 обов'язкових CM-API символів (позначених
 `CM_EXPORT`), для чого зібраний з `CM_LIBRARY`, **без** `CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS`
-і без `.def` — інакше експортувалися б тисячі символів (`uapki_full_static.cmake:176-178`).
-Мінімальний обов'язковий набір перевіряється при завантаженні в `CmLoader::load`:
+і без `.def` — інакше експортувалися б тисячі символів (`target_compile_definitions` цілі
+`cm-pkcs12-provider`).
+Мінімальний обов'язковий набір перевіряється при завантаженні в `CmLoader::load`
+(`extern/uapki/library/common/loaders/cm-loader.cpp`, блок прив'язки `DL_GET_PROC_ADDRESS`
+і перевірка, що всі обов'язкові вказівники ненульові):
 `provider_info`, `provider_init`, `provider_deinit`, `provider_open`, `provider_close`,
-`block_free`, `bytearray_free` (`extern/uapki/library/common/loaders/cm-loader.cpp:94-103`;
-перевірка наявності — `cm-loader.cpp:106-107`). Символи `list_storages` / `storage_info` /
+`block_free`, `bytearray_free`. Символи `list_storages` / `storage_info` /
 `format` — опціональні.
 
 Таким чином `bcrypt` / `crypt32` / `ws2_32` — єдині системні залежності провайдера, а сам
@@ -158,11 +158,11 @@ CMake генерує per-`$<CONFIG>` `.rc`-файл через `file(GENERATE)` 
 не працює в `configure_file`) з вмістом `CM_PKCS12_PROVIDER RCDATA
 "$<TARGET_FILE:cm-pkcs12-provider>"`, додає його через `target_sources(${TARGET} ...)` та
 встановлює `add_dependencies(${TARGET} cm-pkcs12-provider)`
-(`uapki_full_static.cmake:332-344`). У результаті кожна головна DLL несе провайдер **своєї**
+(кінець `uapki_full_static.cmake`). У результаті кожна головна DLL несе провайдер **своєї**
 архітектури (x86-DLL — `cm-pkcs12_x86.dll`, x64-DLL — `cm-pkcs12_x64.dll`).
 
 Ім'я ресурсу зафіксовано в коді: `#define UAPKI_PROVIDER_RESOURCE_NAME L"CM_PKCS12_PROVIDER"`
-(`src/helpers/UAPKIConnect/UAPKIProviderResource.h:6`) — той самий літерал, що у
+(`src/helpers/UAPKIConnect/UAPKIProviderResource.h`) — той самий літерал, що у
 згенерованому `.rc` (тримається синхронно).
 
 ### 3.2. Потрійний пошук (`ResolveProviderDir`)
@@ -170,35 +170,36 @@ CMake генерує per-`$<CONFIG>` `.rc`-файл через `file(GENERATE)` 
 При `method == INIT` хелпер визначає каталог провайдера трьома кроками в порядку
 пріоритету (`ResolveProviderDir` + `InjectProviderConfig`):
 
-| Крок | Джерело каталогу | Поведінка | Код |
+| Крок | Джерело каталогу | Поведінка | Де в коді |
 |---|---|---|---|
-| 1 | Явний непорожній `cmProviders.dir` від викликача | Використовується як є, розгортання не виконується (лише дописується арх-суфікс до `lib`) | `UAPKIConnectHelper.cpp:458-490` |
-| 2 | Провайдер `cm-pkcs12_<arch>.dll` **поруч із власною DLL** | Каталог визначається через `GetOwnModuleDir`; покриває тести й не-1С розгортання | `UAPKIConnectHelper.cpp:381-412` (крок — `385-406`) |
-| 3 | Розгортання вбудованого ресурсу в `%LOCALAPPDATA%\SimplyAddinConnect\providers\<VERSION_FULL>\` | `EnsureProviderDeployed`: `FindResourceW` / `LoadResource` / `LockResource` → `CreateDirectoryW` → запис у тимчасове ім'я → атомарний `MoveFileExW` | `UAPKIConnectHelper.cpp:241-373` |
+| 1 | Явний непорожній `cmProviders.dir` від викликача | Використовується як є, розгортання не виконується (лише дописується арх-суфікс до `lib`) | гілка `cmProviders` у `UAPKIConnectHelper::InjectProviderConfig` |
+| 2 | Провайдер `cm-pkcs12_<arch>.dll` **поруч із власною DLL** | Каталог визначається через `GetOwnModuleDir`; покриває тести й не-1С розгортання | перший крок `UAPKIConnectHelper::ResolveProviderDir` |
+| 3 | Розгортання вбудованого ресурсу в `%LOCALAPPDATA%\SimplyAddinConnect\providers\<VERSION_FULL>\` | `EnsureProviderDeployed`: `FindResourceW` / `LoadResource` / `LockResource` → `CreateDirectoryW` → запис у тимчасове ім'я → атомарний `MoveFileExW` | `UAPKIConnectHelper::EnsureProviderDeployed` |
 
 **Крок 2 — визначення власного каталогу.** `GetOwnModuleDir`
-(`UAPKIConnectHelper.cpp:194-233`) отримує дескриптор **саме своєї DLL** через
+(`UAPKIConnectHelper::GetOwnModuleDir`) отримує дескриптор **саме своєї DLL** через
 `GetModuleHandleExW` з прапорцями `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT` та адресою функції-якоря `ModuleAnchor`
-(`UAPKIConnectHelper.cpp:201-204`). Якір — порожня функція в анонімному просторі імен,
-що слугує виключно як адреса всередині поточного модуля (`UAPKIConnectHelper.cpp:31-37`).
+GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT` та адресою функції-якоря `ModuleAnchor`.
+Якір — порожня функція в анонімному просторі імен `UAPKIConnectHelper.cpp`,
+що слугує виключно як адреса всередині поточного модуля.
 Це критично: `GetModuleFileNameW` без аргументів (тобто через `GetModuleHandle(NULL)`)
 повернув би шлях до хост-процесу `1cv8.exe`, а не до нашої DLL.
 
 **Крок 3 — атомарне розгортання.** `EnsureProviderDeployed` створює директорії поетапно
-(`CreateDirectoryW`, `UAPKIConnectHelper.cpp:317-327`), пише бінарник у тимчасовий файл
+(`CreateDirectoryW`), пише бінарник у тимчасовий файл
 `<файл>.tmp_<PID>` і переміщує його атомарно через
-`MoveFileExW(MOVEFILE_REPLACE_EXISTING)` (`UAPKIConnectHelper.cpp:329-369`), з обробкою
+`MoveFileExW(MOVEFILE_REPLACE_EXISTING)`, з обробкою
 програної гонки між процесами 1С. Якщо файл цієї версії вже розгорнутий — повторно не
 пишеться. Той самий якір `ModuleAnchor` повторно використовується тут для отримання
-дескриптора модуля під пошук ресурсу (`UAPKIConnectHelper.cpp:287-295`).
+дескриптора модуля під пошук ресурсу.
 
-Докстрінги, що описують увесь порядок і компоненти, — `UAPKIConnectHelper.h:60-98`.
+Докстрінги, що описують увесь порядок і компоненти, — коментарі до `InjectProviderConfig`,
+`ResolveProviderDir` і `EnsureProviderDeployed` у `UAPKIConnectHelper.h`.
 
 > **Чому знадобився крок 3.** 1С не розпаковує з ZIP додаткові DLL — у цільовому каталозі
 > лишаються лише файли, описані в `manifest.xml`. Тому провайдер, покладений поруч, у
 > реальному 1С-розгортанні не знаходився, і `INIT` віддавав `errorCode:0` з
-> `countCmProviders:0` (мовчазний збій, див. §5). Розгортання вбудованого ресурсу в
+> `countCmProviders:0` (мовчазний збій, див. §6). Розгортання вбудованого ресурсу в
 > `%LOCALAPPDATA%` робить компоненту повністю самодостатньою.
 
 ---
@@ -209,23 +210,22 @@ GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT` та адресою функції
 
 `CmLoader::load` формує ім'я файлу через `getLibName` (`LIBNAME_PREFIX + libName + "." +
 LIBNAME_EXT`; на Windows `LIBNAME_PREFIX=""`, `LIBNAME_EXT="dll"`) і викликає
-`DL_LOAD_LIBRARY(lib_name.c_str())` (`cm-loader.cpp:78-116`, рядок 90).
+`DL_LOAD_LIBRARY(lib_name.c_str())` (`extern/uapki/library/common/loaders/cm-loader.cpp`).
 
 На Windows макрос `DL_LOAD_LIBRARY` розкривається в `dl_load_library_utf8`
-(`extern/uapki/library/common/loaders/dl-macros.h:43`), який конвертує UTF-8-шлях у UTF-16
-через `MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, ...)` і викликає `LoadLibraryW`
-(`dl-macros.h:50-60`). Це навмисно: шляхи з не-ASCII символами (наприклад, кирилицею в
+(`extern/uapki/library/common/loaders/dl-macros.h`), який конвертує UTF-8-шлях у UTF-16
+через `MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, ...)` і викликає `LoadLibraryW`.
+Це навмисно: шляхи з не-ASCII символами (наприклад, кирилицею в
 `%LOCALAPPDATA%\<Користувач>\...`) обробляються коректно незалежно від активної
-ANSI-кодової сторінки. На Linux/macOS той самий макрос — аліас на `dlopen`
-(`dl-macros.h:71`), для Emscripten — інертна заглушка (провайдер там лінкується статично).
+ANSI-кодової сторінки. На Linux/macOS той самий макрос — аліас на `dlopen`,
+для Emscripten — інертна заглушка (провайдер там лінкується статично).
 
 Це поведінка **самого upstream**, а не наш патч: правку прийнято в specinfo-ua як
-[PR #26](https://github.com/specinfo-ua/UAPKI/pull/26) (merged 2026-07-26, `e9bb7fa`), і
-цей же `dl-macros.h` тепер обслуговує й лоадер `cm-pkcs11` — дубль
-`common/cryptoki/dl-macros.h` при злитті прибрано.
+[PR #26](https://github.com/specinfo-ua/UAPKI/pull/26); той самий `dl-macros.h` обслуговує
+й лоадер `cm-pkcs11`.
 
 **Конфіг `cmProviders`.** Коли викликач не задав `cmProviders`, хелпер підставляє типову
-конфігурацію (`UAPKIConnectHelper.cpp:442-449`):
+конфігурацію (`UAPKIConnectHelper::InjectProviderConfig`):
 
 ```jsonc
 "cmProviders": {
@@ -236,9 +236,9 @@ ANSI-кодової сторінки. На Linux/macOS той самий мак�
 
 Якщо `cmProviders` заданий, але без `dir` — `dir` підставляється, а до `lib` кожного
 елемента `allowedProviders` без суфікса дописується `_x86` / `_x64`
-(`UAPKIConnectHelper.cpp:452-490`). На боці ядра поля `cmProviders.dir` /
+(гілка `cmProviders` у `InjectProviderConfig`). На боці ядра поля `cmProviders.dir` /
 `allowedProviders[].lib` / `allowedProviders[].config` розбираються в `setup_cm_providers`
-(`extern/uapki/library/uapki/src/api/library-init.cpp:63-86`).
+(`extern/uapki/library/uapki/src/api/library-init.cpp`).
 
 ---
 
@@ -279,13 +279,11 @@ ANSI-кодової сторінки. На Linux/macOS той самий мак�
 зривають увесь `INIT` через збій одного провайдера зі списку — далі йде наступний, а `INIT`
 у підсумку все одно повертає `RET_OK`.
 
-**До C3 наслідок збою був відкинутий мовчки** (`ret_load` ішов у явний `(void)`-каст, у
-відповідь нічого не потрапляло). Починаючи з C3 наслідок **звітується**:
-`setup_cm_providers` (`extern/uapki/library/uapki/src/api/library-init.cpp:66-119`) веде лічильник
+Наслідок збою ядро **звітує**: `setup_cm_providers`
+(`extern/uapki/library/uapki/src/api/library-init.cpp`) веде лічильник
 `cnt_loaded`, а для кожного провайдера, чий `CmProviders::loadProvider(...)` повернув не `RET_OK`,
-дописує елемент у `result.cmProviders.failed` (`library-init.cpp:105-111`, поля `lib`/`errorCode`/
-`error`) і врешті заповнює `result.cmProviders.requested`/`result.cmProviders.loaded`
-(`library-init.cpp:115-116`):
+дописує елемент у `result.cmProviders.failed` (поля `lib`/`errorCode`/
+`error`) і врешті заповнює `result.cmProviders.requested`/`result.cmProviders.loaded`:
 
 ```cpp
 const int ret_load = CmProviders::loadProvider(s_dir, s_lib, s_config);
@@ -299,8 +297,8 @@ else {
 
 Тому `INIT` може повернути `errorCode:0`, хоча жоден провайдер не завантажився
 (`countCmProviders:0`). Щоб це не лишалося непоміченим, хелпер має компенсуючий механізм
-`ProvidersLoadedOrFail` (`UAPKIConnectHelper.h:111-125`; реалізація —
-`UAPKIConnectHelper.cpp:508-580`): **після** `INIT` він звіряє `result.countCmProviders`
+`UAPKIConnectHelper::ProvidersLoadedOrFail` (оголошення й докстрінг — `UAPKIConnectHelper.h`):
+**після** `INIT` він звіряє `result.countCmProviders`
 з очікуваною кількістю (`cmProviders.allowedProviders`). Нуль провайдерів при непорожньому
 запиті — **помилка `502` для 1С** (відповідь переписується, оригінал бібліотеки лишається в
 `uapkiResponse`); недобір (частина запитаних) — лише `WARN`, без зміни відповіді чи коду
@@ -317,36 +315,25 @@ else {
 статично тягне сирці ядра прямо з дерева сабмодуля (`file(GLOB)`), тож власна система збірки
 сабмодуля нам не потрібна.
 
-**Поточний указник** (2026-08-28): `upstream/main` = `325be0d`, тобто реліз **v2.0.16**
-(тег `v2.0.16` = `12d8ff2`) плюс один коміт по їхніх власних build-скриптах. Версії
-компонентів: ядро `uapki` — 2.0.16, провайдер `cm-pkcs12` — 1.0.24.
+Актуальний указник сабмодуля — `git submodule status extern/uapki` (завжди коміт `main-dev`).
 
 ### 7.1. Гілки форку
 
 | Гілка | Роль | Base | Указник сабмодуля |
 |---|---|---|---|
 | `main` | **Дзеркало upstream.** Власних правок немає; оновлюється reset/ff до `upstream/main`. | `upstream/main` | ні |
-| `main-dev` | **Гілка розробки/адаптації.** Upstream + наші правки, ще НЕ прийняті в upstream, + за потреби адаптація складу збірки. **Станом на 2026-09-23 несе три наші правки під відкритими PR #31–#33** (таблиця «Подано» нижче); `main` — дзеркало `upstream/main` (`fda2148`, тег `v2.0.17`). | `main` | **так** (`.gitmodules: branch = main-dev`) |
+| `main-dev` | **Гілка розробки/адаптації.** Upstream + наші правки поверх нього + за потреби адаптація складу збірки. Наші правки — контракт ініціалізації провайдера (ідемпотентний `provider_init` з обліком посилань, див. §10), володіння проксі провайдера через `unique_ptr` і звіт `result.cmProviders`. **Не видаляти й не переписувати цю гілку**: на її коміт посилається сабмодуль у `main` головного репо. | `main` | **так** (`.gitmodules: branch = main-dev`) |
 | topic-гілки (напр. `static-export-headers`, `loadlibraryw-utf8`) | **PR у upstream** — по одній атомарній зміні. | `upstream/main` | ні; живуть, доки відкритий відповідний PR (видалення гілки закриває PR) |
 
-**Внесок, прийнятий в upstream** (обидва патчі більше не тримаємо у форку — вони частина ядра):
+Правки, що не живуть у `main-dev`, а прийняті в upstream, — частина ядра: `*_STATIC`-гілки в
+export-заголовках `uapkic`/`uapkif`/`uapki` та guard `WIN32_LEAN_AND_MEAN` в `asn_system.h`
+([PR #25](https://github.com/specinfo-ua/UAPKI/pull/25)), завантаження CM/UAPKI-провайдерів через
+`LoadLibraryW` з UTF-8→UTF-16 і єдиний `common/loaders/dl-macros.h`
+([PR #26](https://github.com/specinfo-ua/UAPKI/pull/26)).
 
-| PR | Що | Merged | Коміт upstream |
-|---|---|---|---|
-| [#25](https://github.com/specinfo-ua/UAPKI/pull/25) | `*_STATIC`-гілки в export-заголовках `uapkic`/`uapkif`/`uapki` + guard `WIN32_LEAN_AND_MEAN` в `asn_system.h` | 2026-07-20 | `c64181c` |
-| [#26](https://github.com/specinfo-ua/UAPKI/pull/26) | Завантаження CM/UAPKI-провайдерів через `LoadLibraryW` (UTF-8→UTF-16); дубль `common/cryptoki/dl-macros.h` зведено в `common/loaders/dl-macros.h` | 2026-07-26 | `e9bb7fa` |
-
-**Подано в upstream, ще не прийнято** — живе в `main-dev`, доки PR не змерджено; після мерджу sync-PR
-`main`→`main-dev` (§7.2) робить зміну частиною бази:
-
-| PR | Що | Topic-гілка |
-|---|---|---|
-| [#31](https://github.com/specinfo-ua/UAPKI/pull/31) | `provider_init` ідемпотентний для тієї самої конфігурації й з обліком посилань (`cm-pkcs12`, `cm-pkcs11`), інша конфігурація — `RET_CM_ALREADY_INITIALIZED`; контракт у `cm-api.h` | `fix/provider-init-refcount` |
-| [#32](https://github.com/specinfo-ua/UAPKI/pull/32) | реєстр провайдерів володіє `CmStorageProxy` через `unique_ptr` — витік при вивантаженні без `DEINIT` | `fix/cm-providers-raii` |
-| [#33](https://github.com/specinfo-ua/UAPKI/pull/33) | `INIT` звітує про кожного незавантаженого провайдера (`result.cmProviders`) | `feat/cm-providers-report` |
-| [issue #34](https://github.com/specinfo-ua/UAPKI/issues/34) | питання: ідемпотентний `uapki_init` для тієї самої конфігурації (у нас — обгортка, `docs/integration-1c/uapki.md` §4.1) | — |
-
-Стан очікування і що робити при кожному результаті (мердж, прохання змін, відмова, мовчання; зобов'язання з issue #34) — трекер `docs/tasks/2026-09-24_uapki_upstream_followup.md`.
+Контракт провайдера, володіння проксі й звіт `result.cmProviders` живуть у `main-dev`
+(PR #31–#33 і питання #34 у upstream); ідемпотентність `INIT` для тієї самої конфігурації на
+нашому боці забезпечує обгортка (§10).
 
 Указник сабмодуля в гілці головного репо завжди вказує на коміт **`main-dev`**. Правки в сабмодулі
 комітяться **всередині сабмодуля** (не з кореня) — не загубити при `submodule update`.
@@ -362,12 +349,11 @@ else {
 3. Вирішити конфлікти в `main-dev` (наші правки vs оновлене ядро), за потреби адаптувати
    `CMake/uapki_full_static.cmake`. Два місця, які реально ламаються при оновленні:
    - **ЯВНІ (не-glob) посилання на сирці**: ядро тягнеться `file(GLOB)`, а ось ціль
-     `cm-pkcs12-provider` перелічує `common/pkix/*.c` поіменно (при оновленні 2026-07 довелось
-     додати `ecdsa-params.c`, який почав викликати `private-key.c`);
+     `cm-pkcs12-provider` перелічує `common/pkix/*.c` поіменно (приклад: коли `ecdsa-params.c`
+     почав викликати `private-key.c`, довелося додати його до переліку);
    - **системні залежності прибудованого `libcurl`**: upstream періодично підміняє
      `common/curl/builds/windows_*/libcurl.lib` новішим бінарником, і той приносить нові
-     `/DEFAULTLIB` та unresolved-символи. При оновленні 2026-08 (curl 8.21.0) додалися
-     `iphlpapi` (`if_nametoindex`) і `volatileaccessu.lib` з Windows SDK 10.0.26100+
+     `/DEFAULTLIB` та unresolved-символи. Приклад (curl 8.21.0): `iphlpapi` (`if_nametoindex`) і `volatileaccessu.lib` з Windows SDK 10.0.26100+
      (`RtlSetVolatileMemory` — саме так у новому SDK реалізовано `SecureZeroMemory`).
      Швидка діагностика: `dumpbin /DIRECTIVES` і `dumpbin /SYMBOLS | findstr UNDEF` по
      новому `libcurl.lib`, звірка з переліком у власному `library/uapki/CMakeLists.txt` upstream.
@@ -392,16 +378,18 @@ else {
 
 Усі крипто-сценарії ганяються з `offline: true`, `ignoreCertStatus: true` і `VERIFY` у режимі
 `STRUCT` (ланцюг не валідує). Отже зелений гейт доводить працездатність **офлайн-профілю
-`CAdES-BES`** — і не доводить нічого про онлайн-шлях. Код TSP у підписі
-(`extern/uapki/library/uapki/src/doc-sign.cpp:864-877`) не виконувався жодного разу.
+`CAdES-BES`** — і не доводить нічого про онлайн-шлях. Код TSP у підписі (запит позначки
+часу `SigningDoc::getTimestamp` і перевірка відповіді `verifySignedData` у
+`extern/uapki/library/uapki/src/doc-sign.cpp`) не виконувався жодного разу.
 
 Нюанс, що знадобиться при закритті цієї прогалини: `SharedData::setupTsp`
-(`doc-sign.cpp:145-170`) бере TSP-адресу **з сертифіката підписувача**, а конфігураційні URL
+(у `doc-sign.cpp`) бере TSP-адресу **з сертифіката підписувача**, а конфігураційні URL
 використовує лише як запасні або за `tsp.forced`. Тобто `CAdES-T` веде в TSP того КНЕДП, що
 видав ключ, а не ДПС.
 
-Незалежний арбітр — рівень `L4-iit`, `iit_verify` на нативній бібліотеці АТ «ІІТ». Він потрібен
-тому, що UAPKI є форком Cryptonite (`extern/uapki/README.md:4`), і Cryptonite-похідні двигуни
+Незалежний арбітр — рівень `L4-iit`, `iit_verify` на нативній бібліотеці АТ «ІІТ»
+([ADR-0005](../adr/0005-iit-arbiter.md)). Він потрібен
+тому, що UAPKI є форком Cryptonite (`extern/uapki/README.md`), і Cryptonite-похідні двигуни
 арбітром бути не можуть: спільний кодовий предок дає спільні системні помилки.
 
 ### 8.2. Свідомий відступ №1: `CAdES-BES` замість нормативного `CAdES-E-T`
@@ -437,8 +425,8 @@ else {
 UAPKI розрізняє ці два випадки, ІІТ зводить обидва в `INVALID` і віддає причину окремим кодом.
 Додаткова тонкість на нашому ж боці: `status` і `statusSignature` — **різні словники**
 (`UNDEFINED`/`INDETERMINATE`/`TOTAL-FAILED`/`TOTAL-VALID` проти
-`UNDEFINED`/`NOT PRESENT`/`INDETERMINATE`/`FAILED`/`INVALID`/`VALID`, `doc-verify.cpp:1336-1341` і
-`verify-status.cpp:38-45`), і слово `INVALID` існує лише в другому. Тому **порівнювати вердикти
+`UNDEFINED`/`NOT PRESENT`/`INDETERMINATE`/`FAILED`/`INVALID`/`VALID`; відповідно
+`validationStatusToStr` у `doc-verify.cpp` і `verifyStatusToStr` у `verify-status.cpp`), і слово `INVALID` існує лише в другому. Тому **порівнювати вердикти
 двигунів рядками в лоб не можна** — так однакові за змістом результати зарахуються за розходження.
 
 Правило порівняння — тріада: **прийнято / відхилено з названою причиною / не зміг**. Розбіжністю
@@ -470,7 +458,7 @@ UAPKI розрізняє ці два випадки, ІІТ зводить об�
 
 ## 9. Дві пастки бібліотеки, яких не видно з протоколу
 
-Обидві виміряні при закритті питань підпису (2026-09). Спільне в них те, що бібліотека **не
+Обидві виміряні при закритті питань підпису. Спільне в них те, що бібліотека **не
 повідомляє про проблему в тому місці, де проблема виникає**: перша спливає через два виклики,
 друга не спливає ніколи. Третій випадок того самого стилю описаний вище окремо — мовчазний збій
 завантаження провайдера (§6), де ядро теж повертає `RET_OK` і покладається на те, що викликач сам
@@ -484,53 +472,51 @@ UAPKI розрізняє ці два випадки, ІІТ зводить об�
 
 Асиметрія бібліотеки:
 
-| Крок | Що приймає | Код |
+| Крок | Що приймає | Де в коді (у `extern/uapki/library`) |
 |---|---|---|
-| `KEYS` | віддає обидва: `id` і (для ДСТУ) `keyId2` | `uapki/src/api/session-list-keys.cpp:111` |
-| вибір ключа у сховищі | **обидва**: `equalKeyId` порівнює спершу з `keyId2`, потім з `keyId` | `cm-pkcs12/src/storage/store-bag.cpp:162-169` (порівняння — `:167`) |
-| пошук сертифіката до ключа | **той самий** id, яким кликали `SELECT_KEY` | `uapki/src/api/session-select-key.cpp:144` |
-| саме порівняння | `ba_cmp` з ОДНИМ значенням, без урахування алгоритму | `uapki/src/cer-store.cpp:86-102` (порівняння — `:94`) |
+| `KEYS` | віддає обидва: `id` і (для ДСТУ) `keyId2` | `uapki_session_list_keys` у `uapki/src/api/session-list-keys.cpp` (`keyid2_from_publickey`) |
+| вибір ключа у сховищі | **обидва**: `equalKeyId` порівнює спершу з `keyId2`, потім з `keyId` | `StoreBag::equalKeyId` у `cm-pkcs12/src/storage/store-bag.cpp` |
+| пошук сертифіката до ключа | **той самий** id, яким кликали `SELECT_KEY` | `cer_store->getCertByKeyId` у `uapki_session_select_key` (`uapki/src/api/session-select-key.cpp`) |
+| саме порівняння | `ba_cmp` з ОДНИМ значенням, без урахування алгоритму | `get_cert_by_keyid_internal` у `uapki/src/cer-store.cpp` |
 
-`CerItem::m_KeyId` — це **фактичний SKI сертифіката** (`cer-item.cpp:797`), а не обчислений геш;
+`CerItem::m_KeyId` — це **фактичний SKI сертифіката** (`m_KeyId = sba_keyid.pop()` у `parseCert`,
+`uapki/src/cer-item.cpp`), а не обчислений геш;
 який саме це алгоритм, бібліотека визначає **емпірично**: рахує ГОСТ-геш відкритого ключа й, якщо
-той не збігся з SKI, вважає SKI купинним (`cer-item.cpp:729-735`).
+той не збігся з SKI, вважає SKI купинним (там само, `parseCert`, гілка `is_dstu`).
 
 Звідси наслідок. Виклик `SELECT_KEY` зі звичним `id` для ключа нового зразка:
 
 - **ключ вибереться** — сховище приймає й `keyId`, і `keyId2`;
 - **сертифікат не знайдеться** — його SKI на Купині, а шукаємо за ГОСТ-ідентифікатором;
 - і це **не помилка**: `RET_UAPKI_CERT_NOT_FOUND` тут навмисно перетворюється на `RET_OK`
-  (`session-select-key.cpp:152-154`) — ключ без сертифіката бібліотека дозволяє.
+  (гілка `else if (ret == RET_UAPKI_CERT_NOT_FOUND)` в кінці `uapki_session_select_key`) —
+  ключ без сертифіката бібліотека дозволяє.
 
 Тобто `SELECT_KEY` віддає **`errorCode: 0` без поля `certId`**, і це задокументована легальна
 поведінка, а не збій. Провал спливає аж на наступному кроці: `SIGN` з `includeCert: true` падає з
 **`4161 CERT_NOT_FOUND`** — при тому, що сертифікат Є і в контейнері, і в кеші (виміряно:
 «у контейнері=4, у кеші=4»).
 
-**Чому це терміново.** З **01.09.2026** усі КНЕДП зобов'язані видавати ключі нового зразка;
-**станом на 2026-09-03** 140 із 381 чинних ДСТУ-сертифікатів у сховищі ЦЗО вже купинні (обидва
-числа — регуляторне й статистичне — старіють, звіряй перед посиланням на них). Бойовий ПРРО
-сьогодні працює на ключі СТАРОГО зразка й не зачеплений — але на **першому ж перевипуску** звичний
+**Чому це терміново.** З **01.09.2026** усі КНЕДП зобов'язані видавати ключі нового зразка.
+Бойовий ПРРО на ключі СТАРОГО зразка не зачеплений — але на **першому ж перевипуску** звичний
 шлях `KEYS → keys[0].id → SELECT_KEY → SIGN` впаде з непрозорим `4161`, і виглядатиме це як дефект
 **нашої** компоненти, що з'явився нізвідки через півроку після впровадження.
 
 **Гілка `certId` цього правила не потребує.** Правило «перевіряй наявність `certId`, а не
 `errorCode == 0`» стосується **виклику за `id`** — і лише його. Коли `SELECT_KEY` кличуть за
-`certId`, `cer_store->getCertByCertId` уже успішно відпрацював на
-`session-select-key.cpp:81` — інакше метод повернув би помилку ще там; повторний пошук на `:141`
-іде по тому самому сховищу з тим самим ідентифікатором, а між ними лише `addCerts` (`:131`), що
-**додає, не видаляє**. Отже `RET_UAPKI_CERT_NOT_FOUND` на `:152` у цій гілці недосяжний, а
+`certId`, `cer_store->getCertByCertId` уже успішно відпрацював на початку
+`uapki_session_select_key` (`session-select-key.cpp`) — інакше метод повернув би помилку ще там;
+повторний пошук після `keyGetCertificates` іде по тому самому сховищу з тим самим
+ідентифікатором, а між ними лише `addCerts`, що **додає, не видаляє**. Отже
+`RET_UAPKI_CERT_NOT_FOUND` у кінцевій гілці в цьому випадку недосяжний, а
 `certId`/`certificate` присутні завжди.
 
 Розрізняти це треба в обидва боки. Хто прочитає правило як безумовне — або робитиме зайву
 перевірку в гілці `certId`, або, що гірше, визнає її ритуалом і прибере **й у гілці `id`**, де
 вона критична.
 
-**Компоненту це не змінює:** `AddinUAPKIConnect` лишається тонким passthrough — свідоме рішення
-дизайн-спек
-([`docs/superpowers/specs/2026-09-02-uapki-signature-closure-design.md`](../superpowers/specs/2026-09-02-uapki-signature-closure-design.md)
-§3 і [`docs/superpowers/specs/2026-09-21-uapki-certid-key-selection-design.md`](../superpowers/specs/2026-09-21-uapki-certid-key-selection-design.md)
-§3). Правильний виклик формує 1С, і рекомендований шлях — **`SELECT_KEY` за `certId`**: він
+**Клас компоненти це не змінює:** `AddinUAPKIConnect` лишається passthrough — свідоме рішення
+([ADR-0003](../adr/0003-uapki-thin-passthrough.md)). Правильний виклик формує 1С, і рекомендований шлях — **`SELECT_KEY` за `certId`**: він
 обирає потрібний ключ із двох (`KEYS` для цього ознаки не має) і знімає пастку за побудовою.
 Перебір `keyId2` → `id` лишається запасним — для контейнерів, до яких сертифіката немає взагалі.
 Прикладна сторона — [integration-1c/uapki.md](../integration-1c/uapki.md) §4.3.
@@ -543,11 +529,12 @@ SKIP, exit 3).
 
 `VERIFY` у режимі `STRUCT` **не будує ланцюг сертифікатів взагалі**: `buildCertChain()`
 викликається лише при `validationType >= CHAIN`
-(`extern/uapki/library/uapki/src/api/verify.cpp:730-732`), а `validateValidityTimeCerts` — тільки
-в гілках `CHAIN`/`FULL` (`verify.cpp:599-631`). Наслідок неочевидний: `validateStatusCerts` крутить
-цикл по `m_CertChainItems` (`doc-verify.cpp:804-841`), і в режимі `STRUCT` цей вектор **порожній** —
-тож перевірка `it->isExpired()` (`doc-verify.cpp:827`) не виконується ЖОДНОГО разу. Статус
-формується виключно з підписів і гешів (`doc-verify.cpp:791-800`).
+(`verify_p7s` у `extern/uapki/library/uapki/src/api/verify.cpp`), а `validateValidityTimeCerts` — тільки
+в гілках `CHAIN`/`FULL` (`validate_certs` там само). Наслідок неочевидний:
+`VerifiedSignerInfo::validateStatusCerts` крутить цикл по `m_CertChainItems`
+(`extern/uapki/library/uapki/src/doc-verify.cpp`), і в режимі `STRUCT` цей вектор **порожній** —
+тож перевірка `it->isExpired()` у цьому циклі не виконується ЖОДНОГО разу. Статус
+формується виключно з підписів і гешів (кінець `VerifiedSignerInfo::validateSignFormat`).
 
 Отже прострочений сертифікат у режимі `STRUCT` не знижує вердикт **нічим**. Вимір на еталонах ДПС,
 обидва двигуни:
@@ -572,11 +559,11 @@ SKIP, exit 3).
 `tests/data/certs` прострочені** (`2024-04-05` ×2, `2025-06-03` ×2).
 
 **Чим це закривається, якщо знадобиться.** Строк дії перевіряють режими `CHAIN` (ланцюг і строк, без
-OCSP/CRL — `verify.cpp:599-604`) та `FULL` (додатково статус відкликання). Обидва потребують
+OCSP/CRL — гілка `CHAIN` у `validate_certs`) та `FULL` (додатково статус відкликання). Обидва потребують
 наповненого сховища довіри, якого для ПРРО ми свідомо не тримаємо (§8.3). Нюанс на майбутнє: строк
 дії звіряється не з поточним часом, а з «найкращим часом підпису» — для `CAdES-BES` це `signingTime`
 із самого підпису, тобто **твердження підписувача**, і лише за відсутності атрибута береться
-поточний час (`doc-verify.cpp:751`). Довірений час дає виключно TSP-токен —
+поточний час (`VerifiedSignerInfo::validateSignFormat`, присвоєння `m_BestSignatureTime`). Довірений час дає виключно TSP-токен —
 [integration-1c/uapki.md](../integration-1c/uapki.md) §8-біс.
 
 Прикладний наслідок для 1С — «прийняти документ, підписаний простроченим сертифікатом» — розписано
@@ -586,14 +573,19 @@ OCSP/CRL — `verify.cpp:599-604`) та `FULL` (додатково статус 
 
 ## 10. Контракт ініціалізації провайдера НКІ
 
-Глобал `CmPkcs12* cm_pkcs12` у провайдерській DLL (`extern/uapki/library/cm-pkcs12/src/main-cm-pkcs12.cpp:68`)
+Глобал `static CmPkcs12* cm_pkcs12` у провайдерській DLL
+(`extern/uapki/library/cm-pkcs12/src/main-cm-pkcs12.cpp`)
 — **процесо-широкий**, а не на кожен виклик `provider_init`: DLL провайдера вантажиться в процес
 один раз (Windows кешує вже завантажений модуль), але ініціалізувати її можуть **кілька незалежних
 споживачів** — наприклад, кілька екземплярів головної DLL 1С, кожен зі своїм статично злінкованим
-ядром UAPKI (детальний розбір такого сценарію — `docs/tasks/2026-09-22_provider_reinit_defect.md`).
+ядром UAPKI (екземпляр UAPKI — це ядро в одному модулі головної DLL; у процесі їх може бути кілька).
 
-**Контракт, записаний у `extern/uapki/library/common/cm-api/cm-api.h:61-85`** (докладено в
-upstream, тепер частина протоколу для будь-якого провайдера, не лише `cm-pkcs12`):
+Контракт провайдера виправлено в самому провайдері, а не обійдено в обгортці
+([ADR-0009](../adr/0009-provider-refcount-in-provider.md)).
+
+**Контракт, записаний у блоці «Provider lifecycle contract» у
+`extern/uapki/library/common/cm-api/cm-api.h`** (частина протоколу для будь-якого провайдера,
+не лише `cm-pkcs12`):
 
 1. `provider_init` **ідемпотентний лише для ТІЄЇ САМОЇ конфігурації**: повторний виклик з текстом
    `providerParams`, що збігається з тим, яким провайдер уже ініціалізований (`NULL` і `""`
@@ -601,7 +593,7 @@ upstream, тепер частина протоколу для будь-яког�
 2. Виклик з **ІНШОЮ** конфігурацією повертає `RET_CM_ALREADY_INITIALIZED`, не чіпаючи ні
    існуючого екземпляра, ні лічильника. Причина не абстрактна: для `cm-pkcs11` конфігурація — це
    перелік PKCS#11-модулів, які провайдер вантажить
-   (`extern/uapki/library/cm-pkcs11/src/cm-cryptoki.cpp:110-117`), тож мовчки лишити чинною
+   (`CmCryptoki::init` у `extern/uapki/library/cm-pkcs11/src/cm-cryptoki.cpp`, поле `modules`), тож мовчки лишити чинною
    конфігурацію першого споживача означало б віддати другому чужий набір драйверів токенів.
    «Перемагає перша конфігурація» — відкинуте правило, воно тут **не** діє.
 3. Реалізація веде **лічильник посилань** init/deinit.
@@ -614,44 +606,61 @@ upstream, тепер частина протоколу для будь-яког�
 
 Реалізація — лічильник і текст конфігурації живуть **усередині екземпляра**: члени
 `m_RefCount` + `m_InitParams` класу `CmPkcs12`
-(`extern/uapki/library/cm-pkcs12/src/cm-pkcs12.h:47-48`, методи `setInitParams`/`isSameInitParams`/
-`addRef`/`release` — `:63-74`) і дзеркально `CmCryptoki`
-(`extern/uapki/library/cm-pkcs11/src/cm-cryptoki.h:106-107`, методи — `:161-172`).
+(`extern/uapki/library/cm-pkcs12/src/cm-pkcs12.h`, методи `setInitParams`/`isSameInitParams`/
+`addRef`/`release`) і дзеркально `CmCryptoki`
+(`extern/uapki/library/cm-pkcs11/src/cm-cryptoki.h`).
 `provider_init` на вже піднятому провайдері з тим самим текстом конфігурації інкрементує
 лічильник і повертає `RET_OK`, з іншим — повертає `RET_CM_ALREADY_INITIALIZED` без змін стану
-(`main-cm-pkcs12.cpp:110-119`, гілки `else if`/`else`); `provider_deinit` декрементує і звільняє
-об'єкт лише на нулі (`main-cm-pkcs12.cpp:123-133`).
+(`provider_init` у `main-cm-pkcs12.cpp`, гілки `else if`/`else`); `provider_deinit` декрементує і звільняє
+об'єкт лише на нулі.
 
-**Чому не глобали поруч із `cm_pkcs12`.** Спершу лічильник і рядок конфігурації були статиками
-простору імен у `main-cm-pkcs12.cpp`. Рядок має нетривіальний деструктор і руйнується на
+**Чому не глобали поруч із `cm_pkcs12`.** Лічильник і рядок конфігурації не можуть бути статиками
+простору імен у `main-cm-pkcs12.cpp`: рядок має нетривіальний деструктор і руйнується на
 `DLL_PROCESS_DETACH` провайдера; при завершенні процесу з завантаженою DLL хоста провайдер
 отримує `DETACH` **першим** (кейс 16), а деструктор статика реєстру UAPKI (RAII нижче) кличе
 `provider_deinit()` уже після цього — тобто працював би зі зруйнованим об'єктом. Екземпляр на
-купі й тривіально руйнований вказівник `cm_pkcs12` (`main-cm-pkcs12.cpp:68`) у цей момент
+купі й тривіально руйнований вказівник `cm_pkcs12` у цей момент
 валідні. Тестом це не ловиться (пам'ять модуля при завершенні процесу не звільняється) —
-виправлення за аналізом; заодно прибрано нові мутабельні глобали (SonarCloud `cpp:S5421`).
+обґрунтування за аналізом.
 
 **Володіння проксі провайдера в ядрі UAPKI — RAII, не сирий вказівник.** `CM_PROVIDER_ST` тримає
-`std::unique_ptr<CmStorageProxy> storage` (`extern/uapki/library/uapki/src/cm-providers.cpp:47-58`),
+`std::unique_ptr<CmStorageProxy> storage` (`extern/uapki/library/uapki/src/cm-providers.cpp`),
 тож при вивантаженні/перезавантаженні головної DLL деструктор вектора коректно звільняє проксі, а той
 — провайдера. Виміряно на x64 і x86: `native_host` case 13 (явний `FreeLibrary` головної DLL віддає
 успіх, модуль провайдера вивантажується слідом) і case 16 (завершення процесу з живою головною DLL —
-`exit 0`, без падінь у деструкторах статиків). Тому TD-12 про сирий вказівник **не заводиться** —
-раніше сформульований ризик виміром не підтвердився.
+`exit 0`, без падінь у деструкторах статиків).
 
 **Чому `DEINIT` НЕ викликається з деструктора `~AddinUAPKIConnect`.** У сеансі 1С законно живуть
-кілька об'єктів компоненти одночасно (маршрут ПРРО й маршрут еквайрингу підключаються окремо,
-§4.4 `docs/tasks/2026-09-22_provider_reinit_defect.md`); знищення одного об'єкта викликом `DEINIT`
-погасило б статично злінковане ядро UAPKI для решти, які ще працюють. Викликати `DEINIT` з
+кілька об'єктів класу компоненти одночасно, а відповідно й кілька екземплярів UAPKI:
+
+- розширення 1С має два незалежні маршрути підключення (ПРРО й еквайринг) з одним символьним
+  іменем компоненти; вони можуть підключити компоненту різними способами (з установкою або без
+  неї) і з різних версій бандла. Для Windows різні шляхи до файла — це різні модулі головної
+  DLL, кожен зі своїм екземпляром статично злінкованого ядра UAPKI, а
+  провайдер НКІ при цьому один спільний на процес. Джерело факту про маршрути — розширення 1С;
+  у цьому репо він неперевірюваний.
+- Виміряно (збірка 3.2.1.230, платформа 8.3.27, тонкий клієнт): тимчасова копія DLL лежить як
+  `%TEMP%\<сесія RDP>\v8_<hex>_<n>.tmp` — без імені компоненти й без префікса `_c.`; процес
+  клієнта — `1cv8c`, а не `1cv8`, тож `Get-Process 1cv8` його не бачить. Кожне відкриття
+  зовнішньої обробки з макетом дає **новий** модуль головної DLL (у процесі `1cv8c` виявлено дві
+  копії головної DLL тієї самої збірки), а `cm-pkcs12_x64.dll` лишається **одна** спільна з
+  `providers\<версія>\`. Тому копію розпізнають за ресурсом версії модуля, а не за іменем.
+  На збірці з обліком посилань у провайдері друге відкриття дало першу ініціалізацію з одним
+  провайдером, а не нуль і `4102`.
+
+Знищення одного об'єкта викликом `DEINIT` погасило б статично злінковане ядро UAPKI для решти,
+які ще працюють. Викликати `DEINIT` з
 `DllMain(DLL_PROCESS_DETACH)` теж не можна — вивантаження іншої DLL (провайдера) через `FreeLibrary`
 під loader lock є небезпечним і документовано забороненим на цій стадії. Це **свідоме рішення**, а
-не недогляд: явного `DEINIT` компонента не робить ніде, крім прямого виклику з 1С.
+не недогляд: явного `DEINIT` клас компоненти не робить ніде, крім прямого виклику з 1С.
 
 **`INIT` для 1С ідемпотентний — але лише для ТІЄЇ САМОЇ конфігурації.** Повторний `INIT` у тому
 самому екземплярі UAPKI віддає `4106` (`RET_UAPKI_ALREADY_INITIALIZED`) із порожнім `result` — по
 суті правдива, але марна для 1С відповідь: бібліотека жива, а прикладний код цього з коду `4106`
-не бачить. Хелпер (`UAPKIConnectHelper::HandleAlreadyInitialized`,
-`src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp:586-672`, оголошення `UAPKIConnectHelper.h:127-143`)
+не бачить. Ядро UAPKI живе в модулі головної DLL, тож `INIT` потрібен один раз на екземпляр
+UAPKI, а не на процес ([ADR-0010](../adr/0010-init-policy-in-wrapper.md)). Хелпер
+(`UAPKIConnectHelper::HandleAlreadyInitialized` у
+`src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp`, оголошення — `UAPKIConnectHelper.h`)
 пам'ятає (під мʼютексом `g_initMutex`, окремо на модуль) параметри `INIT` після автоінʼєкції, який
 СПРАВДІ підняв бібліотеку в цьому модулі. На `4106` хелпер порівнює нові параметри з
 запам'ятованими, ігноруючи `skipSelfTest` (це прапорець процедури, не конфігурація):
@@ -667,11 +676,17 @@ upstream, тепер частина протоколу для будь-яког�
 `DEINIT` очищає запам'ятовані параметри (`g_hasInitParams = false`) — наступний `INIT` після нього
 знову вважається справжньою ініціалізацією.
 
-**Нуль провайдерів — помилка `502` на нашому боці.** `setup_cm_providers` з C3 звітує про невдале
+**`skipSelfTest` лише на повторному `INIT`.** `DEINIT` → `INIT` без `skipSelfTest` дає
+`33 SELF_TEST_FAIL`; з `skipSelfTest: true` — `errorCode: 0` і `countCmProviders == 1`
+(виміряно прогоном `uapki_selftest` на ядрі UAPKI напряму через `process()`, без 1С). Самотест
+перевіряє реалізацію криптоалгоритмів, тож пропускати його можна лише на ПОВТОРНОМУ `INIT`
+екземпляра UAPKI, ніколи на першому: підпис ПРРО юридично значущий.
+
+**Нуль провайдерів — помилка `502` на нашому боці.** `setup_cm_providers` звітує про невдале
 `CmProviders::loadProvider(...)` (§6) у `result.cmProviders` (деталі нижче), але `errorCode`
 лишається `RET_OK`, тому UAPKI сама віддає `errorCode: 0` навіть при нулі завантажених провайдерів.
-Хелпер (`UAPKIConnectHelper::ProvidersLoadedOrFail`, `UAPKIConnectHelper.cpp:508-580`, оголошення
-`UAPKIConnectHelper.h:111-125`) звіряє `result.countCmProviders` з кількістю запитаних провайдерів
+Хелпер (`UAPKIConnectHelper::ProvidersLoadedOrFail` у `UAPKIConnectHelper.cpp`, оголошення —
+`UAPKIConnectHelper.h`) звіряє `result.countCmProviders` з кількістю запитаних провайдерів
 **після** можливої заміни відповіді в `HandleAlreadyInitialized` (порядок важливий — інакше звірявся б
 застарілий `countCmProviders` з відповіді `4106`): якщо просили хоч одного провайдера, а піднявся
 нуль — відповідь переписується на `errorCode: 502`, `error` починається на `NO_CM_PROVIDERS_LOADED`,
@@ -679,19 +694,19 @@ upstream, тепер частина протоколу для будь-яког�
 запитаних) помилкою не вважається — лише `NEUTRAL_REPORT_WARN`, бо перелік законно може містити
 провайдер, якого немає на конкретній машині.
 
-Окремо ядро UAPKI тепер звітує про причину невдалого завантаження провайдера в самому `result` —
+Окремо ядро UAPKI звітує про причину невдалого завантаження провайдера в самому `result` —
 `result.cmProviders = {requested, loaded, failed: [{lib, errorCode, error}, ...]}`
 (`extern/uapki/library/uapki/src/api/library-init.cpp`, `setup_cm_providers`); `countCmProviders`
 лишається як був. Сценарій `tests/scenarios/08_provider_missing.json` (L1) перевіряє це на живому
 змішаному переліку — один існуючий провайдер і один вигаданий.
 
-**Нові рівні тестів контракту.** `tests/provider_contract_selftest.cpp` (рівень L1.5) вантажить
+**Рівні тестів контракту.** `tests/provider_contract_selftest.cpp` (рівень L1.5) вантажить
 `cm-pkcs12_x<arch>.dll` напряму через `LoadLibraryW`/`GetProcAddress` (UAPKI не лінкується, `cm-api.h`
 самодостатній) і перевіряє ідемпотентність і лічильник посилань на рівні самого провайдера, без
-проходження через `process()`. `tests/native_host.cpp` (кейси 12–16 — два екземпляри головної DLL з
+проходження через `process()`. `tests/native_host.cpp` (кейси 12–17 — два екземпляри головної DLL з
 одним модулем провайдера, безпека вивантаження головної DLL, нуль провайдерів = `502`, повторний
-`INIT` ідемпотентний для 1С, завершення процесу з живою головною DLL) перевіряють те саме через
-реальний шлях компоненти.
+`INIT` ідемпотентний для 1С, завершення процесу з живою головною DLL, повторний `INIT` з іншою
+конфігурацією = `4106`) перевіряють те саме через реальний шлях класу компоненти.
 
 ---
 

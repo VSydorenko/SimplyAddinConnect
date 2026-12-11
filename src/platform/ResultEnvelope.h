@@ -1,5 +1,5 @@
 #pragma once
-// ResultEnvelope — уніфікований конверт результату операції драйвера (спека §3.1/§7).
+// ResultEnvelope — єдиний конверт результату операції драйвера (docs/architecture/device-core.md §7.1).
 #include <string>
 #include <nlohmann/json.hpp>
 
@@ -11,7 +11,7 @@ struct ResultEnvelope {
     std::string deviceCode;    ///< сирий код пристрою як прийшов ("0005", "1001"); порожній, коли результат дала компонента
     std::string source;        ///< звідки результат: "bank" / "terminal" / "component"; Ok()/Fail() ставлять "component"
 
-    /// Серіалізація для 1С (ПолучитьРезультатJSON): {ok, code, description, payload, deviceCode, source}.
+    /// Серіалізація для 1С (РезультатОперацииJSON): {ok, code, description, payload, deviceCode, source}.
     nlohmann::json ToJson() const;
 
     static ResultEnvelope Ok(nlohmann::json payload = nlohmann::json::object()) {

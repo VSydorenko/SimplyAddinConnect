@@ -15,8 +15,9 @@
      (він і є межа блоку), під перевірку підпадає лише перший номер.
 
 Основа — scripts/check-doc-anchors.py з репозиторію metahub (перевірки 1-3);
-перевірка 4 додана тут, бо в цьому репо посилання «файл:рядок» — основна форма
-вказівника: їх понад 370, і саме вони протухають першими; перевірку стартового
+перевірка 4 додана тут: документи посилаються на код як «файл + символ», а
+перевірка «файл:рядок» лишається запобіжником проти повернення номерів рядків, що
+протухають першими; перевірку стартового
 рядка додано пізніше, після ручної знахідки якоря на порожній рядок і саму
 закриваючу дужку (§ нижче — «Що НЕ перевіряється» вужчає, але зміст рядка за
 адресою лишається поза гардом).
@@ -51,13 +52,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# docs/tasks/ і docs/superpowers/ навмисно ПОЗА перевіркою: це історичні звіти, спеки й
-# плани — вони фіксують стан на момент написання. Посилання на видалені відтоді файли там
-# не помилка, а слід історії; «виправляти» їх означало б переписувати звіт заднім числом.
 SOURCE_GLOBS = [
     "docs/*.md",
     "docs/architecture/*.md",
     "docs/integration-1c/*.md",
+    # docs/specs і docs/plans не перевіряються: вони описують ціль, тож називають шляхи,
+    # яких ще немає. Завершену спеку прибирають, її рішення живуть у docs/adr.
+    "docs/adr/*.md",
     ".claude/skills/**/*.md",
     ".claude/commands/*.md",
 ]
@@ -190,12 +191,10 @@ def resolve_doc(name: str, src: Path) -> Path | None:
         src.parent.parent / stripped,
         ROOT / "docs/architecture" / stripped,
         ROOT / "docs/integration-1c" / stripped,
-        ROOT / "docs/tasks" / stripped,
         ROOT / "docs" / stripped,
         ROOT / stripped,
         ROOT / "docs/architecture" / Path(stripped).name,
         ROOT / "docs/integration-1c" / Path(stripped).name,
-        ROOT / "docs/tasks" / Path(stripped).name,
     ):
         if cand.exists():
             return cand

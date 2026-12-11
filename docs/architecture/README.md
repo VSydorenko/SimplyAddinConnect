@@ -1,7 +1,7 @@
 # Архітектура SimplyAddinConnect — індексний огляд
 
 Цей документ — верхньорівнева карта архітектури. Він дає загальну картину і посилається
-на детальні підсистемні доки. Тут навмисно стисло — усі подробиці (сигнатури, file:line,
+на детальні підсистемні доки. Тут навмисно стисло — усі подробиці (сигнатури, місця в коді,
 особливості поведінки) винесені в окремі розділи.
 
 > Джерело правди щодо кожної підсистеми — відповідний документ у цьому каталозі. Прикладна
@@ -16,19 +16,22 @@
 криптографічних сервісів до **1С:Підприємство**. Проєкт компілюється в **одну DLL**
 (окремо для x86 і x64), яку 1С підключає як зовнішню нативну компоненту.
 
-Усередині однієї DLL живе **кілька компонент** (кожна доступна в 1С під власним іменем),
-що стоять на спільному ядрі-мості до SDK 1С:
+Усередині однієї DLL живе **кілька класів компоненти** (кожен доступний в 1С під власним
+іменем), що стоять на спільному ядрі-мості до SDK 1С. Повний склад — `CMake/components.cmake`
+і `component-info.txt` у бандлі; серед них:
 
 - `AddinUAPKIConnect` — доступ до ЕЦП/криптографії через бібліотеку UAPKI;
+- `SimplyPRRODriverInfo` — паспорт драйвера ПРРО для картки драйвера 1С, без обладнання
+  ([prro-driver-info.md](../integration-1c/prro-driver-info.md));
 - `TestComponent` — демо/приклад реєстрації (імена `AddInNative` / `SimplyAddinConnect` / `SimplyConnect`).
 
 **Драйвери обладнання** будуються на спільному **фундаменті device-core** (`src/transport/`:
 `ITransport` → `IFramer`/`NullTerminatedFramer` → `IFrameClassifier` → `DeviceSession`) поверх
 платформи-каркаса (`src/platform/`: `ResultEnvelope`, `JobEngine`). Фундамент драйвер-незалежний —
-див. [device-core.md](device-core.md). Перший драйвер на ньому — **ECRPrivatJSON**
-([ecrprivatjson.md](ecrprivatjson.md), компонента 1С `ECRPrivatJSON`). Другий драйвер —
-**LabelPrinter** ([label_printer.md](label_printer.md), компонента 1С `LabelPrinter`, БПО-фасад):
-друк односпрямований і синхронний, тож `DeviceSession` він **не** задіює — перевикористовує лише
+див. [device-core.md](device-core.md). Драйвери на ньому — **ECRPrivatJSON**
+([ecrprivatjson.md](ecrprivatjson.md), клас компоненти `ECRPrivatJSON`) і **LabelPrinter**
+([label_printer.md](label_printer.md), клас компоненти `LabelPrinter`, БПО-фасад): друк
+односпрямований і синхронний, тож `DeviceSession` LabelPrinter **не** задіює — перевикористовує лише
 `ResultEnvelope` та `ITransport`.
 
 У штатну підсистему **«Подключаемое оборудование»** драйвери входять через шаровані БПО-фасади
@@ -44,7 +47,7 @@ UAPKI — **лише одна з підсистем**, а не суть усьо
 
 | # | Підсистема | Документ | Про що |
 |---|---|---|---|
-| 01 | Ядро (`AddInNative`) | [core.md](core.md) | Міст до SDK 1С, реєстр компонент, `VariantHelper`, модель методів/властивостей |
+| 01 | Ядро (`AddInNative`) | [core.md](core.md) | Міст до SDK 1С, реєстр класів компоненти, `VariantHelper`, модель методів/властивостей |
 | 02 | Фундамент драйверів (device-core) | [device-core.md](device-core.md) | Транспорт/framer/класифікатор/`DeviceSession` + платформа `ResultEnvelope`/`JobEngine`; контракт для нових драйверів |
 | 03 | Драйвер ECRPrivatJSON | [ecrprivatjson.md](ecrprivatjson.md) | Платіжний термінал ПриватБанк: кодек/класифікатор, `Connect`, операції/poller/interrupt/async, фасад `ECRPrivatJSON` |
 | 04 | Драйвер LabelPrinter | [label_printer.md](label_printer.md) | Принтер етикеток (ZPL): БПО-фасад `LabelPrinter`, гібридний рендер (нативні штрихкоди + растр GDI+ у `^GF`), batch state machine, spooler-RAW/TCP:9100 |
@@ -65,10 +68,10 @@ flowchart TD
     A["1С:Підприємство<br/>(платформа)"] -->|"SDK: tVariant, IComponentBase"| B
 
     subgraph DLL["SimplyAddinConnectWin_x64.dll / _x86.dll"]
-        B["Ядро: AddInNative<br/>міст до SDK 1С + реєстр компонент"]
+        B["Ядро-міст: AddInNative<br/>SDK 1С + реєстр класів компоненти"]
         B --> C2["AddinUAPKIConnect"]
         B --> C3["TestComponent"]
-        B --> C4["AddinECRPrivatJSON<br/>(компонента ECRPrivatJSON)"]
+        B --> C4["AddinECRPrivatJSON<br/>(клас компоненти ECRPrivatJSON)"]
 
         C4 --> DRV["EcrPrivatJsonDriver<br/>операції/poller/interrupt/async (JobEngine)"]
         DRV --> W["device-core (фундамент драйверів)<br/>DeviceSession → IFramer → IFrameClassifier → ITransport"]
@@ -84,7 +87,7 @@ flowchart TD
         C2 -.-> S
     end
 
-    T1 --> D1["Обладнання (майбутні драйвери)"]
+    T1 --> D1["Обладнання"]
     T2 --> D1
     T3 --> D1
     U --> D2["НКІ / сертифікати / ЕЦП"]
@@ -97,18 +100,18 @@ flowchart TD
 
 | Шар | Файли | Роль |
 |---|---|---|
-| Ядро (bridge) | `src/core/AddInNative.*` | Реалізація SDK 1С, реєстр компонент, `VariantHelper` |
+| Ядро-міст | `src/core/AddInNative.*` | Реалізація SDK 1С, реєстр класів компоненти, `VariantHelper` |
 | Компоненти | `src/components/*` | Фасади, що реєструють методи для 1С. Фасади **БПО** шаровані: `BpoFacadeBase` (контракт «Подключаемое оборудование») → `AcquiringFacadeBase` (семантика еквайрингу поверх `IAcquiringDriver`) → ревізійний шар (`AcquiringBpo3004`/`4000` — розкладка параметрів) → конкретний протокол (`EcrPrivatBpo3004`/`4000`). `AddinLabelPrinter` стоїть прямо на `BpoFacadeBase` — див. [bpo-contract.md §2.6](bpo-contract.md) |
 | Device-core | `src/transport/{IFramer,NullTerminatedFramer,IFrameClassifier,DeviceSession}` | Фундамент драйверів: кадрування → класифікація → сесія запит/відповідь |
-| Платформа драйверів | `src/platform/*` | Спільний каркас драйверів (`ResultEnvelope` — уніфікований результат операції) |
-| Драйвери обладнання | `src/drivers/ecr_privatjson/*` | Пілотний ECRPrivatJSON: кодек JSON, класифікатор кадрів, `Connect`, операції/poller/interrupt/async поверх `JobEngine` |
-| Компонента ECR (фасад) | `src/components/AddinECRPrivatJSON.*` | Компонента 1С `ECRPrivatJSON`: реєструє методи, делегує драйверу; poll-based стан операції (`OperationState`/`OperationResult`/`LastStatus`), `EnableTrace` — wire-трасування з наступного `Connect` |
+| Платформа-каркас | `src/platform/*` | Спільний каркас драйверів (`ResultEnvelope` — єдиний конверт результату операції) |
+| Драйвери обладнання | `src/drivers/ecr_privatjson/*` | ECRPrivatJSON: кодек JSON, класифікатор кадрів, `Connect`, операції/poller/interrupt/async поверх `JobEngine` |
+| Фасад ECR | `src/components/AddinECRPrivatJSON.*` | Клас компоненти `ECRPrivatJSON`: реєструє методи, делегує драйверу; poll-based стан операції (`OperationState`/`OperationResult`/`LastStatus`), `EnableTrace` — wire-трасування з наступного `Connect` |
 | Хелпери | `src/helpers/*` | Допоміжна логіка (JSON, буфери, обгортки бібліотек) |
 | Транспорт | `src/transport/*` | Канали зв'язку (COM/TCP/RAW-черга спулера) |
 | Сервіси | `src/helpers/ServiceTools*` | Наскрізне логування та конвертації рядків |
 
-Компонента — **тонка**: у конструкторі логує старт і викликає `RegisterMethods()`, у
-деструкторі вимикає логування; сама лише транслює виклики 1С у відповідний протокол/хелпер
+Клас компоненти — **тонкий**: у конструкторі логує старт і викликає `RegisterMethods()`, у
+деструкторі вимикає логування; сам лише транслює виклики 1С у відповідний протокол/хелпер
 і формує відповідь. Уся важка логіка — нижче за шаром.
 
 ---
@@ -120,6 +123,6 @@ flowchart TD
 - **Специфікації протоколів:**
   - [ECR_Privat_JSON_Protokol.md](../ECR_Privat_JSON_Protokol.md) — протокол платіжного термінала ПриватБанку.
   - [`extern/uapki/doc/UAPKI-PM-2.0.16.md`](../../extern/uapki/doc/UAPKI-PM-2.0.16.md) — JSON-протокол UAPKI (методи, параметри, коди помилок; є й англійська версія). Прикладна інтеграція з 1С — [integration-1c/uapki.md](../integration-1c/uapki.md).
-- **[tasks/](../tasks/)** — робочі звіти з імплементації (напр. `2026-07-19_uapki_fork_update_and_upstream_pr.md` — синхронізація форку UAPKI з upstream). Емпіричні факти про доставку в 1С — [build-and-packaging.md](build-and-packaging.md) §4.
+- Емпіричні факти про доставку в 1С — [build-and-packaging.md](build-and-packaging.md) §4.
 - **[CMake/components.cmake](../../CMake/components.cmake)** — джерело правди щодо складу й залежностей компонент.
 - **Скіли** (`.claude/skills/`): `1c-native-component`, `uapki-integration`, `ecp-testing-without-1c`, `prro-fiscal` — переносне ноу-хау.

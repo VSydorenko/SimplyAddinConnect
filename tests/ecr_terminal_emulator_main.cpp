@@ -24,7 +24,7 @@
 // Код відмови для режиму `reject`. Узято з протоколу: §5.1.2 окремо каже, що за деяких
 // responseCode (наприклад 05, 96) чек на касу ПЕРЕДАЄТЬСЯ, лише без частини атрибутів, —
 // тобто це відмова хоста, а не аварія термінала. Саме така відмова й потрібна, щоб із 1С
-// дістати другий рядок таблиці рішень (§5.5): «facts наші, responseCode <> 0000 → операція
+// дістати другий рядок таблиці рішень (інструкція для 1С §5.5): «facts наші, responseCode <> 0000 → операція
 // відхилена». Коди 10xx (error:true, скорочена відповідь) дали б натомість factsOk:false.
 static const char* const kDeclineCode = "05";           // стара пара для reject-soft (error:false + "05")
 static const char* const kProtocolDeclineCode = "0005"; // типовий код `reject` за протоколом (зразок, рядки 452-463)
@@ -109,7 +109,7 @@ static std::string Frame(const std::string& method, const nlohmann::json& params
 
 // Зафіксувати новий чек. ⚠️ Формат date/time узято з протоколу §5.30
 // (docs/ECR_Privat_JSON_Protokol.md, рядки 2115-2135): date = DD.MM.YYYY, time = HH:MM:SS.
-// ПІДЛЯГАЄ ЗВІРЦІ НА ЗАЛІЗІ (Task 10): у спеці §7 п.5 це відкрите питання разом із тим,
+// ПІДЛЯГАЄ ЗВІРЦІ НА ЗАЛІЗІ: у ecrprivatjson.md §9.2 п.5 це відкрите питання разом із тим,
 // чи монотонний invoiceNumber на живому N950.
 static Receipt MakeReceipt(EmuState& st, const std::string& amount, const std::string& txnType,
                            const std::string& merchantId = std::string{}) {
@@ -218,7 +218,7 @@ static void PrintHelp() {
         "                  Код 18 видно після реконекту, тобто зв'язка: silent on -> drop\n"
         "  reject [код]    відмова хоста ЗА ПРОТОКОЛОМ (типово %s): Purchase/Refund -> error:true,\n"
         "                  responseCode, чек, errorDescription; ПолучитьЧек -> error:false + той\n"
-        "                  самий код (§5.5, рядок 2). Код, напр. 0017 - перевірка колізії з 1С\n"
+        "                  самий код (інструкція для 1С §5.5, рядок 2). Код, напр. 0017 - перевірка колізії з 1С\n"
         "  reject off      зняти відмову (reject on = reject без коду)\n"
         "  reject-soft on|off  стара пара error:false + \"%s\" у Purchase/Refund: НАВМИСНЕ порушення\n"
         "                  протоколу, щоб побачити protocolViolation у компоненті\n"
@@ -426,7 +426,7 @@ int main(int argc, char** argv) {
             {"txnType",       r.txnType},
             {"trnStatus",     r.trnStatus}});
     });
-    // Звіти (спека §5.17/§5.18): X-звіт і Звірка — receipt як у реального термінала.
+    // Звіти (протокол §5.17/§5.18): X-звіт і Звірка — receipt як у реального термінала.
     emu.OnRequest("Audit",  [&st](const nlohmann::json& q){
         const std::string m = MerchantOf(q);
         st.NoteMerchant(m);

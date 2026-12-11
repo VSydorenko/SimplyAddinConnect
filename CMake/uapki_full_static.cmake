@@ -198,7 +198,7 @@ file(GLOB UAPKI_SOURCES "${CMAKE_SOURCE_DIR}/extern/uapki/library/uapki/src/*.cp
 file(GLOB COMMON_SOURCES "${CMAKE_SOURCE_DIR}/extern/uapki/library/common/pkix/*.cpp")
 file(GLOB JSON_SOURCES "${CMAKE_SOURCE_DIR}/extern/uapki/library/common/json/*.cpp")
 # common/pkix/*.c потрібні ядру uapki (oids, oid-utils, key-wrap, private-key, iconv-utils,
-# aid, dstu4145-params, iso15946). Раніше приходили через стару cm-pkcs12. ba-utils.c та
+# aid, dstu4145-params, iso15946). ba-utils.c та
 # uapki-errors.c ВИКЛЮЧАЄМО — вони вже в статичній цілі ba-utils (уникаємо LNK2005).
 file(GLOB UAPKI_PKIX_C_SOURCES "${CMAKE_SOURCE_DIR}/extern/uapki/library/common/pkix/*.c")
 list(REMOVE_ITEM UAPKI_PKIX_C_SOURCES

@@ -1,7 +1,7 @@
 //
 // @file tests/prro_fs_emulator_selftest.cpp
 // @brief prro_fs_emulator --self-test: сценарії споживача на рівні протоколу, без 1С
-//        (спека docs/superpowers/specs/2026-09-23-prro-fs-emulator-design.md §10.2).
+//        (опис рівня L-f2 — docs/integration-1c/uapki.md §9.2).
 //        Сервер піднімається in-process на вільному порту 18200..18299, клієнт —
 //        MiniHttpClient. Крипто вже ініціалізовано в main (oracle::Init).
 //
@@ -44,8 +44,7 @@ int g_failures = 0;
 
 const char* kReg = "4000000001";
 
-// LastNumber — з tests/support/PrroFsFixtures.h (Task 3), не дублюється тут
-// (архітекторське рішення: Task 6 користується тим самим хелпером).
+// LastNumber — з tests/support/PrroFsFixtures.h, спільний із L-f1-самотестом; не дублюється тут.
 using prrofs::LastNumber;
 
 std::string Fx(const char* name, long long n, const char* reg = kReg) {
@@ -138,11 +137,11 @@ void ScenarioShift(int port) {
         const minihttp::ClientResult r = PostCmd(port, { { "Command", "LastShiftTotals" }, { "NumFiscal", kReg }, { "UID", "u1" } }, true);
         json j = Body(r);
         CHECK(r.code == 200 && j["ShiftState"] == 1 && j["Totals"].is_object(), "LastShiftTotals: зміна відкрита, Totals є");
-        CHECK(j.contains("Timestamp"), "LastShiftTotals: Timestamp присутній (F3, §6.4)");
+        CHECK(j.contains("Timestamp"), "LastShiftTotals: Timestamp присутній (спільне поле кожної 200-відповіді /fs/cmd)");
         json& t = j["Totals"];
         CHECK(t["Real"].is_object() && t["Real"]["OrdersCount"] == 0 && t["Real"]["PayForm"].is_array()
               && t["Real"]["PayForm"].empty() && t["Real"]["Tax"].is_array(),
-              "Totals без чеків: Real — об'єкт з нулями й порожніми масивами (Review Focus 5)");
+              "Totals без чеків: Real — об'єкт з нулями й порожніми масивами (споживач звертається до ключів Totals прямо — форма завжди повна)");
         CHECK(t["Ret"].is_object() && t["ServiceInput"].is_number() && t["ServiceOutput"].is_number(),
               "Totals без чеків: Ret, ServiceInput, ServiceOutput присутні");
     }
@@ -172,7 +171,7 @@ void ScenarioShift(int port) {
         json j = Body(r);
         CHECK(r.code == 200 && j["Shifts"].size() == 1 && j["Shifts"][0]["ZRepFiscalNum"] == tz,
               "Shifts: ZRepFiscalNum = фіскальний номер Z-звіту");
-        CHECK(j.contains("Timestamp"), "Shifts: Timestamp присутній (F3, §6.4)");
+        CHECK(j.contains("Timestamp"), "Shifts: Timestamp присутній (спільне поле кожної 200-відповіді /fs/cmd)");
     }
     {
         const minihttp::ClientResult r = PostCmd(port, { { "Command", "ZRepExt" }, { "RegistrarNumFiscal", kReg },
@@ -181,7 +180,7 @@ void ScenarioShift(int port) {
         std::string data;
         CHECK(r.code == 200 && j["ResultCode"] == "Ok" && oracle::b64decode(Data(j), data) && data == Fx("zrep_1251.xml", 4),
               "ZRepExt Type 1: побайтовий оригінал Z-звіту");
-        CHECK(j.contains("Timestamp"), "ZRepExt: Timestamp присутній (F3, §6.4)");
+        CHECK(j.contains("Timestamp"), "ZRepExt: Timestamp присутній (спільне поле кожної 200-відповіді /fs/cmd)");
     }
     {
         const minihttp::ClientResult r = PostCmd(port, { { "Command", "CheckExt" }, { "RegistrarNumFiscal", kReg },
@@ -193,7 +192,7 @@ void ScenarioShift(int port) {
         CHECK(got && v.accepted && oracle::b64decode(v.contentB64, xml), "CheckExt Type 2: Data — CMS, що проходить перевірку");
         CHECK(xml.find("<ORDERTAXNUM>" + t2 + "</ORDERTAXNUM></CHECKHEAD>") != std::string::npos,
               "CheckExt Type 2: у XML сервера вставлено ORDERTAXNUM чека");
-        CHECK(j.contains("Timestamp"), "CheckExt: Timestamp присутній (F3, §6.4)");
+        CHECK(j.contains("Timestamp"), "CheckExt: Timestamp присутній (спільне поле кожної 200-відповіді /fs/cmd)");
     }
     {
         const minihttp::ClientResult r = PostCmd(port, { { "Command", "CheckExt" }, { "RegistrarNumFiscal", kReg },
@@ -201,7 +200,7 @@ void ScenarioShift(int port) {
         std::string text;
         CHECK(r.code == 200 && oracle::b64decode(Data(Body(r)), text) && text.find(t2) != std::string::npos
               && text.find("Чек") != std::string::npos,
-              "CheckExt Type 3: UTF-8 візуалізація з фіскальним номером; NumLocal рядком приймається (Review Focus 3)");
+              "CheckExt Type 3: UTF-8 візуалізація з фіскальним номером; NumLocal рядком приймається (в Описі NumFiscal/NumLocal то число, то рядок)");
     }
     {
         const minihttp::ClientResult r = PostCmd(port, { { "Command", "CheckExt" }, { "RegistrarNumFiscal", kReg },
@@ -252,10 +251,10 @@ void ScenarioFormats(int port) {
             "\xEF\xBB\xBF  {\"Command\":\"ServerState\",\"UID\":\"s1\"}", "application/json", 5000);
         json jc = Body(c);
         CHECK(c.code == 200 && jc["UID"] == "s1" && jc.contains("Timestamp"),
-              "ServerState без підпису, з BOM і пробілами -> 200 (Review Focus 2)");
-        // Той самий сценарій BOM+пробіли, але ВСЕРЕДИНІ підписаного CMS (Review Focus 2:
-        // прогалина закрита — перевіряємо і непідписаний, і підписаний шлях StripJsonPrefix).
-        // Task 6, amendment B/C: пари правила 1 тут немає — на цьому шляху BOM і пробіли
+              "ServerState без підпису, з BOM і пробілами -> 200 (1С при перетворенні рядка в байти додає BOM UTF-8)");
+        // Той самий сценарій BOM+пробіли, але ВСЕРЕДИНІ підписаного CMS: перевіряємо і
+        // непідписаний, і підписаний шлях StripJsonPrefix.
+        // Пари правила 1 тут немає — на цьому шляху BOM і пробіли
         // пропускає лексер nlohmann (extern/nlohmann_json/include/nlohmann/detail/input/
         // lexer.hpp:1495-1516), власного механізму (другого StripJsonPrefix) у нашому коді
         // більше нема; перевірено 2026-09-24 — видалення StripJsonPrefix на підписаному
@@ -265,16 +264,16 @@ void ScenarioFormats(int port) {
             oracle::Sign("\xEF\xBB\xBF  " + sIn.dump()), "application/octet-stream", 5000);
         json jcs = Body(cs);
         CHECK(cs.code == 200 && jcs["UID"] == "s2" && jcs.contains("Timestamp"),
-              "ServerState підписаний, з BOM і пробілами всередині CMS -> 200, UID з запиту (Review Focus 2)");
+              "ServerState підписаний, з BOM і пробілами всередині CMS -> 200, UID з запиту");
         const minihttp::ClientResult d = PostCmd(port, { { "Command", "NoSuchCommand" }, { "UID", "x" } }, true);
         CHECK(d.code == 400 && StartsWith(d.body, "Код помилки: 11"), "невідома команда -> 400, код 11");
         const minihttp::ClientResult e = PostCmd(port, { { "Command", "LastShiftTotals" }, { "NumFiscal", "4999999999" }, { "UID", "x" } }, true);
         CHECK(e.code == 204 && e.body.empty(), "LastShiftTotals невідомого ПРРО -> 204 без тіла");
         const minihttp::ClientResult f = PostCmd(port, { { "Command", "TransactionsRegistrarState" }, { "NumFiscal", 4000000001LL }, { "UID", "x" } }, true);
-        CHECK(f.code == 200 && Body(f)["NextLocalNum"] == 1, "TransactionsRegistrarState: NumFiscal числом приймається (Review Focus 3)");
+        CHECK(f.code == 200 && Body(f)["NextLocalNum"] == 1, "TransactionsRegistrarState: NumFiscal числом приймається (в Описі NumFiscal/NumLocal то число, то рядок)");
     }
     // Сценарій 5 споживача: лічильник каси розійшовся із сервером — розбіжність створюється
-    // чесно, через reset з іншим nextLocalNum (§8.4), а не підробленою відповіддю.
+    // чесно, через reset з іншим nextLocalNum, а не підробленою відповіддю.
     CHECK(Reset(port, 5), "reset із nextLocalNum = 5 (розбіжність лічильника, сценарій 5)");
     {
         const minihttp::ClientResult r = PostDoc(port, "open_shift_1251.xml", 1);
@@ -333,17 +332,17 @@ void ScenarioDrops(int port) {
     CHECK(ce2.code == 200 && Body(ce2)["ResultCode"] == "DocumentAbsent", "CheckExt №4: DocumentAbsent");
     CHECK(TicketOk(PostDoc(port, "check_sale_1251.xml", 4), t), "повторна відправка №4 з тим самим номером проходить");
 
-    // --- «Мовчати довше за таймаут» + Review Focus 1 (архітекторська правка після коду-рев'ю:
-    // булевий CHECK ss.code==200 не міг зчервоніти детерміновано — /fs/cmd відправлявся
-    // ЛИШЕ після власного таймауту doc-клієнта (~1 с у вікні утримання 2 с), тож лишалось
-    // ~1 с утримання проти 1000 мс таймауту cmd — гонка, яку вирішувала гранулярність
-    // SO_RCVTIMEO Windows (~8-12 мс понад номінал), а не сам замок).
+    // --- «Мовчати довше за таймаут» + інваріант «утримання не блокує інші запити».
+    // Булевий CHECK ss.code==200 не міг би зчервоніти детерміновано, якби /fs/cmd відправлявся
+    // ЛИШЕ після власного таймауту doc-клієнта (~1 с у вікні утримання 2 с): лишалось би
+    // ~1 с утримання проти 1000 мс таймауту cmd — гонка, яку вирішувала б гранулярність
+    // SO_RCVTIMEO Windows (~8-12 мс понад номінал), а не сам замок.
     //
-    // Новий дизайн: doc-запит (утримання 3 с) іде в ОКРЕМОМУ потоці з клієнтським
+    // Тому doc-запит (утримання 3 с) іде в ОКРЕМОМУ потоці з клієнтським
     // таймаутом 5000 мс (>> утримання), щоб цей потік НЕ відпускав doc-з'єднання по
     // СВОЄМУ таймауту раніше, ніж завершиться утримання; /fs/cmd-проба також отримує
-    // таймаут 5000 мс (>> утримання), щоб elapsedMs відбивав РЕАЛЬНЕ очікування на mx_
-    // (Review Focus 1), а не штучну стелю власного таймауту.
+    // таймаут 5000 мс (>> утримання), щоб elapsedMs відбивав РЕАЛЬНЕ очікування на mx_,
+    // а не штучну стелю власного таймауту.
     CHECK(Control(port, { { "action", "fault" }, { "target", "doc" }, { "mode", "dropAfterRegister" },
                           { "holdSeconds", 3 } }).code == 200, "утримання після реєстрації взведено (3 с)");
 
@@ -377,7 +376,7 @@ void ScenarioDrops(int port) {
     const std::chrono::steady_clock::time_point cmdDoneAt = std::chrono::steady_clock::now();
     std::printf("  виміряно: /fs/cmd під час утримання — %lld мс\n", ss.elapsedMs);
     // Правило 3: поріг 800 мс лежить між зміряними 2026-09-24 значеннями — без збою
-    // ~3-6 мс, зі збоєм «mx_ під замком під час утримання» (Step 6, Review Focus 1)
+    // ~3-6 мс, зі збоєм «mx_ під замком під час утримання»
     // ~2700-2750 мс (обидва виміряно build+run цим самим сценарієм, не розрахунком).
     CHECK(ss.code == 200 && ss.elapsedMs < 800,
           "під час утримання /fs/cmd відповідає ШВИДКО (elapsedMs < 800 мс — mx_ не тримається під час утримання)");

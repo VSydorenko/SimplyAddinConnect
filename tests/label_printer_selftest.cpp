@@ -111,8 +111,8 @@ static void TestDeferredBarcodeTypes() {
           "EAN13Addon2 -> UNSUPPORTED_BARCODE (відкладено до v2)");
 }
 
-// РЕГРЕС FIX A: static-штрихкод задається Base64 (§5) -> генератор декодує його ПЕРЕД Emit.
-// Стара версія подавала Base64 як-є; digitsOnly вихоплював цифри з base64-рядка -> хибний ^FD.
+// Регрес: static-штрихкод задається Base64 -> генератор декодує його ПЕРЕД Emit.
+// Без декодування digitsOnly вихоплював би цифри з base64-рядка -> хибний ^FD.
 static void TestStaticBarcodeBase64() {
     GdiplusRuntime gdi;
     LabelFormatting fmt; fmt.width=60; fmt.height=40;
@@ -299,9 +299,9 @@ static void TestDriverTextRasterNoGdiplus() {
     drv.Disconnect(id);
 }
 
-// РЕГРЕС FIX I: усі транспортні відмови (немає транспорту / Open провалився / Send прийняв
-// менше байтів) зводяться до єдиного коду TRANSPORT_ERROR (таксономія §9). Стара версія
-// повертала NO_TRANSPORT/OPEN_FAILED/SEND_FAILED, яких у §9 немає.
+// Регрес: усі транспортні відмови (немає транспорту / Open провалився / Send прийняв
+// менше байтів) зводяться до єдиного коду TRANSPORT_ERROR (таксономія bpo-contract.md §4.3);
+// окремих NO_TRANSPORT/OPEN_FAILED/SEND_FAILED у таксономії немає.
 static void TestTransportErrorTaxonomy() {
     GdiplusRuntime gdi;
     // 1) Send приймає менше байтів -> TRANSPORT_ERROR.
@@ -482,7 +482,7 @@ static void TestFacadeSmoke() {
     comp->setMemManager(&mem);
 
     // Імена контракту БПО, які РЕАЛЬНО кличе конфігурація (bpo-contract.md §2).
-    // GetNMethods тут не годиться: він був зеленим і на старих довгих іменах.
+    // GetNMethods тут не годиться: він зеленів би й на довгих іменах за ІТС.
     const wchar_t* contract[] = {
         L"ПолучитьРевизиюИнтерфейса", L"ПолучитьНомерВерсии", L"ПолучитьОписание",
         L"ПолучитьПараметры", L"УстановитьПараметр", L"Подключить", L"Отключить",
@@ -500,7 +500,7 @@ static void TestFacadeSmoke() {
     bool none = true;
     for (const wchar_t* n : legacy)
         if (comp->FindMethod(n) >= 0) { none = false; std::printf("  лишилось: %ls\n", n); }
-    CHECK(none, "Facade: старі довгі імена за ІТС прибрано");
+    CHECK(none, "Facade: довгих імен за ІТС немає");
 
     delete comp;
 }

@@ -25,7 +25,7 @@ struct EcrConnParams {
     int baud = 115200;       ///< для Com
 };
 
-/// Доля останньої фінансової операції (спека §4.1). None - питання не стояло;
+/// Доля останньої фінансової операції (ecrprivatjson.md §6.7). None - питання не стояло;
 /// Pending - з'ясовуємо; Resolved - знімок готовий (успіх/невдача з'ясування читається
 /// з facts.ok/facts.code, окремий стан для цього зайвий).
 enum class OutcomeState { None, Pending, Resolved };
@@ -41,7 +41,7 @@ struct OperationIntent {
     std::chrono::system_clock::time_point startedAt{};
 };
 
-/// Стан зв'язку з терміналом (спека §4.9.1). НЕ дублює connected_ транспорту:
+/// Стан зв'язку з терміналом (ecrprivatjson.md §5.2). НЕ дублює connected_ транспорту:
 /// Ready означає «термінал відповів на Ping», а не «сокет відкрився».
 enum class LinkState { Disconnected, Connecting, Ready };
 
@@ -55,7 +55,7 @@ struct LastOutcome {
 };
 
 /// Пілотний драйвер ECRPrivatJSON: розбір підключення, фабрика транспорту, життєвий
-/// цикл за еталонною схемою (спека §6). Операції — Частина 2.
+/// цикл за еталонною схемою протоколу, операції (ecrprivatjson.md §6).
 class EcrPrivatJsonDriver {
 public:
     // Конструктор/деструктор — поза класом (у .cpp): unique_ptr<DeviceSession> над
@@ -67,7 +67,7 @@ public:
     /// Розбір рядка підключення → out. false, якщо не розібрано:
     ///   tcp://host:port — host як IPv4/hostname (IPv6-літерали не підтримуються);
     ///   COMn[:baud[,8,N,1]] — з рядка береться лише baud (дефолт 115200); формат кадру
-    ///   завжди 8N1 (спека §3.1), поля після baud ігноруються.
+    ///   завжди 8N1 (протокол §1), поля після baud ігноруються.
     static bool ParseConnString(const std::string& s, EcrConnParams& out);
 
     /// Еталонна схема: Ping(+dc) → Identify(+dc) → постійний конект. true — на зв'язку.
@@ -75,12 +75,12 @@ public:
     void Disconnect();
     bool IsConnected() const;
 
-    /// «Термінал підтвердив готовність» - саме це бачить 1С у Подключен (спека §4.9.4).
+    /// «Термінал підтвердив готовність» - саме це бачить 1С у Подключен (ecrprivatjson.md §5.2).
     /// Внутрішній IsConnected() лишається «сокет відкритий».
     bool IsReady() const;
 
-    /// Покоління з'єднання (спека §4.9.1). Публічний ЛИШЕ заради детермінованого тесту №23-біс
-    /// (SetBeforeReadyHookForTest): тест чекає ЗМІНИ епохи замість непрямого проксі IsConnected().
+    /// Покоління з'єднання (ecrprivatjson.md §5.2). Публічний ЛИШЕ заради детермінованого тесту
+    /// епохи (SetBeforeReadyHookForTest): тест чекає ЗМІНИ епохи замість непрямого проксі IsConnected().
     std::uint64_t LinkEpoch() const;
 
     std::string Vendor() const;
@@ -109,9 +109,9 @@ public:
     ResultEnvelope Withdrawal(const std::string& invoiceNumber);
     ResultEnvelope CheckConnection();
     ResultEnvelope GetReceiptInfo(const std::string& invoiceNumber);
-    /// X-звіт (спека §5.17 "Audit. Він же X-balance") — підсумки без вилучення.
+    /// X-звіт (протокол §5.17 "Audit. Він же X-balance") — підсумки без вилучення.
     ResultEnvelope Audit(const std::string& merchantId = "0");
-    /// Звірка / Загальний звіт (спека §5.18 "Verify") — звірка підсумків із хостом.
+    /// Звірка / Загальний звіт (протокол §5.18 "Verify") — звірка підсумків із хостом.
     ResultEnvelope Verify(const std::string& merchantId = "0");
 
     /// Останній прочитаний getLastStatMsgCode (-1, якщо ще не було).
@@ -128,12 +128,11 @@ public:
     bool TryGetOperationResult(ResultEnvelope& out) const;
     void CancelOperation();   ///< RequestInterrupt() + JobEngine → Interrupting
 
-    // Send-арбітр (спека §7): мін. інтервал 0.1с між ФАКТИЧНИМИ відправленнями.
-    // Використовуватиметься в Частині 2; тут — інфраструктура.
+    // Send-арбітр (ecrprivatjson.md §6.1): мін. інтервал 0.1с між ФАКТИЧНИМИ відправленнями.
     void GateSend();   // блокує до дозволеного моменту, оновлює мітку
 
     /// Знімок долі останньої операції для 1С. Мережею не ходить, працює в будь-якому стані.
-    /// НЕ const: Task 4 додасть сюди самозцілення (мутує recoveryJob_).
+    /// НЕ const: самозцілення мутує recoveryJob_.
     ResultEnvelope InquireLastOutcome();
 
     /// ИдентификаторЗапроса каси, що пройде у знімок прозорим рядком. Забирається
@@ -151,12 +150,12 @@ public:
     void SetTransportFactoryForTest(TransportFactory f);
     /// Скоротити очікування з'ясування: 120с ліміту спокою в тесті нестерпні.
     /// pingTimeoutMs < 0 - не чіпати (дефолт kHandshakeTimeoutMs); коротке значення потрібне
-    /// тесту №25, щоб джоб гарантовано ДІЙШОВ до backoff-сну, а не стояв у чеканні відповіді.
+    /// тесту Ping-backoff, щоб джоб гарантовано ДІЙШОВ до backoff-сну, а не стояв у чеканні відповіді.
     void SetOutcomeTimingForTest(int idleWaitMs, int syncWaitMs, int pingTimeoutMs = -1);
-    /// Зафіксувати намір БЕЗ старту джоба - модель вікна «Pending без виконавця» (спека §4.4).
+    /// Зафіксувати намір БЕЗ старту джоба - модель вікна «Pending без виконавця» (ecrprivatjson.md §6.6).
     void MarkPendingForTest(const std::string& method, const std::string& amount, const std::string& reason,
                             const std::string& merchantIndex = std::string{});
-    /// Детермінований тест №23-біс (рев'ю Task 4, I1): хук викликається в EnsureReady МІЖ
+    /// Шов для детермінованого тесту епохи: хук викликається в EnsureReady МІЖ
     /// отриманням Response/Busy на Ping і SetLinkState(Ready, "", epoch) - у вікні, де тест сам
     /// рве з'єднання, епоха встигає піти вперед, і Ready записується зі СВІДОМО застарілим
     /// знімком epoch. Викликається СИНХРОННО на потоці джоба; nullptr (дефолт) - без хука.
@@ -204,9 +203,9 @@ private:
     /// lastStatus_/interruptSent_/job_. Публічний GetReceiptInfo (ПолучитьЧек) лишається як є.
     ResultEnvelope RequestReceiptFacts(const std::string& invoiceNumber);
 
-    /// Єдина точка старту фонового відновлення (спека §4.4). Ідемпотентна: якщо джоб іде -
+    /// Єдина точка старту фонового відновлення (ecrprivatjson.md §6.6). Ідемпотентна: якщо джоб іде -
     /// нічого не робить. Кличуть: ExecuteInternal після MarkPending, dispatcher-хук (up=true),
-    /// гейт §4.6, InquireLastOutcome, Connect() після старту сесії.
+    /// гейт нової оплати, InquireLastOutcome, Connect() після старту сесії.
     void EnsureRecoveryRunning();
     /// Тіло фонового джоба: крок 0 - готовність (Ping), крок 1 - з'ясування долі.
     /// БЕЗ параметра покоління: намір з'ясовується той, що існує НА МОМЕНТ ГОТОВНОСТІ, а не
@@ -217,24 +216,24 @@ private:
     bool EnsureReady();
     /// Крок 1: полінг статусу до спокою -> MarkSynchronized -> RequestReceiptFacts -> знімок.
     ResultEnvelope CaptureOutcome(std::uint64_t generation);
-    /// Bounded очікування знімка в синхронному виклику (спека §4.4а).
+    /// Bounded очікування знімка в синхронному виклику (ecrprivatjson.md §6.7).
     void WaitOutcomeBounded(std::uint64_t generation);
     /// Сон, перериваний Disconnect-ом: кроками по 100 мс із перевіркою closing_. Голий
     /// sleep_for(backoff) до 15 с ззовні не перервати, і Отключить під silence монополії
-    /// висів би на recoveryJob_.Join() до кінця інтервалу, а §4.5 обіцяє швидкий Join.
+    /// висів би на recoveryJob_.Join() до кінця інтервалу, а Disconnect() має повертатись швидко (ecrprivatjson.md §5).
     void SleepInterruptible(int ms);
 
     JobEngine          recoveryJob_;      ///< ДРУГИЙ движок: job_ несе контракт СостояниеОперации
     std::atomic<bool>  closing_{ false }; ///< Disconnect у процесі: джоб і хук виходять
     TransportFactory   transportFactory_; ///< тестовий шов; nullptr -> справжні транспорти
-    /// Тестовий шов №23-біс: кличеться в EnsureReady МІЖ Response на Ping і SetLinkState(Ready).
+    /// Тестовий шов епохи: кличеться в EnsureReady МІЖ Response на Ping і SetLinkState(Ready).
     /// mutable не потрібен - EnsureReady не const; захисту мютексом не потребує (ставиться ДО
     /// Connect(), як і transportFactory_, читається лише на одному потоці джоба).
     std::function<void()> beforeReadyHookForTest_;
     std::atomic<int>   outcomeIdleWaitMs_{ kOperationTimeoutMs };  ///< скільки чекати спокою
     std::atomic<int>   outcomeSyncWaitMs_{ kOutcomeSyncWaitMs };   ///< скільки чекати в синхронному виклику
     /// Таймаут Ping у EnsureReady. Дефолт = kHandshakeTimeoutMs (.cpp); поле, а не константа,
-    /// лише заради тесту №25 - інакше джоб до backoff-сну не доходить (стоїть у чеканні Ping).
+    /// лише заради тесту Ping-backoff - інакше джоб до backoff-сну не доходить (стоїть у чеканні Ping).
     std::atomic<int>   pingTimeoutMs_{ 5000 };
 
     static constexpr int kOutcomeSyncWaitMs   = 8000;   ///< менше за терпіння касира в РМК
@@ -243,14 +242,14 @@ private:
     static constexpr int kReconnectDelayMs    = 1000;
     static constexpr int kReconnectMaxDelayMs = 15000;
 
-    static bool IsFinancial(const std::string& method);   ///< WHITELIST {Purchase, Refund}: гейт §4.6 + requestId + тригер Pending; новий фінансовий метод — сюди, інакше тихо випаде; Withdrawal свідомо поза ним (див. .cpp)
+    static bool IsFinancial(const std::string& method);   ///< WHITELIST {Purchase, Refund}: гейт нової оплати + requestId + тригер Pending; новий фінансовий метод — сюди, інакше тихо випаде; Withdrawal свідомо поза ним (див. .cpp)
 
     /// Зафіксувати намір: state=Pending, generation++, reason. Повертає нове покоління.
     std::uint64_t MarkPending(const OperationIntent& intent, const std::string& reason);
-    /// Об'єкт payload.outcome (спека §4.7). Бере outcomeMutex_; мережею не ходить.
+    /// Об'єкт payload.outcome (ecrprivatjson.md §6.7). Бере outcomeMutex_; мережею не ходить.
     nlohmann::json OutcomeSnapshotJson();
     /// Назва поточного стану зв'язку ("disconnected"|"connecting"|"ready") для поля linkState
-    /// у знімку (спека §4.7). Бере linkMutex_, тому кличеться ЛИШЕ ПОЗА outcomeMutex_ — так само,
+    /// у знімку (ecrprivatjson.md §6.7). Бере linkMutex_, тому кличеться ЛИШЕ ПОЗА outcomeMutex_ — так само,
     /// як IsConnected() у OutcomeSnapshotJson: вкладення цих двох локів у драйвері немає ніде,
     /// і заводити його заради одного поля не можна.
     const char* LinkStateNameNow() const;
@@ -279,10 +278,10 @@ private:
     mutable std::mutex linkMutex_;
     LinkState          linkState_ = LinkState::Disconnected;   ///< під linkMutex_
     /// ПОКОЛІННЯ З'ЄДНАННЯ: ++ на КОЖНОМУ записі не-Ready, ДО перевірки «той самий стан».
-    /// Не «вихід із Ready» — так було в першій редакції, і в гонці «Ping відповіли, сокет упав»
-    /// хук виходив без інкременту, а Ready лягав на мертвий сокет (спека §4.9.1).
+    /// Не «вихід із Ready»: в гонці «Ping відповіли, сокет упав» хук вийшов би без інкременту,
+    /// а Ready ліг би на мертвий сокет (ecrprivatjson.md §5.2).
     std::uint64_t      linkEpoch_ = 0;
-    /// Серіалізує ЕМІСІЮ подій "connection" (спека §4.9.3): порядок подій = порядок переходів,
+    /// Серіалізує ЕМІСІЮ подій "connection" (ecrprivatjson.md §6.1): порядок подій = порядок переходів,
     /// остання отримана подія відповідає поточному стану. Береться ЗОВНІ linkMutex_, на весь
     /// SetLinkState - інакше джоб (пише Ready, витісняється) і хук (пише Connecting, емітить
     /// одразу) можуть емітити "ready" ПІСЛЯ "connecting", хоча стан УЖЕ Connecting - 1С бачила б
@@ -304,5 +303,5 @@ private:
 
     mutable std::mutex sendGateMutex_;
     std::chrono::steady_clock::time_point lastSend_{};
-    static constexpr int kSendGapMs = 100;     ///< 0.1с між командами (спека)
+    static constexpr int kSendGapMs = 100;     ///< 0.1с між командами (протокол)
 };

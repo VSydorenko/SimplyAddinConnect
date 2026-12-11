@@ -5,7 +5,7 @@
 
 /**
  * @file RequestTypes.h
- * @brief Спільні типи результату запиту device-сесії (§4.0 дизайну).
+ * @brief Спільні типи результату запиту device-сесії.
  *
  * Статус-enum винесено в окремий заголовок, щоб класифікатор і транспорти
  * не залежали від DeviceSession.
@@ -21,7 +21,7 @@ enum class RequestStatus {
     SendFailed,      ///< помилка відправки (Send<0)
     Stopped,         ///< Stop()/деструктор перервав запит
     Concurrent,      ///< друга операція тієї ж доріжки
-    Desynchronized   ///< сесія в desync (§7), новий primary заборонено
+    Desynchronized   ///< сесія в desync, новий primary заборонено
 };
 
 /// Результат запиту: статус + кадр відповіді (порожній, якщо статус != Response).

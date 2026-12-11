@@ -193,13 +193,13 @@ bool ParseDocument(const std::string& xmlBytes, ParsedDoc& out, std::string& err
         t.type   = row.child("TYPE").text().as_int(0);
         t.name   = ChildText(row, "NAME");
         t.letter = ChildText(row, "LETTER");
-        t.sign   = IsTrue(ChildText(row, "SIGN"));            // відсутній = false (§4.7)
+        t.sign   = IsTrue(ChildText(row, "SIGN"));            // відсутній = false (припущення: у зразках ДПС поля немає)
         if (!OptMoney(row, "PRC", t.prc) || !OptMoney(row, "TURNOVER", t.turnover)
             || !OptMoney(row, "SOURCESUM", t.sourceSum) || !OptMoney(row, "SUM", t.sum)) {
             err = "CHECKTAX/ROW: нечислове поле";
             return false;
         }
-        if (ChildText(row, "TURNOVERDISCOUNT").empty()) t.turnoverDiscount = t.turnover;   // §4.7
+        if (ChildText(row, "TURNOVERDISCOUNT").empty()) t.turnoverDiscount = t.turnover;   // відсутній = TURNOVER (припущення: у зразках ДПС поля немає)
         else if (!OptMoney(row, "TURNOVERDISCOUNT", t.turnoverDiscount)) { err = "TURNOVERDISCOUNT: не число"; return false; }
         out.taxes.push_back(t);
     }
@@ -272,7 +272,7 @@ void FiscalServerState::AddToTotals(ShiftTotals& t, const ParsedDoc& d) {
         case 1:          AddOrder(t.ret, d);               break;
         case 2: case 3:  t.serviceInput  += d.totalSum;    break;
         case 4:          t.serviceOutput += d.totalSum;    break;
-        default:                                           break;   // 5 сторно — поза обсягом (§12)
+        default:                                           break;   // 5 сторно — свідомо не враховується в підсумках
     }
 }
 
@@ -285,7 +285,8 @@ SubmitResult FiscalServerState::Submit(const ParsedDoc& d, const std::string& or
         r.errorText = "ПРРО з фіскальним номером " + d.cashRegisterNum + " не зареєстрований";
         return r;
     }
-    // Порядок перевірок — §4.4; номер раніше за стан — [припущення] спеки.
+    // Порядок: невідомий ПРРО → номер → стан зміни → Z-звіт. «Номер раніше за стан» — припущення
+    // імітації (Опис порядку не задає, виміру немає).
     if (d.orderNum != reg->nextLocalNum) {
         r.errorCode = kCheckLocalNumberInvalid;
         r.errorText = "Номер документа повинен дорівнювати " + std::to_string(reg->nextLocalNum);

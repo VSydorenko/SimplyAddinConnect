@@ -89,7 +89,7 @@ protected:
     std::string LastErrorJson() const;
     /// Хвіст методу: ставить lastError із конверта і повертає значення для 1С.
     bool MapEnvToBool(const ResultEnvelope& env);
-    /// ЄДИНА числова таксономія на всю компоненту (див. план, Global Constraints).
+    /// ЄДИНА числова таксономія на всю компоненту (таблиця kCodes у BpoFacadeBase.cpp).
     /// Не робити віртуальною: кожен новий драйвер завів би свою нумерацію.
     /// Мапить ЛИШЕ категорії: сирий код пристрою (напр. "0017") числом НЕ проходить.
     static int CodeToInt(const std::string& code);
