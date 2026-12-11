@@ -53,8 +53,8 @@ powershell -ExecutionPolicy Bypass -File release.ps1 [-DryRun] [-SkipGate] [-Not
 
 Один прохід: збірка → гейт x64 і x86 → тег → GitHub Release із двома ZIP — компонента й TestKit (набір
 ручних інструментів для 1С-розробника, `scripts/package-testkit.ps1`). Тег — повна чотиричленна версія
-(`v3.3.0.259`), та сама, що в імені DLL. Гейт локальний (CI немає): рівні з еталонами ДПС, 32-бітною
-бібліотекою ІІТ і збіркою `.epf` потребують середовища розробника. Версія — `VERSION.txt`
+(`v3.3.0.259`), та сама, що в імені DLL. Гейт локальний (CI немає): рівні з 32-бітною бібліотекою ІІТ і
+збіркою `.epf` потребують середовища розробника. Версія — `VERSION.txt`
 (`MAJOR.MINOR.REVISION`); `BUILD` інкрементує кожна збірка у `version.h`.
 
 ## Документація
@@ -67,6 +67,7 @@ powershell -ExecutionPolicy Bypass -File release.ps1 [-DryRun] [-SkipGate] [-Not
 | Відоме відкладене | [docs/tech-debt.md](docs/tech-debt.md) і [issues](https://github.com/VSydorenko/SimplyAddinConnect/issues) |
 | **Coding-агенту** | [AGENTS.md](AGENTS.md), [CLAUDE.md](CLAUDE.md), скіли в `.claude/skills/` |
 | Специфікації протоколів | [docs/ECR_Privat_JSON_Protokol.md](docs/ECR_Privat_JSON_Protokol.md); UAPKI — `extern/uapki/doc/UAPKI-PM-2.0.16.md`; довідково під майбутні драйвери — `docs/ECRCommXBPOS1_Protokol.md`, `docs/POSAPI_Protokol.md` |
+| **Документація ПРРО від ДПС** (неофіційна копія) | [docs/prro-dps/](docs/prro-dps/README.md) — протокол ЄВПЕЗ фіскального сервера ДПС, схеми XSD, приклади й еталони `*.signed` для гейта; оновлюється конвеєром з файлів сайту ДПС. Раніше — репозиторій `prro_docs` (в архіві), issues — з міткою `prro-dps` |
 
 ## Безпека
 
@@ -82,13 +83,15 @@ powershell -ExecutionPolicy Bypass -File release.ps1 [-DryRun] [-SkipGate] [-Not
 
 Код цього репозиторію — **[MIT](LICENSE)**.
 
-Два винятки, які під MIT **не** підпадають (детально — у
+Винятки, які під MIT **не** підпадають (повний перелік — у
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), розділ «Межі дії ліцензії»):
 
 - **`include/*.h`** — заголовки SDK зовнішніх компонент 1С:Підприємство. Власність фірми «1С»,
   включені для складання; жодних прав на них не заявляється.
 - **`extern/*`** — сабмодулі зі своїми ліцензіями: spdlog (MIT), nlohmann/json (MIT),
   pugixml (MIT), UAPKI (BSD 2-Clause). Повні тексти — [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+- **`docs/prro-dps/*`** — неофіційна копія документації ПРРО, опублікованої ДПС (tax.gov.ua);
+  правовласник — ДПС. Під MIT лише конвеєр конвертації `docs/prro-dps/tools/`.
 
 UAPKI і spdlog лінкуються **статично**, тому `THIRD-PARTY-NOTICES.md` входить до архіву
 поставки разом із DLL — вимога зберігати текст ліцензії стосується бінарника, не лише репозиторію.
