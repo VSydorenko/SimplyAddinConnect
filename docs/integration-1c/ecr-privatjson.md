@@ -805,7 +805,7 @@ SEND {... "amount":"100.51","invoiceNumber":"1001","rrn":"091423170301","respons
 > в 1С (і навпаки).
 
 > Для CI/розробника є ще автоматичні гейти без 1С: `ecr_privatjson_selftest` (юніт) і
-> `ecr_native_host` (компонента через головну DLL) — див. [AGENTS.md](../../AGENTS.md) «Тести».
+> `ecr_native_host` (компонента через головну DLL) — рівні L0.7 і L2-ecr гейта `run_tests.ps1`.
 
 ---
 

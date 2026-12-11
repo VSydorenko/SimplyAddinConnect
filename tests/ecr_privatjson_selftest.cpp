@@ -398,8 +398,7 @@ static void TestSilenceAfterReconnect() {
     const int purchasesBefore = st.purchases.load();
     emu.DropConnection();
     CHECK(WaitFor([&]{ return !drv.IsReady(); }), "Silence: Ready знято");
-    // ⚠️ Дефект брифу (виправлено за вказівкою координатора 2026-09-14): між обривом і
-    // Purchase() тут стояло лише очікування !IsReady() (~20 мс). Але DeviceSession-супервізор
+    // ⚠️ Між обривом і Purchase() недостатньо лише очікування !IsReady() (~20 мс): DeviceSession-супервізор
     // (ReconnectLoop, DeviceSession.cpp) робить БЕЗУМОВНИЙ backoff-сон
     // (cfg.reconnectDelayMs=1000 мс, DeviceSession.h:37) ПЕРЕД самою першою спробою Close->Open —
     // це не ретрай після невдачі, а затримка перед першою спробою. У момент виклику Purchase()
@@ -779,7 +778,7 @@ static void TestDisconnectInterruptsBackoff() {
     drv.Disconnect();
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - t0).count();
-    // Поріг 300 мс (не 1000, як у плані): Отключить кличеться приблизно на 60-й мс свіжого
+    // Поріг 300 мс, а не 1000: Отключить кличеться приблизно на 60-й мс свіжого
     // 1000-мілісекундного сну (див. коментар вище), тож БЕЗ SleepInterruptible лишається
     // чекати ще ~940 мс - це МЕНШЕ за 1000, і старий поріг тому не ловив дефект узагалі
     // (тест зеленів в обох станах). Виміряно емпірично (2026-09-14): з SleepInterruptible

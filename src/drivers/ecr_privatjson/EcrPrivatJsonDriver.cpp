@@ -15,7 +15,7 @@
 
 namespace {
 constexpr int kHandshakeTimeoutMs = 5000;   // Ping/Identify — з запасом (Verifone 3-5с)
-constexpr int kPostPingPauseMs    = 1000;   // пауза 1с після Ping (протокол §3.4)
+constexpr int kPostPingPauseMs    = 1000;   // пауза 1с після Ping (протокол §3, приклад клієнта)
 
 // Дефолт pingTimeoutMs_ у заголовку продубльовано числом (константа живе в анонімному
 // namespace цього .cpp і в .h не видима) - тримаємо їх у синхроні перевіркою компілятора.
@@ -95,7 +95,7 @@ bool EcrPrivatJsonDriver::ParseConnString(const std::string& s, EcrConnParams& o
         auto colon = s.find(':');
         out.kind = EcrConnParams::Kind::Com;
         out.comPort = (colon == std::string::npos) ? s : s.substr(0, colon);
-        out.baud = 115200;   // дефолт; формат кадру завжди 8N1 (протокол §3.1), хвіст після baud ігнор
+        out.baud = 115200;   // дефолт; формат кадру завжди 8N1 (протокол §1), хвіст після baud ігнор
         if (colon != std::string::npos) {
             auto tail = s.substr(colon + 1);           // "115200,8,N,1"
             const std::string baudStr = tail.substr(0, tail.find(','));

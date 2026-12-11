@@ -279,7 +279,7 @@ endif()
 # prro_fs_state_selftest — рівень L-f1: чиста логіка імітації фіскального сервера
 # ДПС (стан, нумерація, підсумки, збої) + диспозиції MiniHttpServer. Без UAPKI:
 # збирається завжди при BUILD_TESTS=ON і проходить у run_tests.ps1 -NoUapki.
-# Опис рівня — AGENTS.md, таблиця тестових цілей.
+# Опис рівня — секція L-f1 у run_tests.ps1 і ADR-0011.
 # ---------------------------------------------------------------------------
 add_executable(prro_fs_state_selftest prro_fs_state_selftest.cpp
     support/MiniHttpServer.cpp

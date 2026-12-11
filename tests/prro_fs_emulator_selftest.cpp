@@ -1,7 +1,7 @@
 //
 // @file tests/prro_fs_emulator_selftest.cpp
 // @brief prro_fs_emulator --self-test: сценарії споживача на рівні протоколу, без 1С
-//        (опис рівня L-f2 — docs/integration-1c/uapki.md §9.2 і AGENTS.md, таблиця цілей).
+//        (опис рівня L-f2 — docs/integration-1c/uapki.md §9.2).
 //        Сервер піднімається in-process на вільному порту 18200..18299, клієнт —
 //        MiniHttpClient. Крипто вже ініціалізовано в main (oracle::Init).
 //

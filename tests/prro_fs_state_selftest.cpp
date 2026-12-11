@@ -2,7 +2,7 @@
 // @file tests/prro_fs_state_selftest.cpp
 // @brief Рівень L-f1 гейта: чиста логіка імітації фіскального сервера ДПС (стан,
 //        нумерація, підсумки, збої) і диспозиції MiniHttpServer. Без UAPKI, без 1С.
-//        Опис рівня L-f1 — AGENTS.md (таблиця цілей), docs/integration-1c/uapki.md §9.2.
+//        Опис рівня L-f1 — секція L-f1 у run_tests.ps1, docs/integration-1c/uapki.md §9.2.
 //        Критерій гейта — exit 0; кожна перевірка друкує [PASS]/[FAIL].
 //
 #ifndef WIN32_LEAN_AND_MEAN

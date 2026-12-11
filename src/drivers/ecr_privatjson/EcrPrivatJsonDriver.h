@@ -67,7 +67,7 @@ public:
     /// Розбір рядка підключення → out. false, якщо не розібрано:
     ///   tcp://host:port — host як IPv4/hostname (IPv6-літерали не підтримуються);
     ///   COMn[:baud[,8,N,1]] — з рядка береться лише baud (дефолт 115200); формат кадру
-    ///   завжди 8N1 (протокол §3.1), поля після baud ігноруються.
+    ///   завжди 8N1 (протокол §1), поля після baud ігноруються.
     static bool ParseConnString(const std::string& s, EcrConnParams& out);
 
     /// Еталонна схема: Ping(+dc) → Identify(+dc) → постійний конект. true — на зв'язку.

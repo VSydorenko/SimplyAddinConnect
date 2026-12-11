@@ -1549,7 +1549,7 @@ static bool case11_jksSelectByCertId(const std::wstring& binDir, const std::wstr
     printf("  ВИМІР: SKI сертифіката = %s\n         id ключа       = %s\n         keyId2 ключа   = %s\n",
            ski.c_str(), selId.c_str(), selKeyId2.c_str());
     // Охорона ПЕРЕД порівнянням на рівність: два порожні рядки рівні між собою, і без
-    // неї CHECK нижче зеленів би тавтологічно (Global Constraints, підправило 3).
+    // неї CHECK нижче зеленів би тавтологічно.
     CHECK(!ski.empty() && !selKeyId2.empty() && !selId.empty(),
           "SKI сертифіката, id і keyId2 ключа отримано (усі три непорожні)");
     CHECK(ski == selKeyId2,
