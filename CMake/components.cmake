@@ -175,7 +175,7 @@ target_compile_definitions(wire_component PRIVATE _WINDOWS UNICODE _UNICODE)
 add_dependencies(wire_component base_component spdlog)
 
 ## @var platform_component
-## @brief Платформа-каркас драйверів обладнання (ResultEnvelope — уніфікований результат).
+## @brief Платформа-каркас драйверів обладнання (ResultEnvelope — єдиний JSON-конверт результату операції).
 ## @note Основа для драйверів; входить у фінальну DLL.
 add_library(platform_component OBJECT
     src/platform/ResultEnvelope.h

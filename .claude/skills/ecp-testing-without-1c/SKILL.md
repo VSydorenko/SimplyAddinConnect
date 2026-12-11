@@ -162,7 +162,7 @@ CLI: `native_host <case 1..N> [mainDll] [dataDir] [binDir] [prroDir] [outSig]` (
 ## Вердикт VERIFY: TOTAL-VALID
 
 Для P7S/CAdES джерело вердикту — `result.signatureInfos[0].status`; валідно, коли
-рядок дорівнює `"TOTAL-VALID"`. Це холістичний статус: він ловить пошкоджений
+рядок дорівнює `"TOTAL-VALID"`. Це цілісний статус (див. критерій прийняття в глосарії): він ловить пошкоджений
 detached-content, коли `statusSignature` лишається `"VALID"`, а `status` стає
 `"TOTAL-FAILED"`. Якщо поля `status` немає — резерв `statusSignature`. Для RAW-підпису —
 `result.statusSignature` (валідно, коли починається з `"VALID"`).

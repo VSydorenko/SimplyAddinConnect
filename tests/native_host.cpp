@@ -769,7 +769,7 @@ static void collectSignedRec(const std::wstring& dir, std::vector<std::wstring>&
 // а НЕ як PASS: інакше відсутність даних невідрізненна від успішної перевірки.
 static bool case5_crossValidatePrro(const std::wstring& binDir, const std::wstring& prroDir,
                                     bool& skipped) {
-    printf("== Case 5: L3.1 крос-валідація еталонів ДФС ==\n");
+    printf("== Case 5: L3.1 крос-валідація еталонів ДПС ==\n");
     skipped = false;
     if (prroDir.empty() || !pathExists(prroDir)) {
         printf("SKIP (prro_docs недоступний)\n");
@@ -2047,7 +2047,7 @@ static void usage() {
         ".dll)\n"
         "  dataDir  : каталог тест-даних test-diia.p12/certs/crls (деф. compile-time)\n"
         "  binDir   : каталог з провайдером cm-pkcs12_*.dll (деф. compile-time)\n"
-        "  prroDir  : каталог еталонів ДФС для кейса 5 (або env PRRO_DOCS_DIR)\n"
+        "  prroDir  : каталог еталонів ДПС для кейса 5 (або env PRRO_DOCS_DIR)\n"
         "  outSig   : файл, куди кейс 8 запише створений підпис (вхід для арбітра ІІТ);\n"
         "             для кейса 9 — той самий argv[6], але як ВХІД: файл .p7s для VERIFY\n");
 }

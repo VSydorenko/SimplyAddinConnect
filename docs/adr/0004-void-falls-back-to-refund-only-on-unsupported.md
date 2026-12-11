@@ -2,7 +2,7 @@
 
 Status: accepted 2026-09-01
 Decided by: architect
-Spec: docs/architecture/bpo-contract.md §2.3
+Spec: docs/architecture/bpo-contract.md §7
 
 ## Context
 Протокол ПриватБанку власного скасування не має, тож команда БПО «Отмена» виконується поверненням за RRN
