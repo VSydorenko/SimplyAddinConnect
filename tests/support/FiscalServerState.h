@@ -43,7 +43,7 @@ struct TaxTotal {
 };
 
 struct OrderTypeTotals {
-    int64_t sum = 0, rndSum = 0, noRndSum = 0;
+    int64_t sum = 0, rndSum = 0, noRndSum = 0, commission = 0;
     int     ordersCount = 0;
     std::vector<PayFormTotal> payForms;
     std::vector<TaxTotal>     taxes;
@@ -67,11 +67,25 @@ struct ParsedDoc {
     int64_t     totalSum = 0, rndSum = 0, noRndSum = 0;   // CHECKTOTAL
     std::vector<PayFormTotal> pays;                       // CHECKPAY/ROW
     std::vector<TaxTotal>     taxes;                      // CHECKTAX/ROW
+    // Часткова сплата: CHECKTOTAL/PARTPAY* і рядкові CHECKBODY/ROW/PARTPAYSUM.
+    bool        hasPartPayType = false;   // є PARTPAYTYPE — чек часткової сплати
+    int         partPayType = 0;    // 1 передплата, 2 остаточний, 3 чергова
+    bool        hasPartPaySum = false;
+    int64_t     partPaySum = 0, commission = 0;
+    std::string partPayPrepayNum;   // PARTPAYORDPREPAYNUM
+    bool        hasRowPartPaySum = false;
+    int64_t     rowPartPaySum = 0;  // сума рядкових PARTPAYSUM
+    std::string schemaError;        // порушення порядку елементів; порожньо — немає
 };
 
 // Розбір XML документа ПРРО; кодування — з XML-декларації (windows-1251 або UTF-8,
 // BOM UTF-8 допустимий). false + err — не розібрано.
 bool ParseDocument(const std::string& xmlBytes, ParsedDoc& out, std::string& err);
+
+// Контролі вмісту, виміряні на бойовому ДПС (uapki.md §9.2 «Часткова сплата»).
+// false + err — текст відмови ДПС для коду 9. Порядок елементів (schemaError) сюди не
+// входить: ДПС перевіряє його раніше за номер, а вміст — пізніше.
+bool ValidateContent(const ParsedDoc& doc, std::string& err);
 
 // Вставити ORDERTAXNUM останнім елементом CHECKHEAD (наявний — замінити на місці).
 // Робота на байтах (вставка ASCII), тож оголошене кодування документа не змінюється.
