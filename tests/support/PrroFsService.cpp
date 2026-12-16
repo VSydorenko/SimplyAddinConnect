@@ -156,7 +156,9 @@ json TaxObjectJson(const std::vector<const RegistrarState*>& regs) {
              { "OrgName", "ТОВ \"ТЕСТ\"" }, { "ChiefCashier", true }, { "TransactionsRegistrars", trs } };
 }
 
+// Порожнє ДПС віддає як null (виміряно): напрямок без чеків, PayForm без оплат, Tax без податків.
 json OrderJson(const OrderTypeTotals& o) {
+    if (o.ordersCount == 0) return nullptr;
     json pf = json::array();
     for (const PayFormTotal& p : o.payForms)
         pf.push_back({ { "PayFormCode", p.code }, { "PayFormName", p.name }, { "Sum", Money(p.sum) } });
@@ -168,13 +170,14 @@ json OrderJson(const OrderTypeTotals& o) {
                        { "Sum", Money(t.sum) } });
     return { { "Sum", Money(o.sum) }, { "PwnSumIssued", 0 }, { "PwnSumReceived", 0 },
              { "RndSum", Money(o.rndSum) }, { "NoRndSum", Money(o.noRndSum) },
-             { "TotalCurrencySum", 0 }, { "TotalCurrencyCommission", 0 },
+             { "TotalCurrencySum", 0 }, { "TotalCurrencyCommission", Money(o.commission) },
              { "OrdersCount", o.ordersCount }, { "PwnOrdersCountIssued", 0 }, { "PwnOrdersCountReceived", 0 },
-             { "TotalCurrencyCost", 0 }, { "PayForm", pf }, { "Tax", tx } };
+             { "TotalCurrencyCost", 0 }, { "PayForm", pf.empty() ? json(nullptr) : pf }, { "Tax", tx.empty() ? json(nullptr) : tx } };
 }
 
-// Totals — ЗАВЖДИ повної форми: друк споживача звертається до ключів прямо.
+// Зміна без жодного руху — null цілком (виміряно).
 json TotalsJson(const ShiftTotals& t) {
+    if (!t.real.ordersCount && !t.ret.ordersCount && !t.serviceInput && !t.serviceOutput) return nullptr;
     return { { "Real", OrderJson(t.real) }, { "Ret", OrderJson(t.ret) }, { "Cash", nullptr },
              { "Currency", nullptr }, { "ServiceInput", Money(t.serviceInput) },
              { "ServiceOutput", Money(t.serviceOutput) } };

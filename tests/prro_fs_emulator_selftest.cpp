@@ -136,14 +136,8 @@ void ScenarioShift(int port) {
     {
         const minihttp::ClientResult r = PostCmd(port, { { "Command", "LastShiftTotals" }, { "NumFiscal", kReg }, { "UID", "u1" } }, true);
         json j = Body(r);
-        CHECK(r.code == 200 && j["ShiftState"] == 1 && j["Totals"].is_object(), "LastShiftTotals: зміна відкрита, Totals є");
+        CHECK(r.code == 200 && j["ShiftState"] == 1 && j["Totals"].is_null(), "LastShiftTotals одразу після відкриття: Totals = null (виміряно на ДПС)");
         CHECK(j.contains("Timestamp"), "LastShiftTotals: Timestamp присутній (спільне поле кожної 200-відповіді /fs/cmd)");
-        json& t = j["Totals"];
-        CHECK(t["Real"].is_object() && t["Real"]["OrdersCount"] == 0 && t["Real"]["PayForm"].is_array()
-              && t["Real"]["PayForm"].empty() && t["Real"]["Tax"].is_array(),
-              "Totals без чеків: Real — об'єкт з нулями й порожніми масивами (споживач звертається до ключів Totals прямо — форма завжди повна)");
-        CHECK(t["Ret"].is_object() && t["ServiceInput"].is_number() && t["ServiceOutput"].is_number(),
-              "Totals без чеків: Ret, ServiceInput, ServiceOutput присутні");
     }
     CHECK(TicketOk(PostDoc(port, "check_sale_1251.xml", 2), t2), "чек продажу прийнято");
     CHECK(TicketOk(PostDoc(port, "check_return_1251.xml", 3), t3), "повернення прийнято");
@@ -207,6 +201,29 @@ void ScenarioShift(int port) {
                                                          { "NumLocal", 99 }, { "Type", 2 }, { "UID", "u8" } }, false);
         CHECK(r.code == 200 && Body(r)["ResultCode"] == "DocumentAbsent", "CheckExt неіснуючого номера: ResultCode DocumentAbsent");
     }
+}
+
+// Часткова сплата без податків (вимір на бойовому ДПС 2026-12-16, issue #82).
+void ScenarioPartPay(int port) {
+    std::printf("== Часткова сплата ==\n");
+    std::string tax;
+    CHECK(Reset(port) && TicketOk(PostDoc(port, "open_shift_1251.xml", 1), tax), "часткова сплата: зміну відкрито");
+    auto post = [port](const char* pay) {
+        const std::string xml = std::string("<CHECK><CHECKHEAD><DOCTYPE>0</DOCTYPE><ORDERNUM>2</ORDERNUM><CASHREGISTERNUM>")
+            + kReg + "</CASHREGISTERNUM></CHECKHEAD><CHECKTOTAL><SUM>115.00</SUM><PARTPAYTYPE>1</PARTPAYTYPE>"
+            "<PARTPAYSUM>15.00</PARTPAYSUM></CHECKTOTAL><CHECKPAY><ROW ROWNUM=\"1\"><PAYFORMCD>0</PAYFORMCD><SUM>"
+            + pay + "</SUM></ROW></CHECKPAY></CHECK>";
+        return minihttp::Fetch(port, "POST", "/fs/doc", oracle::Sign(xml), "application/octet-stream", 5000);
+    };
+    const minihttp::ClientResult bad = post("20.00");
+    CHECK(bad.code == 400 && StartsWith(bad.body, "Код помилки: 9 DocumentValidationError")
+          && bad.body.find("Підсумки по формах оплати. Сума по рядкам 20.00") != std::string::npos,
+          "оплата не дорівнює PARTPAYSUM -> 400, код 9, текст ДПС");
+    CHECK(TicketOk(post("15.00"), tax), "передплата 15 зі 115 прийнята");
+    json j = Body(PostCmd(port, { { "Command", "LastShiftTotals" }, { "NumFiscal", kReg }, { "UID", "pp" } }, true));
+    json& real = j["Totals"]["Real"];
+    CHECK(real["Sum"] == 15.0 && real["Tax"].is_null() && j["Totals"]["Ret"].is_null(),
+          "LastShiftTotals: Real.Sum 15.0, Tax = null, Ret = null");
 }
 
 void ScenarioFormats(int port) {
@@ -554,6 +571,7 @@ int RunPrroFsSelfTest() {
     if (srv) {
         ScenarioPing(port);
         ScenarioShift(port);
+        ScenarioPartPay(port);
         ScenarioFormats(port);
         ScenarioDrops(port);
         ScenarioStatus(port);

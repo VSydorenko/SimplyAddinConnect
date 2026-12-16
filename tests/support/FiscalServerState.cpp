@@ -66,8 +66,42 @@ bool OptMoney(const pugi::xml_node& n, const char* name, int64_t& dst) {
 
 bool IsTrue(const std::string& s) { return s == "true" || s == "1"; }
 
+// Порядок елементів за check01.xsd: типи CTotal і TROWSBODY.
+const std::vector<std::string> kTotalOrder = {
+    "SUM", "PWNSUMISSUED", "PWNSUMRECEIVED", "RNDSUM", "NORNDSUM", "NOTAXSUM", "COMMISSION", "USAGETYPE",
+    "SUBCHECK", "DISCOUNTTYPE", "DISCOUNTPERCENT", "DISCOUNTSUM", "PARTPAYTYPE", "PARTPAYPERCENT",
+    "PARTPAYSUM", "PARTPAYORDPREPAYNUM" };
+const std::vector<std::string> kBodyRowOrder = {
+    "CODE", "BARCODE", "UKTZED", "DKPP", "NAME", "DESCRIPTION", "UNITCD", "UNITNM", "AMOUNT", "TOBACCOWEIGHT",
+    "TOBACCOQT", "ALCOSTRENGTH", "ALCOVOL", "PRICE", "LETTERS", "COST", "RECIPIENTNM", "RECIPIENTIPN", "BANKCD",
+    "BANKNM", "BANKRS", "PAYDETAILS", "PAYPURPOSE", "PAYERNM", "PAYERIPN", "PAYERPACTNUM", "PAYDETAILSP",
+    "BASISPAY", "PTKSDEPTNUM", "PROVIDERNM", "PROVIDERTIN", "PROVIDERRCPRS", "TRANSFERID", "PAYOUTTYPE",
+    "FUELORDERNUM", "FUELUNITNM", "FUELTANKNUM", "FUELCOLUMNNUM", "FUELFAUCETNUM", "FUELSALESIGN", "VALCD",
+    "VALSYMCD", "VALNM", "VALOPERTYPE", "VALOUTCD", "VALOUTSYMCD", "VALOUTNM", "VALCOURSE", "VALCOURSEDATE",
+    "VALFOREIGNSUM", "VALNATIONALSUM", "VALCOMMISSION", "VALOPERCNT", "VALREFUSESELL", "PWNDIR", "USAGETYPE",
+    "DISCOUNTTYPE", "SUBTOTAL", "DISCOUNTNUM", "DISCOUNTTAX", "DISCOUNTPERCENT", "DISCOUNTSUM", "PARTPAYSUM",
+    "COMMENT", "EXCISELABELS" };
+
+// Текст першого порушення порядку елементів (форма — як у ДПС) або порожньо.
+std::string OrderError(const pugi::xml_node& parent, const std::vector<std::string>& order) {
+    size_t next = 0;   // найменший ще дозволений індекс
+    for (pugi::xml_node c : parent.children()) {
+        if (c.type() != pugi::node_element) continue;
+        const auto it = std::find(order.begin() + next, order.end(), std::string(c.name()));
+        if (it != order.end()) { next = static_cast<size_t>(it - order.begin()) + 1; continue; }
+        std::string t = std::string("Помилки валідації XML: Error: The element '") + parent.name()
+                      + "' has invalid child element '" + c.name() + "'.";
+        for (size_t i = next; i < order.size(); ++i)
+            t += (i == next ? " List of possible elements expected: '" : ", ") + order[i];
+        return next < order.size() ? t + "'." : t;
+    }
+    return std::string();
+}
+
 void AddOrder(OrderTypeTotals& o, const ParsedDoc& d) {
-    o.sum      += d.totalSum;
+    // ДПС рахує часткову сплату за PARTPAYSUM, а не за повною ціною (виміряно).
+    o.commission += d.commission;
+    o.sum      += d.hasPartPayType ? d.partPaySum : d.totalSum;
     o.rndSum   += d.rndSum;
     o.noRndSum += d.noRndSum;
     o.ordersCount += 1;
@@ -180,7 +214,21 @@ bool ParseDocument(const std::string& xmlBytes, ParsedDoc& out, std::string& err
     out.docSubType = head.child("DOCSUBTYPE").text().as_int(0);
     const pugi::xml_node total = root.child("CHECKTOTAL");
     if (!OptMoney(total, "SUM", out.totalSum) || !OptMoney(total, "RNDSUM", out.rndSum)
-        || !OptMoney(total, "NORNDSUM", out.noRndSum)) { err = "CHECKTOTAL: нечислове поле"; return false; }
+        || !OptMoney(total, "NORNDSUM", out.noRndSum) || !OptMoney(total, "PARTPAYSUM", out.partPaySum)
+        || !OptMoney(total, "COMMISSION", out.commission)) { err = "CHECKTOTAL: нечислове поле"; return false; }
+    out.hasPartPayType   = !ChildText(total, "PARTPAYTYPE").empty();
+    out.partPayType      = total.child("PARTPAYTYPE").text().as_int(0);
+    out.hasPartPaySum    = !ChildText(total, "PARTPAYSUM").empty();
+    out.partPayPrepayNum = ChildText(total, "PARTPAYORDPREPAYNUM");
+    out.schemaError      = OrderError(total, kTotalOrder);
+    for (pugi::xml_node row : root.child("CHECKBODY").children("ROW")) {
+        if (out.schemaError.empty()) out.schemaError = OrderError(row, kBodyRowOrder);
+        if (ChildText(row, "PARTPAYSUM").empty()) continue;
+        int64_t v = 0;
+        if (!OptMoney(row, "PARTPAYSUM", v)) { err = "CHECKBODY/ROW/PARTPAYSUM: не число"; return false; }
+        out.hasRowPartPaySum = true;
+        out.rowPartPaySum   += v;
+    }
     for (pugi::xml_node row : root.child("CHECKPAY").children("ROW")) {
         PayFormTotal p;
         p.code = row.child("PAYFORMCD").text().as_int(0);
@@ -202,6 +250,45 @@ bool ParseDocument(const std::string& xmlBytes, ParsedDoc& out, std::string& err
         if (ChildText(row, "TURNOVERDISCOUNT").empty()) t.turnoverDiscount = t.turnover;   // відсутній = TURNOVER (припущення: у зразках ДПС поля немає)
         else if (!OptMoney(row, "TURNOVERDISCOUNT", t.turnoverDiscount)) { err = "TURNOVERDISCOUNT: не число"; return false; }
         out.taxes.push_back(t);
+    }
+    return true;
+}
+
+bool ValidateContent(const ParsedDoc& d, std::string& err) {
+    if (d.klass != DocClass::Check || d.docType != 0) return true;
+    if (d.hasPartPaySum && !d.hasPartPayType) {
+        err = "Елемент XML '/CHECK/CHECKTOTAL/PARTPAYSUM' не може бути визначеним в документі";
+        return false;
+    }
+    if ((d.partPayType == 2 || d.partPayType == 3) && d.partPayPrepayNum.empty()) {
+        err = "Елемент XML '/CHECK/CHECKTOTAL/PARTPAYORDPREPAYNUM' повинен бути визначеним в документі";
+        return false;
+    }
+    const bool    part     = d.hasPartPayType;
+    const int64_t expected = part ? d.partPaySum : d.totalSum;
+    int64_t pays = 0;
+    for (const PayFormTotal& p : d.pays) pays += p.sum;
+    // Звичайний чек без CHECKPAY не виміряно — не відхиляємо; службові й сторно оплат не звіряють.
+    const bool checkPays = part || (!d.pays.empty() && (d.docSubType == 0 || d.docSubType == 1));
+    // ДПС приймає оплату і з комісією, і без неї.
+    if (checkPays && pays != expected && pays != expected + d.commission) {
+        err = "Підсумки по формах оплати. Сума по рядкам " + FormatMoney(pays) + " не дорівнює загальній сумі "
+            + (part ? "часткової сплати " : "") + "в документі " + FormatMoney(expected)
+            + " з урахуванням суми комісії " + FormatMoney(d.commission);
+        return false;
+    }
+    if (!part) return true;
+    if ((d.rndSum != 0 || d.noRndSum != 0) && d.partPaySum != d.noRndSum - d.rndSum) {
+        err = "Загальна сума " + FormatMoney(d.partPaySum) + " не дорівнює загальній сумі без заокруглення "
+            + FormatMoney(d.noRndSum) + " з відрахунком заокруглення " + FormatMoney(d.rndSum);
+        return false;
+    }
+    // Із заокругленням рядки звіряються лише з NORNDSUM.
+    const int64_t rows = d.noRndSum != 0 ? d.noRndSum : d.partPaySum;
+    if (d.hasRowPartPaySum && d.rowPartPaySum != rows) {
+        err = "Розрахована загальна сума часткової сплати " + FormatMoney(d.rowPartPaySum)
+            + " не дорівнює загальній сумі часткової сплати в документі " + FormatMoney(rows);
+        return false;
     }
     return true;
 }
@@ -279,26 +366,35 @@ void FiscalServerState::AddToTotals(ShiftTotals& t, const ParsedDoc& d) {
 SubmitResult FiscalServerState::Submit(const ParsedDoc& d, const std::string& originalXml,
                                        const std::string& nowIso, long long nowEpoch) {
     SubmitResult r;
+    // Порядок (виміряно): XSD → стан зміни → номер → вміст. Місце перевірки ПРРО, а також
+    // XSD проти закритої зміни — припущення імітації.
+    if (!d.schemaError.empty()) { r.errorCode = kDocumentValidationError; r.errorText = d.schemaError; return r; }
     RegistrarState* reg = FindMut(d.cashRegisterNum);
     if (!reg) {
         r.errorCode = kTransactionsRegistrarAbsent;
         r.errorText = "ПРРО з фіскальним номером " + d.cashRegisterNum + " не зареєстрований";
         return r;
     }
-    // Порядок: невідомий ПРРО → номер → стан зміни → Z-звіт. «Номер раніше за стан» — припущення
-    // імітації (Опис порядку не задає, виміру немає).
-    if (d.orderNum != reg->nextLocalNum) {
-        r.errorCode = kCheckLocalNumberInvalid;
-        r.errorText = "Номер документа повинен дорівнювати " + std::to_string(reg->nextLocalNum);
-        return r;
-    }
     const bool isCheck = (d.klass == DocClass::Check);
     const bool isOpen  = isCheck && d.docType == 100;
     const bool isClose = isCheck && d.docType == 101;
-    if (isOpen && reg->shiftOpen)   { r.errorCode = kShiftAlreadyOpened;     r.errorText = "Зміну вже відкрито";                       return r; }
-    if (!isOpen && !reg->shiftOpen) { r.errorCode = kShiftNotOpened;         r.errorText = "Зміну не відкрито";                        return r; }
+    if (isOpen && reg->shiftOpen)   { r.errorCode = kShiftAlreadyOpened; r.errorText = "Зміну вже відкрито"; return r; }
+    if (!isOpen && !reg->shiftOpen) {
+        r.errorCode = kShiftNotOpened;
+        r.errorText = "Зміну на ПРРО з фіскальним номером " + d.cashRegisterNum + " наразі не відкрито";
+        return r;
+    }
+    if (d.orderNum != reg->nextLocalNum) {
+        r.errorCode = kCheckLocalNumberInvalid;
+        r.errorText = "Некоректний локальний номер документа " + std::to_string(d.orderNum)
+                    + " для ПРРО з фіскальним номером " + d.cashRegisterNum
+                    + ". Номер документа повинен дорівнювати " + std::to_string(reg->nextLocalNum);
+        return r;
+    }
     if (isClose && !reg->zRepPresent) { r.errorCode = kLastDocumentMustBeZRep; r.errorText = "Останнім документом зміни має бути Z-звіт"; return r; }
     if (d.klass == DocClass::ZRep && reg->zRepPresent) { r.errorCode = kZRepAlreadyRegistered; r.errorText = "Z-звіт уже зареєстровано"; return r; }
+
+    if (!ValidateContent(d, r.errorText)) { r.errorCode = kDocumentValidationError; return r; }
 
     r.fiscalNum = std::to_string(nextFiscal_++);
     if (isOpen) {

@@ -138,7 +138,9 @@ static void TestStateFlow() {
           "reset: два ПРРО, NextLocalNum із сіду, зміна закрита, порядковий номер");
 
     prrofs::SubmitResult x = SubmitFx(st, "check_sale_1251.xml", 1);
-    CHECK(x.errorCode == prrofs::kShiftNotOpened, "чек при закритій зміні -> 5 ShiftNotOpened");
+    CHECK(x.errorCode == prrofs::kShiftNotOpened
+          && SubmitFx(st, "check_sale_1251.xml", 7).errorCode == prrofs::kShiftNotOpened,
+          "чек при закритій зміні -> 5 ShiftNotOpened, зокрема з хибним номером");
     x = SubmitFx(st, "open_shift_1251.xml", 2);
     CHECK(x.errorCode == prrofs::kCheckLocalNumberInvalid && prrofs::LastNumber(x.errorText) == 1,
           "неправильний номер -> 7, останнє число тексту N = 1");
@@ -216,6 +218,91 @@ static void TestTotals() {
           "рядок без SIGN: суми, відсоток, літера й назва; TurnoverDiscount = Turnover");
     CHECK(withSign && withSign->turnoverDiscount == 9000 && withSign->sourceSum == 10000,
           "рядок із SIGN: TurnoverDiscount з документа");
+}
+
+// Чек часткової сплати: total — вміст CHECKTOTAL після SUM, pay — сума оплати ("" — без
+// CHECKPAY), row — вміст рядка товару після COST.
+static std::string PartPayXml(long long n, const std::string& total, const std::string& pay,
+                              const std::string& row, int subType = 0) {
+    return "<CHECK><CHECKHEAD><DOCTYPE>0</DOCTYPE><DOCSUBTYPE>" + std::to_string(subType)
+         + "</DOCSUBTYPE><ORDERNUM>" + std::to_string(n) + "</ORDERNUM><CASHREGISTERNUM>" + kReg1
+         + "</CASHREGISTERNUM></CHECKHEAD><CHECKTOTAL><SUM>115.00</SUM>" + total + "</CHECKTOTAL>"
+         + (pay.empty() ? std::string() : "<CHECKPAY><ROW ROWNUM=\"1\"><PAYFORMCD>0</PAYFORMCD><SUM>" + pay + "</SUM></ROW></CHECKPAY>")
+         + "<CHECKBODY><ROW ROWNUM=\"1\"><NAME>T</NAME><COST>115.00</COST>" + row + "</ROW></CHECKBODY></CHECK>";
+}
+
+// Очікування — вимір на бойовому ДПС 2026-12-16 (issue #82).
+static void TestPartPay() {
+    std::printf("== Часткова сплата (PARTPAY*) ==\n");
+    prrofs::FiscalServerState st;
+    st.Reset({ { kReg1, 1 } });
+    SubmitFx(st, "open_shift_1251.xml", 1);
+    auto submit = [&st](const std::string& xml) {
+        prrofs::ParsedDoc d;
+        prrofs::SubmitResult bad;
+        bad.errorCode = -1;
+        if (!prrofs::ParseDocument(xml, d, bad.errorText)) return bad;
+        return st.Submit(d, xml, "2026-12-16T12:00:00+02:00", 1797415200LL);
+    };
+    auto total = [](const char* type, const char* sum, const char* num) {
+        return std::string("<PARTPAYTYPE>") + type + "</PARTPAYTYPE><PARTPAYSUM>" + sum + "</PARTPAYSUM>" + num;
+    };
+    const char* kNum = "<PARTPAYORDPREPAYNUM>999999999</PARTPAYORDPREPAYNUM>";
+    const std::string row15 = "<PARTPAYSUM>15.00</PARTPAYSUM>", row20 = "<PARTPAYSUM>20.00</PARTPAYSUM>";
+    auto rejected = [&](const std::string& xml, const char* text, const char* msg) {   // код 9
+        const prrofs::SubmitResult r = submit(xml);
+        const bool ok = r.errorCode == prrofs::kDocumentValidationError && r.errorText == text
+                        && st.Find(kReg1)->nextLocalNum == 2;
+        if (!ok) std::printf("  отримано: %d %s\n", r.errorCode, r.errorText.c_str());
+        CHECK(ok, msg);
+    };
+    rejected(PartPayXml(2, total("2", "15.00", "<PARTPAYORDPREPAYNUM></PARTPAYORDPREPAYNUM>"), "15.00", row15),
+             "Елемент XML '/CHECK/CHECKTOTAL/PARTPAYORDPREPAYNUM' повинен бути визначеним в документі",
+             "тип 2 з порожнім номером передплати -> 9, номер не зайнято");
+    rejected(PartPayXml(2, total("1", "15.00", ""), "20.00", row15),
+             "Підсумки по формах оплати. Сума по рядкам 20.00 не дорівнює загальній сумі часткової сплати в документі 15.00 з урахуванням суми комісії 0.00",
+             "оплата не дорівнює PARTPAYSUM -> 9");
+    rejected(PartPayXml(2, total("1", "15.00", ""), "15.00", row20),
+             "Розрахована загальна сума часткової сплати 20.00 не дорівнює загальній сумі часткової сплати в документі 15.00",
+             "рядкові PARTPAYSUM не дорівнюють підсумковому -> 9");
+    rejected(PartPayXml(2, total("1", "15.00", ""), "15.00", row15 + "<DISCOUNTTYPE>0</DISCOUNTTYPE>"),
+             "Помилки валідації XML: Error: The element 'ROW' has invalid child element 'DISCOUNTTYPE'. List of possible elements expected: 'COMMENT, EXCISELABELS'.",
+             "PARTPAYSUM перед DISCOUNTTYPE -> 9, текст XSD");
+
+    const std::string rnd = "<RNDSUM>0.04</RNDSUM>", noRnd = "<NORNDSUM>25.34</NORNDSUM>", t2530 = total("1", "25.30", "");
+    rejected(PartPayXml(2, rnd + noRnd + t2530, "25.30", "<PARTPAYSUM>25.30</PARTPAYSUM>"),
+             "Розрахована загальна сума часткової сплати 25.30 не дорівнює загальній сумі часткової сплати в документі 25.34",
+             "заокруглення: рядки звіряються з NORNDSUM, а не з PARTPAYSUM");
+    rejected(PartPayXml(2, rnd + t2530, "25.30", "<PARTPAYSUM>25.34</PARTPAYSUM>"),
+             "Загальна сума 25.30 не дорівнює загальній сумі без заокруглення 0.00 з відрахунком заокруглення 0.04",
+             "RNDSUM без NORNDSUM -> 9");
+    rejected(PartPayXml(2, "<PARTPAYSUM>15.00</PARTPAYSUM>", "15.00", ""),
+             "Елемент XML '/CHECK/CHECKTOTAL/PARTPAYSUM' не може бути визначеним в документі", "PARTPAYSUM без PARTPAYTYPE -> 9");
+    rejected(PartPayXml(2, "", "100.00", ""),
+             "Підсумки по формах оплати. Сума по рядкам 100.00 не дорівнює загальній сумі в документі 115.00 з урахуванням суми комісії 0.00",
+             "звичайний чек: оплата не дорівнює SUM -> 9");
+    // Порядок перевірок: XSD -> номер -> вміст.
+    CHECK(submit(PartPayXml(9, total("1", "15.00", ""), "20.00", row15)).errorCode == prrofs::kCheckLocalNumberInvalid
+          && submit(PartPayXml(9, total("1", "15.00", ""), "15.00", row15 + "<DISCOUNTTYPE>0</DISCOUNTTYPE>")).errorCode
+                 == prrofs::kDocumentValidationError,
+          "хибний номер: сильніший за вміст (7), слабший за XSD (9)");
+
+    const bool chain = submit(PartPayXml(2, total("1", "15.00", ""), "15.00", row15)).errorCode == prrofs::kOk
+        && submit(PartPayXml(3, total("3", "15.00", kNum), "15.00", "")).errorCode == prrofs::kOk
+        && submit(PartPayXml(4, total("2", "85.00", kNum), "85.00", "<PARTPAYSUM>85.00</PARTPAYSUM>")).errorCode == prrofs::kOk;
+    const prrofs::ShiftTotals& t = st.Find(kReg1)->totals;
+    CHECK(chain && t.real.sum == 11500 && t.real.ordersCount == 3, "ланцюг 15 + 15 + 85 -> Real 115.00, 3 чеки (не 345.00)");
+    CHECK(submit(PartPayXml(5, total("2", "0.00", kNum), "", "")).errorCode == prrofs::kOk
+          && t.real.sum == 11500 && t.real.ordersCount == 4, "остаточний 0.00 без CHECKPAY: сума та сама, чеків +1");
+    CHECK(submit(PartPayXml(6, total("1", "15.00", ""), "15.00", row15, 1)).errorCode == prrofs::kOk
+          && t.ret.sum == 1500, "повернення передплати -> Ret за PARTPAYSUM");
+    CHECK(submit(PartPayXml(7, rnd + noRnd + t2530, "25.30",
+                            "<PARTPAYSUM>25.34</PARTPAYSUM>")).errorCode == prrofs::kOk,
+          "заокруглення, числа зразка ДПС: рядки = NORNDSUM -> прийнято");
+    const int64_t before = t.real.sum;
+    CHECK(submit(PartPayXml(8, "<COMMISSION>1.00</COMMISSION>" + total("1", "15.00", ""), "16.00", row15)).errorCode == prrofs::kOk
+          && submit(PartPayXml(9, "<COMMISSION>1.00</COMMISSION>" + total("1", "15.00", ""), "15.00", row15)).errorCode == prrofs::kOk
+          && t.real.sum == before + 3000 && t.real.commission == 200, "комісія: оплата з нею і без неї прийнята, у Sum не входить");
 }
 
 static void TestFaultPlan() {
@@ -367,6 +454,7 @@ int main() {
     TestInsertOrderTaxNum();
     TestStateFlow();
     TestTotals();
+    TestPartPay();
     TestFaultPlan();
 
     minihttp::ShutdownNetwork();
