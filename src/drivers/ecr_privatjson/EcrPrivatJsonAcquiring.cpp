@@ -149,7 +149,7 @@ std::string EcrPrivatJsonAcquiring::SettingsXml() const {
 
 AcquiringCapabilities EcrPrivatJsonAcquiring::Capabilities() const {
     AcquiringCapabilities c;
-    // TID у протоколі свій у кожного мерчанта (getMaskList, §6.5), а серійний номер термінала
+    // Маска мерчанта (TID) у протоколі своя в кожного мерчанта (getMaskList, §6.5), а серійний номер термінала
     // вимагає двох запитів (TerminalIdentity) - ПараметрыТерминала їх не робить. Тут модель як
     // стабільне значення без мережі; що 1С робить із TerminalID - у цьому репо неперевірюване.
     c.terminalId = drv_.Model();
