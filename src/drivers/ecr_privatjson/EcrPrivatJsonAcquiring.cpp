@@ -2,6 +2,8 @@
 #include "EcrPrivatJsonAcquiring.h"
 #include "../../platform/MoneyFormat.h"
 #include "../../helpers/ServiceTools.h"
+#include <algorithm>
+#include <sstream>
 
 namespace {
 constexpr const char* kTag = "EcrPrivatJsonAcquiring";
@@ -147,7 +149,9 @@ std::string EcrPrivatJsonAcquiring::SettingsXml() const {
 
 AcquiringCapabilities EcrPrivatJsonAcquiring::Capabilities() const {
     AcquiringCapabilities c;
-    // Справжнього TID протокол не віддає — модель як найближче стабільне значення.
+    // Маска мерчанта (TID) у протоколі своя в кожного мерчанта (getMaskList, §6.5), а серійний номер термінала
+    // вимагає двох запитів (TerminalIdentity) - ПараметрыТерминала їх не робить. Тут модель як
+    // стабільне значення без мережі; що 1С робить із TerminalID - у цьому репо неперевірюване.
     c.terminalId = drv_.Model();
     c.printSlipOnTerminal = true;   // N950 друкує квитанції сам; 1С не проситиме друк на ЧПУ
     // Решта лишається false: часткове скасування, видача готівки, Consumer-Presented QR,
@@ -170,6 +174,75 @@ std::string EcrPrivatJsonAcquiring::TargetKey(
 
 ResultEnvelope EcrPrivatJsonAcquiring::Probe() {
     return drv_.Execute("GetTerminalInfo", nlohmann::json::object(), kProbeTimeoutMs);
+}
+
+std::vector<std::string> EcrPrivatJsonAcquiring::MasksFromPayload(const nlohmann::json& payload) {
+    std::vector<std::string> masks;
+    if (!payload.is_object()) return masks;
+    for (auto it = payload.begin(); it != payload.end(); ++it) {
+        const std::string& key = it.key();
+        // Лише "індекс -> маска" (§6.5); msgType та інші службові поля відкидаємо.
+        const bool numericKey = !key.empty()
+            && std::all_of(key.begin(), key.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+        if (numericKey && it.value().is_string() && !it.value().get<std::string>().empty())
+            masks.push_back(it.value().get<std::string>());
+    }
+    return masks;
+}
+
+std::string EcrPrivatJsonAcquiring::ExtractSerialNumber(const std::string& version,
+                                                        const std::vector<std::string>& masks) {
+    // Токени через пробільні символи. Рівно два: «ПЗ» і «маска + с/н». Інша кількість - формат
+    // не той, що описаний у §5.8, і будь-яке «найкраще припущення» пішло б у фіскальний чек.
+    std::vector<std::string> tokens;
+    {
+        std::istringstream in(version);
+        for (std::string t; in >> t;) tokens.push_back(t);
+    }
+    if (tokens.size() != 2) return {};
+    const std::string& tail = tokens[1];
+
+    // Рівно ОДНА різна маска-префікс. Дві різні (напр. "TESTKKM" і "TESTKKM0") - межа неоднозначна;
+    // однакова маска під кількома індексами - це одна маска. Маска, РІВНА хвосту, теж кандидат:
+    // відкинь її мовчки - і коротша сусідня маска віддала б залишок як «номер» (#88, рев'ю).
+    std::string match;
+    for (const auto& m : masks) {
+        if (m.empty() || tail.size() < m.size() || tail.compare(0, m.size(), m) != 0) continue;
+        if (match.empty()) match = m;
+        else if (m != match) return {};
+    }
+    // Хвіст = маска: номера в рядку немає.
+    return (match.empty() || match.size() == tail.size()) ? std::string{} : tail.substr(match.size());
+}
+
+ResultEnvelope EcrPrivatJsonAcquiring::TerminalIdentity() {
+    try {
+        ResultEnvelope info = drv_.Execute("GetTerminalInfo", nlohmann::json::object(), kProbeTimeoutMs);
+        if (!info.ok) return info;
+        const std::string version = info.payload.is_object() && info.payload.contains("version")
+                                    && info.payload["version"].is_string()
+            ? info.payload["version"].get<std::string>() : std::string{};
+
+        std::string serial;
+        if (!version.empty()) {
+            const ResultEnvelope masks = drv_.GetMaskList();
+            if (masks.ok) {
+                serial = ExtractSerialNumber(version, MasksFromPayload(masks.payload));
+            } else if (masks.code != "UNSUPPORTED") {
+                // Перехідна відмова (доріжка зайнята, таймаут, обрив) - чесна помилка, щоб адміністратор
+                // повторив. «Не розібрано» тут було б неправдою: термінал просто не встиг відповісти.
+                return masks;
+            }
+            // UNSUPPORTED: термінал не знає getMaskList - межу маски підтвердити нічим, serial лишається "".
+        }
+        if (serial.empty())
+            NEUTRAL_REPORT_WARN(kTag, "Серійний номер з відповіді термінала не виділено, version: " + version);
+        return ResultEnvelope::Ok({ { "serialNumber", serial }, { "version", version } });
+    }
+    catch (const std::exception& e) {
+        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка TerminalIdentity: ") + e.what());
+        return ResultEnvelope::Fail("EXCEPTION", e.what());
+    }
 }
 
 ResultEnvelope EcrPrivatJsonAcquiring::Purchase(double amount) {

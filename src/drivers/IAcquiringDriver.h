@@ -93,6 +93,12 @@ public:
     virtual std::string TargetKey(const std::map<std::string, std::string>& params) const = 0;
     /// Коротка перевірка зв'язку для ТестУстройства. Фінансових наслідків не має.
     virtual ResultEnvelope Probe() = 0;
+    /// Серійний номер ФІЗИЧНОГО термінала від самого термінала (не TID мерчанта на хості).
+    /// Конверт: ok - термінал відповів; payload {serialNumber, version}. serialNumber порожній =
+    /// відповідь є, але серійного номера з неї однозначно не виділено - вгадувати драйвер не сміє:
+    /// значення йде у фіскальний чек. version - сирий рядок термінала, для показу адміністратору.
+    /// Фінансових наслідків не має. Дефолт - чесна відмова.
+    virtual ResultEnvelope TerminalIdentity() { return AcquiringUnsupported("Серійний номер термінала"); }
 
     // ---- операції ----
     virtual ResultEnvelope Purchase(double amount) {

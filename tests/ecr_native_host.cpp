@@ -26,6 +26,7 @@ int main() {
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <atomic>
 #include <map>
 #include <mutex>
 
@@ -118,6 +119,8 @@ public:
 // Тест-інфраструктура
 // ========================================================================
 static int g_failed = 0;
+// Термінал без getMaskList: емулятор відповідає methodNotImplemented (гілка контракту «Истина + порожній номер»).
+static std::atomic<bool> g_maskListUnsupported{ false };
 #define CHECK(c, n) do { \
     if (c) { std::printf("[PASS] %s\n", (n)); } \
     else   { std::printf("[FAIL] %s\n", (n)); ++g_failed; } \
@@ -169,11 +172,17 @@ int main() {
             return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
         if (mt == "getLastStatMsgCode")
             return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":"0"},"error":false})";
+        // Маски мерчантів (протокол §6.5) - межа маски в version для ПолучитьСерийныйНомерТерминала.
+        if (mt == "getMaskList")
+            return g_maskListUnsupported.load()
+                ? R"({"method":"ServiceMessage","params":{"msgType":"methodNotImplemented"},"error":true,"errorDescription":"Not implemented"})"
+                : R"({"method":"ServiceMessage","params":{"1":"TESTKKM0","2":"TESTKKM1","msgType":"getMaskList"},"error":false})";
         return "";
     });
-    // Коротка перевірка зв'язку, якою ProbeDevice обслуговує ТестУстройства.
+    // Коротка перевірка зв'язку, якою ProbeDevice обслуговує ТестУстройства; version - приклад
+    // протоколу §5.8 («ПЗ» + «маска TESTKKM0 + с/н 00CT22927302»).
     emu.OnRequest("GetTerminalInfo", [](const json&) {
-        return std::string(R"({"method":"GetTerminalInfo","params":{"responseCode":"0000"},"error":false})");
+        return std::string(R"({"method":"GetTerminalInfo","params":{"responseCode":"0000","version":"TE7E132 TESTKKM000CT22927302"},"error":false})");
     });
     // Повний набір полів, як віддає реальний термінал: БПО-фасад розкладає їх
     // по OUT-параметрах, і саме це перевіряє крок 7.
@@ -411,6 +420,58 @@ int main() {
                 bpo->CallAsFunc(idxPayCheck, &pret, p, 7);
                 CHECK(pret.vt == VTYPE_BOOL && pret.bVal,
                       "L3-bpo: ТестУстройства не рве активне з'єднання (оплата після тесту проходить)");
+                for (auto& v : p)
+                    if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+            }
+
+            // ПолучитьСерийныйНомерТерминала - контракт із розширенням 1С (ecr-privatjson.md §8, п.17):
+            // ім'я, дві OUT-позиції, серійний номер без маски мерчанта. І та сама вимога, що до
+            // ТестУстройства: на підключеному об'єкті канал не рветься - оплата після виклику проходить.
+            long idxSerial = bpo->FindMethod(L"GetTerminalSerialNumber");
+            CHECK(idxSerial >= 0 && idxSerial == bpo->FindMethod(L"ПолучитьСерийныйНомерТерминала"),
+                  "L3-bpo: ПолучитьСерийныйНомерТерминала знайдено (EN і RU)");
+            CHECK(idxSerial >= 0 && bpo->GetNParams(idxSerial) == 2,
+                  "L3-bpo: ПолучитьСерийныйНомерТерминала - два параметри");
+            if (idxSerial >= 0 && idxPayCheck >= 0 && !deviceId.empty()) {
+                tVariant s[2];
+                for (auto& v : s) tVarInit(&v);
+                tVariant sret; tVarInit(&sret);
+                bpo->CallAsFunc(idxSerial, &sret, s, 2);
+                auto outStr = [](const tVariant& v) {
+                    return (v.vt == VTYPE_PWSTR && v.pwstrVal)
+                        ? u16to8(reinterpret_cast<const wchar_t*>(v.pwstrVal), v.wstrLen) : std::string{};
+                };
+                const std::string serial = outStr(s[0]);
+                const std::string version = outStr(s[1]);
+                std::printf("  СерийныйНомер: %s | ВерсияПО: %s\n", serial.c_str(), version.c_str());
+                CHECK(sret.vt == VTYPE_BOOL && sret.bVal, "L3-bpo: ПолучитьСерийныйНомерТерминала -> true");
+                CHECK(serial == "00CT22927302", "L3-bpo: СерийныйНомер - хвіст version без маски мерчанта");
+                CHECK(version == "TE7E132 TESTKKM000CT22927302", "L3-bpo: ВерсияПО - сирий version термінала");
+                for (auto& v : s)
+                    if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+
+                // Термінал не знає getMaskList: межу маски підтвердити нічим. Контракт - Истина,
+                // ПОРОЖНІЙ номер (не хвіст за фіксованою шириною) і сирий version для адміністратора.
+                g_maskListUnsupported.store(true);
+                tVariant u[2];
+                for (auto& v : u) tVarInit(&v);
+                tVariant uret; tVarInit(&uret);
+                bpo->CallAsFunc(idxSerial, &uret, u, 2);
+                g_maskListUnsupported.store(false);
+                CHECK(uret.vt == VTYPE_BOOL && uret.bVal && outStr(u[0]).empty()
+                          && outStr(u[1]) == "TE7E132 TESTKKM000CT22927302",
+                      "L3-bpo: без getMaskList -> Истина, СерийныйНомер порожній, ВерсияПО сирий");
+                for (auto& v : u)
+                    if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+
+                tVariant p[7];
+                for (auto& v : p) tVarInit(&v);
+                setInStr(p[0], u8to16(deviceId));
+                p[2].vt = VTYPE_R8; p[2].dblVal = 1.00;
+                tVariant pret; tVarInit(&pret);
+                bpo->CallAsFunc(idxPayCheck, &pret, p, 7);
+                CHECK(pret.vt == VTYPE_BOOL && pret.bVal,
+                      "L3-bpo: ПолучитьСерийныйНомерТерминала не рве активне з'єднання (оплата після нього проходить)");
                 for (auto& v : p)
                     if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
             }

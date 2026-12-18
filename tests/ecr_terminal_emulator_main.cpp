@@ -301,10 +301,13 @@ int main(int argc, char** argv) {
                 + std::to_string(code) + R"("},"error":false,"errorDescription":""})";
         }
         if (mt == "interrupt") { st.interruptFlag.store(true); return R"({"method":"ServiceMessage","step":0,"params":{"msgType":"interruptTransmitted"},"error":false,"errorDescription":""})"; }
+        // Маски мерчантів - приклад протоколу §6.5; перша - та, з якої починається version нижче.
+        if (mt == "getMaskList") return R"({"method":"ServiceMessage","step":0,"params":{"1":"TESTKKM0","2":"TESTKKM1","3":"X1110B6L","msgType":"getMaskList"},"error":false,"errorDescription":""})";
         return R"({"method":"ServiceMessage","step":0,"params":{"msgType":"methodNotImplemented"},"error":true,"errorDescription":"Not implemented"})";
     });
     emu.OnRequest("CheckConnection", [](const nlohmann::json&){ return R"({"method":"CheckConnection","step":0,"params":{"responseCode":"0000"},"error":false,"errorDescription":""})"; });
-    emu.OnRequest("GetTerminalInfo", [](const nlohmann::json&){ return R"({"method":"GetTerminalInfo","step":0,"params":{"version":"emu-1.0"},"error":false,"errorDescription":""})"; });
+    // version - приклад протоколу §5.8: «ПЗ» + «маска мерчанта + с/н» (серійний номер - 00CT22927302).
+    emu.OnRequest("GetTerminalInfo", [](const nlohmann::json&){ return R"({"method":"GetTerminalInfo","step":0,"params":{"version":"TE7E132 TESTKKM000CT22927302"},"error":false,"errorDescription":""})"; });
     // Purchase — РЕАЛІСТИЧНИЙ: ~4с з прогресом статусу (9→1→6→3→10), переривається interrupt-ом.
     // Дає вікно для НачатьОплату→ПрерватьОперацию і для poller-а (СтатусТерминала).
     emu.OnRequest("Purchase", [&st](const nlohmann::json& q) -> std::string {

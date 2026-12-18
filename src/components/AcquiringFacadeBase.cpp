@@ -218,8 +218,9 @@ void AcquiringFacadeBase::CloseDevice() {
     if (driver_ && driver_->IsConnected()) driver_->Close();
 }
 
-bool AcquiringFacadeBase::ProbeDevice(std::string& resultOut, bool& demoOut) {
-    demoOut = false;                       // демо-режиму драйвер не має
+ResultEnvelope AcquiringFacadeBase::RunOnTarget(
+        const std::function<ResultEnvelope(IAcquiringDriver&)>& op, bool& openFailed) {
+    openFailed = false;
 
     // ⚠️ Уже підключений термінал перевіряємо НА ЖИВОМУ З'ЄДНАННІ. Безумовний
     // Open() ПЕРЕПІДКЛЮЧИВ би драйвер, а фінальний Close() лишив би його
@@ -261,21 +262,44 @@ bool AcquiringFacadeBase::ProbeDevice(std::string& resultOut, bool& demoOut) {
     if (!reuseActive) {
         const ResultEnvelope opened = probeDriver.Open(Params());
         if (!opened.ok) {
-            SetErrorFromEnv(opened);
-            resultOut = opened.description;
-            return false;
+            openFailed = true;
+            return opened;
         }
     }
 
-    const ResultEnvelope env = probeDriver.Probe();
-    const std::string vendor = probeDriver.Vendor();
-    const std::string model = probeDriver.Model();
+    ResultEnvelope env;
+    try {
+        env = op(probeDriver);
+    } catch (...) {
+        if (!reuseActive) probeDriver.Close();
+        throw;
+    }
     if (!reuseActive) probeDriver.Close();   // закриваємо ЛИШЕ власну тимчасову сесію
+    return env;
+}
+
+bool AcquiringFacadeBase::ProbeDevice(std::string& resultOut, bool& demoOut) {
+    demoOut = false;                       // демо-режиму драйвер не має
+
+    std::string vendor, model;
+    bool openFailed = false;
+    const ResultEnvelope env = RunOnTarget([&](IAcquiringDriver& d) {
+        ResultEnvelope r = d.Probe();
+        vendor = d.Vendor();               // ідентичність - до Close тимчасового драйвера
+        model = d.Model();
+        return r;
+    }, openFailed);
+    if (openFailed) {
+        SetErrorFromEnv(env);
+        resultOut = env.description;
+        return false;
+    }
 
     // Адреса, за якою перевірявся термінал, — головне, що адміністратор бачить у
     // результаті ТестУстройства, і тепер вона відома в ОБОХ гілках: ключ цілі
     // складається з параметрів, а не з відповіді Open. Порожній лишається хіба що
     // при незаповнених параметрах — тоді порожніх дужок не малюємо.
+    const std::string target = Driver().TargetKey(Params());
     const std::string where = target.empty() ? std::string() : (" (" + target + ")");
     if (!env.ok) {
         SetErrorFromEnv(env);
@@ -331,6 +355,35 @@ void AcquiringFacadeBase::RegisterAcquiringMethods() {
     // квитанції сам». Береться з тих самих можливостей, а не константою.
     AddFunction(u"PrintSlipOnTerminal", u"ПечатьКвитанцийНаТерминале",
         Ret([this]() -> bool { ClearError(); return Capabilities().printSlipOnTerminal; }));
+
+    // ---- Серійний номер термінала для налаштування пристрою (не БПО; кличе розширення 1С) ----
+    //
+    // Ідентифікатор платіжного пристрою для чека ПРРО: розширення 1С пише його в параметри
+    // пристрою кнопкою у формі налаштувань, а не тягне з кожної операції. Тому сигнатура як у
+    // ТестУстройства: БЕЗ ИДУстройства і без Подключить - ціль береться з поточних
+    // УстановитьПараметр, живий канал не рветься (RunOnTarget).
+    // Истина + порожній СерийныйНомер = термінал відповів, але номер однозначно не виділено:
+    // вгаданого значення у фіскальний чек компонента не дає; ВерсияПО - сирий рядок для показу.
+    // Контракт - docs/integration-1c/ecr-privatjson.md §8, п.17.
+    AddFunction(u"GetTerminalSerialNumber", u"ПолучитьСерийныйНомерТерминала",
+        Ret([this](VH serialOut, VH versionOut) -> bool {
+            try {
+                bool openFailed = false;
+                const ResultEnvelope env = RunOnTarget(
+                    [](IAcquiringDriver& d) { return d.TerminalIdentity(); }, openFailed);
+                if (!env.ok) { SetErrorFromEnv(env); return false; }
+                serialOut = PayloadStr(env, "serialNumber");
+                versionOut = PayloadStr(env, "version");
+                ClearError();
+                return true;
+            } catch (const std::exception& e) {
+                SetError(-1, e.what());
+                REPORT_ERROR(std::string("Помилка ПолучитьСерийныйНомерТерминала: ") + e.what());
+                return false;
+            }
+        }),
+        std::vector<ParamSpec>{ ParamSpec{ u"SerialNumber",    u"СерийныйНомер", false, {} },
+                                ParamSpec{ u"FirmwareVersion", u"ВерсияПО",      false, {} } });
 
     // ---- Еквайрингові методи БЕЗ гілок за ревізією (3004 і 4000 однакові) ----
 
