@@ -207,7 +207,7 @@ static void TestTotals() {
     CHECK(t.ret.ordersCount == 1 && t.ret.sum == 4000, "Ret: 1 повернення на 40.00");
     CHECK(t.serviceInput == 50000 && t.serviceOutput == 20000, "ServiceInput 500.00, ServiceOutput 200.00");
     CHECK(t.real.payForms.size() == 2 && t.real.payForms[0].code == 0 && t.real.payForms[0].sum == 20000
-          && t.real.payForms[1].code == 1 && t.real.payForms[1].sum == 5000, "PayForm агреговано за кодом");
+          && t.real.payForms[1].code == 1 && t.real.payForms[1].sum == 5000, "PayForm агреговано за парою код + назва");
     CHECK(!t.real.payForms.empty() && t.real.payForms[0].name == "ГОТІВКА", "PayFormName у UTF-8");
     const prrofs::TaxTotal* noSign = nullptr;
     const prrofs::TaxTotal* withSign = nullptr;
@@ -303,6 +303,214 @@ static void TestPartPay() {
     CHECK(submit(PartPayXml(8, "<COMMISSION>1.00</COMMISSION>" + total("1", "15.00", ""), "16.00", row15)).errorCode == prrofs::kOk
           && submit(PartPayXml(9, "<COMMISSION>1.00</COMMISSION>" + total("1", "15.00", ""), "15.00", row15)).errorCode == prrofs::kOk
           && t.real.sum == before + 3000 && t.real.commission == 200, "комісія: оплата з нею і без неї прийнята, у Sum не входить");
+    // Відвантаження, яке аванс покрив цілком (SMP #122): CHECKPAY немає (кейс вище) або рядок 0.00.
+    CHECK(submit(PartPayXml(10, total("2", "0.00", kNum), "0.00", "")).errorCode == prrofs::kOk,
+          "відвантаження з PARTPAYSUM 0 і рядком CHECKPAY 0.00 прийнято");
+    CHECK(submit(PartPayXml(11, total("2", "15.00", "<PARTPAYORDPREPAYNUM>Платіж 0000-000001 від 18.12.2026</PARTPAYORDPREPAYNUM>"),
+                            "15.00", row15)).errorCode == prrofs::kOk,
+          "PARTPAYORDPREPAYNUM довільним текстом (аванс не через ПРРО) прийнято");
+}
+
+// Звичайний чек (типово продаж на 115.00) з довільним вмістом CHECKPAY.
+static std::string SaleXml(long long n, const std::string& payRows, int subType = 0, const std::string& sum = "115.00") {
+    return "<CHECK><CHECKHEAD><DOCTYPE>0</DOCTYPE><DOCSUBTYPE>" + std::to_string(subType) + "</DOCSUBTYPE><ORDERNUM>"
+         + std::to_string(n) + "</ORDERNUM><CASHREGISTERNUM>" + kReg1 + "</CASHREGISTERNUM></CHECKHEAD><CHECKTOTAL><SUM>"
+         + sum + "</SUM></CHECKTOTAL><CHECKPAY>" + payRows + "</CHECKPAY><CHECKBODY><ROW ROWNUM=\"1\"><NAME>T</NAME>"
+         + "<COST>" + sum + "</COST></ROW></CHECKBODY></CHECK>";
+}
+
+static std::string PayRow(int rowNum, int code, const char* sum, const std::string& paySys = "",
+                          const char* name = "КАРТКА") {
+    return "<ROW ROWNUM=\"" + std::to_string(rowNum) + "\"><PAYFORMCD>" + std::to_string(code)
+         + "</PAYFORMCD><PAYFORMNM>" + name + "</PAYFORMNM><SUM>" + sum + "</SUM>" + paySys + "</ROW>";
+}
+
+// Z-звіт: заявлені підсумки; порожній рядок — блок чи поле не пишеться.
+struct ZFields {
+    std::string realSum = "165.00", realCnt = "2", commission = "2.00", payForms, retSum = "40.00", retCnt = "1",
+                retPayForms, in = "500.00", out = "200.00";
+    bool        withRet = true;
+};
+
+static std::string ZRepXml(long long n, const ZFields& f) {
+    std::string x = "<ZREP><ZREPHEAD><ORDERNUM>" + std::to_string(n) + "</ORDERNUM><CASHREGISTERNUM>" + kReg1
+                  + "</CASHREGISTERNUM></ZREPHEAD><ZREPREALIZ><SUM>" + f.realSum + "</SUM><ORDERSCNT>" + f.realCnt
+                  + "</ORDERSCNT>";
+    if (!f.commission.empty()) x += "<TOTALCURRENCYCOMMISSION>" + f.commission + "</TOTALCURRENCYCOMMISSION>";
+    if (!f.payForms.empty())   x += "<PAYFORMS>" + f.payForms + "</PAYFORMS>";
+    x += "</ZREPREALIZ>";
+    if (f.withRet) x += "<ZREPRETURN><SUM>" + f.retSum + "</SUM><ORDERSCNT>" + f.retCnt + "</ORDERSCNT>"
+                      + (f.retPayForms.empty() ? std::string() : "<PAYFORMS>" + f.retPayForms + "</PAYFORMS>") + "</ZREPRETURN>";
+    return x + "<ZREPBODY><SERVICEINPUT>" + f.in + "</SERVICEINPUT><SERVICEOUTPUT>" + f.out
+             + "</SERVICEOUTPUT></ZREPBODY></ZREP>";
+}
+
+static void TestPayFormsAndZRep() {
+    std::printf("== Повтор форми оплати (#85) і звірка Z-звіту (#83) ==\n");
+    prrofs::FiscalServerState st;
+    st.Reset({ { kReg1, 1 } });
+    SubmitFx(st, "open_shift_1251.xml", 1);
+    auto submit = [&st](const std::string& xml) {
+        prrofs::ParsedDoc d;
+        prrofs::SubmitResult bad;
+        bad.errorCode = -1;
+        if (!prrofs::ParseDocument(xml, d, bad.errorText)) return bad;
+        return st.Submit(d, xml, "2026-12-18T12:00:00+02:00", 1797588000LL);
+    };
+    auto rejected = [&](const std::string& xml, long long next, const char* text, const char* msg) {   // код 9
+        const prrofs::SubmitResult r = submit(xml);
+        const bool ok = r.errorCode == prrofs::kDocumentValidationError && r.errorText == text
+                        && st.Find(kReg1)->nextLocalNum == next;
+        if (!ok) std::printf("  отримано: %d %s\n", r.errorCode, r.errorText.c_str());
+        CHECK(ok, msg);
+    };
+
+    // #85, виміряно: ключ повтору — пара «код + назва». Суми рівні (115 = 35 + 80), тож відмова — саме за повтором.
+    rejected(SaleXml(2, PayRow(1, 1, "35.00") + PayRow(2, 1, "80.00")), 2,
+             "Підсумки по формах оплати. Рядок 2. Код і найменування форми оплати не може дублюватись",
+             "два рядки CHECKPAY «1 КАРТКА» -> 9, номер повтору «Рядок 2»");
+    rejected(SaleXml(2, PayRow(1, 1, "20.00") + PayRow(2, 1, "20.00"), 1, "40.00"), 2,
+             "Підсумки по формах оплати. Рядок 2. Код і найменування форми оплати не може дублюватись",
+             "повтор пари в чеку повернення -> 9");
+    CHECK(submit(SaleXml(2, PayRow(1, 1, "35.00") + PayRow(2, 1, "80.00", "", "ПІСЛЯПЛАТА"))).errorCode == prrofs::kOk,
+          "код 1 з різними назвами («КАРТКА», «ПІСЛЯПЛАТА») прийнято");
+    CHECK(st.Find(kReg1)->totals.real.payForms.size() == 2, "у підсумках це дві окремі форми, як у X-звіті ДПС");
+
+    // Зміна для Z: продаж 115 вище (КАРТКА 35, ПІСЛЯПЛАТА 80), часткова сплата 15 з комісією 2 (форма 0
+    // без назви, 17.00), повернення 40 (ГОТІВКА), внесення 500, видача 200. Реалізація 130.00 / 2 чеки.
+    CHECK(SubmitFx(st, "check_return_1251.xml", 3).errorCode == prrofs::kOk
+          && SubmitFx(st, "check_deposit_1251.xml", 4).errorCode == prrofs::kOk
+          && SubmitFx(st, "check_issue_1251.xml", 5).errorCode == prrofs::kOk
+          && submit(PartPayXml(6, "<COMMISSION>2.00</COMMISSION><PARTPAYTYPE>1</PARTPAYTYPE><PARTPAYSUM>15.00</PARTPAYSUM>",
+                               "17.00", "<PARTPAYSUM>15.00</PARTPAYSUM>")).errorCode == prrofs::kOk,
+          "зміну для Z наповнено");
+    ZFields ok;
+    ok.realSum     = "130.00";
+    ok.payForms    = PayRow(1, 1, "35.00") + PayRow(2, 1, "80.00", "", "ПІСЛЯПЛАТА") + PayRow(3, 0, "17.00", "", "");
+    ok.retPayForms = PayRow(1, 0, "40.00", "", "ГОТІВКА");
+    auto with = [&ok](void (*change)(ZFields&)) { ZFields f = ok; change(f); return f; };
+
+    rejected(ZRepXml(7, with([](ZFields& f) { f.realSum = "131.00"; f.in = "501.00"; })), 7,
+             "Підсумки реалізації. Розрахована загальна сума 130.00 не дорівнює сумі в документі 131.00",
+             "Z: сума реалізації (разом зі зіпсованим внесенням названо суму — виміряно)");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.realCnt = "3"; })), 7,
+             "Підсумки реалізації. Розрахована кількість чеків 2 не дорівнює кількості в документі 3",
+             "Z: кількість чеків реалізації");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.commission.clear(); })), 7,
+             "Підсумки реалізації. Розрахована сума комісії від переказів коштів 2.00 не дорівнює сумі в документі 0.00",
+             "Z: без TOTALCURRENCYCOMMISSION при комісії в зміні");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.payForms = PayRow(1, 1, "35.00") + PayRow(2, 1, "80.00", "", "ПІСЛЯПЛАТА"); })), 7,
+             "Підсумки реалізації по формам оплати. Розрахована кількість записів 3 не дорівнює кількості записів в документі 2",
+             "Z: без рядка форми зі зміни -> кількість записів");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.payForms += PayRow(4, 2, "0.00", "", "ПОПЕРЕДНЯ ОПЛАТА"); })), 7,
+             "Підсумки реалізації по формам оплати. Розрахована кількість записів 3 не дорівнює кількості записів в документі 4",
+             "Z: зайвий рядок на 0.00 -> кількість записів");
+    rejected(ZRepXml(7, with([](ZFields& f) {
+                 f.payForms = PayRow(1, 1, "35.00") + PayRow(2, 1, "80.00", "", "ПІСЛЯПЛАТА") + PayRow(3, 0, "10.00", "", "")
+                            + PayRow(4, 0, "7.00", "", "ГОТІВКА ІНША"); })), 7,
+             "Підсумки реалізації по формам оплати. Розрахована кількість записів 3 не дорівнює кількості записів в документі 4",
+             "Z: код 0 під двома назвами -> окремий запис, кількість записів раніше за суми (виміряно)");
+    rejected(ZRepXml(7, with([](ZFields& f) {
+                 f.payForms = PayRow(3, 0, "16.00", "", "") + PayRow(1, 1, "35.00") + PayRow(2, 1, "80.00", "", "ПІСЛЯПЛАТА"); })), 7,
+             "Підсумки реалізації по формам оплати. Рядок 3. Розрахована сума 17.00 не дорівнює сумі в документі 16.00",
+             "Z: «Рядок N» — значення ROWNUM, а не позиція (виміряно)");
+    rejected(ZRepXml(7, with([](ZFields& f) {
+                 f.payForms = PayRow(1, 1, "34.00") + PayRow(2, 1, "81.00", "", "ПІСЛЯПЛАТА") + PayRow(3, 0, "17.00", "", ""); })), 7,
+             "Підсумки реалізації по формам оплати. Рядок 1. Розрахована сума 35.00 не дорівнює сумі в документі 34.00",
+             "Z: два хибні рядки -> названо лише перший (виміряно)");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.retSum = "41.00"; })), 7,
+             "Підсумки повернення. Розрахована загальна сума 40.00 не дорівнює сумі в документі 41.00",
+             "Z: сума повернення");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.retCnt = "2"; })), 7,
+             "Підсумки повернення. Розрахована кількість чеків 1 не дорівнює кількості в документі 2",
+             "Z: кількість чеків повернення");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.withRet = false; })), 7,
+             "Підсумки повернення. Розрахована загальна сума 40.00 не дорівнює сумі в документі 0.00",
+             "Z: без ZREPRETURN при поверненнях у зміні (виміряно)");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.retPayForms = PayRow(1, 0, "39.00", "", "ГОТІВКА"); })), 7,
+             "Підсумки повернення по формам оплати. Рядок 1. Розрахована сума 40.00 не дорівнює сумі в документі 39.00",
+             "Z: форма оплати повернення (виміряно)");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.in = "501.00"; })), 7,
+             "Підсумки. Розрахована сума службового внесення 500.00 не дорівнює сумі в документі 501.00",
+             "Z: службове внесення");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.out = "201.00"; })), 7,
+             "Підсумки. Розрахована сума службової видачі 200.00 не дорівнює сумі в документі 201.00",
+             "Z: службова видача");
+    CHECK(submit(ZRepXml(7, ok)).errorCode == prrofs::kOk,
+          "правильний Z із тим самим ORDERNUM прийнято: відмови номер не займали; код 1 двома назвами — два рядки");
+
+    prrofs::FiscalServerState empty;
+    empty.Reset({ { kReg1, 1 } });
+    SubmitFx(empty, "open_shift_1251.xml", 1);
+    const std::string z = "<ZREP><ZREPHEAD><ORDERNUM>2</ORDERNUM><CASHREGISTERNUM>" + std::string(kReg1)
+                        + "</CASHREGISTERNUM></ZREPHEAD></ZREP>";
+    prrofs::ParsedDoc zd;
+    std::string err;
+    CHECK(prrofs::ParseDocument(z, zd, err) && empty.Submit(zd, z, "2026-12-18T12:00:00+02:00", 1797588000LL).errorCode
+          == prrofs::kOk, "Z порожньої зміни без блоків підсумків прийнято");
+}
+
+// #86 §1: документи, які продукт SMP_SimplyConnect (main daeb0cd22) будує тим самим кодом, що дав прийняті
+// бойовим ДПС 2026-12-18 (дані синтетичні). Емулятор мусить їх приймати так само.
+struct ProductDoc {
+    const char* what;
+    int         subType;
+    const char* retNum;    // ORDERRETNUM; nullptr — немає
+    const char* body;      // CHECKTOTAL, CHECKPAY, CHECKBODY
+};
+
+static const ProductDoc kProductDocs[] = {
+    { "аванс 100 % готівкою", 0, nullptr, R"(<CHECKTOTAL><SUM>115.00</SUM><PARTPAYTYPE>1</PARTPAYTYPE><PARTPAYPERCENT>100.00</PARTPAYPERCENT><PARTPAYSUM>115.00</PARTPAYSUM></CHECKTOTAL>
+<CHECKPAY><ROW ROWNUM="1"><PAYFORMCD>0</PAYFORMCD><PAYFORMNM>Готівка</PAYFORMNM><SUM>115.00</SUM><PROVIDED>115.00</PROVIDED></ROW></CHECKPAY>
+<CHECKBODY><ROW ROWNUM="1"><CODE>СМПСТЕНД1</CODE><NAME>Товар тестовий</NAME><AMOUNT>1.000</AMOUNT><PRICE>115.00</PRICE><COST>115.00</COST><PARTPAYSUM>115.00</PARTPAYSUM></ROW></CHECKBODY>)" },
+    { "відвантаження на 0 без CHECKPAY", 0, nullptr, R"(<CHECKTOTAL><SUM>115.00</SUM><PARTPAYTYPE>2</PARTPAYTYPE><PARTPAYPERCENT>0.00</PARTPAYPERCENT><PARTPAYSUM>0.00</PARTPAYSUM><PARTPAYORDPREPAYNUM>100000005</PARTPAYORDPREPAYNUM></CHECKTOTAL>
+<CHECKBODY><ROW ROWNUM="1"><CODE>СМПСТЕНД1</CODE><NAME>Товар тестовий</NAME><AMOUNT>1.000</AMOUNT><PRICE>115.00</PRICE><COST>115.00</COST><PARTPAYSUM>0.00</PARTPAYSUM></ROW></CHECKBODY>)" },
+    { "відвантаження ланцюга 85", 0, nullptr, R"(<CHECKTOTAL><SUM>115.00</SUM><PARTPAYTYPE>2</PARTPAYTYPE><PARTPAYPERCENT>73.91</PARTPAYPERCENT><PARTPAYSUM>85.00</PARTPAYSUM><PARTPAYORDPREPAYNUM>100000007</PARTPAYORDPREPAYNUM></CHECKTOTAL>
+<CHECKPAY><ROW ROWNUM="1"><PAYFORMCD>0</PAYFORMCD><PAYFORMNM>Готівка</PAYFORMNM><SUM>85.00</SUM><PROVIDED>85.00</PROVIDED></ROW></CHECKPAY>
+<CHECKBODY><ROW ROWNUM="1"><CODE>СМПСТЕНД1</CODE><NAME>Товар тестовий</NAME><AMOUNT>1.000</AMOUNT><PRICE>115.00</PRICE><COST>115.00</COST><PARTPAYSUM>85.00</PARTPAYSUM></ROW></CHECKBODY>)" },
+    { "повернення ланцюга карткою й готівкою, більше за відвантаження", 1, "100000009", R"(<CHECKTOTAL><SUM>115.00</SUM><PARTPAYTYPE>2</PARTPAYTYPE><PARTPAYSUM>115.00</PARTPAYSUM><PARTPAYORDPREPAYNUM>100000007</PARTPAYORDPREPAYNUM></CHECKTOTAL>
+<CHECKPAY><ROW ROWNUM="1"><PAYFORMCD>1</PAYFORMCD><PAYFORMNM>Картка</PAYFORMNM><SUM>15.00</SUM><PROVIDED>15.00</PROVIDED><PAYSYS><ROW ROWNUM="1"><NAME>VISA</NAME><ACQUIRENM>ТЕСТ</ACQUIRENM><ACQUIRETRANSID>000000000031</ACQUIRETRANSID><POSTRANSNUM>ET1</POSTRANSNUM><DEVICEID/><EPZDETAILS>411111******1111</EPZDETAILS><SUM>15.00</SUM></ROW></PAYSYS></ROW>
+<ROW ROWNUM="2"><PAYFORMCD>0</PAYFORMCD><PAYFORMNM>Готівка</PAYFORMNM><SUM>100.00</SUM><PROVIDED>100.00</PROVIDED></ROW></CHECKPAY>
+<CHECKBODY><ROW ROWNUM="1"><CODE>СМПСТЕНД1</CODE><NAME>Товар тестовий</NAME><AMOUNT>1.000</AMOUNT><PRICE>115.00</PRICE><COST>115.00</COST><PARTPAYSUM>115.00</PARTPAYSUM></ROW></CHECKBODY>)" },
+    { "повернення відвантаження на 0", 1, "100000006", R"(<CHECKTOTAL><SUM>115.00</SUM><PARTPAYTYPE>2</PARTPAYTYPE><PARTPAYSUM>115.00</PARTPAYSUM><PARTPAYORDPREPAYNUM>100000005</PARTPAYORDPREPAYNUM></CHECKTOTAL>
+<CHECKPAY><ROW ROWNUM="1"><PAYFORMCD>0</PAYFORMCD><PAYFORMNM>Готівка</PAYFORMNM><SUM>115.00</SUM><PROVIDED>115.00</PROVIDED></ROW></CHECKPAY>
+<CHECKBODY><ROW ROWNUM="1"><CODE>СМПСТЕНД1</CODE><NAME>Товар тестовий</NAME><AMOUNT>1.000</AMOUNT><PRICE>115.00</PRICE><COST>115.00</COST><PARTPAYSUM>115.00</PARTPAYSUM></ROW></CHECKBODY>)" },
+    { "часткове повернення 1 із 2", 1, "100000013", R"(<CHECKTOTAL><SUM>57.50</SUM><PARTPAYTYPE>2</PARTPAYTYPE><PARTPAYSUM>57.50</PARTPAYSUM><PARTPAYORDPREPAYNUM>100000012</PARTPAYORDPREPAYNUM></CHECKTOTAL>
+<CHECKPAY><ROW ROWNUM="1"><PAYFORMCD>0</PAYFORMCD><PAYFORMNM>Готівка</PAYFORMNM><SUM>57.50</SUM><PROVIDED>57.50</PROVIDED></ROW></CHECKPAY>
+<CHECKBODY><ROW ROWNUM="1"><CODE>СМПСТЕНД1</CODE><NAME>Товар тестовий</NAME><AMOUNT>1.000</AMOUNT><PRICE>57.50</PRICE><COST>57.50</COST><PARTPAYSUM>57.50</PARTPAYSUM></ROW></CHECKBODY>)" },
+    { "аванс послугою", 0, nullptr, R"(<CHECKTOTAL><SUM>115.00</SUM></CHECKTOTAL>
+<CHECKPAY><ROW ROWNUM="1"><PAYFORMCD>0</PAYFORMCD><PAYFORMNM>Готівка</PAYFORMNM><SUM>115.00</SUM><PROVIDED>115.00</PROVIDED></ROW></CHECKPAY>
+<CHECKBODY><ROW ROWNUM="1"><CODE>СТd2ee60013</CODE><NAME>Подарунковий сертифікат по замовленню №989e5474437</NAME><AMOUNT>1.000</AMOUNT><PRICE>115.00</PRICE><COST>115.00</COST></ROW></CHECKBODY>)" },
+    { "повернення в режимі послуги, ORDERRETNUM = чек аванса", 1, "100000018", R"(<CHECKTOTAL><SUM>115.00</SUM></CHECKTOTAL>
+<CHECKPAY><ROW ROWNUM="1"><PAYFORMCD>0</PAYFORMCD><PAYFORMNM>Готівка</PAYFORMNM><SUM>115.00</SUM><PROVIDED>115.00</PROVIDED></ROW></CHECKPAY>
+<CHECKBODY><ROW ROWNUM="1"><CODE>СМПСТЕНД1</CODE><NAME>Товар тестовий</NAME><AMOUNT>1.000</AMOUNT><PRICE>115.00</PRICE><COST>115.00</COST></ROW></CHECKBODY>)" },
+    { "одна «Картка» з двома PAYSYS/ROW", 0, nullptr, R"(<CHECKTOTAL><SUM>115.00</SUM></CHECKTOTAL>
+<CHECKPAY><ROW ROWNUM="1"><PAYFORMCD>1</PAYFORMCD><PAYFORMNM>Картка</PAYFORMNM><SUM>115.00</SUM><PROVIDED>115.00</PROVIDED><PAYSYS><ROW ROWNUM="1"><NAME>VISA</NAME><ACQUIRENM>ТЕСТ</ACQUIRENM><ACQUIRETRANSID>000000000081</ACQUIRETRANSID><POSTRANSNUM>ET1</POSTRANSNUM><DEVICEID/><EPZDETAILS>411111******1111</EPZDETAILS><SUM>35.00</SUM></ROW><ROW ROWNUM="2"><NAME>VISA</NAME><ACQUIRENM>ТЕСТ</ACQUIRENM><ACQUIRETRANSID>000000000082</ACQUIRETRANSID><POSTRANSNUM>ET1</POSTRANSNUM><DEVICEID/><EPZDETAILS>411111******1111</EPZDETAILS><SUM>80.00</SUM></ROW></PAYSYS></ROW></CHECKPAY>
+<CHECKBODY><ROW ROWNUM="1"><CODE>СМПСТЕНД1</CODE><NAME>Товар тестовий</NAME><AMOUNT>1.000</AMOUNT><PRICE>115.00</PRICE><COST>115.00</COST></ROW></CHECKBODY>)" },
+};
+
+static void TestProductDocs() {
+    std::printf("== #86: документи продукту, прийняті бойовим ДПС ==\n");
+    prrofs::FiscalServerState st;
+    st.Reset({ { kReg1, 1 } });
+    SubmitFx(st, "open_shift_1251.xml", 1);
+    long long n = 2;
+    for (const ProductDoc& p : kProductDocs) {
+        const std::string xml = "<CHECK><CHECKHEAD><DOCTYPE>0</DOCTYPE><DOCSUBTYPE>" + std::to_string(p.subType)
+            + "</DOCSUBTYPE><ORDERNUM>" + std::to_string(n++) + "</ORDERNUM><CASHREGISTERNUM>" + kReg1
+            + "</CASHREGISTERNUM>" + (p.retNum ? std::string("<ORDERRETNUM>") + p.retNum + "</ORDERRETNUM>" : std::string())
+            + "</CHECKHEAD>" + p.body + "</CHECK>";
+        prrofs::ParsedDoc d;
+        prrofs::SubmitResult r;
+        r.errorCode = -1;
+        if (prrofs::ParseDocument(xml, d, r.errorText)) r = st.Submit(d, xml, "2026-12-18T12:00:00+02:00", 1797588000LL);
+        if (r.errorCode != prrofs::kOk) std::printf("  отримано: %d %s\n", r.errorCode, r.errorText.c_str());
+        CHECK(r.errorCode == prrofs::kOk, (std::string("прийнято: ") + p.what).c_str());
+    }
+    // Відвантаження на 0 рахується чеком, але суми не змінює (виміряно споживачем); у Sum — PARTPAYSUM (#84).
+    const prrofs::ShiftTotals& t = st.Find(kReg1)->totals;
+    CHECK(t.real.ordersCount == 5 && t.real.sum == 43000 && t.ret.ordersCount == 4 && t.ret.sum == 40250,
+          "підсумки ланцюга: реалізація 5 чеків / 430.00, повернення 4 / 402.50");
 }
 
 static void TestFaultPlan() {
@@ -455,6 +663,8 @@ int main() {
     TestStateFlow();
     TestTotals();
     TestPartPay();
+    TestPayFormsAndZRep();
+    TestProductDocs();
     TestFaultPlan();
 
     minihttp::ShutdownNetwork();

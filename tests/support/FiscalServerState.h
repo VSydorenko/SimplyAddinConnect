@@ -31,7 +31,12 @@ struct PayFormTotal {
     int         code = 0;
     std::string name;          // UTF-8
     int64_t     sum = 0;
+    int         rowNum = 0;    // ROWNUM рядка Z-звіту (без атрибута — позиція); у підсумках не вживається
 };
+
+// Форму оплати ДПС ідентифікує парою «код + назва» (виміряно): той самий код з іншою назвою —
+// окрема форма і в чеку, і в підсумках, і в Z-звіті.
+inline bool SamePayForm(const PayFormTotal& a, const PayFormTotal& b) { return a.code == b.code && a.name == b.name; }
 
 struct TaxTotal {
     int         type = 0;
@@ -76,6 +81,9 @@ struct ParsedDoc {
     bool        hasRowPartPaySum = false;
     int64_t     rowPartPaySum = 0;  // сума рядкових PARTPAYSUM
     std::string schemaError;        // порушення порядку елементів; порожньо — немає
+    // Z-звіт: заявлені підсумки (ZREPREALIZ, ZREPRETURN, ZREPBODY). Відсутнє поле чи блок = 0.
+    // Податки, RNDSUM і NORNDSUM не розбираються — ДПС їх не звіряє або не виміряно.
+    ShiftTotals zrep;
 };
 
 // Розбір XML документа ПРРО; кодування — з XML-декларації (windows-1251 або UTF-8,
@@ -86,6 +94,10 @@ bool ParseDocument(const std::string& xmlBytes, ParsedDoc& out, std::string& err
 // false + err — текст відмови ДПС для коду 9. Порядок елементів (schemaError) сюди не
 // входить: ДПС перевіряє його раніше за номер, а вміст — пізніше.
 bool ValidateContent(const ParsedDoc& doc, std::string& err);
+
+// Звірка Z-звіту з підсумками зміни, виміряна на бойовому ДПС (uapki.md §9.2 «Звірка
+// Z-звіту»). false + err — текст відмови ДПС для коду 9.
+bool ValidateZRep(const ParsedDoc& z, const ShiftTotals& shift, std::string& err);
 
 // Вставити ORDERTAXNUM останнім елементом CHECKHEAD (наявний — замінити на місці).
 // Робота на байтах (вставка ASCII), тож оголошене кодування документа не змінюється.
