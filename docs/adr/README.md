@@ -23,3 +23,4 @@
 | [0016](0016-ssi-fate-by-transaction-uid.md) | Доля операції SSI — за номером операції каси; номер — `ИдентификаторЗапроса` | proposed |
 | [0017](0017-original-operation-references.md) | Повернення й скасування отримують усі вихідні реквізити | proposed |
 | [0018](0018-ssi-own-fate-shared-snapshot-shape.md) | Драйвер SSI має власну машину долі; спільна лише форма знімка | proposed |
+| [0019](0019-ssi-protocol-description-and-field-records.md) | Опис протоколу SSI — власний, у публічному репо; документ SSI і сирі записи — поза ним | accepted |
