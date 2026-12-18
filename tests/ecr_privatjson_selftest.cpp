@@ -1152,6 +1152,8 @@ static void TestTerminalSerialParse() {
     CHECK(A::ExtractSerialNumber("TE7E132 TESTKKM000CT22927302", {"TESTKKM", "TESTKKM0"}).empty(),
           "SerialParse: дві різні маски-префікси - межа неоднозначна, не розібрано");
     CHECK(A::ExtractSerialNumber("TE7E132 TESTKKM0", masks).empty(), "SerialParse: хвіст = маска, номера немає");
+    CHECK(A::ExtractSerialNumber("TE7E132 TESTKKM0", {"TESTKKM", "TESTKKM0"}).empty(),
+          "SerialParse: хвіст = одна маска, коротша сусідня - теж префікс: неоднозначно, не \"0\"");
     CHECK(A::ExtractSerialNumber("TE7E132 TESTKKM000CT22927302 X", masks).empty(),
           "SerialParse: три токени - формат не той, не розібрано");
 }

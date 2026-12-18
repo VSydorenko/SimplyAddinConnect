@@ -26,6 +26,7 @@ int main() {
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <atomic>
 #include <map>
 #include <mutex>
 
@@ -118,6 +119,8 @@ public:
 // Тест-інфраструктура
 // ========================================================================
 static int g_failed = 0;
+// Термінал без getMaskList: емулятор відповідає methodNotImplemented (гілка контракту «Истина + порожній номер»).
+static std::atomic<bool> g_maskListUnsupported{ false };
 #define CHECK(c, n) do { \
     if (c) { std::printf("[PASS] %s\n", (n)); } \
     else   { std::printf("[FAIL] %s\n", (n)); ++g_failed; } \
@@ -171,7 +174,9 @@ int main() {
             return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":"0"},"error":false})";
         // Маски мерчантів (протокол §6.5) - межа маски в version для ПолучитьСерийныйНомерТерминала.
         if (mt == "getMaskList")
-            return R"({"method":"ServiceMessage","params":{"1":"TESTKKM0","2":"TESTKKM1","msgType":"getMaskList"},"error":false})";
+            return g_maskListUnsupported.load()
+                ? R"({"method":"ServiceMessage","params":{"msgType":"methodNotImplemented"},"error":true,"errorDescription":"Not implemented"})"
+                : R"({"method":"ServiceMessage","params":{"1":"TESTKKM0","2":"TESTKKM1","msgType":"getMaskList"},"error":false})";
         return "";
     });
     // Коротка перевірка зв'язку, якою ProbeDevice обслуговує ТестУстройства; version - приклад
@@ -443,6 +448,20 @@ int main() {
                 CHECK(serial == "00CT22927302", "L3-bpo: СерийныйНомер - хвіст version без маски мерчанта");
                 CHECK(version == "TE7E132 TESTKKM000CT22927302", "L3-bpo: ВерсияПО - сирий version термінала");
                 for (auto& v : s)
+                    if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+
+                // Термінал не знає getMaskList: межу маски підтвердити нічим. Контракт - Истина,
+                // ПОРОЖНІЙ номер (не хвіст за фіксованою шириною) і сирий version для адміністратора.
+                g_maskListUnsupported.store(true);
+                tVariant u[2];
+                for (auto& v : u) tVarInit(&v);
+                tVariant uret; tVarInit(&uret);
+                bpo->CallAsFunc(idxSerial, &uret, u, 2);
+                g_maskListUnsupported.store(false);
+                CHECK(uret.vt == VTYPE_BOOL && uret.bVal && outStr(u[0]).empty()
+                          && outStr(u[1]) == "TE7E132 TESTKKM000CT22927302",
+                      "L3-bpo: без getMaskList -> Истина, СерийныйНомер порожній, ВерсияПО сирий");
+                for (auto& v : u)
                     if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
 
                 tVariant p[7];

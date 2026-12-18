@@ -203,14 +203,16 @@ std::string EcrPrivatJsonAcquiring::ExtractSerialNumber(const std::string& versi
     const std::string& tail = tokens[1];
 
     // Рівно ОДНА різна маска-префікс. Дві різні (напр. "TESTKKM" і "TESTKKM0") - межа неоднозначна;
-    // однакова маска під кількома індексами - це одна маска.
+    // однакова маска під кількома індексами - це одна маска. Маска, РІВНА хвосту, теж кандидат:
+    // відкинь її мовчки - і коротша сусідня маска віддала б залишок як «номер» (#88, рев'ю).
     std::string match;
     for (const auto& m : masks) {
-        if (m.empty() || tail.size() <= m.size() || tail.compare(0, m.size(), m) != 0) continue;
+        if (m.empty() || tail.size() < m.size() || tail.compare(0, m.size(), m) != 0) continue;
         if (match.empty()) match = m;
         else if (m != match) return {};
     }
-    return match.empty() ? std::string{} : tail.substr(match.size());
+    // Хвіст = маска: номера в рядку немає.
+    return (match.empty() || match.size() == tail.size()) ? std::string{} : tail.substr(match.size());
 }
 
 ResultEnvelope EcrPrivatJsonAcquiring::TerminalIdentity() {
