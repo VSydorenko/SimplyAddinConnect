@@ -303,6 +303,127 @@ static void TestPartPay() {
     CHECK(submit(PartPayXml(8, "<COMMISSION>1.00</COMMISSION>" + total("1", "15.00", ""), "16.00", row15)).errorCode == prrofs::kOk
           && submit(PartPayXml(9, "<COMMISSION>1.00</COMMISSION>" + total("1", "15.00", ""), "15.00", row15)).errorCode == prrofs::kOk
           && t.real.sum == before + 3000 && t.real.commission == 200, "комісія: оплата з нею і без неї прийнята, у Sum не входить");
+    // Відвантаження, яке аванс покрив цілком (SMP #122): CHECKPAY немає (кейс вище) або рядок 0.00.
+    CHECK(submit(PartPayXml(10, total("2", "0.00", kNum), "0.00", "")).errorCode == prrofs::kOk,
+          "відвантаження з PARTPAYSUM 0 і рядком CHECKPAY 0.00 прийнято");
+    CHECK(submit(PartPayXml(11, total("2", "15.00", "<PARTPAYORDPREPAYNUM>Платіж 0000-000001 від 18.12.2026</PARTPAYORDPREPAYNUM>"),
+                            "15.00", row15)).errorCode == prrofs::kOk,
+          "PARTPAYORDPREPAYNUM довільним текстом (аванс не через ПРРО) прийнято");
+}
+
+// Звичайний продаж на 115.00 з довільним вмістом CHECKPAY.
+static std::string SaleXml(long long n, const std::string& payRows) {
+    return "<CHECK><CHECKHEAD><DOCTYPE>0</DOCTYPE><DOCSUBTYPE>0</DOCSUBTYPE><ORDERNUM>" + std::to_string(n)
+         + "</ORDERNUM><CASHREGISTERNUM>" + kReg1 + "</CASHREGISTERNUM></CHECKHEAD><CHECKTOTAL><SUM>115.00</SUM>"
+         + "</CHECKTOTAL><CHECKPAY>" + payRows + "</CHECKPAY><CHECKBODY><ROW ROWNUM=\"1\"><NAME>T</NAME>"
+         + "<COST>115.00</COST></ROW></CHECKBODY></CHECK>";
+}
+
+static std::string PayRow(int rowNum, int code, const char* sum, const std::string& paySys = "") {
+    return "<ROW ROWNUM=\"" + std::to_string(rowNum) + "\"><PAYFORMCD>" + std::to_string(code)
+         + "</PAYFORMCD><PAYFORMNM>КАРТКА</PAYFORMNM><SUM>" + sum + "</SUM>" + paySys + "</ROW>";
+}
+
+// Z-звіт: заявлені підсумки; порожній рядок — блок чи поле не пишеться.
+struct ZFields {
+    std::string realSum = "165.00", realCnt = "2", commission = "2.00", payForms, retSum = "40.00", retCnt = "1",
+                in = "500.00", out = "200.00";
+    bool        withRet = true;
+};
+
+static std::string ZRepXml(long long n, const ZFields& f) {
+    std::string x = "<ZREP><ZREPHEAD><ORDERNUM>" + std::to_string(n) + "</ORDERNUM><CASHREGISTERNUM>" + kReg1
+                  + "</CASHREGISTERNUM></ZREPHEAD><ZREPREALIZ><SUM>" + f.realSum + "</SUM><ORDERSCNT>" + f.realCnt
+                  + "</ORDERSCNT>";
+    if (!f.commission.empty()) x += "<TOTALCURRENCYCOMMISSION>" + f.commission + "</TOTALCURRENCYCOMMISSION>";
+    if (!f.payForms.empty())   x += "<PAYFORMS>" + f.payForms + "</PAYFORMS>";
+    x += "</ZREPREALIZ>";
+    if (f.withRet) x += "<ZREPRETURN><SUM>" + f.retSum + "</SUM><ORDERSCNT>" + f.retCnt + "</ORDERSCNT></ZREPRETURN>";
+    return x + "<ZREPBODY><SERVICEINPUT>" + f.in + "</SERVICEINPUT><SERVICEOUTPUT>" + f.out
+             + "</SERVICEOUTPUT></ZREPBODY></ZREP>";
+}
+
+static void TestPayFormsAndZRep() {
+    std::printf("== Повтор форми оплати (#85) і звірка Z-звіту (#83) ==\n");
+    prrofs::FiscalServerState st;
+    st.Reset({ { kReg1, 1 } });
+    SubmitFx(st, "open_shift_1251.xml", 1);
+    auto submit = [&st](const std::string& xml) {
+        prrofs::ParsedDoc d;
+        prrofs::SubmitResult bad;
+        bad.errorCode = -1;
+        if (!prrofs::ParseDocument(xml, d, bad.errorText)) return bad;
+        return st.Submit(d, xml, "2026-12-18T12:00:00+02:00", 1797588000LL);
+    };
+    auto rejected = [&](const std::string& xml, long long next, const char* text, const char* msg) {   // код 9
+        const prrofs::SubmitResult r = submit(xml);
+        const bool ok = r.errorCode == prrofs::kDocumentValidationError && r.errorText == text
+                        && st.Find(kReg1)->nextLocalNum == next;
+        if (!ok) std::printf("  отримано: %d %s\n", r.errorCode, r.errorText.c_str());
+        CHECK(ok, msg);
+    };
+
+    // #85: суми рівні (115 = 35 + 80), тож відмова — саме за повтором коду.
+    rejected(SaleXml(2, PayRow(1, 1, "35.00") + PayRow(2, 1, "80.00")), 2,
+             "Підсумки по формах оплати. Рядок 2. Код і найменування форми оплати не може дублюватись",
+             "два рядки CHECKPAY з кодом 1 -> 9, номер повтору «Рядок 2»");
+    const std::string paySys = "<PAYSYS><ROW ROWNUM=\"1\"><NAME>A</NAME><SUM>35.00</SUM></ROW>"
+                               "<ROW ROWNUM=\"2\"><NAME>B</NAME><SUM>80.00</SUM></ROW></PAYSYS>";
+    CHECK(submit(SaleXml(2, PayRow(1, 1, "115.00", paySys))).errorCode == prrofs::kOk,
+          "один рядок «Картка» з двома PAYSYS/ROW прийнято (вкладені SUM не рахуються оплатою)");
+
+    // Зміна для Z: реалізація 100 + 15 (часткова, комісія 2) після продажу 115 вище, повернення 40,
+    // внесення 500, видача 200. Підсумок: реалізація 130.00 / 2 чеки, готівка 17.00, картка 115.00.
+    CHECK(SubmitFx(st, "check_return_1251.xml", 3).errorCode == prrofs::kOk
+          && SubmitFx(st, "check_deposit_1251.xml", 4).errorCode == prrofs::kOk
+          && SubmitFx(st, "check_issue_1251.xml", 5).errorCode == prrofs::kOk
+          && submit(PartPayXml(6, "<COMMISSION>2.00</COMMISSION><PARTPAYTYPE>1</PARTPAYTYPE><PARTPAYSUM>15.00</PARTPAYSUM>",
+                               "17.00", "<PARTPAYSUM>15.00</PARTPAYSUM>")).errorCode == prrofs::kOk,
+          "зміну для Z наповнено");
+    ZFields ok;
+    ok.realSum  = "130.00";
+    ok.payForms = PayRow(1, 0, "17.00") + PayRow(2, 1, "115.00");
+    auto with = [&ok](void (*change)(ZFields&)) { ZFields f = ok; change(f); return f; };
+
+    rejected(ZRepXml(7, with([](ZFields& f) { f.realSum = "131.00"; })), 7,
+             "Підсумки реалізації. Розрахована загальна сума 130.00 не дорівнює сумі в документі 131.00",
+             "Z: сума реалізації");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.realCnt = "3"; })), 7,
+             "Підсумки реалізації. Розрахована кількість чеків 2 не дорівнює кількості в документі 3",
+             "Z: кількість чеків реалізації");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.commission.clear(); })), 7,
+             "Підсумки реалізації. Розрахована сума комісії від переказів коштів 2.00 не дорівнює сумі в документі 0.00",
+             "Z: без TOTALCURRENCYCOMMISSION при комісії в зміні");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.payForms = PayRow(1, 0, "17.00") + PayRow(2, 1, "114.00"); })), 7,
+             "Підсумки реалізації по формам оплати. Рядок 2. Розрахована сума 115.00 не дорівнює сумі в документі 114.00",
+             "Z: форма оплати, номер рядка — позиція в документі");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.retSum = "41.00"; })), 7,
+             "Підсумки повернення. Розрахована загальна сума 40.00 не дорівнює сумі в документі 41.00",
+             "Z: сума повернення");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.retCnt = "2"; })), 7,
+             "Підсумки повернення. Розрахована кількість чеків 1 не дорівнює кількості в документі 2",
+             "Z: кількість чеків повернення");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.withRet = false; })), 7,
+             "Підсумки повернення. Розрахована загальна сума 40.00 не дорівнює сумі в документі 0.00",
+             "Z: без ZREPRETURN при поверненнях у зміні — блок рахується нулем (припущення)");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.in = "501.00"; })), 7,
+             "Підсумки. Розрахована сума службового внесення 500.00 не дорівнює сумі в документі 501.00",
+             "Z: службове внесення");
+    rejected(ZRepXml(7, with([](ZFields& f) { f.out = "201.00"; })), 7,
+             "Підсумки. Розрахована сума службової видачі 200.00 не дорівнює сумі в документі 201.00",
+             "Z: службова видача");
+    CHECK(submit(ZRepXml(7, with([](ZFields& f) { f.payForms = PayRow(1, 1, "115.00"); }))).errorCode == prrofs::kOk,
+          "правильний Z із тим самим ORDERNUM прийнято: відмови номер не займали; рядок форми можна пропустити");
+
+    prrofs::FiscalServerState empty;
+    empty.Reset({ { kReg1, 1 } });
+    SubmitFx(empty, "open_shift_1251.xml", 1);
+    const std::string z = "<ZREP><ZREPHEAD><ORDERNUM>2</ORDERNUM><CASHREGISTERNUM>" + std::string(kReg1)
+                        + "</CASHREGISTERNUM></ZREPHEAD></ZREP>";
+    prrofs::ParsedDoc zd;
+    std::string err;
+    CHECK(prrofs::ParseDocument(z, zd, err) && empty.Submit(zd, z, "2026-12-18T12:00:00+02:00", 1797588000LL).errorCode
+          == prrofs::kOk, "Z порожньої зміни без блоків підсумків прийнято");
 }
 
 static void TestFaultPlan() {
@@ -455,6 +576,7 @@ int main() {
     TestStateFlow();
     TestTotals();
     TestPartPay();
+    TestPayFormsAndZRep();
     TestFaultPlan();
 
     minihttp::ShutdownNetwork();

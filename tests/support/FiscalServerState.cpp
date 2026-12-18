@@ -98,6 +98,25 @@ std::string OrderError(const pugi::xml_node& parent, const std::vector<std::stri
     return std::string();
 }
 
+// Блок ZPay Z-звіту (ZREPREALIZ або ZREPRETURN); відсутній блок — нулі.
+bool ParseZPay(const pugi::xml_node& n, OrderTypeTotals& o, std::string& err) {
+    o = OrderTypeTotals();
+    if (!n) return true;
+    if (!OptMoney(n, "SUM", o.sum) || !OptMoney(n, "TOTALCURRENCYCOMMISSION", o.commission)) {
+        err = std::string(n.name()) + ": нечислове поле";
+        return false;
+    }
+    o.ordersCount = n.child("ORDERSCNT").text().as_int(0);
+    for (pugi::xml_node row : n.child("PAYFORMS").children("ROW")) {
+        PayFormTotal p;
+        p.code = row.child("PAYFORMCD").text().as_int(0);
+        p.name = ChildText(row, "PAYFORMNM");
+        if (!OptMoney(row, "SUM", p.sum)) { err = std::string(n.name()) + "/PAYFORMS/ROW/SUM: не число"; return false; }
+        o.payForms.push_back(p);
+    }
+    return true;
+}
+
 void AddOrder(OrderTypeTotals& o, const ParsedDoc& d) {
     // ДПС рахує часткову сплату за PARTPAYSUM, а не за повною ціною (виміряно).
     o.commission += d.commission;
@@ -208,7 +227,14 @@ bool ParseDocument(const std::string& xmlBytes, ParsedDoc& out, std::string& err
     out.uid     = ChildText(head, "UID");
     out.cashier = ChildText(head, "CASHIER");
     out.testing = IsTrue(ChildText(head, "TESTING"));
-    if (out.klass == DocClass::ZRep) return true;
+    if (out.klass == DocClass::ZRep) {
+        if (!ParseZPay(root.child("ZREPREALIZ"), out.zrep.real, err)
+            || !ParseZPay(root.child("ZREPRETURN"), out.zrep.ret, err)) return false;
+        const pugi::xml_node body = root.child("ZREPBODY");
+        if (!OptMoney(body, "SERVICEINPUT", out.zrep.serviceInput)
+            || !OptMoney(body, "SERVICEOUTPUT", out.zrep.serviceOutput)) { err = "ZREPBODY: нечислове поле"; return false; }
+        return true;
+    }
 
     out.docType    = head.child("DOCTYPE").text().as_int(0);
     out.docSubType = head.child("DOCSUBTYPE").text().as_int(0);
@@ -264,6 +290,16 @@ bool ValidateContent(const ParsedDoc& d, std::string& err) {
         err = "Елемент XML '/CHECK/CHECKTOTAL/PARTPAYORDPREPAYNUM' повинен бути визначеним в документі";
         return false;
     }
+    // Повтор коду форми оплати (виміряно на звичайному продажу; номер — позиція повтору).
+    // Ключ лише код, без назви — суворе тлумачення (#85). Місце перед звіркою сум — припущення.
+    for (size_t i = 1; i < d.pays.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            if (d.pays[j].code != d.pays[i].code) continue;
+            err = "Підсумки по формах оплати. Рядок " + std::to_string(i + 1)
+                + ". Код і найменування форми оплати не може дублюватись";
+            return false;
+        }
+    }
     const bool    part     = d.hasPartPayType;
     const int64_t expected = part ? d.partPaySum : d.totalSum;
     int64_t pays = 0;
@@ -291,6 +327,50 @@ bool ValidateContent(const ParsedDoc& d, std::string& err) {
         return false;
     }
     return true;
+}
+
+namespace {
+
+bool ZMoney(const std::string& prefix, const char* what, int64_t calc, int64_t doc, std::string& err) {
+    if (calc == doc) return true;
+    err = prefix + "Розрахована " + what + " " + FormatMoney(calc) + " не дорівнює сумі в документі " + FormatMoney(doc);
+    return false;
+}
+
+}  // namespace
+
+bool ValidateZRep(const ParsedDoc& z, const ShiftTotals& t, std::string& err) {
+    if (z.klass != DocClass::ZRep) return true;
+    // Порядок кількох розбіжностей не виміряно — порядок нижче є припущенням.
+    const OrderTypeTotals& zr = z.zrep.real;
+    if (!ZMoney("Підсумки реалізації. ", "загальна сума", t.real.sum, zr.sum, err)) return false;
+    if (t.real.ordersCount != zr.ordersCount) {
+        err = "Підсумки реалізації. Розрахована кількість чеків " + std::to_string(t.real.ordersCount)
+            + " не дорівнює кількості в документі " + std::to_string(zr.ordersCount);
+        return false;
+    }
+    if (!ZMoney("Підсумки реалізації. ", "сума комісії від переказів коштів", t.real.commission, zr.commission, err))
+        return false;
+    // Рядок Z звіряється з підсумком тієї ж форми за кодом; номер — позиція рядка в документі.
+    // Рядок із кодом, якого немає в зміні, і форма зміни без рядка в Z — не виміряно, не відхиляємо.
+    for (size_t i = 0; i < zr.payForms.size(); ++i) {
+        const PayFormTotal& p = zr.payForms[i];
+        const auto it = std::find_if(t.real.payForms.begin(), t.real.payForms.end(),
+                                     [&p](const PayFormTotal& x) { return x.code == p.code; });
+        if (it == t.real.payForms.end()) continue;
+        if (!ZMoney("Підсумки реалізації по формам оплати. Рядок " + std::to_string(i + 1) + ". ", "сума",
+                    it->sum, p.sum, err)) return false;
+    }
+    // Повернення: виміряно суму й кількість; форми оплати й комісію повернення — ні.
+    const OrderTypeTotals& zt = z.zrep.ret;
+    if (!ZMoney("Підсумки повернення. ", "загальна сума", t.ret.sum, zt.sum, err)) return false;
+    if (t.ret.ordersCount != zt.ordersCount) {
+        err = "Підсумки повернення. Розрахована кількість чеків " + std::to_string(t.ret.ordersCount)
+            + " не дорівнює кількості в документі " + std::to_string(zt.ordersCount);
+        return false;
+    }
+    if (!ZMoney("Підсумки. ", "сума службового внесення", t.serviceInput, z.zrep.serviceInput, err)) return false;
+    return ZMoney("Підсумки. ", "сума службової видачі", t.serviceOutput, z.zrep.serviceOutput, err);
 }
 
 bool InsertOrderTaxNum(const std::string& x, const std::string& taxNum, std::string& out) {
@@ -394,7 +474,10 @@ SubmitResult FiscalServerState::Submit(const ParsedDoc& d, const std::string& or
     if (isClose && !reg->zRepPresent) { r.errorCode = kLastDocumentMustBeZRep; r.errorText = "Останнім документом зміни має бути Z-звіт"; return r; }
     if (d.klass == DocClass::ZRep && reg->zRepPresent) { r.errorCode = kZRepAlreadyRegistered; r.errorText = "Z-звіт уже зареєстровано"; return r; }
 
-    if (!ValidateContent(d, r.errorText)) { r.errorCode = kDocumentValidationError; return r; }
+    if (!ValidateContent(d, r.errorText) || !ValidateZRep(d, reg->totals, r.errorText)) {
+        r.errorCode = kDocumentValidationError;
+        return r;
+    }
 
     r.fiscalNum = std::to_string(nextFiscal_++);
     if (isOpen) {

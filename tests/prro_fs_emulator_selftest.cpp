@@ -158,7 +158,7 @@ void ScenarioShift(int port) {
         CHECK(j["Totals"]["Ret"]["OrdersCount"] == 1 && j["Totals"]["Ret"]["Sum"] == 40.0,
               "LastShiftTotals: Ret = повернення на 40.00");
     }
-    CHECK(TicketOk(PostDoc(port, "zrep_1251.xml", 4), tz), "Z-звіт прийнято");
+    CHECK(TicketOk(PostDoc(port, "zrep_ret_1251.xml", 4), tz), "Z-звіт прийнято");
     CHECK(TicketOk(PostDoc(port, "close_shift_1251.xml", 5), tc), "закриття зміни прийнято");
     {
         const minihttp::ClientResult r = PostCmd(port, { { "Command", "Shifts" }, { "NumFiscal", kReg }, { "UID", "u4" } }, true);
@@ -172,7 +172,7 @@ void ScenarioShift(int port) {
                                                          { "NumFiscal", tz }, { "Type", 1 }, { "UID", "u5" } }, true);
         json j = Body(r);
         std::string data;
-        CHECK(r.code == 200 && j["ResultCode"] == "Ok" && oracle::b64decode(Data(j), data) && data == Fx("zrep_1251.xml", 4),
+        CHECK(r.code == 200 && j["ResultCode"] == "Ok" && oracle::b64decode(Data(j), data) && data == Fx("zrep_ret_1251.xml", 4),
               "ZRepExt Type 1: побайтовий оригінал Z-звіту");
         CHECK(j.contains("Timestamp"), "ZRepExt: Timestamp присутній (спільне поле кожної 200-відповіді /fs/cmd)");
     }
