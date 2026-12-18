@@ -1,4 +1,5 @@
 #pragma once
+#include <vector>
 #include "../IAcquiringDriver.h"
 #include "EcrPrivatJsonDriver.h"
 
@@ -19,6 +20,17 @@ public:
     AcquiringCapabilities Capabilities() const override;
     std::string TargetKey(const std::map<std::string, std::string>& params) const override;
     ResultEnvelope Probe() override;
+    /// GetTerminalInfo (§5.8) + getMaskList (§6.5) + ExtractSerialNumber.
+    ResultEnvelope TerminalIdentity() override;
+
+    /// Серійний номер з GetTerminalInfo.params.version (docs/architecture/ecrprivatjson.md §7.2).
+    /// Протокол: «версія ПЗ термінала і мерчант + с/н термінала», межі мерчанта й номера не описано.
+    /// Розбір: рівно два токени через пробіл; другий починається з РІВНО ОДНІЄЇ з масок `masks`
+    /// (getMaskList) і довший за неї - тоді хвіст після маски. Будь-що інше - "" (не розібрано):
+    /// ширину маски не вгадуємо, неоднозначність не розв'язуємо. Чиста функція; публічна для тесту.
+    static std::string ExtractSerialNumber(const std::string& version, const std::vector<std::string>& masks);
+    /// Маски з payload відповіді getMaskList: рядкові значення під числовими ключами, без порожніх.
+    static std::vector<std::string> MasksFromPayload(const nlohmann::json& payload);
 
     ResultEnvelope Purchase(double amount) override;
     ResultEnvelope Refund(double amount, const std::string& rrn) override;

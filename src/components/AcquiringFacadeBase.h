@@ -1,6 +1,7 @@
 #pragma once
 #include "BpoFacadeBase.h"
 #include "../drivers/IAcquiringDriver.h"
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -57,6 +58,13 @@ protected:
 
 private:
     void RegisterAsyncExtensions();
+    /// Короткий нефінансовий запит до ЦІЛІ з поточних параметрів форми, без Подключить і без
+    /// шкоди живому каналу: та сама ціль, що в активного з'єднання, - запит іде по ньому; інша
+    /// (або з'єднання немає) - окремим тимчасовим драйвером, який тут же закривається.
+    /// Спільний шлях ТестУстройства і ПолучитьСерийныйНомерТерминала.
+    /// openFailed = true - тимчасовий драйвер не відкрився, повернуто конверт Open.
+    ResultEnvelope RunOnTarget(const std::function<ResultEnvelope(IAcquiringDriver&)>& op,
+                               bool& openFailed);
     /// Автоскасування часткового схвалення синхронної оплати (docs/architecture/bpo-contract.md §4.3):
     /// одна спроба CancelByReceipt, результат - конверт 22/23/24 з машинними полями.
     ResultEnvelope CancelPartialApproval(const ResultEnvelope& partial, double amount);

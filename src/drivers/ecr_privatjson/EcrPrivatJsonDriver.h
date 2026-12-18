@@ -113,6 +113,10 @@ public:
     ResultEnvelope Audit(const std::string& merchantId = "0");
     /// Звірка / Загальний звіт (протокол §5.18 "Verify") — звірка підсумків із хостом.
     ResultEnvelope Verify(const std::string& merchantId = "0");
+    /// Маски (TID) мерчантів термінала: ServiceMessage/getMaskList (протокол §6.5), СЛУЖБОВА доріжка.
+    /// payload = params відповіді (ключі - індекси мерчантів, плюс msgType). Доріжку тримає poller
+    /// чи з'ясування долі -> CONCURRENT; фінансових наслідків не має (docs/architecture/ecrprivatjson.md §7.2).
+    ResultEnvelope GetMaskList();
 
     /// Останній прочитаний getLastStatMsgCode (-1, якщо ще не було).
     int LastStatus() const;

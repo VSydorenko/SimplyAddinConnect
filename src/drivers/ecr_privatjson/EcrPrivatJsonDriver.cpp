@@ -1031,6 +1031,19 @@ ResultEnvelope EcrPrivatJsonDriver::Verify(const std::string& merchantId) {
     return Execute("Verify", {{"merchantId", merchantId}}, kOperationTimeoutMs);
 }
 
+ResultEnvelope EcrPrivatJsonDriver::GetMaskList() {
+    // Службова доріжка, а не ExecuteInternal: відповідь приходить як ServiceMessage, і класифікатор
+    // корелює її з активним service-запитом за msgType. Доріжку може тримати poller фінансової операції
+    // чи з'ясування долі - тоді DeviceSession сам віддасть Concurrent, а не змішає кадри.
+    // Порядок станів - той самий, що в ExecuteInternal (NOT_CONNECTED раніше за RECONNECTING).
+    if (!IsConnected() || !session_) return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не підключено");
+    if (!IsReady()) return ResultEnvelope::Fail("RECONNECTING", "Зв'язок з терміналом відновлюється, повторіть за мить");
+    auto req = EcrJsonCodec::BuildRequest("ServiceMessage", 0, {{"msgType", "getMaskList"}});
+    GateSend();
+    const RequestResult r = session_->RequestService(req, kServiceTimeoutMs);
+    return MapResult(r);
+}
+
 ResultEnvelope EcrPrivatJsonDriver::CheckConnection() {
     return Execute("CheckConnection", nlohmann::json::object(), kHandshakeTimeoutMs);
 }

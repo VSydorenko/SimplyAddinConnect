@@ -9,9 +9,11 @@
 #include "../src/transport/Transport_TCP.h"
 #include "../src/transport/NullTerminatedFramer.h"
 #include "../src/drivers/ecr_privatjson/EcrPrivatJsonDriver.h"
+#include "../src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.h"
 #include "../src/platform/JobEngine.h"
 #include "../src/core/AddInNative.h"   // 1С-фасад: інстанціювання компоненти через CreateObject
 #include "../src/components/AcquiringFacadeBase.h"
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -1125,6 +1127,35 @@ static void TestDriverReports() {
     emu.Stop();
 }
 
+// Серійний номер іде у фіскальний чек ПРРО: вгадане значення - тиха помилка в документі ДПС.
+// Тому розбір перевіряється насамперед на тому, що він ВІДХИЛЯЄ (docs/architecture/ecrprivatjson.md §7.2).
+static void TestTerminalSerialParse() {
+    using A = EcrPrivatJsonAcquiring;
+    const std::vector<std::string> masks = A::MasksFromPayload(nlohmann::json::parse(
+        R"({"1":"TESTKKM0","2":"TESTKKM1","3":"X1110B6L","5":"REFUND","msgType":"getMaskList","7":""})"));
+    CHECK(masks.size() == 4 && std::find(masks.begin(), masks.end(), "getMaskList") == masks.end(),
+          "SerialParse: маски - лише рядки під числовими ключами, без msgType і порожніх");
+
+    CHECK(A::ExtractSerialNumber("TE7E132 TESTKKM000CT22927302", masks) == "00CT22927302",
+          "SerialParse: приклад §5.8 - хвіст після маски TESTKKM0");
+    CHECK(A::ExtractSerialNumber("T5PRVa_03K TKASPRBK80321-922-618", {"TKASPRBK"}) == "80321-922-618",
+          "SerialParse: приклад §4 - межа за маскою, не за фіксованою шириною");
+    CHECK(A::ExtractSerialNumber("TE7E132 TESTKKM000CT22927302", {"TESTKKM0", "TESTKKM0"}) == "00CT22927302",
+          "SerialParse: однакова маска під двома індексами - одна маска");
+
+    CHECK(A::ExtractSerialNumber("emu-1.0", masks).empty(),          "SerialParse: один токен - не розібрано");
+    CHECK(A::ExtractSerialNumber("", masks).empty(),                 "SerialParse: порожній version - не розібрано");
+    CHECK(A::ExtractSerialNumber("TE7E132 TESTKKM000CT22927302", {}).empty(),
+          "SerialParse: без масок межу не вгадуємо");
+    CHECK(A::ExtractSerialNumber("TE7E132 ZZZZZZZZ00CT22927302", masks).empty(),
+          "SerialParse: жодна маска не збіглась - не розібрано");
+    CHECK(A::ExtractSerialNumber("TE7E132 TESTKKM000CT22927302", {"TESTKKM", "TESTKKM0"}).empty(),
+          "SerialParse: дві різні маски-префікси - межа неоднозначна, не розібрано");
+    CHECK(A::ExtractSerialNumber("TE7E132 TESTKKM0", masks).empty(), "SerialParse: хвіст = маска, номера немає");
+    CHECK(A::ExtractSerialNumber("TE7E132 TESTKKM000CT22927302 X", masks).empty(),
+          "SerialParse: три токени - формат не той, не розібрано");
+}
+
 static void TestDriverStatusPoll() {
     TerminalEmulator emu;
     emu.OnRequest("PingDevice", [](const nlohmann::json&){ return R"({"method":"PingDevice","params":{"responseCode":"0000"},"error":false})"; });
@@ -2090,6 +2121,7 @@ int main() {
     TestDriverPurchaseHappy();
     TestDriverStrictTerminalParams();
     TestDriverReports();
+    TestTerminalSerialParse();
     TestDriverStatusPoll();
     TestDriverInterrupt();
     TestDriverAsync();
