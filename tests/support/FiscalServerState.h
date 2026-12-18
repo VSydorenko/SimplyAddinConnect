@@ -31,7 +31,12 @@ struct PayFormTotal {
     int         code = 0;
     std::string name;          // UTF-8
     int64_t     sum = 0;
+    int         rowNum = 0;    // ROWNUM рядка Z-звіту (без атрибута — позиція); у підсумках не вживається
 };
+
+// Форму оплати ДПС ідентифікує парою «код + назва» (виміряно): той самий код з іншою назвою —
+// окрема форма і в чеку, і в підсумках, і в Z-звіті.
+inline bool SamePayForm(const PayFormTotal& a, const PayFormTotal& b) { return a.code == b.code && a.name == b.name; }
 
 struct TaxTotal {
     int         type = 0;

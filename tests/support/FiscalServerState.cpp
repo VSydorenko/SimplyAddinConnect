@@ -107,8 +107,10 @@ bool ParseZPay(const pugi::xml_node& n, OrderTypeTotals& o, std::string& err) {
         return false;
     }
     o.ordersCount = n.child("ORDERSCNT").text().as_int(0);
+    int pos = 0;
     for (pugi::xml_node row : n.child("PAYFORMS").children("ROW")) {
         PayFormTotal p;
+        p.rowNum = row.attribute("ROWNUM").as_int(++pos);
         p.code = row.child("PAYFORMCD").text().as_int(0);
         p.name = ChildText(row, "PAYFORMNM");
         if (!OptMoney(row, "SUM", p.sum)) { err = std::string(n.name()) + "/PAYFORMS/ROW/SUM: не число"; return false; }
@@ -126,7 +128,7 @@ void AddOrder(OrderTypeTotals& o, const ParsedDoc& d) {
     o.ordersCount += 1;
     for (const PayFormTotal& p : d.pays) {
         auto it = std::find_if(o.payForms.begin(), o.payForms.end(),
-                               [&p](const PayFormTotal& x) { return x.code == p.code; });
+                               [&p](const PayFormTotal& x) { return SamePayForm(x, p); });
         if (it == o.payForms.end()) o.payForms.push_back(p);
         else                        it->sum += p.sum;
     }
@@ -290,11 +292,11 @@ bool ValidateContent(const ParsedDoc& d, std::string& err) {
         err = "Елемент XML '/CHECK/CHECKTOTAL/PARTPAYORDPREPAYNUM' повинен бути визначеним в документі";
         return false;
     }
-    // Повтор коду форми оплати (виміряно на звичайному продажу; номер — позиція повтору).
-    // Ключ лише код, без назви — суворе тлумачення (#85). Місце перед звіркою сум — припущення.
+    // Повтор пари «код + назва» форми оплати (виміряно на продажу й поверненні; номер — позиція
+    // повтору). Той самий код з іншою назвою сервер приймає. Місце перед звіркою сум — припущення.
     for (size_t i = 1; i < d.pays.size(); ++i) {
         for (size_t j = 0; j < i; ++j) {
-            if (d.pays[j].code != d.pays[i].code) continue;
+            if (!SamePayForm(d.pays[j], d.pays[i])) continue;
             err = "Підсумки по формах оплати. Рядок " + std::to_string(i + 1)
                 + ". Код і найменування форми оплати не може дублюватись";
             return false;
@@ -337,11 +339,30 @@ bool ZMoney(const std::string& prefix, const char* what, int64_t calc, int64_t d
     return false;
 }
 
+// PAYFORMS Z-звіту проти підсумків зміни (виміряно): спершу кількість записів, далі рядки в
+// порядку документа за парою «код + назва»; «Рядок N» — ROWNUM, названо лише першу розбіжність.
+bool ZPayForms(const std::string& prefix, const std::vector<PayFormTotal>& calc,
+               const std::vector<PayFormTotal>& doc, std::string& err) {
+    if (calc.size() != doc.size()) {
+        err = prefix + "Розрахована кількість записів " + std::to_string(calc.size())
+            + " не дорівнює кількості записів в документі " + std::to_string(doc.size());
+        return false;
+    }
+    for (const PayFormTotal& p : doc) {
+        // Пара, якої в зміні немає, при рівній кількості записів — сума 0 (припущення, не виміряно).
+        const auto it = std::find_if(calc.begin(), calc.end(), [&p](const PayFormTotal& x) { return SamePayForm(x, p); });
+        if (!ZMoney(prefix + "Рядок " + std::to_string(p.rowNum) + ". ", "сума", it == calc.end() ? 0 : it->sum, p.sum, err))
+            return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool ValidateZRep(const ParsedDoc& z, const ShiftTotals& t, std::string& err) {
     if (z.klass != DocClass::ZRep) return true;
-    // Порядок кількох розбіжностей не виміряно — порядок нижче є припущенням.
+    // Виміряно: сума реалізації раніше за службове внесення; кількість записів PAYFORMS раніше
+    // за суми рядків. Решта порядку — припущення.
     const OrderTypeTotals& zr = z.zrep.real;
     if (!ZMoney("Підсумки реалізації. ", "загальна сума", t.real.sum, zr.sum, err)) return false;
     if (t.real.ordersCount != zr.ordersCount) {
@@ -351,17 +372,9 @@ bool ValidateZRep(const ParsedDoc& z, const ShiftTotals& t, std::string& err) {
     }
     if (!ZMoney("Підсумки реалізації. ", "сума комісії від переказів коштів", t.real.commission, zr.commission, err))
         return false;
-    // Рядок Z звіряється з підсумком тієї ж форми за кодом; номер — позиція рядка в документі.
-    // Рядок із кодом, якого немає в зміні, і форма зміни без рядка в Z — не виміряно, не відхиляємо.
-    for (size_t i = 0; i < zr.payForms.size(); ++i) {
-        const PayFormTotal& p = zr.payForms[i];
-        const auto it = std::find_if(t.real.payForms.begin(), t.real.payForms.end(),
-                                     [&p](const PayFormTotal& x) { return x.code == p.code; });
-        if (it == t.real.payForms.end()) continue;
-        if (!ZMoney("Підсумки реалізації по формам оплати. Рядок " + std::to_string(i + 1) + ". ", "сума",
-                    it->sum, p.sum, err)) return false;
-    }
-    // Повернення: виміряно суму й кількість; форми оплати й комісію повернення — ні.
+    if (!ZPayForms("Підсумки реалізації по формам оплати. ", t.real.payForms, zr.payForms, err)) return false;
+    // Повернення: сума, кількість, форми оплати (виміряно; кількість записів — за аналогією з
+    // реалізацією, припущення). Комісію повернення не виміряно — не звіряється.
     const OrderTypeTotals& zt = z.zrep.ret;
     if (!ZMoney("Підсумки повернення. ", "загальна сума", t.ret.sum, zt.sum, err)) return false;
     if (t.ret.ordersCount != zt.ordersCount) {
@@ -369,6 +382,7 @@ bool ValidateZRep(const ParsedDoc& z, const ShiftTotals& t, std::string& err) {
             + " не дорівнює кількості в документі " + std::to_string(zt.ordersCount);
         return false;
     }
+    if (!ZPayForms("Підсумки повернення по формам оплати. ", t.ret.payForms, zt.payForms, err)) return false;
     if (!ZMoney("Підсумки. ", "сума службового внесення", t.serviceInput, z.zrep.serviceInput, err)) return false;
     return ZMoney("Підсумки. ", "сума службової видачі", t.serviceOutput, z.zrep.serviceOutput, err);
 }
