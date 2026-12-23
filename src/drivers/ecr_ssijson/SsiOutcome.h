@@ -8,12 +8,11 @@
 #include "SsiCodec.h"
 #include "../AcquiringOperation.h"
 
-// «Немає відповіді» (тайм-аут, обрив, нерозібраний кадр) скрізь нижче - це SsiResponse з valid=false,
-// тобто й SsiResponse{} за замовчуванням.
+struct SsiAskResult;   // SsiLink.h: «не прийшло» і «прийшло непридатне» - різні стани
 
-/// Що термінал відповів на саму фінансову команду.
+/// Що термінал відповів на саму фінансову команду. Стан потрібен і під час з'ясування: зберігає його драйвер.
 enum class SsiAck {
-    Unknown,     ///< відповіді немає: команда могла дійти, долю треба з'ясовувати
+    Unknown,     ///< відповіді немає або вона непридатна: команда могла дійти, долю треба з'ясовувати
     Accepted,
     Rejected,    ///< не прийнято, гроші не рухались
     Duplicate    ///< E22: операція з цим номером уже є, результат треба прочитати
@@ -22,47 +21,48 @@ struct SsiAckVerdict {
     SsiAck         ack = SsiAck::Unknown;
     ResultEnvelope envelope;   ///< лише для Rejected
 };
-SsiAckVerdict SsiClassifyAck(const SsiResponse& response);
+SsiAckVerdict SsiClassifyAck(const SsiAskResult& reply);
 
 /// Що каже відповідь на пошук (GetResultByUid, GetLastResult).
 enum class SsiLookup {
-    NoAnswer,    ///< зокрема E06: термінал зайнятий, запису не показав
+    NoAnswer,    ///< не прийшла або E06: термінал зайнятий, запису не показав
     Own,         ///< збіглися номер операції й метод
     UidTaken,    ///< номер наш, метод інший
     None,        ///< нашого запису немає
-    OtherCode    ///< інша помилка без запису: ні «є», ні «немає»
+    Unusable     ///< прийшла, але не каже ні «є», ні «немає»
 };
 struct SsiLookupVerdict {
     SsiLookup   kind = SsiLookup::NoAnswer;
-    std::string code;   ///< лише для OtherCode
+    std::string code;   ///< лише для Unusable: код термінала або BAD_RESPONSE
 };
-SsiLookupVerdict SsiClassifyLookup(const AcquiringIntent& intent, const SsiResponse& response);
+SsiLookupVerdict SsiClassifyLookup(const AcquiringIntent& intent, const SsiAskResult& reply);
 
-/// Спільний вердикт обох запитів пошуку.
+/// Спільний вердикт обох запитів пошуку: byUid - GetResultByUid, last - GetLastResult.
 struct SsiSearchVerdict {
     SsiLookup                  kind = SsiLookup::NoAnswer;   ///< UidTaken - лише після E22, інакше None
     /// Свій запис. При NoAnswer - успішний запис за номером: він стає результатом, коли ліміт вичерпано.
     std::optional<SsiResponse> record;
     bool                       receiptIsOwn = false;   ///< GetLastReceipt належить нашій операції
-    /// Код «іншої помилки», якщо її дав хоч один запит; при NoAnswer теж - для відліку сталості коду.
+    bool                       conflicting = false;    ///< свої записи суперечать: один схвалений, другий ні; діє схвалений
+    /// Код останньої непридатної відповіді, якщо вона була; при NoAnswer теж - для відліку сталості.
     std::string                code;
 };
-SsiSearchVerdict SsiJudgeSearch(const AcquiringIntent& intent, const SsiResponse& byUid,
-                                const SsiResponse& last, bool afterDuplicate);
+SsiSearchVerdict SsiJudgeSearch(const AcquiringIntent& intent, const SsiAskResult& byUid,
+                                const SsiAskResult& last, SsiAck ack);
 
 /// Правило успіху SSI (спека §5.0.5). Такий свій запис дозрілості не чекає, будь-який інший - чекає.
 bool SsiIsSuccess(const SsiResponse& record);
 
 /// Свій запис -> результат команди: відомий або «доля невідома» з фактами. record мусить бути Own.
-/// receiptText - порожній, якщо чек не наш.
+/// receiptText - порожній, якщо чек не наш. ack - відповідь на команду: без Accepted часткове схвалення не доведено.
 AcquiringOutcome SsiOutcomeOf(const AcquiringIntent& intent, const SsiResponse& record,
-                              bool afterDuplicate, const std::string& receiptText);
+                              SsiAck ack, const std::string& receiptText);
 /// Свій запис -> розв'язка для знімка; factsCode - та сама категорія, що дав би SsiOutcomeOf.
 AcquiringResolution SsiResolutionOf(const AcquiringIntent& intent, const SsiResponse& record,
-                                    bool afterDuplicate);
+                                    SsiAck ack);
 /// Розв'язка без фактів: NOT_FOUND, а на іншій цілі - TARGET_CHANGED.
 AcquiringResolution SsiNotFoundResolution(bool sameTarget);
-/// Розв'язка без фактів: термінал стало відповідає на пошук цим кодом.
+/// Розв'язка без фактів: відповіді на пошук стало непридатні, code - код останньої.
 AcquiringResolution SsiCodeResolution(const std::string& code);
 /// SsiLookup::UidTaken після E22: команду не прийнято, номер належить іншій операції.
 AcquiringOutcome SsiUidTakenOutcome();

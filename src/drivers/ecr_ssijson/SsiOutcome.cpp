@@ -1,6 +1,8 @@
 #include "../../core/pch.h"
 #include "SsiOutcome.h"
+#include "SsiLink.h"
 #include "SsiMoney.h"
+#include "../../platform/JsonDepth.h"
 
 #include <algorithm>
 #include <utility>
@@ -77,7 +79,7 @@ struct Verdict {
 };
 
 /// Рядки «результат» таблиці §5.3.7 згори вниз.
-Verdict Judge(const AcquiringIntent& intent, const SsiResponse& r, bool afterDuplicate) {
+Verdict Judge(const AcquiringIntent& intent, const SsiResponse& r, SsiAck ack) {
     const std::string rc = ResponseCode(r);
     const std::string result = TransactionResult(r);
     Verdict v;
@@ -91,17 +93,18 @@ Verdict Judge(const AcquiringIntent& intent, const SsiResponse& r, bool afterDup
         if (v.matched) {
             v.code = "OK";
             v.source = "bank";
-        } else if (match == Match::Less && !afterDuplicate) {
-            // Вмикає автоскасування у фасаді: лише коли доведено, що схвалено менше.
+        } else if (match == Match::Less && ack == SsiAck::Accepted) {
+            // Вмикає автоскасування у фасаді. Без підтвердження команди E22 не виключено, а тоді
+            // номер належить уже проведеній операції, і скасували б її.
             v.code = "PARTIAL_APPROVED";
             v.source = "bank";
         }
-    } else if (result.rfind("APPROVED", 0) == 0) {
-        // Схвалення, якому щось суперечить: ні успіх, ні відмова.
+    } else if (result.rfind("APPROVED", 0) == 0 || IsZeroCode(rc)) {
+        // Схвалення, якому щось суперечить (у виміряних неуспіхах код порожній): ні успіх, ні відмова.
     } else if (result == "CANCELLED" || result == "CANCELLED_BEFORE_START") {
         v.code = "CANCELLED_ON_TERMINAL";
         v.source = "terminal";
-    } else if (!rc.empty() && !IsZeroCode(rc)) {
+    } else if (!rc.empty()) {
         v.code = "BANK_DECLINED";
         v.source = "bank";
         v.deviceCode = rc;
@@ -137,6 +140,7 @@ AcquiringResolution MakeResolution(const SsiResponse& r, const Verdict& v) {
     res.facts["merchant"]          = Str(r.params, "merchantId");
     res.facts["approved"]          = v.success && v.matched;
     res.facts["partial"]           = v.success && !v.matched;
+    if (v.protocolViolation) res.facts["protocolViolation"] = true;
     res.factsOk = true;
     res.factsCode = v.code;
     res.terminalIdle = true;   // запис шукають лише в S00
@@ -200,14 +204,22 @@ std::string UnclearText(const AcquiringIntent& intent, const SsiResponse& r, con
 
 // ---- маскування ----
 
-constexpr int kMaxLogDepth = 32;   ///< глибшого в протоколі немає
+constexpr std::size_t kMaxLogDepth = 32;   ///< глибшого в протоколі немає
 
 enum class Mask { None, Pan, Track, Name };
 
-Mask MaskOf(const std::string& key) {
-    if (key == "pan") return Mask::Pan;
-    if (key == "track2") return Mask::Track;
-    if (key == "cardHolderName" || key == "firstName" || key == "familyName") return Mask::Name;
+std::string Lower(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+
+/// lowKey - ключ малими літерами. Невиміряні варіанти назв маскуємо теж: зайва маска безпечна.
+Mask MaskOf(const std::string& lowKey) {
+    const auto has = [&](const char* part) { return lowKey.find(part) != std::string::npos; };
+    if (lowKey.size() >= 3 && lowKey.compare(lowKey.size() - 3, 3, "pan") == 0) return Mask::Pan;
+    if (has("track")) return Mask::Track;
+    if (has("cardholder") || lowKey == "firstname" || lowKey == "familyname") return Mask::Name;
     return Mask::None;
 }
 
@@ -220,10 +232,8 @@ std::string MaskText(const std::string& s, Mask mask) {
         if (mask == Mask::Pan) {
             const bool edge = s.size() > 10 && (i < 6 || i + 4 >= s.size());
             out += edge ? s[i] : '0';
-        } else if (mask == Mask::Track) {
-            out += digit ? '0' : s[i];
-        } else if (c < 0x80) {
-            out += latin ? 'A' : s[i];
+        } else if (c < 0x80) {   // Track: цифри й літери, бо track1 несе ім'я власника картки
+            out += latin ? 'A' : digit && mask == Mask::Track ? '0' : s[i];
         } else if (c >= 0xC0) {
             out += 'A';   // літера UTF-8 з кількох байтів - за першим із них, решту пропускаємо
         }
@@ -241,12 +251,13 @@ std::string Dump(const nlohmann::ordered_json& j) {
 void MaskNode(nlohmann::ordered_json& node, Mask mask) {
     if (node.is_object()) {
         for (auto it = node.begin(); it != node.end(); ++it) {
-            if (it.key() == "receipt") {
+            const std::string key = Lower(it.key());
+            if (key == "receipt") {
                 it.value() = it.value().is_string()
                     ? LengthOnly(it.value().get_ref<const std::string&>().size()) : std::string("<не рядок>");
                 continue;
             }
-            const Mask own = MaskOf(it.key());
+            const Mask own = MaskOf(key);
             MaskNode(it.value(), own == Mask::None ? mask : own);
         }
     } else if (node.is_array()) {
@@ -257,9 +268,15 @@ void MaskNode(nlohmann::ordered_json& node, Mask mask) {
 }
 } // namespace
 
-SsiAckVerdict SsiClassifyAck(const SsiResponse& response) {
+SsiAckVerdict SsiClassifyAck(const SsiAskResult& reply) {
+    const SsiResponse& response = reply.response;
     SsiAckVerdict v;
-    if (!response.valid) return v;
+    if (reply.status == SsiAskStatus::TooLarge) {   // єдиний стан, де команда точно не пішла
+        v.ack = SsiAck::Rejected;
+        v.envelope = ResultEnvelope::Fail("BAD_INPUT", "Запит не вміщується в кадр протоколу");
+        return v;
+    }
+    if (reply.status != SsiAskStatus::Answer || !response.valid) return v;
     if (!response.error) {
         v.ack = SsiAck::Accepted;
         return v;
@@ -280,47 +297,60 @@ SsiAckVerdict SsiClassifyAck(const SsiResponse& response) {
     return v;
 }
 
-SsiLookupVerdict SsiClassifyLookup(const AcquiringIntent& intent, const SsiResponse& response) {
-    if (!response.valid) return {};
+SsiLookupVerdict SsiClassifyLookup(const AcquiringIntent& intent, const SsiAskResult& reply) {
+    if (reply.status == SsiAskStatus::NoAnswer || reply.status == SsiAskStatus::TooLarge) return {};
+    const SsiResponse& response = reply.response;
+    if (reply.status != SsiAskStatus::Answer || !response.valid) return { SsiLookup::Unusable, "BAD_RESPONSE" };
+
     const std::string ownUid = Str(intent.fields, "transactionUid");
     const std::string uid = Str(response.params, "transactionUid");
     const std::string operation = Str(response.params, "originalTrnName");
     // Номер і метод - раніше за код: власний тайм-аут картки приходить з E21, як і «не знайдено».
     // Порожній номер не збігається ні з чим: його не має запис Echo.
-    if (!ownUid.empty() && uid == ownUid && !operation.empty())
+    const bool uidIsOurs = !ownUid.empty() && uid == ownUid;
+    if (uidIsOurs && !operation.empty())
         return { operation == intent.method ? SsiLookup::Own : SsiLookup::UidTaken, {} };
     if (response.errorCode == "E06") return {};
-    if (!uid.empty() || !operation.empty()) return { SsiLookup::None, {} };   // чужий запис
-    if (!response.error || response.errorCode.empty()) return {};   // ні запису, ні коду - не розібрано
-    if (response.errorCode == "E20" || response.errorCode == "E21") return { SsiLookup::None, {} };
-    return { SsiLookup::OtherCode, response.errorCode };
+
+    // Наш номер без методу або номер, якого не прочитати: запис може бути нашим, «немає» тут не доведено.
+    const auto rawUid = response.params.find("transactionUid");
+    const bool uidUnreadable = rawUid != response.params.end() && !rawUid->is_string();
+    if (!uidIsOurs && !uidUnreadable) {
+        if (!uid.empty() || !operation.empty()) return { SsiLookup::None, {} };   // чужий запис
+        if (response.error && (response.errorCode == "E20" || response.errorCode == "E21"))
+            return { SsiLookup::None, {} };
+    }
+    return { SsiLookup::Unusable, response.errorCode.empty() ? std::string("BAD_RESPONSE") : response.errorCode };
 }
 
-SsiSearchVerdict SsiJudgeSearch(const AcquiringIntent& intent, const SsiResponse& byUid,
-                                const SsiResponse& last, bool afterDuplicate) {
+SsiSearchVerdict SsiJudgeSearch(const AcquiringIntent& intent, const SsiAskResult& byUid,
+                                const SsiAskResult& last, SsiAck ack) {
     const SsiLookupVerdict u = SsiClassifyLookup(intent, byUid);
     const SsiLookupVerdict l = SsiClassifyLookup(intent, last);
     const auto any = [&](SsiLookup kind) { return u.kind == kind || l.kind == kind; };
-    const bool approvedByUid = u.kind == SsiLookup::Own && SsiIsSuccess(byUid);
+    const bool ownByUid = u.kind == SsiLookup::Own;
+    const bool ownLast = l.kind == SsiLookup::Own;
+    const bool approvedByUid = ownByUid && SsiIsSuccess(byUid.response);
+    const bool approvedLast = ownLast && SsiIsSuccess(last.response);
 
     SsiSearchVerdict v;
-    v.code = u.code.empty() ? l.code : u.code;
-    // Схвалений запис за номером сильніший за неуспішний останній: інакше списані гроші стали б відмовою.
-    if (l.kind == SsiLookup::Own && (!approvedByUid || SsiIsSuccess(last))) {
+    v.code = l.code.empty() ? u.code : l.code;
+    v.conflicting = ownByUid && ownLast && approvedByUid != approvedLast;
+    // Схвалений запис сильніший за неуспішний, де б він не був: інакше списані гроші стали б відмовою.
+    // Неуспішному останньому віримо, лише коли пошук за номером відповів: там міг бути схвалений.
+    if (approvedLast || (ownLast && !approvedByUid && u.kind != SsiLookup::NoAnswer)) {
         v.kind = SsiLookup::Own;
-        v.record = last;
+        v.record = last.response;
         v.receiptIsOwn = true;
-    } else if (l.kind == SsiLookup::NoAnswer) {
-        if (approvedByUid) v.record = byUid;
-    } else if (u.kind == SsiLookup::Own) {
+    } else if (any(SsiLookup::NoAnswer)) {
+        if (approvedByUid) v.record = byUid.response;
+    } else if (ownByUid) {
         v.kind = SsiLookup::Own;
-        v.record = byUid;
-    } else if (u.kind == SsiLookup::NoAnswer) {
-        // Лишається «без відповіді».
-    } else if (any(SsiLookup::OtherCode)) {
-        v.kind = SsiLookup::OtherCode;
+        v.record = byUid.response;
+    } else if (any(SsiLookup::Unusable)) {
+        v.kind = SsiLookup::Unusable;
     } else {
-        v.kind = afterDuplicate && any(SsiLookup::UidTaken) ? SsiLookup::UidTaken : SsiLookup::None;
+        v.kind = ack == SsiAck::Duplicate && any(SsiLookup::UidTaken) ? SsiLookup::UidTaken : SsiLookup::None;
     }
     return v;
 }
@@ -332,8 +362,8 @@ bool SsiIsSuccess(const SsiResponse& record) {
 }
 
 AcquiringOutcome SsiOutcomeOf(const AcquiringIntent& intent, const SsiResponse& record,
-                              bool afterDuplicate, const std::string& receiptText) {
-    const Verdict v = Judge(intent, record, afterDuplicate);
+                              SsiAck ack, const std::string& receiptText) {
+    const Verdict v = Judge(intent, record, ack);
     const std::string code = v.code;
     if (code == "UNKNOWN_OUTCOME")
         return AcquiringOutcome::Unknown({}, MakeResolution(record, v), UnclearText(intent, record, v));
@@ -356,8 +386,8 @@ AcquiringOutcome SsiOutcomeOf(const AcquiringIntent& intent, const SsiResponse& 
 }
 
 AcquiringResolution SsiResolutionOf(const AcquiringIntent& intent, const SsiResponse& record,
-                                    bool afterDuplicate) {
-    return MakeResolution(record, Judge(intent, record, afterDuplicate));
+                                    SsiAck ack) {
+    return MakeResolution(record, Judge(intent, record, ack));
 }
 
 AcquiringResolution SsiNotFoundResolution(bool sameTarget) {
@@ -387,7 +417,8 @@ std::string SsiGateText(const AcquiringIntent& intent, const AcquiringResolution
             + (invoice.empty() ? std::string{} : ", чек " + invoice)
             + ". Нову команду не виконано";
     }
-    const bool failed = code == "CANCELLED_ON_TERMINAL" || code == "BANK_DECLINED" || code == "TERMINAL_ERROR";
+    const bool failed = (code == "CANCELLED_ON_TERMINAL" || code == "BANK_DECLINED" || code == "TERMINAL_ERROR")
+        && !(resolution->facts.is_object() && resolution->facts.contains("protocolViolation"));
     if (failed && words.failed) return words.failed;
     // Решта кодів, зокрема незнайомі: чи рухались гроші, не доведено.
     return std::string("Результат ") + words.genitive
@@ -399,12 +430,10 @@ bool SsiCanInterrupt(const std::string& status) {
 }
 
 std::string SsiMaskForLog(const std::string& message) {
-    // Глибоке вкладення відкидаємо ще під час розбору: рекурсія бібліотеки переповнила б стек.
-    const auto shallow = [](int depth, nlohmann::ordered_json::parse_event_t, nlohmann::ordered_json&) {
-        return depth <= kMaxLogDepth;
-    };
-    auto j = nlohmann::ordered_json::parse(message, shallow, /*allow_exceptions=*/false);
-    if (j.is_discarded() || !j.is_structured()) return "не JSON " + LengthOnly(message.size());
+    auto j = JsonDepthWithin(message, kMaxLogDepth)   // до побудови дерева: рекурсія переповнила б стек
+        ? nlohmann::ordered_json::parse(message, nullptr, /*allow_exceptions=*/false)
+        : nlohmann::ordered_json(nlohmann::ordered_json::value_t::discarded);
+    if (j.is_discarded() || !j.is_structured()) return "не розібрано " + LengthOnly(message.size());
     MaskNode(j, Mask::None);
     return Dump(j);
 }
