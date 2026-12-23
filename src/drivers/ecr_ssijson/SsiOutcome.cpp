@@ -407,7 +407,7 @@ AcquiringOutcome SsiOutcomeOf(const AcquiringIntent& intent, const SsiResponse& 
         env.payload["requestedAmount"] = intent.amount;
     }
     // Однозначна відмова грошей не рухала: непрочитана, вона нової команди не зупиняє.
-    if (!v.success && !v.protocolViolation) return AcquiringOutcome::Known(std::move(env));
+    if (!v.success && !v.protocolViolation) return AcquiringOutcome::Refused(std::move(env));
     return AcquiringOutcome::Known(std::move(env), MakeResolution(record, v));
 }
 
@@ -426,7 +426,7 @@ AcquiringOutcome SsiUidTakenOutcome() {
     ResultEnvelope env = ResultEnvelope::Fail("BAD_INPUT", "Номер операції вже використано іншою операцією");
     env.source = "terminal";
     env.deviceCode = "E22";
-    return AcquiringOutcome::Known(std::move(env));
+    return AcquiringOutcome::Refused(std::move(env));
 }
 
 namespace {

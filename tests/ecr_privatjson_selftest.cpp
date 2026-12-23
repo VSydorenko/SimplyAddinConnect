@@ -883,7 +883,7 @@ static void TestRequestIdIsOneShot() {
     const std::string conn = std::string("tcp://127.0.0.1:") + std::to_string(emu.Port());
     CHECK(drv.Connect(conn), "RequestId: Connect");
 
-    drv.SetRequestId("abc-123");
+    drv.SetRequestId("abc-123", false);
     ResultEnvelope first = drv.Purchase("100.51");
     CHECK(first.code == "UNKNOWN_OUTCOME", "RequestId: перша оплата -> 17");
     CHECK(first.payload["outcome"]["intent"].value("requestId", std::string{}) == "abc-123",
@@ -1259,7 +1259,7 @@ static void TestDriverAsync() {
     CHECK(drv.StartPurchase("25.00"), "Async: StartPurchase → true (запущено)");
     CHECK(drv.StartPurchase("25.00") == false, "Async: повторний StartPurchase під час виконання → false");
 
-    ResultEnvelope out;
+    AcquiringReply out;
     for (int i = 0; i < 200 && drv.OperationState() == JobState::Running; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     CHECK(drv.OperationState() == JobState::Done, "Async: операція завершилась (Done)");
@@ -1301,7 +1301,7 @@ static void TestDriverAsyncCancel() {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     CHECK(interruptSeen.load(), "AsyncCancel: термінал отримав interrupt (cancel не загубився)");
     CHECK(drv.OperationState() == JobState::Done, "AsyncCancel: операція завершилась (Done)");
-    ResultEnvelope out;
+    AcquiringReply out;
     CHECK(drv.TryGetOperationResult(out) && out.code == "CANCELLED_ON_TERMINAL", "AsyncCancel: результат code=CANCELLED_ON_TERMINAL (скасовано)");
     drv.Disconnect();
     emu.Stop();
@@ -1329,7 +1329,7 @@ static void TestDriverCancelNoWedge() {
     for (int i = 0; i < 200 && drv.OperationState() == JobState::Running; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     CHECK(drv.OperationState() == JobState::Done, "NoWedge: перша операція завершилась (Done)");
-    ResultEnvelope first;         // непрочитаний успіх зупинив би наступну фінансову операцію (#105)
+    AcquiringReply first;         // непрочитаний успіх зупинив би наступну фінансову операцію (#105)
     CHECK(drv.TryGetOperationResult(first) && first.ok, "NoWedge: результат першої операції прочитано");
 
     drv.CancelOperation();   // після Done
@@ -1658,16 +1658,17 @@ public:
         return "fake://void-probe";   // ціль фіксована: тест перевіряє RunVoid, не ProbeDevice
     }
     ResultEnvelope Probe() override { return ResultEnvelope::Ok(); }
-    ResultEnvelope Void(double, const OriginalRef& orig) override {
+    AcquiringReply Void(double, const OriginalRef& orig) override {
         ++s_->voidCalls;
         s_->voidRef = orig;
         return s_->voidResult;
     }
-    ResultEnvelope Refund(double, const OriginalRef& orig) override {
+    AcquiringReply Refund(double, const OriginalRef& orig) override {
         ++s_->refundCalls;
         s_->refundRef = orig;
         return ResultEnvelope::Ok({ { "rrn", "R-1" } });
     }
+    void SetRequestId(const std::string&, bool) override {}
 private:
     FakeAcquiringState* s_;
 };
@@ -1826,7 +1827,7 @@ static void TestGateConsumesRequestId() {
     EcrPrivatJsonDriver drv;
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "GateRid: Connect");
     drv.MarkPendingForTest("Purchase", "1.00", "TIMEOUT");   // Pending без джоба (як у TestSelfHealingFromInquire)
-    drv.SetRequestId("B");
+    drv.SetRequestId("B", false);
     const int before = st.purchases.load();
     CHECK(drv.Purchase("2.00").code == "UNKNOWN_OUTCOME", "GateRid: виклик із id B відбито гейтом");
     CHECK(st.purchases.load() == before, "GateRid: на дріт не пішло");
@@ -2122,7 +2123,7 @@ static void TestMerchantCheck() {
     // Наступна Purchase (асинхронна) повертає номер у відповідність.
     CHECK(drv.StartPurchase("10.00", nlohmann::json{{"merchantId", "2"}}), "MerchantCheck: StartPurchase merchantId 2 стартувала");
     CHECK(WaitFor([&]{ return drv.OperationState() == JobState::Done; }), "MerchantCheck: StartPurchase завершилась");
-    ResultEnvelope asyncResult;   // непрочитаний успіх зупинив би наступну фінансову операцію (#105)
+    AcquiringReply asyncResult;   // непрочитаний успіх зупинив би наступну фінансову операцію (#105)
     CHECK(drv.TryGetOperationResult(asyncResult) && asyncResult.ok, "MerchantCheck: результат StartPurchase прочитано");
     oc = resolveFor("2");
     CHECK(factsMerchant(oc) == "CHANGED0" && check(oc) == "match", "MerchantCheck: StartPurchase поповнила відповідність -> match");
@@ -2223,7 +2224,7 @@ static void TestCommandsDuringAsyncPurchase() {
 
     CHECK(drv.Execute("GetTerminalInfo", nlohmann::json::object(), 3000).ok && drv.OperationState() == JobState::Done,
           "DuringAsync: після завершення звичайна команда проходить, непрочитаний результат лишається");
-    ResultEnvelope out;
+    AcquiringReply out;
     CHECK(drv.TryGetOperationResult(out) && out.ok && out.payload.value("invoiceNumber", std::string{}) == "9",
           "DuringAsync: результат саме асинхронної оплати");
     CHECK(drv.Execute("GetTerminalInfo", nlohmann::json::object(), 3000).ok && drv.OperationState() == JobState::Idle,
@@ -2279,7 +2280,7 @@ static void TestUnreadResultHoldsGate() {
                                   + (async ? "StartPurchase)" : "Purchase)");
             const std::string id = "unread" + how;
             const int before = st.purchases.load();
-            drv.SetRequestId(id);
+            drv.SetRequestId(id, false);
             CHECK(drv.StartPurchase("100.51") && WaitDone(drv) && st.purchases.load() == before + 1,
                   ("UnreadResult: стан - оплата завершена, результат не прочитано" + how).c_str());
             if (reconnect) {
@@ -2287,8 +2288,8 @@ static void TestUnreadResultHoldsGate() {
                 CHECK(drv.Connect(EmuConn(emu)) && drv.OperationState() == JobState::Done,
                       ("UnreadResult: результат переживає перепідключення" + how).c_str());
             }
-            drv.SetRequestId("next");
-            ResultEnvelope held;
+            drv.SetRequestId("next", false);
+            AcquiringReply held;
             if (!async) held = drv.Purchase("100.51");
             else if (drv.StartPurchase("100.51") && WaitDone(drv)) drv.TryGetOperationResult(held);
             const auto oc = OutcomeObj(held);
@@ -2377,15 +2378,15 @@ static void TestRefusedStartBurnsRequestId() {
         return OutcomeObj(env).value("intent", nlohmann::json::object()).value("requestId", std::string("<немає>"));
     };
 
-    drv.SetRequestId("no-link");
+    drv.SetRequestId("no-link", false);
     CHECK(!drv.IsConnected() && !drv.StartPurchase("1.00"), "BurnedId: без зв'язку -> Ложь");
     CHECK(drv.Connect(EmuConn(emu)) && drv.StartPurchase("2.00"), "BurnedId: оплата без сеттера стартувала");
     CHECK(WaitFor([&]{ return st.purchases.load() == 1; }) && drv.OperationState() == JobState::Running,
           "BurnedId: стан - слот зайнято оплатою на дроті");
-    drv.SetRequestId("busy");
+    drv.SetRequestId("busy", false);
     CHECK(!drv.StartPurchase("3.00"), "BurnedId: під зайнятий слот -> Ложь");
     release.store(true);
-    ResultEnvelope first;
+    AcquiringReply first;
     CHECK(WaitDone(drv) && drv.TryGetOperationResult(first) && requestId(first).empty(),
           "BurnedId: ідентифікатор відмови без зв'язку не прилип");
     CHECK(WaitFor([&]{ return outcomes.load() == 1; }, 20000) && drv.InquireLastOutcome().code == "UNKNOWN_OUTCOME",
@@ -2496,7 +2497,7 @@ struct Transcript {
             std::string line = "E " + ev + " job=" + JobName(job);
             if (ev == "result") {
                 // Прочитаний готовий результат новий код вважає відданим касі - після Done не читаємо.
-                ResultEnvelope probe;
+                AcquiringReply probe;
                 const bool live = job != JobState::Done && job != JobState::Error;
                 line += live ? (drv.TryGetOperationResult(probe) ? " ready=1" : " ready=0") : " ready=unread";
             }
@@ -2780,7 +2781,7 @@ static void TestWirePurchaseAndRefund() {
     });
     t.emu.OnRequest("Refund", Reply(R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"43","rrn":"123457"},"error":false})"));
     CHECK(t.Connect(), "Wire[pay]: Connect");
-    t.drv.SetRequestId("req-1");
+    t.drv.SetRequestId("req-1", false);
     t.Returned("Purchase", t.drv.Purchase("100.51"));
     t.Returned("Refund", t.drv.Refund("50.00", "123456"));
     t.CheckPollStep("pay");
@@ -2815,7 +2816,7 @@ static void TestWireAsyncCancel() {
     CHECK(WaitFor([&]{ return t.statuses.load() > 0; }), "Wire[cancel]: статус отримано до скасування");
     t.drv.CancelOperation();
     CHECK(WaitFor([&]{ return t.drv.OperationState() == JobState::Done; }), "Wire[cancel]: операція завершилась");
-    ResultEnvelope out;
+    AcquiringReply out;
     CHECK(t.drv.TryGetOperationResult(out), "Wire[cancel]: результат готовий");
     t.Returned("StartPurchase", out);
     t.Finish("cancel", wire::kAsyncCancel);
@@ -2831,7 +2832,7 @@ static void TestWireAsyncPurchase() {
     CHECK(t.Connect(), "Wire[async]: Connect");
     CHECK(t.drv.StartPurchase("100.51"), "Wire[async]: StartPurchase");
     CHECK(WaitFor([&]{ return t.drv.OperationState() == JobState::Done; }), "Wire[async]: операція завершилась");
-    ResultEnvelope out;
+    AcquiringReply out;
     CHECK(t.drv.TryGetOperationResult(out), "Wire[async]: результат готовий");
     t.Returned("StartPurchase", out);
     t.Finish("async", wire::kAsyncPurchase);
@@ -2882,7 +2883,7 @@ static void TestWireDropAndReconnect() {
         return "";
     });
     CHECK(t.Connect(), "Wire[drop]: Connect");
-    t.drv.SetRequestId("req-drop");                   // наскрізний ключ каси в надрукованому intent
+    t.drv.SetRequestId("req-drop", false);                   // наскрізний ключ каси в надрукованому intent
     t.Returned("Purchase", t.drv.Purchase("100.51"));
     CHECK(WaitFor([&]{ return t.outcomes.load() == 1; }, 30000), "Wire[drop]: подія outcome");
     t.Finish("drop", wire::kDrop);

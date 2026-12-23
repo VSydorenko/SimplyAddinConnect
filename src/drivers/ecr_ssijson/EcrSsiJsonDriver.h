@@ -49,23 +49,25 @@ public:
 
     /// Мерчант наступних команд; з ним же знімок звіряє merchantCheck.
     void SetMerchant(const std::string& merchantId);
-    void SetRequestId(const std::string& id);
+    void SetRequestId(const std::string& id, bool repeated);
 
-    ResultEnvelope Purchase(double amount);
-    ResultEnvelope Refund(double amount, const OriginalRef& orig);   ///< обов'язковий approvalCode
+    AcquiringReply Purchase(double amount);
+    AcquiringReply Refund(double amount, const OriginalRef& orig);   ///< обов'язковий approvalCode
     /// Без invoiceNumber - UNSUPPORTED, і ідентифікатор запиту лишається відкатному Refund (§5.3.3).
-    ResultEnvelope Void(double amount, const OriginalRef& orig);
+    AcquiringReply Void(double amount, const OriginalRef& orig);
     /// Скасувати часткове схвалення: номер операції завжди новий, ідентифікатор каси не вживається.
-    ResultEnvelope CancelByReceipt(const std::string& invoiceNumber);
+    AcquiringReply CancelByReceipt(const std::string& invoiceNumber);
 
     bool StartPurchase(double amount);
     bool StartRefund(double amount, const OriginalRef& orig);
     void CancelOperation();
     JobState OperationState() const;
-    bool TryGetOperationResult(ResultEnvelope& out) const;
+    bool TryGetOperationResult(AcquiringReply& out) const;
 
     int LastStatus() const;   ///< номер стану термінала: S00 -> 0; -1 - ще не було
-    ResultEnvelope InquireLastOutcome();
+    AcquiringReply InquireLastOutcome();
+    /// Те саме, але лише про операцію покоління generation; nullopt - знімок уже не її, нічого не змінено.
+    std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation);
     void SetTrace(bool on);
 
     // Звичайні команди (§5.3.9): слот займають (інакше CONCURRENT), знімка не пишуть. Гейт має лише DayTotals.
@@ -73,7 +75,7 @@ public:
     ResultEnvelope TerminalIdentity();   ///< payload {serialNumber, version}; порожній номер - термінал його не дав
     ResultEnvelope MerchantList();       ///< payload {merchants: [{merchantId, terminalId, merchantName}]}
     ResultEnvelope Audit();              ///< X-звіт; payload {receipt} - текст підсумків
-    ResultEnvelope DayTotals();          ///< звірка, закриває зміну; payload {receipt}. (unverified)
+    AcquiringReply DayTotals();          ///< звірка, закриває зміну; payload {receipt}. (unverified)
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -117,6 +119,7 @@ private:
     std::string TargetKey() override;
     AcquiringOutcome Perform(AcquiringIntent& intent, AcquiringContext& ctx) override;
     std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query, const AcquiringContext& ctx) override;
+    AcquiringJudgement Judge(const AcquiringEvidence& evidence) override;
     AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
     std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
 

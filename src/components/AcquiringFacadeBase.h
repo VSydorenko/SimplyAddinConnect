@@ -49,7 +49,7 @@ protected:
     class RequestIdGuard {
     public:
         explicit RequestIdGuard(IAcquiringDriver& driver) : driver_(&driver) {}
-        ~RequestIdGuard() { if (driver_) driver_->SetRequestId(std::string()); }
+        ~RequestIdGuard() { if (driver_) driver_->SetRequestId(std::string(), false); }
         RequestIdGuard(const RequestIdGuard&) = delete;
         RequestIdGuard& operator=(const RequestIdGuard&) = delete;
         void Release() { driver_ = nullptr; }

@@ -66,7 +66,7 @@ public:
     std::string Model() const;
 
     // Синхронні операції (start+wait). Повертають ResultEnvelope (ok/code/description/payload).
-    ResultEnvelope Execute(const std::string& method, const nlohmann::json& params, int timeoutMs);
+    AcquiringReply Execute(const std::string& method, const nlohmann::json& params, int timeoutMs);
 
     /// Розбір результату запиту у конверт (правило успіху й категорії, docs/architecture/ecrprivatjson.md §6.5).
     /// `method` потрібен лише для GetReceiptInfo (там responseCode - факт чека, а не результат методу).
@@ -93,17 +93,17 @@ public:
     using EventHandler = std::function<void(const std::string& event, const std::string& dataJson)>;
     void SetEventHandler(EventHandler h);
 
-    ResultEnvelope Purchase(const std::string& amount, const nlohmann::json& extra = {});
-    ResultEnvelope Refund(const std::string& amount, const std::string& rrn, const nlohmann::json& extra = {});
+    AcquiringReply Purchase(const std::string& amount, const nlohmann::json& extra = {});
+    AcquiringReply Refund(const std::string& amount, const std::string& rrn, const nlohmann::json& extra = {});
     /// Скасування за номером чека (протокол §5.3, docs/architecture/ecrprivatjson.md §6.8). Порожній номер -
     /// BAD_INPUT до дроту. НЕ фінансовий у сенсі IsFinancial (причина - коментар над IsFinancial у .cpp).
-    ResultEnvelope Withdrawal(const std::string& invoiceNumber);
+    AcquiringReply Withdrawal(const std::string& invoiceNumber);
     ResultEnvelope CheckConnection();
     ResultEnvelope GetReceiptInfo(const std::string& invoiceNumber);
     /// X-звіт (протокол §5.17 "Audit. Він же X-balance") — підсумки без вилучення.
     ResultEnvelope Audit(const std::string& merchantId = "0");
     /// Звірка / Загальний звіт (протокол §5.18 "Verify") — звірка підсумків із хостом.
-    ResultEnvelope Verify(const std::string& merchantId = "0");
+    AcquiringReply Verify(const std::string& merchantId = "0");
     /// Маски (TID) мерчантів термінала: ServiceMessage/getMaskList (протокол §6.5), СЛУЖБОВА доріжка.
     /// payload = params відповіді (ключі - індекси мерчантів, плюс msgType). Доріжку тримає poller
     /// чи з'ясування долі -> CONCURRENT; фінансових наслідків не має (docs/architecture/ecrprivatjson.md §7.2).
@@ -123,7 +123,7 @@ public:
     /// Стан і результат останньої асинхронної операції. Прочитаний або заміщений новою оплатою результат
     /// не повертається (Idle і false): інакше каса прочитала б старий ok:true як відповідь на нову команду.
     JobState OperationState() const;
-    bool TryGetOperationResult(ResultEnvelope& out) const;
+    bool TryGetOperationResult(AcquiringReply& out) const;
     void CancelOperation();   ///< те саме, що RequestInterrupt
 
     // Send-арбітр (ecrprivatjson.md §6.1): мін. інтервал 0.1с між ФАКТИЧНИМИ відправленнями.
@@ -131,11 +131,13 @@ public:
 
     /// Знімок долі останньої операції для 1С. Сам мережею не ходить, працює в будь-якому стані;
     /// самозцілення може розбудити recoveryJob_. Віддані тут факти відкривають гейт нової оплати.
-    ResultEnvelope InquireLastOutcome();
+    AcquiringReply InquireLastOutcome();
+    /// Те саме, але лише про операцію покоління generation; nullopt - знімок уже не її, нічого не змінено.
+    std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation);
 
     /// ИдентификаторЗапроса каси, що пройде у знімок прозорим рядком. Забирається
     /// одноразово на вході наступної фінансової операції.
-    void SetRequestId(std::string id);
+    void SetRequestId(std::string id, bool repeated);
 
     /// Ключ цілі (TargetKey фасаду), під яким драйвер тримає відповідність «(ключ, індекс мерчанта) ->
     /// номер мерчанта банку» (docs/architecture/ecrprivatjson.md §6.9). Ставить Open адаптера. Відповідність НЕ скидається
@@ -197,6 +199,7 @@ private:
     std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query, const AcquiringContext& ctx) override;
     void OnPending(std::uint64_t generation, const AcquiringIntent& intent) override;
     void OnAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) override;
+    AcquiringJudgement Judge(const AcquiringEvidence& evidence) override;
     AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
     std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
     std::string UnknownOutcomeText(const AcquiringIntent& intent, const std::string& reason,

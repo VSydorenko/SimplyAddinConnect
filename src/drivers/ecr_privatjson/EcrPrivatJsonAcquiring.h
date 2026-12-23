@@ -32,11 +32,11 @@ public:
     /// Маски з payload відповіді getMaskList: рядкові значення під числовими ключами, без порожніх.
     static std::vector<std::string> MasksFromPayload(const nlohmann::json& payload);
 
-    ResultEnvelope Purchase(double amount) override;
+    AcquiringReply Purchase(double amount) override;
     /// На дріт іде лише orig.rrn. Порожній теж: протокол §5.2 його обов'язковим не називає.
-    ResultEnvelope Refund(double amount, const OriginalRef& orig) override;
-    ResultEnvelope CancelByReceipt(const std::string& invoiceNumber) override;   ///< -> Withdrawal драйвера
-    ResultEnvelope DayTotals() override;
+    AcquiringReply Refund(double amount, const OriginalRef& orig) override;
+    AcquiringReply CancelByReceipt(const std::string& invoiceNumber) override;   ///< -> Withdrawal драйвера
+    AcquiringReply DayTotals() override;
     ResultEnvelope Audit() override;
     // Void/EmergencyVoid НЕ перевизначені: власних операцій протокол не має,
     // працює дефолтна чесна відмова (скасування фасад робить поверненням за RRN).
@@ -44,12 +44,13 @@ public:
     bool StartPurchase(double amount) override;
     bool StartRefund(double amount, const OriginalRef& orig) override;
     int  OperationState() const override;
-    bool TryGetOperationResult(ResultEnvelope& out) const override;
+    bool TryGetOperationResult(AcquiringReply& out) const override;
     int  LastStatus() const override;
     void CancelOperation() override;
 
-    ResultEnvelope InquireLastOutcome() override;
-    void SetRequestId(const std::string& id) override;
+    AcquiringReply InquireLastOutcome() override;
+    std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) override;
+    void SetRequestId(const std::string& id, bool repeated) override;
 
 private:
     static std::string BuildConnectionString(const std::map<std::string, std::string>& params);

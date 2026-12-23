@@ -18,6 +18,18 @@ ResultEnvelope ExceptionEnvelope(const std::string& what, const std::string& met
     return ResultEnvelope::Fail("EXCEPTION", what);
 }
 
+/// Звичайна команда наміру не має, тож вердикту порт за неї не виносить.
+AcquiringReply PlainConcurrent() {
+    AcquiringReply reply = Concurrent();
+    reply.marks.moneyUntouched = true;
+    return reply;
+}
+
+/// Що просила каса, коли порт цього не назвав.
+std::string OperationOf(const std::string& method) {
+    return method == "Purchase" ? "sale" : method == "Refund" ? "refund" : method == "Void" ? "void" : "";
+}
+
 /// ISO 8601 UTC з мілісекундами; порожній рядок - час не задано.
 std::string IsoUtc(std::chrono::system_clock::time_point tp) {
     if (tp == std::chrono::system_clock::time_point{}) return std::string{};
@@ -71,9 +83,10 @@ AcquiringOperation::AcquiringOperation(IAcquiringPort& port, AcquiringLimits lim
 
 AcquiringOperation::~AcquiringOperation() { Close(); }
 
-void AcquiringOperation::SetRequestId(std::string id) {
+void AcquiringOperation::SetRequestId(std::string id, bool repeated) {
     std::lock_guard<std::mutex> lk(m_);
     pendingRequestId_ = std::move(id);
+    pendingRepeated_ = repeated;
 }
 
 bool AcquiringOperation::AcquireSlot() {
@@ -89,6 +102,7 @@ bool AcquiringOperation::EnterFinancial(AcquiringIntent& intent) {
     std::lock_guard<std::mutex> lk(m_);
     // Ідентифікатор забираємо ДО відмови: інакше він прилип би до наступної, чужої команди.
     intent.requestId = std::exchange(pendingRequestId_, std::string{});
+    intent.repeated  = std::exchange(pendingRepeated_, false);
     intent.startedAt = std::chrono::system_clock::now();
     if (busy_ || stopping_.load() > 0) return false;
     busy_ = true;
@@ -98,13 +112,13 @@ bool AcquiringOperation::EnterFinancial(AcquiringIntent& intent) {
     return true;
 }
 
-ResultEnvelope AcquiringOperation::Run(AcquiringIntent intent) {
-    if (!EnterFinancial(intent)) return Concurrent();
+AcquiringReply AcquiringOperation::Run(AcquiringIntent intent) {
+    if (!EnterFinancial(intent)) return Untouched(intent, Concurrent());
     SlotLease lease(*this);
     try {
         intent.targetKey = port_.TargetKey();
     } catch (const std::exception& e) {
-        return ExceptionEnvelope(e.what(), intent.method);
+        return Untouched(intent, ExceptionEnvelope(e.what(), intent.method));
     }
     Reply reply = Execute(intent);
     MarkDelivered(reply.delivers);
@@ -167,8 +181,8 @@ bool AcquiringOperation::Start(AcquiringIntent intent) {
     return false;
 }
 
-ResultEnvelope AcquiringOperation::RunPlain(const PlainFn& command, const GateTextFn& gateText) {
-    if (!AcquireSlot()) return Concurrent();
+AcquiringReply AcquiringOperation::RunPlain(const PlainFn& command, const GateTextFn& gateText) {
+    if (!AcquireSlot()) return PlainConcurrent();
     SlotLease lease(*this);
     try {
         if (gateText) {
@@ -202,7 +216,7 @@ JobState AcquiringOperation::State() const {
     return asyncState_;
 }
 
-bool AcquiringOperation::TryGetResult(ResultEnvelope& out) const {
+bool AcquiringOperation::TryGetResult(AcquiringReply& out) const {
     std::uint64_t delivers = 0;
     {
         std::lock_guard<std::mutex> lk(m_);
@@ -215,25 +229,40 @@ bool AcquiringOperation::TryGetResult(ResultEnvelope& out) const {
     return true;
 }
 
-ResultEnvelope AcquiringOperation::Inquire() {
+AcquiringReply AcquiringOperation::Inquire() {
     PromoteUnread();
-    if (CopySnapshot().fate == Fate::Pending && AcquireSlot()) {
-        SlotLease lease(*this);
-        try {
-            ResolveOnce(port_.TargetKey(), limits_.inquire);
-        } catch (const std::exception& e) {
-            NEUTRAL_REPORT_WARN(kLog, std::string("З'ясування долі перервано винятком: ") + e.what());
-        }
-    }
+    ResolveIfFree();
     Reply reply = DescribeOutcome(CopySnapshot());
     MarkDelivered(reply.delivers);
     return std::move(reply.envelope);
 }
 
+std::optional<AcquiringReply> AcquiringOperation::InquireOf(std::uint64_t generation) {
+    // PromoteUnread тут не кличемо: він поставив би на місце названої операції чужий незабраний результат.
+    const auto isOurs = [generation](const Snapshot& s) { return s.fate != Fate::None && s.generation == generation; };
+    if (!isOurs(CopySnapshot())) return std::nullopt;
+    ResolveIfFree();
+    const Snapshot s = CopySnapshot();   // доки з'ясовували, знімок могла замінити команда з іншого потоку
+    if (!isOurs(s)) return std::nullopt;
+    Reply reply = DescribeOutcome(s);
+    MarkDelivered(reply.delivers);
+    return std::move(reply.envelope);
+}
+
+void AcquiringOperation::ResolveIfFree() {
+    if (CopySnapshot().fate != Fate::Pending || !AcquireSlot()) return;
+    SlotLease lease(*this);
+    try {
+        ResolveOnce(port_.TargetKey(), limits_.inquire);
+    } catch (const std::exception& e) {
+        NEUTRAL_REPORT_WARN(kLog, std::string("З'ясування долі перервано винятком: ") + e.what());
+    }
+}
+
 nlohmann::json AcquiringOperation::PeekOutcome() const { return OutcomeJson(CopySnapshot()); }
 
-bool AcquiringOperation::Complete(std::uint64_t generation, AcquiringResolution resolution) {
-    return ApplyResolution(generation, std::move(resolution));
+bool AcquiringOperation::Complete(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget) {
+    return ApplyResolution(generation, std::move(resolution), sameTarget);
 }
 
 void AcquiringOperation::Close(const std::function<void()>& exclusive) {
@@ -262,6 +291,7 @@ std::optional<AcquiringOperation::Reply> AcquiringOperation::HoldAtGate(const st
     const Snapshot s = CopySnapshot();   // текст і знімок - з однієї копії: Complete може вклинитись
     Reply reply = DescribeOutcome(s);
     reply.envelope.description = SafeGateText(s, gateText);
+    reply.envelope.marks.heldByGate = true;   // ознака - про нову команду, а вердикт поруч - про попередню
     NEUTRAL_REPORT_INFO(kLog, "Нову команду не пущено: попередня операція, покоління "
                         + std::to_string(s.generation) + (s.Known() ? ", з'ясовано" : ", доля невідома"));
     return reply;
@@ -272,11 +302,50 @@ AcquiringOperation::Reply AcquiringOperation::Execute(AcquiringIntent& intent) {
         return port_.GateText(previous, resolution);
     };
     if (std::optional<Reply> held = HoldAtGate(intent.targetKey, gateText)) return std::move(*held);
+    // Після гейта: під ним каса мусить дістати факти попередньої операції, а не відмову на номер.
+    if (intent.repeated) return RefuseRepeat(intent);
 
     Reply reply = Conduct(intent);
     // Єдина точка для всіх виходів Conduct, зокрема винятку до відправки. Стан і результат пише вже викликач.
     NotifyAnswerReady(intent, reply.envelope);
     return reply;
+}
+
+AcquiringOperation::Reply AcquiringOperation::RefuseRepeat(const AcquiringIntent& intent) {
+    NEUTRAL_REPORT_WARN(kLog, "Команду не пущено: каса повторила ідентифікатор запиту " + intent.requestId
+                        + ", " + intent.method + ", сума " + intent.amount);
+    Reply reply;
+    // Число 17, а не відмова: на відмову каса зняла б намір ПЕРШОЇ операції з цим номером.
+    reply.envelope = ResultEnvelope::Fail("UNKNOWN_OUTCOME",
+        "Операцію з цим номером уже виконували. Нову команду не виконано; перевірте операцію на терміналі, "
+        "перш ніж повторювати");
+    reply.envelope.marks.repeatRefused = true;
+    reply.envelope.marks.moneyUntouched = true;
+    reply.envelope.judgement = SafeJudge({ AcquiringEvidence::Source::Answer, intent, &reply.envelope, nullptr,
+                                           reply.envelope.marks, /*sameTarget=*/true });
+    return reply;
+}
+
+AcquiringReply AcquiringOperation::Untouched(const AcquiringIntent& intent, ResultEnvelope envelope) {
+    AcquiringReply reply = std::move(envelope);
+    reply.marks.moneyUntouched = true;
+    reply.judgement = SafeJudge({ AcquiringEvidence::Source::Answer, intent, &reply, nullptr, reply.marks });
+    return reply;
+}
+
+AcquiringJudgement AcquiringOperation::SafeJudge(const AcquiringEvidence& evidence) {
+    AcquiringJudgement judgement;
+    try {
+        judgement = port_.Judge(evidence);
+    } catch (const std::exception& e) {
+        judgement = AcquiringJudgement{};
+        NEUTRAL_REPORT_ERROR(kLog, std::string("Вердикт не винесено, операція йде на розбір: ") + e.what());
+    } catch (...) {
+        judgement = AcquiringJudgement{};
+        NEUTRAL_REPORT_ERROR(kLog, "Вердикт не винесено, операція йде на розбір");
+    }
+    if (judgement.operation.empty()) judgement.operation = OperationOf(evidence.intent.method);
+    return judgement;
 }
 
 AcquiringOperation::Reply AcquiringOperation::Conduct(AcquiringIntent& intent) {
@@ -291,18 +360,27 @@ AcquiringOperation::Reply AcquiringOperation::Conduct(AcquiringIntent& intent) {
         failure = "Unknown";
     }
     if (!failure.empty()) {
-        if (!ctx.onWire_) return Reply{ ExceptionEnvelope(failure, intent.method), 0 };
+        if (!ctx.onWire_) return Reply{ Untouched(intent, ExceptionEnvelope(failure, intent.method)), 0 };
         NEUTRAL_REPORT_ERROR(kLog, "Виняток після відправки команди, доля невідома: " + failure);
         outcome = AcquiringOutcome::Unknown("STOPPED");
     }
     if (outcome.known) {
         Reply reply{ std::move(outcome.envelope), 0 };
+        // Успіх чи факти без OnWire - порт забув його покликати; доказом «гроші не рухались» це не є.
+        const bool beforeWire = !ctx.onWire_ && !reply.envelope.ok && !outcome.resolution;
+        reply.envelope.marks.moneyUntouched = outcome.refused || beforeWire;
+        reply.envelope.judgement = SafeJudge({ AcquiringEvidence::Source::Answer, intent, &reply.envelope, nullptr,
+                                               reply.envelope.marks, /*sameTarget=*/true });
         if (outcome.resolution)
-            reply.facts = Snapshot{ Fate::Resolved, 0, {}, intent, std::move(*outcome.resolution) };
+            reply.facts = Snapshot{ Fate::Resolved, 0, {}, intent, std::move(*outcome.resolution),
+                                    reply.envelope.judgement };
         return reply;
     }
 
     const bool resolvedAtOnce = outcome.resolution.has_value();
+    AcquiringJudgement judgement = SafeJudge({
+        resolvedAtOnce ? AcquiringEvidence::Source::Resolved : AcquiringEvidence::Source::Pending, intent, nullptr,
+        resolvedAtOnce ? &*outcome.resolution : nullptr, {}, /*sameTarget=*/true });   // слот тримає ця операція
     std::uint64_t generation = 0;
     {
         std::lock_guard<std::mutex> lk(m_);
@@ -312,6 +390,7 @@ AcquiringOperation::Reply AcquiringOperation::Conduct(AcquiringIntent& intent) {
         snapshot_.reason     = outcome.reason;
         snapshot_.intent     = intent;
         snapshot_.resolution = resolvedAtOnce ? std::move(*outcome.resolution) : AcquiringResolution{};
+        snapshot_.judgement  = std::move(judgement);
         delivered_ = false;
     }
     NEUTRAL_REPORT_WARN(kLog, "Доля операції невідома: " + intent.method + ", сума " + intent.amount
@@ -352,25 +431,32 @@ void AcquiringOperation::ResolveOnce(const std::string& currentTarget, std::chro
     const Snapshot s = CopySnapshot();
     if (s.fate != Fate::Pending) return;
     const AcquiringContext ctx(*this);
+    const bool sameTarget = s.intent.targetKey == currentTarget;
     std::optional<AcquiringResolution> resolution;
     try {
         resolution = port_.TryResolve(
-            AcquiringQuery{ s.intent, s.generation, s.intent.targetKey == currentTarget, limit }, ctx);
+            AcquiringQuery{ s.intent, s.generation, sameTarget, limit }, ctx);
     } catch (const std::exception& e) {
         NEUTRAL_REPORT_WARN(kLog, std::string("З'ясування долі перервано винятком: ") + e.what());
     } catch (...) {
         NEUTRAL_REPORT_WARN(kLog, "З'ясування долі перервано невідомим винятком");
     }
-    if (resolution) ApplyResolution(s.generation, std::move(*resolution));
+    if (resolution) ApplyResolution(s.generation, std::move(*resolution), sameTarget);
 }
 
-bool AcquiringOperation::ApplyResolution(std::uint64_t generation, AcquiringResolution resolution) {
+bool AcquiringOperation::ApplyResolution(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget) {
     const std::string code = resolution.factsCode;
+    const Snapshot s = CopySnapshot();
+    if (s.fate != Fate::Pending || s.generation != generation) return false;
+    // Судимо до замка: порт під ним не кличемо. Доки судили, долю міг записати інший потік - тоді діє його вердикт.
+    AcquiringJudgement judgement = SafeJudge(
+        { AcquiringEvidence::Source::Resolved, s.intent, nullptr, &resolution, {}, sameTarget });
     {
         std::lock_guard<std::mutex> lk(m_);
         if (snapshot_.fate != Fate::Pending || snapshot_.generation != generation) return false;
         snapshot_.fate = Fate::Resolved;
         snapshot_.resolution = std::move(resolution);
+        snapshot_.judgement = std::move(judgement);
         delivered_ = false;
     }
     NEUTRAL_REPORT_INFO(kLog, "Долю операції з'ясовано: покоління " + std::to_string(generation)
@@ -387,6 +473,7 @@ void AcquiringOperation::PromoteUnread() {
         s = *asyncReply_.facts;
         s.generation = snapshot_.generation + 1;
         asyncReply_.delivers = s.generation;   // повний результат ще можна прочитати, і це теж віддасть факти
+        asyncReply_.envelope.generation = s.generation;
         snapshot_ = s;
         delivered_ = false;
         asyncReply_.facts.reset();
@@ -434,6 +521,8 @@ AcquiringOperation::Reply AcquiringOperation::DescribeOutcome(const Snapshot& s)
     } else {
         reply.envelope = ResultEnvelope::Fail("UNKNOWN_OUTCOME", UnknownText(s));
         reply.delivers = s.Known() ? s.generation : 0;
+        reply.envelope.generation = s.generation;
+        reply.envelope.judgement = s.judgement;
     }
     reply.envelope.payload["outcome"] = std::move(outcome);
     return reply;

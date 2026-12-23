@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 #include "../platform/JobEngine.h"
 #include "../platform/ResultEnvelope.h"
+#include "AcquiringJudgement.h"
 
 class AcquiringOperation;
 
@@ -21,6 +22,7 @@ struct AcquiringIntent {
     std::string amount;
     std::string requestId;                                ///< ідентифікатор запиту каси; "" - не задано
     std::chrono::system_clock::time_point startedAt{};
+    bool repeated = false;                                ///< каса цей ідентифікатор уже вживала; у JSON не виходить
     std::string targetKey;                                ///< ціль на старті операції; у JSON не виходить
     nlohmann::json fields = nlohmann::json::object();     ///< поля протоколу; у JSON - поруч зі спільними
     nlohmann::json portData = nullptr;                    ///< власні дані порту для Perform; у JSON і журнал не виходять
@@ -37,6 +39,7 @@ struct AcquiringResolution {
 /// Чим закінчилась команда. Стан за замовчуванням - «доля невідома»: забути заповнити безпечно.
 struct AcquiringOutcome {
     bool                               known = false;
+    bool                               refused = false;   ///< однозначна відмова: гроші не рухались; ставить лише Refused
     ResultEnvelope                     envelope;      ///< лише для відомого результату
     std::string                        reason;        ///< чому доля невідома; "" - одразу з'ясовано
     /// Факти. Доля невідома - вони вже є. Результат відомий - гроші рухались або могли рухатись: доки каса
@@ -44,12 +47,19 @@ struct AcquiringOutcome {
     std::optional<AcquiringResolution> resolution;
     std::string                        description;   ///< текст для касира; "" - текст порту UnknownOutcomeText, а без нього загальний текст класу
 
+    /// Відомий результат. Без розв'язки він ще НЕ доводить, що гроші не рухались: для цього є Refused.
     static AcquiringOutcome Known(ResultEnvelope env,
                                   std::optional<AcquiringResolution> resolution = std::nullopt) {
         AcquiringOutcome o;
         o.known = true;
         o.envelope = std::move(env);
         o.resolution = std::move(resolution);
+        return o;
+    }
+    /// Однозначна відмова: термінал команди не прийняв або нічого за нею не провів.
+    static AcquiringOutcome Refused(ResultEnvelope env) {
+        AcquiringOutcome o = Known(std::move(env));
+        o.refused = true;
         return o;
     }
     static AcquiringOutcome Unknown(std::string reason,
@@ -77,6 +87,31 @@ struct AcquiringLinkInfo {
     std::string linkState = "disconnected";    ///< ready | connecting | disconnected
     std::string merchantCheck = "unknown";     ///< match | mismatch | unknown
 };
+
+/// За чим порт виносить вердикт. Відповідь самої команди й розв'язка після обриву - різні докази: ті самі факти
+/// у відповіді доводять оплату, а в чеку після обриву можуть бути чужими.
+struct AcquiringEvidence {
+    enum class Source {
+        Answer,     ///< відповідь на саму команду, зокрема незабраний асинхронний результат; є envelope
+        Pending,    ///< доля невідома, фактів ще немає
+        Resolved    ///< доля невідома, її з'ясовано; є resolution
+    };
+    Source                     source;
+    const AcquiringIntent&     intent;
+    const ResultEnvelope*      envelope = nullptr;     ///< лише для Answer
+    const AcquiringResolution* resolution = nullptr;   ///< лише для Resolved
+    AcquiringMarks             marks;                  ///< лише для Answer
+    bool                       sameTarget = false;     ///< доведено: доказ дала та сама ціль, що на старті операції
+};
+
+/// Рядки таблиці вердиктів, однакові для всіх протоколів: ознака класу - rejected, «очікує» - pending.
+/// Решта - review; далі її уточнює таблиця протоколу.
+inline AcquiringJudgement AcquiringCommonJudgement(const AcquiringEvidence& evidence) {
+    AcquiringJudgement judgement;
+    if (evidence.marks.Any()) judgement.verdict = AcquiringVerdict::Rejected;
+    else if (evidence.source == AcquiringEvidence::Source::Pending) judgement.verdict = AcquiringVerdict::Pending;
+    return judgement;
+}
 
 /// Зв'язок порту чи звичайної команди з класом. Живе лише до повернення з виклику.
 class AcquiringContext {
@@ -120,6 +155,9 @@ public:
     virtual void OnAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) {
         (void)intent; (void)envelope;
     }
+    /// Вердикт операції. Мережею не ходити, стану не змінювати. Кличеться раз на кожен доказ, з будь-якого потоку,
+    /// зокрема ПАРАЛЕЛЬНО з Perform. Типової реалізації немає: драйвер, що забув про вердикт, не збереться.
+    virtual AcquiringJudgement Judge(const AcquiringEvidence& evidence) = 0;
     /// Дані знімка. Мережею не ходити. Може йти ПАРАЛЕЛЬНО з Perform і з дією Close(exclusive):
     /// Inquire і PeekOutcome слота не чекають.
     /// resolution == nullptr - доля ще не з'ясована.
@@ -154,11 +192,12 @@ public:
     AcquiringOperation(const AcquiringOperation&) = delete;
     AcquiringOperation& operator=(const AcquiringOperation&) = delete;
 
-    /// Ідентифікатор запиту для наступної фінансової команди.
-    void SetRequestId(std::string id);
+    /// Ідентифікатор запиту для наступної фінансової команди. repeated - каса його вже вживала: гейт таку команду
+    /// перевіряє, як і всі, а далі клас відмовляє, і на дріт вона не йде. Діє один раз, разом з ідентифікатором.
+    void SetRequestId(std::string id, bool repeated);
 
     /// Фінансова команда, синхронно.
-    ResultEnvelope Run(AcquiringIntent intent);
+    AcquiringReply Run(AcquiringIntent intent);
     /// Фінансова команда в робочому потоці. false - слот зайнятий або потік не стартував;
     /// ідентифікатор запиту спожито в обох випадках. Стирає попередній результат; непрочитані факти лишаються у знімку.
     bool Start(AcquiringIntent intent);
@@ -168,7 +207,8 @@ public:
     using PlainFn = std::function<ResultEnvelope(const AcquiringContext& ctx)>;
     /// Звичайна команда: займає слот, знімка не пише. Із gateText - команда з гейтом, як фінансова: доки доля
     /// невідома чи не віддана касі, відповідь - 17 зі знімком і цим текстом, а command не кличеться.
-    ResultEnvelope RunPlain(const PlainFn& command, const GateTextFn& gateText = {});
+    /// Вердикту звичайна команда не має: за command порт не судить.
+    AcquiringReply RunPlain(const PlainFn& command, const GateTextFn& gateText = {});
 
     /// Просить перервати активну фінансову операцію. Без неї - нічого не робить.
     void Cancel();
@@ -180,17 +220,22 @@ public:
     /// Стан і результат останньої АСИНХРОННОЇ операції; синхронні команди їх не чіпають.
     JobState State() const;
     /// Прочитаний тут результат вважається відданим касі: кликати, лише щоб віддати його їй.
-    bool TryGetResult(ResultEnvelope& out) const;
+    bool TryGetResult(AcquiringReply& out) const;
 
     /// Знімок долі або факти незабраного результату. Слот вільний і доля невідома - ще й одна спроба з'ясування.
-    ResultEnvelope Inquire();
+    AcquiringReply Inquire();
+    /// Те саме, але лише про операцію покоління generation. nullopt - знімок уже не її: нічого не змінено, чужого
+    /// незабраного результату не перенесено й відданим не позначено, тож наступну команду зупинить гейт.
+    std::optional<AcquiringReply> InquireOf(std::uint64_t generation);
 
     /// Знімок тієї самої форми, що payload.outcome, лише для читання: нічого не з'ясовує, слота не бере,
     /// незабраного результату не переносить і «віддано касі» не ставить. З будь-якого потоку.
     nlohmann::json PeekOutcome() const;
 
     /// Факти з фонового з'ясування. false - відкинуто: інше покоління або доля вже відома.
-    bool Complete(std::uint64_t generation, AcquiringResolution resolution);
+    /// sameTarget - драйвер певен, що факти дала ціль операції: слота фонова робота не тримає, тож клас сам цього
+    /// не знає.
+    bool Complete(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget = false);
 
     /// Дочекатись активної операції, перервавши її перепідключення чи з'ясування. Потім виконати
     /// exclusive, ще тримаючи слот: там драйвер закриває сесію або міняє ціль, і жодна команда
@@ -209,11 +254,13 @@ private:
         std::string         reason;
         AcquiringIntent     intent;
         AcquiringResolution resolution;   ///< поза Resolved - порожня
+        /// Винесено раз, разом із fate. Пізніше порт судив би вже за іншою пам'яттю про попередні операції.
+        AcquiringJudgement  judgement;
         const AcquiringResolution* Known() const { return fate == Fate::Resolved ? &resolution : nullptr; }
     };
     /// Відповідь разом із поколінням розв'язки, яку вона несе касі (0 - не несе).
     struct Reply {
-        ResultEnvelope          envelope;
+        AcquiringReply          envelope;
         std::uint64_t           delivers = 0;
         std::optional<Snapshot> facts;   ///< відомий результат із розв'язкою; покоління ще не має
     };
@@ -227,10 +274,18 @@ private:
     Reply Execute(AcquiringIntent& intent);
     /// Команда після гейта: Perform і остаточна відповідь за його підсумком.
     Reply Conduct(AcquiringIntent& intent);
+    /// Відмова на повтор ідентифікатора: гейт пройдено, до порту команда не дійшла.
+    Reply RefuseRepeat(const AcquiringIntent& intent);
+    /// Вердикт порту; його виняток - review.
+    AcquiringJudgement SafeJudge(const AcquiringEvidence& evidence);
+    /// Відповідь команди, що до Perform не дійшла або скінчилась у ньому до відправки.
+    AcquiringReply Untouched(const AcquiringIntent& intent, ResultEnvelope envelope);
     void NotifyAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope);
     void NotifyPending(std::uint64_t generation, const AcquiringIntent& intent);
     void ResolveOnce(const std::string& currentTarget, std::chrono::milliseconds limit);
-    bool ApplyResolution(std::uint64_t generation, AcquiringResolution resolution);
+    /// Спроба з'ясування для Inquire: лише коли доля невідома й слот вільний.
+    void ResolveIfFree();
+    bool ApplyResolution(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget);
     /// Факти асинхронного результату, якого каса не прочитала, стають знімком «з'ясовано, не віддано».
     /// Кликати перед кожним питанням до знімка й перед стиранням asyncReply_.
     void PromoteUnread();
@@ -251,6 +306,7 @@ private:
     std::atomic<int>        stopping_{ 0 };       ///< скільки Close чекають або виконують exclusive
     std::atomic<bool>       cancel_{ false };
     std::string             pendingRequestId_;
+    bool                    pendingRepeated_ = false;
     Snapshot                snapshot_;
     /// Чи дістала каса розв'язку snapshot_. Доки ні, гейт закритий: інакше фонове Complete
     /// зняло б його мовчки, і каса провела б другу оплату, не дізнавшись про першу.

@@ -283,11 +283,11 @@ bool EcrPrivatJsonDriver::OpenSession() {
 bool EcrPrivatJsonDriver::StartOperation(const std::string& method, const nlohmann::json& params, int timeoutMs) {
     if (!IsFinancial(method)) {
         NEUTRAL_REPORT_ERROR("ECRPrivatJSON", "Асинхронно виконуються лише оплата й повернення, метод " + method);
-        op_.SetRequestId({});
+        op_.SetRequestId({}, false);
         return false;
     }
     if (!IsConnected()) {
-        op_.SetRequestId({});   // відмова споживає ідентифікатор: інакше він прилип би до наступної, чужої команди
+        op_.SetRequestId({}, false);   // відмова споживає ідентифікатор: інакше він прилип би до наступної, чужої команди
         return false;
     }
     // Скасування скидає вхід класу (у викликача), а НЕ worker: cancel одразу після Start не губиться (fix E).
@@ -315,7 +315,7 @@ JobState EcrPrivatJsonDriver::OperationState() const {
     return asyncHidden_.load() && !IsLive(s) ? JobState::Idle : s;
 }
 
-bool EcrPrivatJsonDriver::TryGetOperationResult(ResultEnvelope& out) const {
+bool EcrPrivatJsonDriver::TryGetOperationResult(AcquiringReply& out) const {
     // Приховане не читаємо й у класі: прочитане там вважається відданим касі.
     if (asyncHidden_.load() || !op_.TryGetResult(out)) return false;
     asyncRead_.store(true);
@@ -572,10 +572,10 @@ void EcrPrivatJsonDriver::PollerLoop(std::atomic<bool>& stop, const AcquiringCon
     }
 }
 
-ResultEnvelope EcrPrivatJsonDriver::Execute(const std::string& method,
+AcquiringReply EcrPrivatJsonDriver::Execute(const std::string& method,
                                             const nlohmann::json& params, int timeoutMs) {
     const bool financial = IsFinancial(method);
-    ResultEnvelope env = financial
+    AcquiringReply env = financial
         ? op_.Run(MakeIntent(method, params, timeoutMs))
         // Без тексту гейта: Сверка, ХОтчет і Withdrawal під невідомою долею оплати дозволені.
         : op_.RunPlain([&](const AcquiringContext& ctx) { return RunPlainCommand(method, params, timeoutMs, ctx); });
@@ -728,6 +728,7 @@ AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, Acquiring
     // terminalIdle = true: термінал дав остаточну відповідь на команду.
     std::optional<AcquiringResolution> resolution =
         ResolutionOf(env, FactsOrigin::Answer, intent.amount, /*terminalIdle=*/true);
+    if (!resolution) return AcquiringOutcome::Refused(std::move(env));
     return AcquiringOutcome::Known(std::move(env), std::move(resolution));
 }
 
@@ -754,6 +755,10 @@ void EcrPrivatJsonDriver::OnPending(std::uint64_t generation, const AcquiringInt
 
 void EcrPrivatJsonDriver::OnAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) {
     if (intent.portData.contains(kStateSent)) EmitResult(envelope);
+}
+
+AcquiringJudgement EcrPrivatJsonDriver::Judge(const AcquiringEvidence& evidence) {
+    return AcquiringCommonJudgement(evidence);
 }
 
 AcquiringLinkInfo EcrPrivatJsonDriver::Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) {
@@ -998,7 +1003,7 @@ bool EcrPrivatJsonDriver::IsFinancial(const std::string& method) {
     return method == "Purchase" || method == "Refund";
 }
 
-void EcrPrivatJsonDriver::SetRequestId(std::string id) { op_.SetRequestId(std::move(id)); }
+void EcrPrivatJsonDriver::SetRequestId(std::string id, bool repeated) { op_.SetRequestId(std::move(id), repeated); }
 
 void EcrPrivatJsonDriver::SetTargetKey(std::string key) {
     std::lock_guard<std::mutex> lk(merchantMutex_);
@@ -1058,15 +1063,20 @@ const char* EcrPrivatJsonDriver::LinkStateNameNow() const {
     return LinkStateName(linkState_);   // вказівник на строковий літерал — час життя необмежений
 }
 
-ResultEnvelope EcrPrivatJsonDriver::InquireLastOutcome() {
+AcquiringReply EcrPrivatJsonDriver::InquireLastOutcome() {
     // Також без наміру (тоді лише Ping): вікно «Pending без виконавця» і «Connecting без виконавця» закривається тут.
     EnsureRecoveryRunning();
-    ResultEnvelope env = op_.Inquire();
+    AcquiringReply env = op_.Inquire();
     // Без наміру клас полів протоколу не знає, а форма знімка однакова завжди.
     nlohmann::json& intent = env.payload["outcome"]["intent"];
     for (const char* key : { kRrn, kMerchantIndex })
         if (!intent.contains(key)) intent[key] = "";
     return env;
+}
+
+std::optional<AcquiringReply> EcrPrivatJsonDriver::InquireOutcomeOf(std::uint64_t generation) {
+    EnsureRecoveryRunning();   // як в InquireLastOutcome; полів протоколу не дописуємо - намір тут є завжди
+    return op_.InquireOf(generation);
 }
 
 RequestStatus EcrPrivatJsonDriver::PollStatusOnce(int& code) {
@@ -1083,24 +1093,24 @@ RequestStatus EcrPrivatJsonDriver::PollStatusOnce(int& code) {
     return s.status;
 }
 
-ResultEnvelope EcrPrivatJsonDriver::Purchase(const std::string& amount, const nlohmann::json& extra) {
+AcquiringReply EcrPrivatJsonDriver::Purchase(const std::string& amount, const nlohmann::json& extra) {
     nlohmann::json p = extra.is_object() ? extra : nlohmann::json::object();
     p["amount"] = amount;
     FillPaymentDefaults(p, /*withFacepay=*/true);
-    ResultEnvelope env = Execute("Purchase", p, kOperationTimeoutMs);
+    AcquiringReply env = Execute("Purchase", p, kOperationTimeoutMs);
     // Суми запиту MapResult не бачить (RequestResult має лише status і frame) - дописуємо тут (docs/architecture/ecrprivatjson.md §6.8).
     if (env.code == "PARTIAL_APPROVED" && env.payload.is_object()) env.payload["requestedAmount"] = amount;
     return env;
 }
 
-ResultEnvelope EcrPrivatJsonDriver::Refund(const std::string& amount, const std::string& rrn, const nlohmann::json& extra) {
+AcquiringReply EcrPrivatJsonDriver::Refund(const std::string& amount, const std::string& rrn, const nlohmann::json& extra) {
     nlohmann::json p = extra.is_object() ? extra : nlohmann::json::object();
     p["amount"] = amount; p["rrn"] = rrn;
     FillPaymentDefaults(p, /*withFacepay=*/false);
     return Execute("Refund", p, kOperationTimeoutMs);
 }
 
-ResultEnvelope EcrPrivatJsonDriver::Withdrawal(const std::string& invoiceNumber) {
+AcquiringReply EcrPrivatJsonDriver::Withdrawal(const std::string& invoiceNumber) {
     // Протокол §5.3: {"method":"Withdrawal","params":{"invoiceNumber":"..."}}; відповідь розбирає MapResult.
     if (invoiceNumber.empty())
         return ResultEnvelope::Fail("BAD_INPUT", "Не задано номер чека для скасування");
@@ -1112,7 +1122,7 @@ ResultEnvelope EcrPrivatJsonDriver::Audit(const std::string& merchantId) {
     return Execute("Audit", {{"merchantId", merchantId}}, kOperationTimeoutMs);
 }
 
-ResultEnvelope EcrPrivatJsonDriver::Verify(const std::string& merchantId) {
+AcquiringReply EcrPrivatJsonDriver::Verify(const std::string& merchantId) {
     // §5.18: Звірка (Загальний звіт) — підсумки на хост для звірки; йде до хоста,
     // тож таймаут операційний, як у Purchase.
     return Execute("Verify", {{"merchantId", merchantId}}, kOperationTimeoutMs);

@@ -511,7 +511,7 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
 
     AddFunction(u"OperationResult", u"РезультатОперацииJSON",
         Ret([this]() -> std::string {
-            ResultEnvelope out;
+            AcquiringReply out;
             if (Driver().TryGetOperationResult(out))
                 return out.ToJson().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
             return std::string("{}");
@@ -553,7 +553,7 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
     // lastError теж НЕ чіпає: код помилки належить попередній команді, поки наступна не перепише.
     AddProcedure(u"SetRequestId", u"УстановитьИдентификаторЗапроса",
         MethFunction(std::function<void(VH)>([this](VH id) {
-            try { Driver().SetRequestId(VariantToString(id)); }
+            try { Driver().SetRequestId(VariantToString(id), false); }
             catch (const std::exception& e) {
                 REPORT_ERROR(std::string("Помилка УстановитьИдентификаторЗапроса: ") + e.what());
             }

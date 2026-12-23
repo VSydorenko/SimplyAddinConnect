@@ -901,7 +901,7 @@ struct Rig {
     }
     bool Running() const { return driver.OperationState() == JobState::Running; }
     ResultEnvelope AwaitResult() {
-        ResultEnvelope env;
+        AcquiringReply env;
         for (int i = 0; i < 2000 && !driver.TryGetOperationResult(env); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         return env;
@@ -1044,7 +1044,7 @@ static void TestRefusedAndInput() {
     OriginalRef noInvoice;
     noInvoice.rrn = orig.rrn;
     noInvoice.approvalCode = orig.approvalCode;
-    rig.driver.SetRequestId("req-22");
+    rig.driver.SetRequestId("req-22", false);
     const ResultEnvelope unsupported = rig.driver.Void(1.0, noInvoice);
     const ResultEnvelope refunded = rig.driver.Refund(1.0, noInvoice);
     const Json sent = rig.LastParams("Refund");
@@ -1105,20 +1105,20 @@ static void TestNotFound() {
 
 static void TestDuplicate() {
     Rig rig;
-    rig.driver.SetRequestId("req-10");
+    rig.driver.SetRequestId("req-10", false);
     const ResultEnvelope paid = rig.driver.Purchase(1.0);
-    rig.driver.SetRequestId("req-10");
+    rig.driver.SetRequestId("req-10", false);
     ResultEnvelope env = rig.driver.Purchase(1.0);
     CHECK(paid.ok && env.ok && env.payload["invoiceNumber"] == paid.payload["invoiceNumber"]
           && env.payload["transactionUid"] == "req-10" && rig.emulator.Count("Purchase") == 2,
           "О10: E22 на тій самій оплаті - її результат, команди не повторено");
 
-    rig.driver.SetRequestId("req-10");
+    rig.driver.SetRequestId("req-10", false);
     env = rig.driver.Purchase(3.0);
     CHECK(IsResolved(env, "UNKNOWN_OUTCOME") && OutcomeOf(env)["facts"]["amount"] == "1.00"
           && rig.emulator.Count("Purchase") == 3 && rig.emulator.Count("Void") == 0, "О33: E22 з іншою сумою - 17 з фактами");
 
-    rig.driver.SetRequestId("req-10");
+    rig.driver.SetRequestId("req-10", false);
     env = rig.driver.Void(1.0, OriginalOf(paid));
     CHECK(env.code == "BAD_INPUT" && env.deviceCode == "E22" && rig.emulator.Count("Void") == 1,
           "О11: E22 на скасуванні, за номером - оплата: BAD_INPUT");
@@ -1127,7 +1127,7 @@ static void TestDuplicate() {
 static void TestUnreadRepeat() {
     Rig rig;
     const auto start = [&] {
-        rig.driver.SetRequestId("req-40");
+        rig.driver.SetRequestId("req-40", false);
         return rig.driver.StartPurchase(1.0);
     };
     // Результат свідомо не читаємо: каса впала між готовністю й читанням.
@@ -1186,7 +1186,7 @@ static void TestPartial() {
           && part.payload["requestedAmount"] == "2.00" && HasNoOutcome(rig.driver), "О15: часткове схвалення знімка не міняє");
 
     rig.emulator.SetOutcome(Outcome::Approve);
-    rig.driver.SetRequestId("stale");
+    rig.driver.SetRequestId("stale", false);
     const ResultEnvelope cancelled = rig.driver.CancelByReceipt(part.payload["invoiceNumber"]);
     const Json sent = rig.LastParams("Void");
     CHECK(cancelled.ok && sent.value("invoiceNum", "") == part.payload["invoiceNumber"]
@@ -1194,7 +1194,7 @@ static void TestPartial() {
 
     rig.emulator.SetOutcome(Outcome::Partial);
     const ResultEnvelope again = rig.driver.Purchase(2.0);
-    rig.driver.SetRequestId("stale");
+    rig.driver.SetRequestId("stale", false);
     const ResultEnvelope lost = rig.BreakAndClose("Void", "S04",
         [&] { return rig.driver.CancelByReceipt(again.payload["invoiceNumber"]); });
     const nlohmann::json intent = OutcomeOf(lost).value("intent", nlohmann::json::object());
@@ -1287,7 +1287,7 @@ static void TestTargets() {
     rig.emulator.SetOnline(false);
     const bool lost = WaitFor([&] { return !rig.driver.IsReady(); });
     const bool opened = rig.driver.Open(kHost, second.Port()).ok;
-    ResultEnvelope env;
+    AcquiringReply env;
     CHECK(started && lost && opened && rig.driver.TryGetOperationResult(env) && IsPending(env, "STOPPED"),
           "О34: Open на іншу ціль під час перепідключення - «очікує», STOPPED");
     env = rig.driver.InquireLastOutcome();
@@ -1313,10 +1313,10 @@ static void TestMaturity() {
         bool prepared = true;
         if (repeated) {
             rig.emulator.SetOutcome(Outcome::CardTimeout);
-            rig.driver.SetRequestId("req-30");
+            rig.driver.SetRequestId("req-30", false);
             prepared = rig.driver.Purchase(1.0).code == "TERMINAL_ERROR";
             rig.emulator.SetOutcome(Outcome::Approve);
-            rig.driver.SetRequestId("req-30");
+            rig.driver.SetRequestId("req-30", false);
         }
         rig.emulator.LoseNext("Purchase");
         const auto sent = Clock::now();
@@ -1406,7 +1406,7 @@ static void TestUnusableAnswers() {
         Rig rig(approvedLater ? 5 : 10);
         rig.emulator.SetOutcome(Outcome::CardTimeout);
         fail(rig, "E05", "");
-        rig.driver.SetRequestId("req-38");
+        rig.driver.SetRequestId("req-38", false);
         const bool first = rig.driver.StartPurchase(1.0) && searched(rig, 1);
         const auto since = Clock::now();
         const bool waited = first && searched(rig, approvedLater ? 2 : 3) && MsSince(since) < rig.timings.unusableMs;
@@ -1420,7 +1420,7 @@ static void TestUnusableAnswers() {
         EcrSsiJsonDriver other(rig.timings);
         other.SetMerchant("MERCHANT0000001");
         rig.emulator.SetOutcome(Outcome::Approve);
-        other.SetRequestId("req-38");
+        other.SetRequestId("req-38", false);
         const bool second = other.Open(kHost, rig.emulator.Port()).ok && other.StartPurchase(1.0) && rig.AwaitStatus("S02");
         const bool still = rig.Running() && MsSince(since) < rig.timings.unusableMs;
         fail(rig, "", "");

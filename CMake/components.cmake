@@ -239,6 +239,7 @@ add_dependencies(driver_ecr_privatjson_component base_component spdlog nlohmann_
 ## @brief Життєвий цикл фінансової операції (AcquiringOperation), спільний для драйверів еквайрингу.
 ## @note Протоколу й транспорту не знає; входить у фінальну DLL.
 add_library(acquiring_operation_component OBJECT
+    src/drivers/AcquiringJudgement.h
     src/drivers/AcquiringOperation.h
     src/drivers/AcquiringOperation.cpp
 )

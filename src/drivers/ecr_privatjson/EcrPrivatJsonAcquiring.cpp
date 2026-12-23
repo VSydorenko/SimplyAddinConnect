@@ -245,7 +245,7 @@ ResultEnvelope EcrPrivatJsonAcquiring::TerminalIdentity() {
     }
 }
 
-ResultEnvelope EcrPrivatJsonAcquiring::Purchase(double amount) {
+AcquiringReply EcrPrivatJsonAcquiring::Purchase(double amount) {
     try { return drv_.Purchase(MoneyToString(amount), MerchantExtra()); }
     catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка Purchase: ") + e.what());
@@ -253,7 +253,7 @@ ResultEnvelope EcrPrivatJsonAcquiring::Purchase(double amount) {
     }
 }
 
-ResultEnvelope EcrPrivatJsonAcquiring::Refund(double amount, const OriginalRef& orig) {
+AcquiringReply EcrPrivatJsonAcquiring::Refund(double amount, const OriginalRef& orig) {
     try { return drv_.Refund(MoneyToString(amount), orig.rrn, MerchantExtra()); }
     catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка Refund: ") + e.what());
@@ -261,7 +261,7 @@ ResultEnvelope EcrPrivatJsonAcquiring::Refund(double amount, const OriginalRef& 
     }
 }
 
-ResultEnvelope EcrPrivatJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber) {
+AcquiringReply EcrPrivatJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber) {
     try { return drv_.Withdrawal(invoiceNumber); }
     catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка CancelByReceipt: ") + e.what());
@@ -269,7 +269,7 @@ ResultEnvelope EcrPrivatJsonAcquiring::CancelByReceipt(const std::string& invoic
     }
 }
 
-ResultEnvelope EcrPrivatJsonAcquiring::DayTotals() {
+AcquiringReply EcrPrivatJsonAcquiring::DayTotals() {
     // ИтогиДняПоКартам = підсумки на хост для звірки = Verify драйвера (протокол §5.18).
     try { return drv_.Verify(merchantIndex_.empty() ? std::string("0") : merchantIndex_); }
     catch (const std::exception& e) {
@@ -293,13 +293,13 @@ bool EcrPrivatJsonAcquiring::StartRefund(double amount, const OriginalRef& orig)
     return drv_.StartRefund(MoneyToString(amount), orig.rrn, MerchantExtra());
 }
 int  EcrPrivatJsonAcquiring::OperationState() const { return static_cast<int>(drv_.OperationState()); }
-bool EcrPrivatJsonAcquiring::TryGetOperationResult(ResultEnvelope& out) const {
+bool EcrPrivatJsonAcquiring::TryGetOperationResult(AcquiringReply& out) const {
     return drv_.TryGetOperationResult(out);
 }
 int  EcrPrivatJsonAcquiring::LastStatus() const { return drv_.LastStatus(); }
 void EcrPrivatJsonAcquiring::CancelOperation()  { drv_.CancelOperation(); }
 
-ResultEnvelope EcrPrivatJsonAcquiring::InquireLastOutcome() {
+AcquiringReply EcrPrivatJsonAcquiring::InquireLastOutcome() {
     try { return drv_.InquireLastOutcome(); }
     catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка InquireLastOutcome: ") + e.what());
@@ -307,4 +307,12 @@ ResultEnvelope EcrPrivatJsonAcquiring::InquireLastOutcome() {
     }
 }
 
-void EcrPrivatJsonAcquiring::SetRequestId(const std::string& id) { drv_.SetRequestId(id); }
+std::optional<AcquiringReply> EcrPrivatJsonAcquiring::InquireOutcomeOf(std::uint64_t generation) {
+    try { return drv_.InquireOutcomeOf(generation); }
+    catch (const std::exception& e) {
+        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка InquireOutcomeOf: ") + e.what());
+        return ResultEnvelope::Fail("EXCEPTION", e.what());
+    }
+}
+
+void EcrPrivatJsonAcquiring::SetRequestId(const std::string& id, bool repeated) { drv_.SetRequestId(id, repeated); }

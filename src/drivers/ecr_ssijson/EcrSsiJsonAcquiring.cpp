@@ -48,8 +48,9 @@ bool IsTrace(std::string level) {
     return level == "trace";
 }
 
+/// Тип - той, що повертає call: спільний ResultEnvelope мовчки відрізав би вердикт.
 template <class F>
-ResultEnvelope Guarded(const char* operation, F&& call) {
+auto Guarded(const char* operation, F&& call) -> decltype(call()) {
     try { return call(); }
     catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка ") + operation + ": " + e.what());
@@ -172,19 +173,19 @@ ResultEnvelope EcrSsiJsonAcquiring::Probe() {
 ResultEnvelope EcrSsiJsonAcquiring::TerminalIdentity() {
     return Guarded("TerminalIdentity", [&] { return drv_.TerminalIdentity(); });
 }
-ResultEnvelope EcrSsiJsonAcquiring::Purchase(double amount) {
+AcquiringReply EcrSsiJsonAcquiring::Purchase(double amount) {
     return Guarded("Purchase", [&] { return drv_.Purchase(amount); });
 }
-ResultEnvelope EcrSsiJsonAcquiring::Refund(double amount, const OriginalRef& orig) {
+AcquiringReply EcrSsiJsonAcquiring::Refund(double amount, const OriginalRef& orig) {
     return Guarded("Refund", [&] { return drv_.Refund(amount, Trim(orig)); });
 }
-ResultEnvelope EcrSsiJsonAcquiring::Void(double amount, const OriginalRef& orig) {
+AcquiringReply EcrSsiJsonAcquiring::Void(double amount, const OriginalRef& orig) {
     return Guarded("Void", [&] { return drv_.Void(amount, Trim(orig)); });
 }
-ResultEnvelope EcrSsiJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber) {
+AcquiringReply EcrSsiJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber) {
     return Guarded("CancelByReceipt", [&] { return drv_.CancelByReceipt(Trim(invoiceNumber)); });
 }
-ResultEnvelope EcrSsiJsonAcquiring::DayTotals() {
+AcquiringReply EcrSsiJsonAcquiring::DayTotals() {
     return Guarded("DayTotals", [&] { return drv_.DayTotals(); });
 }
 ResultEnvelope EcrSsiJsonAcquiring::Audit() {
@@ -196,13 +197,16 @@ bool EcrSsiJsonAcquiring::StartRefund(double amount, const OriginalRef& orig) {
     return drv_.StartRefund(amount, Trim(orig));
 }
 int EcrSsiJsonAcquiring::OperationState() const { return static_cast<int>(drv_.OperationState()); }
-bool EcrSsiJsonAcquiring::TryGetOperationResult(ResultEnvelope& out) const {
+bool EcrSsiJsonAcquiring::TryGetOperationResult(AcquiringReply& out) const {
     return drv_.TryGetOperationResult(out);
 }
 int EcrSsiJsonAcquiring::LastStatus() const { return drv_.LastStatus(); }
 void EcrSsiJsonAcquiring::CancelOperation() { drv_.CancelOperation(); }
 
-ResultEnvelope EcrSsiJsonAcquiring::InquireLastOutcome() {
+AcquiringReply EcrSsiJsonAcquiring::InquireLastOutcome() {
     return Guarded("InquireLastOutcome", [&] { return drv_.InquireLastOutcome(); });
 }
-void EcrSsiJsonAcquiring::SetRequestId(const std::string& id) { drv_.SetRequestId(id); }
+std::optional<AcquiringReply> EcrSsiJsonAcquiring::InquireOutcomeOf(std::uint64_t generation) {
+    return Guarded("InquireOutcomeOf", [&] { return drv_.InquireOutcomeOf(generation); });
+}
+void EcrSsiJsonAcquiring::SetRequestId(const std::string& id, bool repeated) { drv_.SetRequestId(id, repeated); }

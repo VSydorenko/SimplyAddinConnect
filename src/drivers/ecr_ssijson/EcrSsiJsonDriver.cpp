@@ -198,21 +198,21 @@ AcquiringIntent EcrSsiJsonDriver::MakeIntent(const char* method, double amount, 
     return intent;
 }
 
-void EcrSsiJsonDriver::SetRequestId(const std::string& id) { op_.SetRequestId(id); }
+void EcrSsiJsonDriver::SetRequestId(const std::string& id, bool repeated) { op_.SetRequestId(id, repeated); }
 
-ResultEnvelope EcrSsiJsonDriver::Purchase(double amount) { return op_.Run(MakeIntent("Purchase", amount)); }
+AcquiringReply EcrSsiJsonDriver::Purchase(double amount) { return op_.Run(MakeIntent("Purchase", amount)); }
 
-ResultEnvelope EcrSsiJsonDriver::Refund(double amount, const OriginalRef& orig) {
+AcquiringReply EcrSsiJsonDriver::Refund(double amount, const OriginalRef& orig) {
     return op_.Run(MakeIntent("Refund", amount, orig));
 }
 
-ResultEnvelope EcrSsiJsonDriver::Void(double amount, const OriginalRef& orig) {
+AcquiringReply EcrSsiJsonDriver::Void(double amount, const OriginalRef& orig) {
     // До входу в клас: ідентифікатор мусить дістатись відкатному Refund.
     if (orig.invoiceNumber.empty()) return AcquiringUnsupported("Скасування без номера чека");
     return op_.Run(MakeIntent("Void", amount, orig));
 }
 
-ResultEnvelope EcrSsiJsonDriver::CancelByReceipt(const std::string& invoiceNumber) {
+AcquiringReply EcrSsiJsonDriver::CancelByReceipt(const std::string& invoiceNumber) {
     OriginalRef orig;
     orig.invoiceNumber = invoiceNumber;
     AcquiringIntent intent = MakeIntent("Void", 0.0, orig);
@@ -228,8 +228,11 @@ bool EcrSsiJsonDriver::StartRefund(double amount, const OriginalRef& orig) {
 
 void EcrSsiJsonDriver::CancelOperation() { op_.Cancel(); }
 JobState EcrSsiJsonDriver::OperationState() const { return op_.State(); }
-bool EcrSsiJsonDriver::TryGetOperationResult(ResultEnvelope& out) const { return op_.TryGetResult(out); }
-ResultEnvelope EcrSsiJsonDriver::InquireLastOutcome() { return op_.Inquire(); }
+bool EcrSsiJsonDriver::TryGetOperationResult(AcquiringReply& out) const { return op_.TryGetResult(out); }
+AcquiringReply EcrSsiJsonDriver::InquireLastOutcome() { return op_.Inquire(); }
+std::optional<AcquiringReply> EcrSsiJsonDriver::InquireOutcomeOf(std::uint64_t generation) {
+    return op_.InquireOf(generation);
+}
 
 // ---- порт: провести команду ----
 
@@ -278,7 +281,7 @@ AcquiringOutcome EcrSsiJsonDriver::Perform(AcquiringIntent& intent, AcquiringCon
 
     SsiAckVerdict verdict = SsiClassifyAck(reply);
     trail_.ack = verdict.ack;
-    if (verdict.ack == SsiAck::Rejected) return AcquiringOutcome::Known(std::move(verdict.envelope));
+    if (verdict.ack == SsiAck::Rejected) return AcquiringOutcome::Refused(std::move(verdict.envelope));
     if (verdict.ack == SsiAck::Accepted && intent.method != "Purchase")
         NEUTRAL_REPORT_INFO(kLog, "Прикладіть картку покупця до термінала");
     return Await(intent, watch);
@@ -488,6 +491,10 @@ void EcrSsiJsonDriver::NoteCommandSession() {
     if (now < trail_.matureAt) trail_.matureAt = now + Ms(timings_.maturityMs);
 }
 
+AcquiringJudgement EcrSsiJsonDriver::Judge(const AcquiringEvidence& evidence) {
+    return AcquiringCommonJudgement(evidence);
+}
+
 AcquiringLinkInfo EcrSsiJsonDriver::Describe(const AcquiringIntent&, const AcquiringResolution* resolution) {
     AcquiringLinkInfo info;
     info.channelConnected = link_.IsChannelOpen();
@@ -551,7 +558,7 @@ ResultEnvelope EcrSsiJsonDriver::Audit() {
 
 /// Гейт: чи знаходить термінал операцію за номером після Z-звіту - (unverified), тож звірка під невідомою
 /// долею могла б знищити доказ списаної оплати (§5.3.9).
-ResultEnvelope EcrSsiJsonDriver::DayTotals() {
+AcquiringReply EcrSsiJsonDriver::DayTotals() {
     return op_.RunPlain([this](const AcquiringContext& ctx) { return RunZReport(ctx); },
                         [this](const AcquiringIntent& intent, const AcquiringResolution* resolution) {
                             return SsiReportGateText(intent, resolution, lastStatus_);
