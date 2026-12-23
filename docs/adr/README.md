@@ -22,5 +22,6 @@
 | [0015](0015-ssi-connection-per-request.md) | Драйвер SSI відкриває з'єднання на запит, без фонового утримання | accepted |
 | [0016](0016-ssi-fate-by-transaction-uid.md) | Доля операції SSI — за номером операції каси; номер — `ИдентификаторЗапроса` | accepted |
 | [0017](0017-original-operation-references.md) | Повернення й скасування отримують усі вихідні реквізити | accepted |
-| [0018](0018-ssi-own-fate-shared-snapshot-shape.md) | Драйвер SSI має власну машину долі; спільна лише форма знімка | accepted |
+| [0018](0018-ssi-own-fate-shared-snapshot-shape.md) | Драйвер SSI має власну машину долі; спільна лише форма знімка | superseded by 0020 |
 | [0019](0019-ssi-protocol-description-and-field-records.md) | Опис протоколу SSI — власний, у публічному репо; документ SSI і сирі записи — поза ним | accepted |
+| [0020](0020-shared-acquiring-operation.md) | Життєвий цикл фінансової операції — один клас `AcquiringOperation` для всіх драйверів еквайрингу | accepted |
