@@ -5,9 +5,10 @@
 #include <mstcpip.h>   // tcp_keepalive / SIO_KEEPALIVE_VALS
 #include <cstring>
 
-TransportTCP::TransportTCP(const std::string& host, int port)
+TransportTCP::TransportTCP(const std::string& host, int port, int connectTimeoutMs)
     : m_host(host),
       m_port(port),
+      m_connectTimeoutMs(connectTimeoutMs),
       m_socket(INVALID_SOCKET),
       m_isOpen(false),
       m_readThreadRunning(false),
@@ -199,8 +200,8 @@ bool TransportTCP::ConnectAsClient()
             FD_ZERO(&writeFds); FD_SET(sock, &writeFds);
             FD_ZERO(&exceptFds); FD_SET(sock, &exceptFds);
             timeval tv;
-            tv.tv_sec = CONNECT_TIMEOUT_MS / 1000;
-            tv.tv_usec = (CONNECT_TIMEOUT_MS % 1000) * 1000;
+            tv.tv_sec = m_connectTimeoutMs / 1000;
+            tv.tv_usec = (m_connectTimeoutMs % 1000) * 1000;
 
             int sel = select(0, nullptr, &writeFds, &exceptFds, &tv);
             if (sel > 0 && FD_ISSET(sock, &writeFds))
@@ -303,6 +304,7 @@ bool TransportTCP::Close()
     // 1) Синхронизация с Send (§3.1 п.2): под тем же m_sendMutex обнуляем дескриптор,
     //    чтобы не закрыть сокет посреди активной отправки. Порядок (§3.1 п.3):
     //    exchange(socket→INVALID) → shutdown(SD_BOTH) → closesocket → (потом join).
+    //    Абортивне закриття shutdown пропускає: лише SO_LINGER{1,0} і closesocket.
     SOCKET sock;
     {
         std::lock_guard<std::mutex> lock(m_sendMutex);
@@ -312,7 +314,22 @@ bool TransportTCP::Close()
     if (sock != INVALID_SOCKET)
     {
         NEUTRAL_REPORT_INFO("TransportTCP", "Закрытие TCP-соединения: " + m_host + ":" + std::to_string(m_port));
-        shutdown(sock, SD_BOTH);      // разблокировать recv в reader ДО join
+        if (m_abortiveClose)
+        {
+            // Без shutdown: він надіслав би FIN, і другий бік побачив би звичайне закриття.
+            // closesocket сам розблоковує recv у reader.
+            const linger reset{ 1, 0 };
+            if (setsockopt(sock, SOL_SOCKET, SO_LINGER,
+                           reinterpret_cast<const char*>(&reset), sizeof(reset)) == SOCKET_ERROR)
+            {
+                NEUTRAL_REPORT_WARN("TransportTCP",
+                    "Не вдалося задати SO_LINGER, код " + std::to_string(WSAGetLastError()));
+            }
+        }
+        else
+        {
+            shutdown(sock, SD_BOTH);  // разблокировать recv в reader ДО join
+        }
         closesocket(sock);
     }
 

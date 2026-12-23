@@ -34,6 +34,7 @@ set(HEADER_FILES
     src/components/AddinECRPrivatJSON.h
     src/components/AddinLabelPrinter.h
     src/platform/MoneyFormat.h
+    src/platform/JsonDepth.h
     src/components/BpoFacadeBase.h
     src/drivers/IAcquiringDriver.h
     src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.h
@@ -183,6 +184,7 @@ add_library(platform_component OBJECT
     src/platform/JobEngine.h
     src/platform/JobEngine.cpp
     src/platform/MoneyFormat.h
+    src/platform/JsonDepth.h
 )
 set_target_properties(platform_component PROPERTIES
     POSITION_INDEPENDENT_CODE ON
@@ -227,8 +229,30 @@ target_include_directories(driver_ecr_privatjson_component PRIVATE
 target_compile_definitions(driver_ecr_privatjson_component PRIVATE _WINDOWS UNICODE _UNICODE)
 add_dependencies(driver_ecr_privatjson_component base_component spdlog nlohmann_json wire_component transport_component helpers_component)
 
+## @var acquiring_operation_component
+## @brief Життєвий цикл фінансової операції (AcquiringOperation), спільний для драйверів еквайрингу.
+## @note Протоколу й транспорту не знає; у фінальну DLL поки не входить (лише selftest).
+add_library(acquiring_operation_component OBJECT
+    src/drivers/AcquiringOperation.h
+    src/drivers/AcquiringOperation.cpp
+)
+set_target_properties(acquiring_operation_component PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(acquiring_operation_component PRIVATE
+    include
+    ${CMAKE_SOURCE_DIR}
+    src
+    ${SPDLOG_INCLUDE_DIR}
+    ${NLOHMANN_JSON_INCLUDE_DIR}
+)
+target_compile_definitions(acquiring_operation_component PRIVATE _WINDOWS UNICODE _UNICODE)
+add_dependencies(acquiring_operation_component base_component spdlog nlohmann_json platform_component helpers_component)
+
 ## @var driver_ecr_ssijson_component
-## @brief Драйвер SSI ECR JSON: кадрувальник, кодек, класифікатор, суми, чек.
+## @brief Драйвер SSI ECR JSON: кадрувальник, кодек, класифікатор, суми, чек, вердикт, зв'язок, хід операції.
 ## @note Уся SSI-специфіка; у фінальну DLL поки не входить (лише selftest).
 add_library(driver_ecr_ssijson_component OBJECT
     src/drivers/ecr_ssijson/SsiFramer.h
@@ -240,6 +264,12 @@ add_library(driver_ecr_ssijson_component OBJECT
     src/drivers/ecr_ssijson/SsiMoney.h
     src/drivers/ecr_ssijson/SsiReceipt.h
     src/drivers/ecr_ssijson/SsiReceipt.cpp
+    src/drivers/ecr_ssijson/SsiOutcome.h
+    src/drivers/ecr_ssijson/SsiOutcome.cpp
+    src/drivers/ecr_ssijson/SsiLink.h
+    src/drivers/ecr_ssijson/SsiLink.cpp
+    src/drivers/ecr_ssijson/EcrSsiJsonDriver.h
+    src/drivers/ecr_ssijson/EcrSsiJsonDriver.cpp
 )
 set_target_properties(driver_ecr_ssijson_component PROPERTIES
     POSITION_INDEPENDENT_CODE ON
@@ -254,7 +284,7 @@ target_include_directories(driver_ecr_ssijson_component PRIVATE
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(driver_ecr_ssijson_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(driver_ecr_ssijson_component base_component spdlog nlohmann_json helpers_component)
+add_dependencies(driver_ecr_ssijson_component base_component spdlog nlohmann_json wire_component transport_component helpers_component)
 
 ## @var driver_label_printer_component
 ## @brief Драйвер принтера етикеток (ZPL): модель/одиниці, генератор ZPL (LabelZplGenerator),

@@ -1,9 +1,13 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
+
+/// Найглибше вкладення JSON від термінала: відповідь, чек, рядок для журналу. Глибшого в протоколі немає.
+constexpr std::size_t kSsiMaxJsonDepth = 32;
 
 /// Розібрана відповідь термінала SSI. Числа й рядки в params лишаються такими, як прийшли.
 struct SsiResponse {
@@ -25,7 +29,7 @@ public:
     static std::vector<uint8_t> Request(const std::string& method,
                                         const nlohmann::ordered_json& params = nullptr);
 
-    /// Не кидає. valid=false: не JSON-об'єкт, немає рядка method чи булевого error,
+    /// Не кидає. valid=false: не JSON-об'єкт, вкладення понад 32 рівні, немає рядка method чи булевого error,
     /// або присутнє поле errorCode/errorDescription/status/params чужого типу.
     static SsiResponse Parse(const std::vector<uint8_t>& frame);
 };

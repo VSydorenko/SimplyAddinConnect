@@ -1,5 +1,6 @@
 #include "../../core/pch.h"
 #include "SsiCodec.h"
+#include "../../platform/JsonDepth.h"
 
 /**
  * @file SsiCodec.cpp
@@ -31,6 +32,7 @@ SsiResponse SsiCodec::Parse(const std::vector<uint8_t>& frame) {
     SsiResponse bad;
     bad.raw.assign(frame.begin(), frame.end());
 
+    if (!JsonDepthWithin(bad.raw, kSsiMaxJsonDepth)) return bad;   // до побудови дерева
     const auto j = nlohmann::ordered_json::parse(frame.begin(), frame.end(), nullptr,
                                                  /*allow_exceptions=*/false);
     if (j.is_discarded() || !j.is_object()) return bad;

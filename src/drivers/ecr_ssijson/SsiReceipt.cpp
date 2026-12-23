@@ -1,5 +1,7 @@
 #include "../../core/pch.h"
 #include "SsiReceipt.h"
+#include "SsiCodec.h"
+#include "../../platform/JsonDepth.h"
 #include "../../helpers/ServiceTools.h"
 
 #include <nlohmann/json.hpp>
@@ -46,6 +48,11 @@ void AppendText(const std::string& text, bool center, std::size_t width,
 } // namespace
 
 std::string SsiReceiptToText(const std::string& receipt, std::size_t width) {
+    if (!JsonDepthWithin(receipt, kSsiMaxJsonDepth)) {   // до побудови дерева: рекурсія переповнила б стек
+        NEUTRAL_REPORT_WARN("SsiReceipt", "Чек із надто глибоким вкладенням пропущено, байтів: "
+                            + std::to_string(receipt.size()));
+        return {};
+    }
     const auto items = nlohmann::json::parse(receipt, nullptr, /*allow_exceptions=*/false);
     if (items.is_discarded() || !items.is_array()) return receipt;
 

@@ -91,7 +91,7 @@ void SetConnectionStateCallback(ConnectionStateCallback);
 | Клас | Файл | Канал | Ключове |
 |---|---|---|---|
 | `TransportCOM` | `Transport_COM.*` | Послідовний порт | конструктор `(portName, baud=9600, dataBits=8, parity='N', stopBits=1.0f)`; **дефолт baud 9600** — драйвер зазвичай передає свій |
-| `TransportTCP` | `Transport_TCP.*` | TCP | лише клієнт `(host, port)`; `SetTimeout(ms)` |
+| `TransportTCP` | `Transport_TCP.*` | TCP | лише клієнт `(host, port, connectTimeoutMs=10000)`; `SetTimeout(ms)`; `SetAbortiveClose` (§3.1 п.3) |
 | `TransportSpoolerRaw` | `Transport_SpoolerRaw.*` | RAW-черга спулера Windows | односпрямований друк (`LabelPrinter`); device-core не задіяний |
 
 Компонента завжди **клієнт** щодо обладнання. Власний фоновий reader живе в `DeviceSession`, тож
@@ -114,7 +114,10 @@ EXE-міст чи WebSocket-сервер (як у вендорських `generi
    переривається блокуюче читання (`shutdown(SD_BOTH)` + `closesocket` для сокета; `CancelIoEx` для
    порту), потім `join` reader-а, і лише тоді (для порту) `CloseHandle`. Читання переривається
    до `join`, щоб reader не завис у блокуючому виклику, а хендл не закривається, поки його
-   використовує якийсь потік.
+   використовує якийсь потік. Виняток — **абортивне закриття** TCP (`SetAbortiveClose`, типово
+   вимкнене): `SO_LINGER` з нулем і `closesocket` без `shutdown`, тож другий бік дістає скидання
+   (RST), а не FIN. Потрібне там, де після запиту без відповіді ОС не має права дослати байти зі
+   старого сокета; блокуюче читання перериває сам `closesocket`.
 4. **Після повернення `Close()` жоден колбек не стартує** — reader уже приєднано.
 5. **`state(false)` — рівно один раз на розрив** і лише тоді, коли перед тим доставлено
    `state(true)` (прапорець `m_upDelivered`, `exchange` дає і «up був», і «рівно раз»): невдалий
@@ -439,6 +442,13 @@ dispatcher-хука сесії. Перевірка стану йде під `m_`
 драйверів: **кликати `Start()` з кількох потоків безпечно** — рівно один викликач отримає `true`.
 `Start()` також дозволяє перезапуск із `Done`/`Error`/`Idle` (блокує лише `Running`/`Interrupting`),
 тож окремий `ResetToIdle()` перед повторним стартом не потрібен.
+
+### 7.3. `JsonDepth` — межа вкладення тексту від пристрою
+
+`src/platform/JsonDepth.h`, лише заголовок. `JsonDepthWithin(text, maxDepth)` лінійним проходом без
+рекурсії рахує відкриті об'єкти й масиви поза рядками. Драйвер кличе його **до** `nlohmann::parse`:
+JSON із десятками тисяч рівнів уміщається в звичайний кадр, а копіювання такого дерева переповнює
+стек процесу 1С. Коректність JSON функція не перевіряє.
 
 ---
 

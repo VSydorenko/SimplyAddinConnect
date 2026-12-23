@@ -1,6 +1,6 @@
 # ADR-0018: Драйвер SSI має власну машину долі операції; спільна з ПриватБанком лише форма знімка
 
-Status: accepted 2026-12-23
+Status: superseded by ADR-0020 (2026-12-23)
 Decided by: architect
 Spec: docs/specs/2026-12-18-ssi-json-acquiring-design.md §5.3.5, §5.3.6
 

@@ -23,8 +23,9 @@ public:
      * @brief Конструктор клиентского соединения
      * @param host Имя хоста или IP-адрес
      * @param port Номер порта
+     * @param connectTimeoutMs Дедлайн неблокуючого connect у мілісекундах
      */
-    TransportTCP(const std::string& host, int port);
+    TransportTCP(const std::string& host, int port, int connectTimeoutMs = CONNECT_TIMEOUT_MS);
 
     /**
      * @brief Деструктор
@@ -46,6 +47,13 @@ public:
      * @return true если тайм-аут успешно установлен, false в противном случае
      */
     bool SetTimeout(int timeoutMs);
+
+    /**
+     * @brief Абортивне закриття: Close() скидає з'єднання (RST), а не закриває звичайно.
+     * @details Типово вимкнено; увімкнене діє на всі наступні Close(), доки не вимкнути. Потрібне після запиту без відповіді: звичайне закриття лишає ОС право
+     *          дослати команду зі старого сокета. Ненадіслані байти при скиданні відкидаються.
+     */
+    void SetAbortiveClose(bool on) { m_abortiveClose = on; }
 
     // Тип функции записи в сокет (тестовый шов для all-or-error / partial-write).
     using SendFn = std::function<int(SOCKET, const char*, int)>;
@@ -88,7 +96,9 @@ private:
     // Приватные переменные
     std::string m_host;
     int m_port;
+    int m_connectTimeoutMs;
     std::atomic<SOCKET> m_socket;
+    std::atomic<bool> m_abortiveClose{false};
 
     // Флаги состояния
     std::atomic<bool> m_isOpen;
