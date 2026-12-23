@@ -452,7 +452,7 @@ int main(int argc, char** argv) {
 
     // Консольний REPL іде НА ГОЛОВНОМУ ПОТОЦІ: окремий потік читання stdin довелося б будити
     // з блокуючого getline, щоб процес міг вийти, а так вихід із циклу = вихід із main.
-    // Робота емулятора при цьому в його власному потоці (TerminalEmulator::Run).
+    // Робота емулятора при цьому в його власному потоці (TestTcpServer).
     std::string line;
     while (ReadConsoleLine(std::cin, line)) {
         std::istringstream in(line);
