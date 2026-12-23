@@ -59,7 +59,6 @@ struct FakePort : IAcquiringPort {
     AcquiringResolution       finishWith;
     bool                      accepted = false;
     std::atomic<int>          pendings{ 0 };
-    std::vector<std::string>  dropped;            // позначки стертих непрочитаних результатів
     AcquiringOperation*       completeAtOnce = nullptr;   // завершити ще до повернення з OnPending
     bool                      busyInPending = false;
 
@@ -80,7 +79,6 @@ struct FakePort : IAcquiringPort {
         });
         if (completeAtOnce) worker.join();
     }
-    void OnResultDropped(const ResultEnvelope& env) override { dropped.push_back(env.payload.value("mark", "")); }
     // Фонове з'ясування дійшло кінця. false - факти відкинуто або роботу ніхто не запускав.
     bool Settle(AcquiringOperation& op, const AcquiringResolution& r) {
         if (!worker.joinable()) return false;
@@ -591,19 +589,70 @@ static void TestTarget(bool background) {   // п. 9
     }
 }
 
-// Новий Start стирає попередній результат: про непрочитаний порт дізнається, про прочитаний - ні.
+// Асинхронний результат із фактами, якого каса не прочитала, один раз зупиняє фінансову команду й звірку (п. 6).
 static void TestUnreadResult(bool background) {
-    FakePort port(background);
-    AcquiringOperation op(port);
-    const auto start = [&](const char* mark) {
-        port.perform = [mark](AcquiringIntent&, AcquiringContext&) { return Success(mark); };
-        return op.Start(Payment()) && WaitFor([&] { return op.State() == JobState::Done; });
+    const auto gateText = [](const AcquiringIntent&, const AcquiringResolution*) { return std::string("звірка"); };
+    // Доводить асинхронну операцію до кінця й результату не читає.
+    const auto leaveUnread = [](FakePort& port, AcquiringOperation& op, std::optional<AcquiringResolution> facts) {
+        port.perform = [facts](AcquiringIntent&, AcquiringContext& ctx) {
+            ctx.OnWire();
+            return AcquiringOutcome::Known(facts ? ResultEnvelope::Ok() : ResultEnvelope::Fail("BANK_DECLINED", ""), facts);
+        };
+        op.SetRequestId("unread");
+        const bool done = op.Start(Payment("7.00")) && WaitFor([&] { return op.State() == JobState::Done; });
+        port.perform = [](AcquiringIntent&, AcquiringContext&) { return Success(); };
+        return done;
     };
-    const bool unread = start("не прочитано") && start("прочитано");
-    ResultEnvelope env;
-    const bool read = op.TryGetResult(env) && start("останній");
-    CHECK(unread && read && port.dropped == std::vector<std::string>{ "не прочитано" },
-          "Стертий результат: OnResultDropped - лише для непрочитаного");
+    const auto isUnread = [](const ResultEnvelope& env) {
+        const Json o = OutcomeOf(env);
+        return IsUnknown(env, "resolved") && o["reason"] == "" && o["intent"]["requestId"] == "unread"
+            && o["intent"]["amount"] == "7.00" && o["intent"]["operationNumber"] == "N-1"
+            && o["facts"] == Approved().facts && GenerationOf(env) == 1;
+    };
+
+    const struct { const char* name; std::function<ResultEnvelope(AcquiringOperation&, int& plain)> call; } entries[] = {
+        { "Run", [](AcquiringOperation& op, int&) { return op.Run(Payment()); } },
+        { "Start", [](AcquiringOperation& op, int&) {
+            return op.Start(Payment()) ? WaitResult(op) : ResultEnvelope::Fail("NOT_STARTED", ""); } },
+        { "звірка", [&](AcquiringOperation& op, int& plain) {
+            return op.RunPlain([&](const AcquiringContext&) { ++plain; return ResultEnvelope::Ok(); }, gateText); } } };
+    for (const auto& entry : entries) {
+        const std::string how = std::string(" (") + entry.name + ")";
+        FakePort port(background);
+        AcquiringOperation op(port);
+        int plain = 0;
+        const bool unread = leaveUnread(port, op, Approved());
+        const ResultEnvelope held = entry.call(op, plain);
+        CHECK(unread && isUnread(held) && port.performs == 1 && plain == 0 && port.pendings == 0,
+              "Незабраний результат: 17 з його фактами, нової команди немає" + how);
+        CHECK(entry.call(op, plain).ok && port.performs + plain == 2, "Незабраний результат: наступна команда проходить" + how);
+    }
+    {
+        FakePort port(background);
+        AcquiringOperation op(port);
+        const bool unread = leaveUnread(port, op, Approved());
+        CHECK(unread && isUnread(op.Inquire()) && op.Run(Payment()).ok, "Незабраний результат: Inquire віддає факти, гейт відкрито");
+    }
+    {
+        // Відповідь 17 асинхронної команди теж не прочитано: факти й далі не віддано.
+        FakePort port(background);
+        AcquiringOperation op(port);
+        const bool unread = leaveUnread(port, op, Approved()) && op.Start(Payment())
+            && WaitFor([&] { return op.State() == JobState::Done; });
+        CHECK(unread && isUnread(op.Run(Payment())) && port.performs == 1, "Незабраний результат: непрочитане 17 гейта не знімає");
+    }
+    {
+        FakePort port(background);
+        AcquiringOperation op(port);
+        const bool read = leaveUnread(port, op, Approved()) && WaitResult(op).ok;
+        CHECK(read && StateOf(op.Inquire()) == "none" && op.Run(Payment()).ok, "Прочитаний результат: знімка немає, гейт відкрито");
+    }
+    {
+        FakePort port(background);
+        AcquiringOperation op(port);
+        const bool refused = leaveUnread(port, op, std::nullopt);
+        CHECK(refused && op.Run(Payment()).ok && StateOf(op.Inquire()) == "none", "Непрочитана відмова нічого не зупиняє");
+    }
 }
 
 // Форма знімка: ключі верхнього рівня й типи - як у живого драйвера ПриватБанку.

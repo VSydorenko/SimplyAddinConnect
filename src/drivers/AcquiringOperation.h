@@ -38,13 +38,17 @@ struct AcquiringOutcome {
     bool                               known = false;
     ResultEnvelope                     envelope;      ///< лише для відомого результату
     std::string                        reason;        ///< чому доля невідома; "" - одразу з'ясовано
-    std::optional<AcquiringResolution> resolution;    ///< доля невідома, але факти вже є
+    /// Факти. Доля невідома - вони вже є. Результат відомий - гроші рухались або могли рухатись: доки каса
+    /// такого асинхронного результату не прочитала, гейт закритий. Однозначна відмова розв'язки не має.
+    std::optional<AcquiringResolution> resolution;
     std::string                        description;   ///< текст для касира; "" - загальний текст класу
 
-    static AcquiringOutcome Known(ResultEnvelope env) {
+    static AcquiringOutcome Known(ResultEnvelope env,
+                                  std::optional<AcquiringResolution> resolution = std::nullopt) {
         AcquiringOutcome o;
         o.known = true;
         o.envelope = std::move(env);
+        o.resolution = std::move(resolution);
         return o;
     }
     static AcquiringOutcome Unknown(std::string reason,
@@ -108,9 +112,6 @@ public:
     virtual void OnPending(std::uint64_t generation, const AcquiringIntent& intent) {
         (void)generation; (void)intent;
     }
-    /// Нова асинхронна операція стерла результат попередньої, якого каса не прочитала. Рівно раз на результат,
-    /// у потоці нової операції, до її гейта; слот зайнято. Гейта це не змінює: тут драйвер лише лишає слід.
-    virtual void OnResultDropped(const ResultEnvelope& envelope) { (void)envelope; }
     /// Дані знімка. Мережею не ходити. Може йти ПАРАЛЕЛЬНО з Perform і з дією Close(exclusive):
     /// Inquire слота не чекає.
     /// resolution == nullptr - доля ще не з'ясована.
@@ -144,7 +145,7 @@ public:
     /// Фінансова команда, синхронно.
     ResultEnvelope Run(AcquiringIntent intent);
     /// Фінансова команда в робочому потоці. false - слот зайнятий або потік не стартував;
-    /// ідентифікатор запиту спожито в обох випадках. Стирає попередній результат (див. OnResultDropped).
+    /// ідентифікатор запиту спожито в обох випадках. Стирає попередній результат; непрочитані факти лишаються у знімку.
     bool Start(AcquiringIntent intent);
     /// Текст гейта про попередню операцію; resolution == nullptr - ще невідомо.
     using GateTextFn = std::function<std::string(const AcquiringIntent&, const AcquiringResolution*)>;
@@ -163,10 +164,10 @@ public:
 
     /// Стан і результат останньої АСИНХРОННОЇ операції; синхронні команди їх не чіпають.
     JobState State() const;
-    /// Прочитаний тут результат вважається відданим касі (див. delivered_).
+    /// Прочитаний тут результат вважається відданим касі: кликати, лише щоб віддати його їй.
     bool TryGetResult(ResultEnvelope& out) const;
 
-    /// Знімок долі. Слот вільний і доля невідома - ще й одна спроба з'ясування.
+    /// Знімок долі або факти незабраного результату. Слот вільний і доля невідома - ще й одна спроба з'ясування.
     ResultEnvelope Inquire();
 
     /// Факти з фонового з'ясування. false - відкинуто: інше покоління або доля вже відома.
@@ -193,8 +194,9 @@ private:
     };
     /// Відповідь разом із поколінням розв'язки, яку вона несе касі (0 - не несе).
     struct Reply {
-        ResultEnvelope envelope;
-        std::uint64_t  delivers = 0;
+        ResultEnvelope          envelope;
+        std::uint64_t           delivers = 0;
+        std::optional<Snapshot> facts;   ///< відомий результат із розв'язкою; покоління ще не має
     };
 
     bool AcquireSlot();
@@ -205,9 +207,11 @@ private:
     std::optional<Reply> HoldAtGate(const std::string& currentTarget, const GateTextFn& gateText);
     Reply Execute(AcquiringIntent& intent);
     void NotifyPending(std::uint64_t generation, const AcquiringIntent& intent);
-    void NotifyDropped(const ResultEnvelope& envelope);
     void ResolveOnce(const std::string& currentTarget, std::chrono::milliseconds limit);
     bool ApplyResolution(std::uint64_t generation, AcquiringResolution resolution);
+    /// Факти асинхронного результату, якого каса не прочитала, стають знімком «з'ясовано, не віддано».
+    /// Кликати перед кожним питанням до знімка й перед стиранням asyncReply_.
+    void PromoteUnread();
     Snapshot CopySnapshot() const;
     Reply DescribeOutcome(const Snapshot& s);
     std::string SafeGateText(const Snapshot& s, const GateTextFn& gateText);
@@ -228,8 +232,8 @@ private:
     /// зняло б його мовчки, і каса провела б другу оплату, не дізнавшись про першу.
     mutable bool            delivered_ = false;
     JobState                asyncState_ = JobState::Idle;
-    Reply                   asyncReply_;
-    mutable bool            asyncUnread_ = false;   ///< asyncReply_ готовий, а TryGetResult його ще не віддав
+    /// Його facts є, лише доки результат не прочитано й не перенесено у знімок.
+    mutable Reply           asyncReply_;
 
     /// Лише робочий потік: стан і результат - вище, бо їх треба міняти разом зі слотом.
     /// Доступ - лише для власника слота.
