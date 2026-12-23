@@ -137,6 +137,27 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
+# Емулятор термінала SSI JSON (спека SSI §5.5): самотест проти фікстур tests/data/ssi і
+# консольний exe для ручних прогонів. Кадр свій - драйверні об'єкти свідомо НЕ лінкуються.
+# ---------------------------------------------------------------------------
+add_executable(ssi_emulator_selftest ssi_emulator_selftest.cpp support/SsiTerminalEmulator.cpp
+    support/TestTcpServer.cpp)
+add_executable(ssi_terminal_emulator ssi_terminal_emulator_main.cpp support/SsiTerminalEmulator.cpp
+    support/TestTcpServer.cpp)
+foreach(_target ssi_emulator_selftest ssi_terminal_emulator)
+    set_target_properties(${_target} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+        OUTPUT_NAME "${_target}${_TEST_ARCH_SUFFIX}")
+    target_include_directories(${_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${NLOHMANN_JSON_INCLUDE_DIR})
+    target_compile_definitions(${_target} PRIVATE _WINDOWS UNICODE _UNICODE)
+    target_link_libraries(${_target} PRIVATE ws2_32)
+    if(MSVC)
+        target_compile_options(${_target} PRIVATE /utf-8)
+    endif()
+endforeach()
+target_compile_definitions(ssi_emulator_selftest PRIVATE
+    SSI_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/ssi")
+
+# ---------------------------------------------------------------------------
 # acquiring_operation_selftest — правила життєвого циклу фінансової операції на підставних
 # портах (без UAPKI, без мережі). Драйвер ECRPrivatJSON тут лише еталон форми знімка.
 # ---------------------------------------------------------------------------
