@@ -29,6 +29,7 @@ int main() {
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -158,6 +159,133 @@ static bool callFunc(IComponentBase* comp, long idx,
         retBool = ret.bVal;
     }
     return ok;
+}
+
+// ==================== вихідні реквізити повернення й скасування (ADR-0017) ====================
+// Крізь DLL, на обох ревізіях: позиції трьох вхідних параметрів, пріоритет і одноразовість сеттера.
+// ПриватБанк на дріт кладе лише rrn, тож позиції НомерЧека й КодАвторизации доводить СУПЕРЕЧНІСТЬ:
+// чуже значення в сеттері дає 12 лише тоді, коли фасад прочитав саме цей параметр.
+static void TestOriginalRef(GetClassObjectPtr getClass, DestroyObjectPtr destroy, TerminalEmulator& emu, int rev) {
+    const std::string tag = "L3-ref" + std::to_string(rev) + ": ";
+    auto check = [&](bool ok, const std::string& what) { CHECK(ok, (tag + what).c_str()); };
+
+    std::mutex m; int refunds = 0; std::string wireRrn;
+    emu.OnRequest("Refund", [&](const json& q) {
+        std::lock_guard<std::mutex> lk(m);
+        ++refunds;
+        wireRrn = q.contains("params") ? q["params"].value("rrn", std::string{}) : std::string{};
+        return std::string(R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"78","rrn":"9","amount":"1.00"},"error":false})");
+    });
+    emu.OnRequest("Purchase", [](const json&) {
+        return std::string(R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"77","amount":"1.00"},"error":false})");
+    });
+    auto wire = [&] { std::lock_guard<std::mutex> lk(m); return std::make_pair(refunds, wireRrn); };
+
+    IComponentBase* bpo = nullptr;
+    getClass(rev == 3004 ? L"ECRPrivatBPO3004" : L"ECRPrivatBPO4000", &bpo);
+    if (!bpo) { check(false, "компонента створена"); return; }
+    HostConnect conn; HostMemoryManager mem;
+    bpo->Init((void*)&conn);
+    bpo->setMemManager((void*)&mem);
+
+    auto call = [&](const wchar_t* name, const std::vector<std::string>& args) {
+        bool rb = false; std::string rs; bool gs = false;
+        callFunc(bpo, bpo->FindMethod(name), args, rb, rs, gs);
+        return rb;
+    };
+    call(L"SetParameter", { "EquipmentType", "ЭквайринговыйТерминал" });
+    call(L"SetParameter", { "TransportKind", "tcp" });
+    call(L"SetParameter", { "Host", "127.0.0.1" });
+    call(L"SetParameter", { "Port", std::to_string(emu.Port()) });
+    std::string id;
+    {
+        tVariant p, ret; tVarInit(&p); tVarInit(&ret);
+        bpo->CallAsFunc(bpo->FindMethod(L"Connect"), &ret, &p, 1);
+        if (p.vt == VTYPE_PWSTR && p.pwstrVal) {
+            id = u16to8(reinterpret_cast<const wchar_t*>(p.pwstrVal), p.wstrLen);
+            free(p.pwstrVal);
+        }
+        check(ret.vt == VTYPE_BOOL && ret.bVal && !id.empty(), "Подключить");
+    }
+    // Кириличне ім'я: /utf-8 під контролем.
+    check(bpo->FindMethod(L"УстановитьРеквизитыИсходнойОперации") >= 0, "сеттер зареєстровано");
+
+    enum Kind { Pay, Refund, Void };
+    // Платіжний метод за розкладкою ревізії; повертає Булево методу.
+    auto cmd = [&](Kind k, const std::string& dev, const std::string& receipt, const std::string& rrn, const std::string& auth) {
+        const wchar_t* name = k == Pay ? L"PayByPaymentCard" : k == Refund ? L"ReturnPaymentByPaymentCard" : L"CancelPaymentByPaymentCard";
+        const int n = rev == 3004 ? 7 : k == Void ? 10 : 9;
+        const int amount = rev == 3004 ? 2 : 3;
+        const int first = rev == 3004 ? 3 : k == Void ? 6 : 5;   // НомерЧека; далі RRN і код авторизації
+        tVariant p[10];
+        for (auto& v : p) tVarInit(&v);
+        auto put = [&](int i, const std::string& s) {
+            if (s.empty()) return;                               // як 1С: незаповнений параметр - VTYPE_EMPTY
+            const std::wstring w = u8to16(s);
+            p[i].vt = VTYPE_PWSTR;
+            p[i].pwstrVal = (WCHAR_T*)malloc((w.size() + 1) * sizeof(wchar_t));
+            memcpy(p[i].pwstrVal, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+            p[i].wstrLen = (uint32_t)w.size();
+        };
+        put(0, dev); put(first, receipt); put(first + 1, rrn); put(first + 2, auth);
+        p[amount].vt = VTYPE_R8; p[amount].dblVal = 1.00;
+        tVariant ret; tVarInit(&ret);
+        bpo->CallAsFunc(bpo->FindMethod(name), &ret, p, n);
+        for (auto& v : p) if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+        return ret.vt == VTYPE_BOOL && ret.bVal;
+    };
+    auto lastError = [&] {
+        tVariant ep, eret; tVarInit(&ep); tVarInit(&eret);
+        bpo->CallAsFunc(bpo->FindMethod(L"GetLastError"), &eret, &ep, 1);
+        if (ep.vt == VTYPE_PWSTR && ep.pwstrVal) free(ep.pwstrVal);
+        return eret.vt == VTYPE_I4 ? (long)eret.lVal : -100L;
+    };
+    auto set = [&](const std::string& j) { return call(L"SetOriginalRef", { j }); };
+
+    for (Kind k : { Refund, Void }) {
+        const std::string what = k == Refund ? "повернення" : "скасування";
+        // Параметр БПО порожній - RRN дає сеттер.
+        check(set(R"({"rrn":"R-SET","approvalCode":"A1","invoiceNumber":"000077"})"), what + ": сеттер прийняв JSON");
+        check(cmd(k, id, "", "", "") && wire().second == "R-SET", what + ": порожній RRN узято із сеттера");
+        // Одноразовість: друга команда без сеттера лишається без RRN.
+        int before = wire().first;
+        if (k == Void)
+            check(!cmd(k, id, "", "", "") && lastError() == 12 && wire().first == before,
+                  what + ": сеттер одноразовий; порожній RRN -> 12, на дроті нічого");
+        else   // повернення без RRN протокол не забороняє: іде на дріт, але вже без значення сеттера
+            check(cmd(k, id, "", "", "") && wire().second.empty(), what + ": сеттер одноразовий");
+        // Однакові значення в обох джерелах - не суперечність.
+        set(R"({"rrn":"R1","approvalCode":"A1","invoiceNumber":"77"})");
+        check(cmd(k, id, "77", "R1", "A1") && wire().second == "R1", what + ": однакові реквізити проходять");
+        // Кожен параметр читається зі своєї позиції: розбіжність в одному полі -> 12, на дроті нічого.
+        for (const char* j : { R"({"rrn":"X"})", R"({"approvalCode":"X"})", R"({"invoiceNumber":"X"})" }) {
+            set(j);
+            before = wire().first;
+            check(!cmd(k, id, "77", "R1", "A1") && lastError() == 12 && wire().first == before,
+                  what + ": суперечність " + j + " -> 12, на дроті нічого");
+        }
+        // Команда, відбита CheckDeviceId, сеттер спалює: до чужої команди він не доживає.
+        set(R"({"rrn":"STALE"})");
+        check(!cmd(k, "НЕ-ТОЙ", "", "", "") && lastError() == 1, what + ": чужий ИДУстройства відбито");
+        check(cmd(k, id, "", "R1", "") && wire().second == "R1", what + ": відбита команда сеттер спалила");
+    }
+    // Оплата теж спалює.
+    set(R"({"rrn":"STALE"})");
+    check(cmd(Pay, id, "", "", ""), "оплата проходить");
+    check(cmd(Refund, id, "", "R1", "") && wire().second == "R1", "оплата сеттер спалила");
+    // Непридатний JSON: Ложь, попереднє значення скинуто, lastError не змінено.
+    set(R"({"rrn":"STALE"})");
+    check(lastError() == 0 && !set("{не json") && !set(R"({"invoiceNumber":77})") && lastError() == 0,
+          "непридатний JSON -> Ложь, lastError не чіпає");
+    check(cmd(Refund, id, "", "R1", "") && wire().second == "R1", "непридатний JSON скидає попереднє значення");
+    // Асинхронне повернення: суперечність до дроту.
+    set(R"({"rrn":"X"})");
+    const int before = wire().first;
+    check(!call(L"StartRefund", { "1.00", "R1" }) && lastError() == 12 && wire().first == before,
+          "НачатьВозврат: суперечність -> 12, на дроті нічого");
+
+    call(L"Disconnect", { id });
+    destroy(&bpo);
 }
 
 int main() {
@@ -1323,6 +1451,9 @@ int main() {
             pDestroyObject(&bpo);
         }
     }
+
+    TestOriginalRef(pGetClassObject, pDestroyObject, emu, 3004);
+    TestOriginalRef(pGetClassObject, pDestroyObject, emu, 4000);
 
     // 9) Прибирання: знищити об'єкт компоненти й вивантажити DLL.
     pDestroyObject(&comp);

@@ -33,14 +33,23 @@ protected:
 
     // ---- операції для платіжних методів ревізійного шару ----
     ResultEnvelope RunPurchase(double amount);
-    ResultEnvelope RunRefund(double amount, const std::string& rrn);
+    ResultEnvelope RunRefund(double amount, const OriginalRef& orig);
     /// Скасування. Якщо протокол має ВЛАСНУ операцію void — вона й правильна.
     /// Немає — за параметром `VoidAsRefund` (дефолт увімкнено) скасування виконується
-    /// ПОВЕРНЕННЯМ за RRN; вимкнений параметр → чесна відмова (§2.3.1 контракту).
+    /// ПОВЕРНЕННЯМ з тим самим OriginalRef; вимкнений параметр → чесна відмова (§2.3.1 контракту).
     /// ⚠️ void і refund мають різну банківську семантику: void скасовує до звірки й
     /// сліду не лишає, refund створює зворотну транзакцію. Тому це видиме
     /// налаштування, а не зашите рішення.
-    ResultEnvelope RunVoid(double amount, const std::string& rrn);
+    ResultEnvelope RunVoid(double amount, const OriginalRef& orig);
+
+    // ---- вихідні реквізити (ADR-0017) ----
+    /// Забрати значення сеттера УстановитьРеквизитыИсходнойОперации. Кличе КОЖЕН фінансовий метод
+    /// ПЕРШИМ рядком, до CheckDeviceId: відбита команда теж спалює значення. Інакше воно дожило б до
+    /// чужої команди й скасувало б не ту операцію.
+    OriginalRef TakeOriginalRef();
+    /// Звести сеттер із вхідними параметрами команди: порожнє поле береться з іншого джерела. Обидва
+    /// непорожні й різні - false і BAD_INPUT у lastError: каса не знає, на яку операцію посилається.
+    bool ResolveOriginalRef(const OriginalRef& fromSetter, OriginalRef fromCommand, OriginalRef& out);
     ResultEnvelope RunEmergencyVoid();
     ResultEnvelope RunDayTotals();
     /// Відмова «операція не підтримується обладнанням» у формі, якої вимагає ІТС §1.3.
@@ -76,4 +85,5 @@ private:
     /// RunOnTarget розрізняє «перевіряю живий канал» і «параметри вже вказують на інше
     /// обладнання». Порожній = підключення не було.
     std::string activeTarget_;
+    OriginalRef pendingOriginalRef_;   ///< від сеттера до входу наступного фінансового методу
 };

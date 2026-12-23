@@ -1611,6 +1611,8 @@ struct FakeAcquiringState {
     ResultEnvelope voidResult = AcquiringUnsupported("Скасування");
     int voidCalls = 0;
     int refundCalls = 0;
+    OriginalRef voidRef, refundRef;      ///< що саме дійшло до драйвера
+    std::string requestId;               ///< останнє значення SetRequestId
 };
 
 class FakeAcquiring : public IAcquiringDriver {
@@ -1629,12 +1631,15 @@ public:
         return "fake://void-probe";   // ціль фіксована: тест перевіряє RunVoid, не ProbeDevice
     }
     ResultEnvelope Probe() override { return ResultEnvelope::Ok(); }
-    ResultEnvelope Void(double, const std::string&) override {
+    ResultEnvelope Void(double, const OriginalRef& orig) override {
         ++s_->voidCalls;
+        s_->voidRef = orig;
         return s_->voidResult;
     }
-    ResultEnvelope Refund(double, const std::string&) override {
+    void SetRequestId(const std::string& id) override { s_->requestId = id; }
+    ResultEnvelope Refund(double, const OriginalRef& orig) override {
         ++s_->refundCalls;
+        s_->refundRef = orig;
         return ResultEnvelope::Ok({ { "rrn", "R-1" } });
     }
 private:
@@ -1646,7 +1651,8 @@ private:
 class VoidProbeFacade : public AcquiringFacadeBase {
 public:
     explicit VoidProbeFacade(FakeAcquiringState* s) : s_(s) {}
-    using AcquiringFacadeBase::RunVoid;   // відкриваємо protected-метод для тесту
+    using AcquiringFacadeBase::RunVoid;   // відкриваємо protected-методи для тесту
+    using AcquiringFacadeBase::ResolveOriginalRef;
 protected:
     int InterfaceRevision() const override { return 3004; }
     std::unique_ptr<IAcquiringDriver> MakeDriver() const override {
@@ -1664,17 +1670,21 @@ static void TestVoidFallbackOnlyOnUnsupported() {
         FakeAcquiringState st;
         st.voidResult = AcquiringUnsupported("Скасування");
         VoidProbeFacade f(&st);
-        ResultEnvelope r = f.RunVoid(100.50, "555000111");
+        ResultEnvelope r = f.RunVoid(100.50, OriginalRef{ "555000111", "A1", "77" });
         CHECK(r.ok, "Void=UNSUPPORTED + VoidAsRefund -> скасування виконано поверненням");
         CHECK(st.voidCalls == 1 && st.refundCalls == 1,
               "Void=UNSUPPORTED -> Void спитано, Refund викликано рівно раз");
+        CHECK(st.voidRef.rrn == "555000111" && st.voidRef.approvalCode == "A1" && st.voidRef.invoiceNumber == "77",
+              "Void отримав усі три вихідні реквізити");
+        CHECK(st.refundRef.rrn == "555000111" && st.refundRef.approvalCode == "A1" && st.refundRef.invoiceNumber == "77",
+              "відкатний Refund отримав той самий OriginalRef");
     }
     // 2) TIMEOUT: термінал МІГ скасувати. Відкату бути НЕ МОЖЕ — інакше подвійний рух грошей.
     {
         FakeAcquiringState st;
         st.voidResult = ResultEnvelope::Fail("TIMEOUT", "Термінал не відповів");
         VoidProbeFacade f(&st);
-        ResultEnvelope r = f.RunVoid(100.50, "555000111");
+        ResultEnvelope r = f.RunVoid(100.50, OriginalRef{ "555000111", "A1", "77" });
         CHECK(!r.ok && r.code == "TIMEOUT", "Void=TIMEOUT -> відмова з тим самим кодом");
         CHECK(st.refundCalls == 0, "Void=TIMEOUT -> Refund НЕ викликано (подвійний рух грошей)");
     }
@@ -1683,11 +1693,27 @@ static void TestVoidFallbackOnlyOnUnsupported() {
         FakeAcquiringState st;
         st.voidResult = ResultEnvelope::Fail(code, "Збій зв'язку");
         VoidProbeFacade f(&st);
-        ResultEnvelope r = f.RunVoid(100.50, "555000111");
+        ResultEnvelope r = f.RunVoid(100.50, OriginalRef{ "555000111", "A1", "77" });
         const std::string name =
             std::string("Void=") + code + " -> відмова без відкату на повернення";
         CHECK(!r.ok && r.code == code && st.refundCalls == 0, name.c_str());
     }
+}
+
+// Зведення сеттера з параметрами команди (ADR-0017): порожнє береться з іншого джерела, різні - відмова.
+static void TestResolveOriginalRef() {
+    FakeAcquiringState st;
+    st.requestId = "id-1";
+    VoidProbeFacade f(&st);
+    OriginalRef out;
+    CHECK(f.ResolveOriginalRef({ "", "A1", "77" }, { "R1", "", "77 " }, out)
+              && out.rrn == "R1" && out.approvalCode == "A1" && out.invoiceNumber == "77 ",
+          "реквізити: порожні поля доповнено, крайні пробіли - не суперечність");
+    CHECK(st.requestId == "id-1", "реквізити: вдале зведення ИдентификаторЗапроса не чіпає");
+    out = OriginalRef{};
+    CHECK(!f.ResolveOriginalRef({ "R2", "", "" }, { "R1", "", "" }, out) && out.rrn.empty(),
+          "реквізити: різні непорожні значення - відмова");
+    CHECK(st.requestId.empty(), "реквізити: відмова гасить ИдентификаторЗапроса, до чужої команди він не доживе");
 }
 
 // Під Pending друга оплата не йде на дріт; після Resolved гейт знято.
@@ -2153,6 +2179,7 @@ int main() {
     TestStoppedIsTrigger();
     TestFacadeSmoke();
     TestVoidFallbackOnlyOnUnsupported();
+    TestResolveOriginalRef();
     TestGateBlocksSecondPurchase();
     TestGateBeforeReconnecting();
     TestGateConsumesRequestId();
