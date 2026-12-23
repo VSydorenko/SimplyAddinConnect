@@ -227,6 +227,35 @@ target_include_directories(driver_ecr_privatjson_component PRIVATE
 target_compile_definitions(driver_ecr_privatjson_component PRIVATE _WINDOWS UNICODE _UNICODE)
 add_dependencies(driver_ecr_privatjson_component base_component spdlog nlohmann_json wire_component transport_component helpers_component)
 
+## @var driver_ecr_ssijson_component
+## @brief Драйвер SSI ECR JSON: кадрувальник, кодек, класифікатор, суми, чек.
+## @note Уся SSI-специфіка; у фінальну DLL поки не входить (лише selftest).
+add_library(driver_ecr_ssijson_component OBJECT
+    src/drivers/ecr_ssijson/SsiFramer.h
+    src/drivers/ecr_ssijson/SsiFramer.cpp
+    src/drivers/ecr_ssijson/SsiCodec.h
+    src/drivers/ecr_ssijson/SsiCodec.cpp
+    src/drivers/ecr_ssijson/SsiClassifier.h
+    src/drivers/ecr_ssijson/SsiClassifier.cpp
+    src/drivers/ecr_ssijson/SsiMoney.h
+    src/drivers/ecr_ssijson/SsiReceipt.h
+    src/drivers/ecr_ssijson/SsiReceipt.cpp
+)
+set_target_properties(driver_ecr_ssijson_component PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(driver_ecr_ssijson_component PRIVATE
+    include
+    ${CMAKE_SOURCE_DIR}
+    src
+    ${SPDLOG_INCLUDE_DIR}
+    ${NLOHMANN_JSON_INCLUDE_DIR}
+)
+target_compile_definitions(driver_ecr_ssijson_component PRIVATE _WINDOWS UNICODE _UNICODE)
+add_dependencies(driver_ecr_ssijson_component base_component spdlog nlohmann_json helpers_component)
+
 ## @var driver_label_printer_component
 ## @brief Драйвер принтера етикеток (ZPL): модель/одиниці, генератор ZPL (LabelZplGenerator),
 ##        растр GDI+ (LabelRaster), ^GF-енкодер (GfEncoder), штрихкоди (BarcodeZpl),
