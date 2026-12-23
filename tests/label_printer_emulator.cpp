@@ -3,7 +3,7 @@
 // байти у stdout доти, доки не Ctrl-C. Аналог ecr_terminal_emulator_main.cpp.
 // pch НЕ підключаємо (правило tests/).
 #include "support/LabelEmulator.h"
-#include <windows.h>                 // SetConsoleOutputCP (winsock2 уже підключено вище)
+#include <windows.h>                 // SetConsoleOutputCP
 #include <cstdio>
 #include <cstdlib>
 #include <string>
