@@ -73,7 +73,7 @@ void TerminalEmulator::Serve(TestTcpConnection& connection) {
                 if (buffer.empty()) { leading.push_back('\0'); continue; }
                 const std::string wire = leading + buffer + '\0';
                 WriteTranscript(connectionNo, wire);
-                if (observer_) observer_(wire);
+                if (observer_) observer_(connectionNo, wire);
                 workers.emplace_back([this, &connection, frame = buffer] { HandleFrame(connection, frame); });
                 buffer.clear();
                 leading.clear();

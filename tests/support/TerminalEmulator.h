@@ -36,9 +36,9 @@ public:
     /// і зник». Без цього сценарій «Ping-відповідь + негайний обрив» недетермінований.
     void DropAfterNextResponse() { dropAfterResponse_.store(true); }
 
-    /// Спостерігач кадрів клієнта: байти як на дроті (з провідними й кінцевим 0x00) у порядку читання.
-    /// Кличеться з потоку читання ДО responder-а; ставити ДО Start().
-    using FrameObserver = std::function<void(const std::string& bytes)>;
+    /// Спостерігач кадрів клієнта: байти як на дроті (з провідними й кінцевим 0x00) у порядку читання;
+    /// connection - номер прийнятого з'єднання від 1 (межі сесій драйвера). Кличеться з потоку читання ДО responder-а; ставити ДО Start().
+    using FrameObserver = std::function<void(int connection, const std::string& bytes)>;
     void SetFrameObserver(FrameObserver observer) { observer_ = std::move(observer); }
 
     /// Назва сценарію для одноразового запису кадрів усіх емуляторів процесу у файл зі змінної

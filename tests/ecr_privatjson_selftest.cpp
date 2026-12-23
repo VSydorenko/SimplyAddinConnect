@@ -2132,10 +2132,11 @@ static void TestMerchantCheck() {
 // ==================== Транскрипт «кадр <-> подія» (план #100, задача 1) ====================
 //
 // Еталон знято на драйвері ДО переведення на клас AcquiringOperation: для кас, що вже працюють, це
-// доказ, що на дроті й у подіях нічого не змінилось. Рядки: "W" - кадр драйвера (байти повністю),
+// доказ, що на дроті й у подіях нічого не змінилось. Рядки: "W cN" - кадр драйвера (байти повністю) у
+// N-му з'єднанні,
 // "E" - подія 1С зі станом СостояниеОперации в її мить (ready - готовність результату, читається лише
 // в події result і лише поки операція триває), "R" - що повернув виклик. Час замінено на <T>, поспіль
-// однакові getLastStatMsgCode згорнуто. Подія connection(dropped) іде з dispatcher-потоку й порядку
+// тотожні рядки опитування getLastStatMsgCode згорнуто (крок опитування перевіряється окремо). Подія connection(dropped) іде з dispatcher-потоку й порядку
 // щодо інших рядків код не задає - вона в окремій доріжці після "--". Паузи на дроті - нижня межа.
 
 namespace {
@@ -2145,8 +2146,8 @@ struct Transcript {
     EmuBase st;
     std::mutex m;
     std::vector<std::string> lines, side;
-    std::vector<std::chrono::steady_clock::time_point> arrivals;
-    bool pollWritten = false;
+    std::vector<std::chrono::steady_clock::time_point> arrivals, pollArrivals;
+    std::string lastPoll;                 ///< останній записаний рядок опитування (під m)
     std::atomic<int> statuses{ 0 }, outcomes{ 0 }, polls{ 0 };
     EcrPrivatJsonDriver drv;          // останнім: руйнується першим, доки живі поля обробників
 
@@ -2166,19 +2167,20 @@ struct Transcript {
 
     Transcript() {
         BaseHandlers(emu, st);
-        emu.SetFrameObserver([this](const std::string& bytes) {
+        emu.SetFrameObserver([this](int connection, const std::string& bytes) {
             const auto now = std::chrono::steady_clock::now();
-            std::string line = "W ";
+            std::string line = "W c" + std::to_string(connection) + " ";
             for (const char c : bytes) { if (c == 0) line += "\\0"; else line += c; }
             const bool poll = line.find("\"getLastStatMsgCode\"") != std::string::npos;
             std::lock_guard<std::mutex> lk(m);
             arrivals.push_back(now);
             if (poll) {
+                pollArrivals.push_back(now);   // до згортання: кожне опитування
                 polls.fetch_add(1);
-                if (pollWritten) return;       // подія status між двома опитуваннями серію не рве
-                pollWritten = true;
+                if (line == lastPoll) return;  // подія status між двома опитуваннями серію не рве
+                lastPoll = line;
             } else {
-                pollWritten = false;
+                lastPoll.clear();
             }
             lines.push_back(line);
         });
@@ -2196,7 +2198,7 @@ struct Transcript {
                 std::lock_guard<std::mutex> lk(m);
                 if (ev == "connection" && data.find("\"dropped\"") != std::string::npos) side.push_back(line);
                 else {
-                    if (ev != "status") pollWritten = false;
+                    if (ev != "status") lastPoll.clear();
                     lines.push_back(line);
                 }
             }
@@ -2212,12 +2214,42 @@ struct Transcript {
     void Returned(const char* what, const ResultEnvelope& env) {
         const std::string line = std::string("R ") + what + " " + Stable(env.ToJson().dump());
         std::lock_guard<std::mutex> lk(m);
-        pollWritten = false;
+        lastPoll.clear();
         lines.push_back(line);
     }
 
     // Відновлення після обриву/таймауту дійшло кінця: другий Ping прийнято й зв'язок Ready.
     bool Recovered() { return WaitFor([&]{ return st.pings.load() >= 2 && drv.IsReady(); }, 20000); }
+
+    // Виклик вкладається в межу: загублений timeoutMs (120 с) чи чекання там, де мав бути RejectBoth.
+    template <class F>
+    void ReturnedWithin(const char* name, const char* what, long long limitMs, F call) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const ResultEnvelope env = call();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("    %s: call took %lld ms\n", name, static_cast<long long>(ms));
+        CHECK(ms < limitMs, (std::string("Wire[") + name + "]: виклик " + what + " коротший за "
+                             + std::to_string(limitMs) + " мс").c_str());
+        Returned(what, env);
+    }
+
+    // Крок опитування статусу: усі сусідні опитування сценарію. Кличе сценарій з однією довгою операцією.
+    void CheckPollStep(const char* name) {
+        std::vector<std::chrono::steady_clock::time_point> at;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            at = pollArrivals;
+        }
+        long long lo = 1000000, hi = 0;
+        for (std::size_t i = 1; i < at.size(); ++i) {
+            const long long gap = std::chrono::duration_cast<std::chrono::milliseconds>(at[i] - at[i - 1]).count();
+            if (gap < lo) lo = gap;
+            if (gap > hi) hi = gap;
+        }
+        std::printf("    %s: polls %zu, step %lld..%lld ms\n", name, at.size(), lo, hi);
+        CHECK(at.size() >= 3 && lo >= 400 && hi <= 1500,
+              (std::string("Wire[") + name + "]: щонайменше 3 опитування з кроком 400..1500 мс").c_str());
+    }
 
     void Finish(const char* name, const std::string& expected) {
         // Окрема доріжка - зріз ДО Disconnect: чи встигне dispatcher віддати dropped під час зупинки
@@ -2242,15 +2274,15 @@ struct Transcript {
             if (gap < minGap) minGap = gap;
         }
         std::printf("    %s: min gap %lld ms, handshake pause %lld ms\n", name, minGap, handshake);
-        CHECK(minGap >= kMinGapMs, (std::string("Wire[") + name + "]: між відправками >= 100 мс").c_str());
-        CHECK(handshake >= 950, (std::string("Wire[") + name + "]: після хендшейк-Ping >= 1 с").c_str());
+        CHECK(minGap >= kMinGapMs, (std::string("Wire[") + name + "]: прихід кадрів не частіше ніж раз на 90 мс (GateSend тримає 100)").c_str());
+        CHECK(handshake >= 950, (std::string("Wire[") + name + "]: пауза після хендшейк-Ping >= 950 мс").c_str());
 
         const bool same = actual == expected;
         CHECK(same, (std::string("Wire[") + name + "]: транскрипт збігається з еталоном").c_str());
         if (!same) std::printf("----- actual %s -----\n%s----- end %s -----\n", name, actual.c_str(), name);
     }
 
-    static constexpr long long kMinGapMs = 80;
+    static constexpr long long kMinGapMs = 90;
 };
 
 const char* const kApproved =
@@ -2261,138 +2293,150 @@ const char* const kApproved =
 
 // Еталони (старий драйвер).
 namespace wire {
-const char* const kPayRefund = R"T(W \0{"method":"PingDevice","step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
+const char* const kPayRefund = R"T(W c1 \0{"method":"PingDevice","step":0}\0
+W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
 E state job=Idle {"method":"Purchase","state":"Running"}
-W {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
+W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
+W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 E status job=Idle {"code":6,"state":"Running","text":"Введіть PIN-код"}
 E result job=Idle ready=0 {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"amount":"100.51","invoiceNumber":"42","responseCode":"0000","rrn":"123456"},"source":"bank","state":"Done"}
 R Purchase {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"amount":"100.51","invoiceNumber":"42","responseCode":"0000","rrn":"123456"},"source":"bank"}
 E state job=Idle {"method":"Refund","state":"Running"}
-W {"method":"Refund","params":{"amount":"50.00","discount":"","merchantId":"0","rrn":"123456"},"step":0}\0
+W c3 {"method":"Refund","params":{"amount":"50.00","discount":"","merchantId":"0","rrn":"123456"},"step":0}\0
 E result job=Idle ready=0 {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"invoiceNumber":"43","responseCode":"0000","rrn":"123457"},"source":"bank","state":"Done"}
 R Refund {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"invoiceNumber":"43","responseCode":"0000","rrn":"123457"},"source":"bank"}
 E connection job=Idle {"reason":"closed","state":"disconnected"}
 --
 )T";
-const char* const kPartialDeclined = R"T(W \0{"method":"PingDevice","step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
+const char* const kPartialDeclined = R"T(W c1 \0{"method":"PingDevice","step":0}\0
+W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
 E state job=Idle {"method":"Purchase","state":"Running"}
-W {"method":"Purchase","params":{"amount":"10.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
+W c3 {"method":"Purchase","params":{"amount":"10.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
 E result job=Idle ready=0 {"code":"PARTIAL_APPROVED","description":"","deviceCode":"0010","ok":true,"payload":{"amount":"3.00","approvedAmount":"3.00","invoiceNumber":"44","partial":true,"responseCode":"0010"},"source":"bank","state":"Done"}
 R Purchase {"code":"PARTIAL_APPROVED","description":"","deviceCode":"0010","ok":true,"payload":{"amount":"3.00","approvedAmount":"3.00","invoiceNumber":"44","partial":true,"requestedAmount":"10.00","responseCode":"0010"},"source":"bank"}
 E state job=Idle {"method":"Purchase","state":"Running"}
-W {"method":"Purchase","params":{"amount":"11.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
+W c3 {"method":"Purchase","params":{"amount":"11.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
 E result job=Idle ready=0 {"code":"BANK_DECLINED","description":"Відмова банку","deviceCode":"0005","ok":false,"payload":{"responseCode":"0005"},"source":"bank","state":"Error"}
 R Purchase {"code":"BANK_DECLINED","description":"Відмова банку","deviceCode":"0005","ok":false,"payload":{"responseCode":"0005"},"source":"bank"}
 E connection job=Idle {"reason":"closed","state":"disconnected"}
 --
 )T";
-const char* const kAsyncCancel = R"T(W \0{"method":"PingDevice","step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
+const char* const kAsyncCancel = R"T(W c1 \0{"method":"PingDevice","step":0}\0
+W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
 E state job=Running {"method":"Purchase","state":"Running"}
-W {"method":"Purchase","params":{"amount":"10.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
+W c3 {"method":"Purchase","params":{"amount":"10.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
+W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 E status job=Running {"code":6,"state":"Running","text":"Введіть PIN-код"}
-W {"method":"ServiceMessage","params":{"msgType":"interrupt"},"step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
+W c3 {"method":"ServiceMessage","params":{"msgType":"interrupt"},"step":0}\0
+W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 E result job=Interrupting ready=0 {"code":"CANCELLED_ON_TERMINAL","description":"Операцію скасовано","deviceCode":"1001","ok":false,"payload":{"responseCode":"1001"},"source":"terminal","state":"Error"}
 R StartPurchase {"code":"CANCELLED_ON_TERMINAL","description":"Операцію скасовано","deviceCode":"1001","ok":false,"payload":{"responseCode":"1001"},"source":"terminal"}
 E connection job=Done {"reason":"closed","state":"disconnected"}
 --
 )T";
-const char* const kSendFailed = R"T(W \0{"method":"PingDevice","step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
+const char* const kAsyncPurchase = R"T(W c1 \0{"method":"PingDevice","step":0}\0
+W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
+E connection job=Idle {"reason":"","state":"ready"}
+E state job=Running {"method":"Purchase","state":"Running"}
+W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
+W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
+E status job=Running {"code":6,"state":"Running","text":"Введіть PIN-код"}
+E result job=Running ready=0 {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"amount":"100.51","invoiceNumber":"42","responseCode":"0000","rrn":"123456"},"source":"bank","state":"Done"}
+R StartPurchase {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"amount":"100.51","invoiceNumber":"42","responseCode":"0000","rrn":"123456"},"source":"bank"}
+E connection job=Done {"reason":"closed","state":"disconnected"}
+--
+)T";
+const char* const kSendFailed = R"T(W c1 \0{"method":"PingDevice","step":0}\0
+W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
 E state job=Idle {"method":"Purchase","state":"Running"}
-W {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-W {"method":"GetReceiptInfo","params":{"invoiceNumber":""},"step":0}\0
+W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
+W c3 {"method":"GetReceiptInfo","params":{"invoiceNumber":""},"step":0}\0
 E outcome job=Idle {"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","factsOk":true,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"SEND_FAILED","state":"resolved","terminalIdle":true}
 E result job=Idle ready=0 {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","factsOk":true,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"SEND_FAILED","state":"resolved","terminalIdle":true}},"source":"component","state":"Error"}
 R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","factsOk":true,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"SEND_FAILED","state":"resolved","terminalIdle":true}},"source":"component"}
 E connection job=Idle {"reason":"closed","state":"disconnected"}
 --
 )T";
-const char* const kTimeout = R"T(W \0{"method":"PingDevice","step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
+const char* const kTimeout = R"T(W c1 \0{"method":"PingDevice","step":0}\0
+W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
 E state job=Idle {"method":"Purchase","state":"Running"}
-W {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
+W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
+W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 E status job=Idle {"code":6,"state":"Running","text":"Введіть PIN-код"}
 E connection job=Idle {"reason":"timeout","state":"connecting"}
 E result job=Idle ready=0 {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}},"source":"component","state":"Error"}
 R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}},"source":"component"}
-W \0{"method":"PingDevice","step":0}\0
+W c4 \0{"method":"PingDevice","step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
-W {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-W {"method":"GetReceiptInfo","params":{"invoiceNumber":""},"step":0}\0
+W c4 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
+W c4 {"method":"GetReceiptInfo","params":{"invoiceNumber":""},"step":0}\0
 E outcome job=Idle {"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","factsOk":true,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"TIMEOUT","state":"resolved","terminalIdle":true}
 E connection job=Idle {"reason":"closed","state":"disconnected"}
 --
 )T";
-const char* const kDrop = R"T(W \0{"method":"PingDevice","step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
+const char* const kDrop = R"T(W c1 \0{"method":"PingDevice","step":0}\0
+W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
 E state job=Idle {"method":"Purchase","state":"Running"}
-W {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-E result job=Idle ready=0 {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"DISCONNECTED","state":"pending","terminalIdle":false}},"source":"component","state":"Error"}
-R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"DISCONNECTED","state":"pending","terminalIdle":false}},"source":"component"}
-W \0{"method":"PingDevice","step":0}\0
+W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
+E result job=Idle ready=0 {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"req-drop","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"DISCONNECTED","state":"pending","terminalIdle":false}},"source":"component","state":"Error"}
+R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"req-drop","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"DISCONNECTED","state":"pending","terminalIdle":false}},"source":"component"}
+W c4 \0{"method":"PingDevice","step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
-W {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-W {"method":"GetReceiptInfo","params":{"invoiceNumber":""},"step":0}\0
-E outcome job=Idle {"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","factsOk":true,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"DISCONNECTED","state":"resolved","terminalIdle":true}
+W c4 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
+W c4 {"method":"GetReceiptInfo","params":{"invoiceNumber":""},"step":0}\0
+E outcome job=Idle {"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","factsOk":true,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"req-drop","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"DISCONNECTED","state":"resolved","terminalIdle":true}
 E connection job=Idle {"reason":"closed","state":"disconnected"}
 --
 E connection job=Idle {"reason":"dropped","state":"connecting"}
 )T";
-const char* const kWithdrawal = R"T(W \0{"method":"PingDevice","step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
+const char* const kWithdrawal = R"T(W c1 \0{"method":"PingDevice","step":0}\0
+W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
 E state job=Idle {"method":"Withdrawal","state":"Running"}
-W {"method":"Withdrawal","params":{"invoiceNumber":"77"},"step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
+W c3 {"method":"Withdrawal","params":{"invoiceNumber":"77"},"step":0}\0
+W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 E connection job=Idle {"reason":"timeout","state":"connecting"}
 E result job=Idle ready=0 {"code":"DESYNC","description":"Потрібне відновлення зв'язку; доля скасування невідома","deviceCode":"","ok":false,"payload":{},"source":"component","state":"Error"}
 R Withdrawal {"code":"DESYNC","description":"Потрібне відновлення зв'язку; доля скасування невідома","deviceCode":"","ok":false,"payload":{},"source":"component"}
-W \0{"method":"PingDevice","step":0}\0
+W c4 \0{"method":"PingDevice","step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
 E connection job=Idle {"reason":"closed","state":"disconnected"}
 --
 )T";
-const char* const kAuditTimeout = R"T(W \0{"method":"PingDevice","step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
+const char* const kAuditTimeout = R"T(W c1 \0{"method":"PingDevice","step":0}\0
+W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
 E state job=Idle {"method":"Audit","state":"Running"}
-W {"method":"Audit","params":{"merchantId":"0"},"step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
+W c3 {"method":"Audit","params":{"merchantId":"0"},"step":0}\0
+W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 E status job=Idle {"code":0,"state":"Running","text":"Готово / очікування"}
 E result job=Idle ready=0 {"code":"TIMEOUT","description":"Немає відповіді термінала","deviceCode":"","ok":false,"payload":{},"source":"component","state":"Error"}
 R Audit {"code":"TIMEOUT","description":"Немає відповіді термінала","deviceCode":"","ok":false,"payload":{},"source":"component"}
-W \0{"method":"PingDevice","step":0}\0
+W c4 \0{"method":"PingDevice","step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
 E connection job=Idle {"reason":"closed","state":"disconnected"}
 --
 E connection job=Idle {"reason":"dropped","state":"connecting"}
 )T";
-const char* const kBusyLimit = R"T(W \0{"method":"PingDevice","step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
+const char* const kBusyLimit = R"T(W c1 \0{"method":"PingDevice","step":0}\0
+W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
 E state job=Idle {"method":"Purchase","state":"Running"}
-W {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-W {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
+W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
+W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 E status job=Idle {"code":10,"state":"Running","text":"Виконується..."}
 E connection job=Idle {"reason":"timeout","state":"connecting"}
 E result job=Idle ready=0 {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}},"source":"component","state":"Error"}
 R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}},"source":"component"}
-W \0{"method":"PingDevice","step":0}\0
+W c4 \0{"method":"PingDevice","step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
-W {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
+W c4 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 E outcome job=Idle {"channelConnected":true,"facts":{},"factsCode":"TERMINAL_BUSY","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"TIMEOUT","state":"resolved","terminalIdle":false}
 R Inquire {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":true,"facts":{},"factsCode":"TERMINAL_BUSY","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"TIMEOUT","state":"resolved","terminalIdle":false}},"source":"component"}
 E connection job=Idle {"reason":"closed","state":"disconnected"}
@@ -2422,9 +2466,9 @@ static void WireServiceWithInterrupt(Transcript& t, std::atomic<int>& pollsAtInt
 static void TestWirePurchaseAndRefund() {
     Transcript t;
     t.st.statusCode.store(6);
-    // Відповідь - лише після події status: опитування в транскрипті є за будь-якої швидкості машини.
+    // Відповідь - після трьох опитувань і події status: крок поллера вимірний за будь-якої швидкості машини.
     t.emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string {
-        WaitFor([&]{ return t.statuses.load() > 0; });
+        WaitFor([&]{ return t.polls.load() >= 3 && t.statuses.load() > 0; });
         return kApproved;
     });
     t.emu.OnRequest("Refund", Reply(R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"43","rrn":"123457"},"error":false})"));
@@ -2432,6 +2476,7 @@ static void TestWirePurchaseAndRefund() {
     t.drv.SetRequestId("req-1");
     t.Returned("Purchase", t.drv.Purchase("100.51"));
     t.Returned("Refund", t.drv.Refund("50.00", "123456"));
+    t.CheckPollStep("pay");
     t.Finish("pay", wire::kPayRefund);
 }
 
@@ -2469,6 +2514,22 @@ static void TestWireAsyncCancel() {
     t.Finish("cancel", wire::kAsyncCancel);
 }
 
+static void TestWireAsyncPurchase() {
+    Transcript t;
+    t.st.statusCode.store(6);
+    t.emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string {
+        WaitFor([&]{ return t.statuses.load() > 0; });
+        return kApproved;
+    });
+    CHECK(t.Connect(), "Wire[async]: Connect");
+    CHECK(t.drv.StartPurchase("100.51"), "Wire[async]: StartPurchase");
+    CHECK(WaitFor([&]{ return t.drv.OperationState() == JobState::Done; }), "Wire[async]: операція завершилась");
+    ResultEnvelope out;
+    CHECK(t.drv.TryGetOperationResult(out), "Wire[async]: результат готовий");
+    t.Returned("StartPurchase", out);
+    t.Finish("async", wire::kAsyncPurchase);
+}
+
 static void TestWireSendFailed() {
     Transcript t;
     t.emu.OnRequest("Purchase", Reply(kApproved));
@@ -2501,8 +2562,8 @@ static void TestWireTimeout() {
         return R"({"method":"PingDevice","params":{"responseCode":"0000"},"error":false})";
     });
     CHECK(t.Connect(), "Wire[timeout]: Connect");
-    t.Returned("Purchase", t.drv.Execute("Purchase",
-        nlohmann::json{{"amount","100.51"},{"discount",""},{"merchantId","0"},{"facepay","false"}}, 1800));
+    t.ReturnedWithin("timeout", "Purchase", 5000, [&]{ return t.drv.Execute("Purchase",
+        nlohmann::json{{"amount","100.51"},{"discount",""},{"merchantId","0"},{"facepay","false"}}, 1800); });
     CHECK(WaitFor([&]{ return t.outcomes.load() == 1; }, 30000), "Wire[timeout]: подія outcome");
     t.Finish("timeout", wire::kTimeout);
 }
@@ -2514,6 +2575,7 @@ static void TestWireDropAndReconnect() {
         return "";
     });
     CHECK(t.Connect(), "Wire[drop]: Connect");
+    t.drv.SetRequestId("req-drop");                   // наскрізний ключ каси в надрукованому intent
     t.Returned("Purchase", t.drv.Purchase("100.51"));
     CHECK(WaitFor([&]{ return t.outcomes.load() == 1; }, 30000), "Wire[drop]: подія outcome");
     t.Finish("drop", wire::kDrop);
@@ -2532,7 +2594,7 @@ static void TestWireWithdrawalRejectBoth() {
         return "";
     });
     CHECK(t.Connect(), "Wire[withdrawal]: Connect");
-    t.Returned("Withdrawal", t.drv.Withdrawal("77"));
+    t.ReturnedWithin("withdrawal", "Withdrawal", 5000, [&]{ return t.drv.Withdrawal("77"); });
     CHECK(t.Recovered(), "Wire[withdrawal]: зв'язок відновлено");
     t.Finish("withdrawal", wire::kWithdrawal);
 }
@@ -2541,7 +2603,8 @@ static void TestWireAuditTimeout() {
     Transcript t;
     t.emu.OnRequest("Audit", Reply(""));
     CHECK(t.Connect(), "Wire[audit]: Connect");
-    t.Returned("Audit", t.drv.Execute("Audit", nlohmann::json{{"merchantId","0"}}, 1800));
+    t.ReturnedWithin("audit", "Audit", 5000,
+        [&]{ return t.drv.Execute("Audit", nlohmann::json{{"merchantId","0"}}, 1800); });
     CHECK(t.Recovered(), "Wire[audit]: зв'язок відновлено");
     t.Finish("audit", wire::kAuditTimeout);
 }
@@ -2566,6 +2629,7 @@ static void RunWireTranscript() {
     RUN(TestWirePurchaseAndRefund);
     RUN(TestWirePartialAndDeclined);
     RUN(TestWireAsyncCancel);
+    RUN(TestWireAsyncPurchase);
     RUN(TestWireSendFailed);
     RUN(TestWireTimeout);
     RUN(TestWireDropAndReconnect);
