@@ -51,7 +51,7 @@ endif()
 # wire_selftest — L0.6-харнес device-facing ядра (framer/classifier/session).
 # Не залежить від UAPKI; лінкує wire_component+helpers+base напряму.
 # ---------------------------------------------------------------------------
-add_executable(wire_selftest wire_selftest.cpp
+add_executable(wire_selftest wire_selftest.cpp support/TestTcpServer.cpp
     $<TARGET_OBJECTS:wire_component>
     $<TARGET_OBJECTS:transport_component>   # реальні TransportTCP/COM для смоук-тестів
     $<TARGET_OBJECTS:helpers_component>
