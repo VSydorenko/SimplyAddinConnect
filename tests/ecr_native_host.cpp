@@ -284,6 +284,21 @@ static void TestOriginalRef(GetClassObjectPtr getClass, DestroyObjectPtr destroy
     check(!call(L"StartRefund", { "1.00", "R1" }) && lastError() == 12 && wire().first == before,
           "НачатьВозврат: суперечність -> 12, на дроті нічого");
 
+    // Порожній (VTYPE_EMPTY) параметр не сміє відбити виклик до того, як значення сеттера спалено.
+    auto callEmpty = [&](const wchar_t* name, long n) {
+        tVariant p[2], ret; tVarInit(&p[0]); tVarInit(&p[1]); tVarInit(&ret);
+        bpo->CallAsFunc(bpo->FindMethod(name), &ret, p, n);
+        return ret.vt == VTYPE_BOOL && ret.bVal;
+    };
+    const std::pair<const wchar_t*, long> burners[] = { { L"StartRefund", 2L }, { L"StartPurchase", 1L }, { L"SetOriginalRef", 1L } };
+    for (const auto& b : burners) {
+        set(R"({"rrn":"STALE"})");
+        const int was = wire().first;
+        check(!callEmpty(b.first, b.second) && wire().first == was
+                  && cmd(Refund, id, "", "R1", "") && wire().second == "R1",
+              w2u8(b.first) + " з порожнім параметром значення сеттера спалює");
+    }
+
     call(L"Disconnect", { id });
     destroy(&bpo);
 }
