@@ -70,6 +70,10 @@ AcquiringOutcome SsiUidTakenOutcome();
 
 /// Текст гейта про ПОПЕРЕДНЮ операцію; resolution == nullptr - ще невідомо.
 std::string SsiGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution);
+/// Текст гейта звірки: ті самі факти, але повторити просить звірку. terminalStatus - останній відомий стан
+/// термінала (S06 -> 6, -1 - невідомий): у S06 невідома доля сама не з'ясується (спека §5.3.9, §5.4.5).
+std::string SsiReportGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution,
+                              int terminalStatus);
 
 /// Чи можна слати Interrupt у цьому стані термінала (S02, S03, S08).
 bool SsiCanInterrupt(const std::string& status);

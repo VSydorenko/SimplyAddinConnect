@@ -171,19 +171,18 @@ const char* FallbackText(const std::string& code) {
 struct MethodWords {
     const char* approved;   ///< «<...> СХВАЛЕНО»
     const char* genitive;   ///< «доля <...>»
-    const char* failed;     ///< чим скінчилась неуспішна; nullptr - стверджувати не можна
+    const char* failed;     ///< чим скінчилась неуспішна, без заклику повторити; nullptr - стверджувати не можна
 };
 
 MethodWords WordsOf(const std::string& method) {
     if (method == "Purchase")
-        return { "Попередню оплату", "попередньої оплати",
-                 "Попередня оплата не пройшла, гроші не списано. Повторіть команду" };
+        return { "Попередню оплату", "попередньої оплати", "Попередня оплата не пройшла, гроші не списано" };
     if (method == "Refund")
         return { "Попереднє повернення", "попереднього повернення",
-                 "Попереднє повернення не пройшло, гроші не повернуто. Повторіть команду" };
+                 "Попереднє повернення не пройшло, гроші не повернуто" };
     if (method == kVoid)
         return { "Попереднє скасування", "попереднього скасування",
-                 "Попереднє скасування не пройшло, оплату не скасовано, вона чинна. Повторіть команду" };
+                 "Попереднє скасування не пройшло, оплату не скасовано, вона чинна" };
     return { "Попередню операцію", "попередньої операції", nullptr };
 }
 
@@ -420,10 +419,22 @@ AcquiringOutcome SsiUidTakenOutcome() {
     return AcquiringOutcome::Known(std::move(env));
 }
 
-std::string SsiGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) {
+namespace {
+/// Чим закінчити текст гейта: факти про попередню операцію ті самі, дія касира - різна.
+struct GateEndings {
+    const char* held;     ///< що не виконано
+    const char* retry;    ///< після неуспішної попередньої
+    const char* check;    ///< після «перевірте операцію на терміналі,»
+};
+constexpr GateEndings kCommandGate{ "Нову команду не виконано", "Повторіть команду", "перш ніж повторювати" };
+constexpr GateEndings kReportGate{ "Звірку не виконано, повторіть звірку", "Повторіть звірку",
+                                   "потім повторіть звірку" };
+
+std::string GateTextWith(const AcquiringIntent& intent, const AcquiringResolution* resolution,
+                         const GateEndings& endings) {
     const MethodWords words = WordsOf(intent.method);
     if (!resolution)
-        return std::string("Доля ") + words.genitive + " ще з'ясовується. Нову команду не виконано";
+        return std::string("Доля ") + words.genitive + " ще з'ясовується. " + endings.held;
 
     const std::string& code = resolution->factsCode;
     if (code == "OK") {
@@ -432,14 +443,28 @@ std::string SsiGateText(const AcquiringIntent& intent, const AcquiringResolution
         return std::string(words.approved) + " СХВАЛЕНО"
             + (amount.empty() ? std::string{} : ", сума " + amount + " грн")
             + (invoice.empty() ? std::string{} : ", чек " + invoice)
-            + ". Нову команду не виконано";
+            + ". " + endings.held;
     }
     const bool failed = (code == "CANCELLED_ON_TERMINAL" || code == "BANK_DECLINED" || code == "TERMINAL_ERROR")
         && !(resolution->facts.is_object() && resolution->facts.contains("protocolViolation"));
-    if (failed && words.failed) return words.failed;
+    if (failed && words.failed) return std::string(words.failed) + ". " + endings.retry;
     // Решта кодів, зокрема незнайомі: чи рухались гроші, не доведено.
     return std::string("Результат ") + words.genitive
-        + " не підтверджено. Перевірте операцію на терміналі, перш ніж повторювати";
+        + " не підтверджено. Перевірте операцію на терміналі, " + endings.check;
+}
+} // namespace
+
+std::string SsiGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) {
+    return GateTextWith(intent, resolution, kCommandGate);
+}
+
+std::string SsiReportGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution,
+                              int terminalStatus) {
+    constexpr int kNeedsZReport = 6;   // S06
+    if (!resolution && terminalStatus == kNeedsZReport)
+        return "Доля попередньої операції невідома. Перевірте її на терміналі, "
+               "потім зробіть Z-звіт на терміналі й повторіть звірку";
+    return GateTextWith(intent, resolution, kReportGate);
 }
 
 bool SsiCanInterrupt(const std::string& status) {

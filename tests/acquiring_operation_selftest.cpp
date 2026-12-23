@@ -362,6 +362,30 @@ static void TestGate(bool background) {   // К3
         CHECK(gate.description == "гейт:Purchase:OK", "К3: текст гейта - на схваленій оплаті" + how);
         CHECK(command().ok && port.performs == 2, "К3: наступна команда проходить" + how);
     }
+
+    // Звичайна команда з гейтом (звірка): порт Б на першому виклику ще не знає долі.
+    FakePort port(background);
+    AcquiringOperation op(port);
+    port.answer = Approved();
+    port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
+    op.Run(Payment());
+    int ran = 0;
+    const auto report = [&] {
+        return op.RunPlain([&] { ++ran; return ResultEnvelope::Ok(); },
+                           [](const AcquiringIntent&, const AcquiringResolution* r) {
+                               return "звірка:" + (r ? r->factsCode : std::string("?"));
+                           });
+    };
+    const ResultEnvelope first = report();
+    ResultEnvelope gate = first;
+    if (background) {
+        port.Settle(op, *port.answer);
+        gate = report();
+    }
+    const bool held = ran == 0 && IsUnknown(first, background ? "pending" : "resolved") && IsUnknown(gate, "resolved")
+        && gate.description == "звірка:OK" && GenerationOf(gate) == 1;
+    CHECK(held && report().ok && ran == 1,
+          "К3: звичайна команда з гейтом - 17 без виклику, після відданої розв'язки викликається");
 }
 
 static void TestGeneration(bool background) {   // К4

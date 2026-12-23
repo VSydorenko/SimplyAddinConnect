@@ -160,10 +160,17 @@ bool AcquiringOperation::Start(AcquiringIntent intent) {
     return false;
 }
 
-ResultEnvelope AcquiringOperation::RunPlain(const std::function<ResultEnvelope()>& command) {
+ResultEnvelope AcquiringOperation::RunPlain(const std::function<ResultEnvelope()>& command,
+                                            const GateTextFn& gateText) {
     if (!AcquireSlot()) return Concurrent();
     SlotLease lease(*this);
     try {
+        if (gateText) {
+            if (std::optional<Reply> held = HoldAtGate(port_.TargetKey(), gateText)) {
+                MarkDelivered(held->delivers);
+                return std::move(held->envelope);
+            }
+        }
         return command();
     } catch (const std::exception& e) {
         return ResultEnvelope::Fail("EXCEPTION", e.what());
@@ -232,23 +239,28 @@ void AcquiringOperation::Close(const std::function<void()>& exclusive) {
     if (exclusive) exclusive();
 }
 
-AcquiringOperation::Reply AcquiringOperation::Execute(AcquiringIntent& intent) {
+std::optional<AcquiringOperation::Reply> AcquiringOperation::HoldAtGate(const std::string& currentTarget,
+                                                                        const GateTextFn& gateText) {
     // Гейт: доля попередньої операції невідома або каса про неї ще не знає. Нова команда в цьому
     // виклику не йде, навіть коли долю щойно з'ясовано: попередню могло бути схвалено.
-    bool gateClosed = false;
     {
         std::lock_guard<std::mutex> lk(m_);
-        gateClosed = snapshot_.fate == Fate::Pending || (snapshot_.fate == Fate::Resolved && !delivered_);
+        if (snapshot_.fate != Fate::Pending && (snapshot_.fate != Fate::Resolved || delivered_)) return std::nullopt;
     }
-    if (gateClosed) {
-        ResolveOnce(intent.targetKey, limits_.gate);
-        const Snapshot s = CopySnapshot();   // текст і знімок - з однієї копії: Complete може вклинитись
-        Reply reply = DescribeOutcome(s);
-        reply.envelope.description = SafeGateText(s);
-        NEUTRAL_REPORT_INFO(kLog, "Нову команду не пущено: попередня операція, покоління "
-                            + std::to_string(s.generation) + (s.Known() ? ", з'ясовано" : ", доля невідома"));
-        return reply;
-    }
+    ResolveOnce(currentTarget, limits_.gate);
+    const Snapshot s = CopySnapshot();   // текст і знімок - з однієї копії: Complete може вклинитись
+    Reply reply = DescribeOutcome(s);
+    reply.envelope.description = SafeGateText(s, gateText);
+    NEUTRAL_REPORT_INFO(kLog, "Нову команду не пущено: попередня операція, покоління "
+                        + std::to_string(s.generation) + (s.Known() ? ", з'ясовано" : ", доля невідома"));
+    return reply;
+}
+
+AcquiringOperation::Reply AcquiringOperation::Execute(AcquiringIntent& intent) {
+    const GateTextFn gateText = [this](const AcquiringIntent& previous, const AcquiringResolution* resolution) {
+        return port_.GateText(previous, resolution);
+    };
+    if (std::optional<Reply> held = HoldAtGate(intent.targetKey, gateText)) return std::move(*held);
 
     AcquiringContext ctx(*this);
     AcquiringOutcome outcome;
@@ -373,10 +385,10 @@ AcquiringOperation::Reply AcquiringOperation::DescribeOutcome(const Snapshot& s)
     return reply;
 }
 
-std::string AcquiringOperation::SafeGateText(const Snapshot& s) {
+std::string AcquiringOperation::SafeGateText(const Snapshot& s, const GateTextFn& gateText) {
     std::string text;
     try {
-        text = port_.GateText(s.intent, s.Known());
+        text = gateText(s.intent, s.Known());
     } catch (const std::exception& e) {
         NEUTRAL_REPORT_WARN(kLog, std::string("Текст для касира недоступний: ") + e.what());
     } catch (...) {

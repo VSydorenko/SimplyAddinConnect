@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -25,6 +26,7 @@ struct EcrSsiTimings {
     int reconnectMs = 700;      ///< між спробами після запиту без відповіді
     int gateMs = 8000;          ///< з'ясування на гейті, разом із відкриттям зв'язку
     int inquireMs = 3000;       ///< з'ясування в InquireLastOutcome, без відкриття зв'язку
+    int reportMs = 15000;       ///< Audit: від XReport до зміни відповіді GetLastReport
 };
 
 /// Публічні методи можна кликати з різних потоків: команди розводить слот AcquiringOperation.
@@ -38,7 +40,7 @@ public:
     /// Спершу як Close, потім нова ціль, з'єднання й PingDevice. Знімок долі лишається. Невдача ціль не
     /// скасовує: наступна команда чи InquireLastOutcome відкриє зв'язок сама.
     ResultEnvelope Open(const std::string& host, int port);
-    /// Чекає активну операцію; перепідключення й з'ясування перериває (§5.3.10 п. 8).
+    /// Чекає активну операцію; перепідключення, з'ясування й очікування звіту перериває (§5.3.10 п. 8).
     void Close();
     bool IsReady() const;   ///< останній запит дістав відповідь
 
@@ -62,6 +64,13 @@ public:
     int LastStatus() const;   ///< номер стану термінала: S00 -> 0; -1 - ще не було
     ResultEnvelope InquireLastOutcome();
     void SetTrace(bool on);
+
+    // Звичайні команди (§5.3.9): слот займають (інакше CONCURRENT), знімка не пишуть. Гейт має лише DayTotals.
+    ResultEnvelope Probe();              ///< ok, description - «на зв'язку, стан Sxx»
+    ResultEnvelope TerminalIdentity();   ///< payload {serialNumber, version}; порожній номер - термінал його не дав
+    ResultEnvelope MerchantList();       ///< payload {merchants: [{merchantId, terminalId, merchantName}]}
+    ResultEnvelope Audit();              ///< X-звіт; payload {receipt} - текст підсумків
+    ResultEnvelope DayTotals();          ///< звірка, закриває зміну; payload {receipt}. (unverified)
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -118,8 +127,23 @@ private:
     SsiAskResult Request(Watch& watch, const std::string& method, const nlohmann::ordered_json& params = nullptr);
     std::string AskStatus(Watch& watch);   ///< порожньо - стану не дізнались
     void Pause(const Watch& watch, int ms) const;
+    void NoteStatus(const std::string& status);
     void NoteCommandSession();
     void CloseLink();
+
+    // Звичайні команди
+    /// Запит наявною чи новою сесією. nullopt - з'єднання немає, нічого не надіслано.
+    std::optional<SsiAskResult> SendPlain(const std::string& method, const nlohmann::ordered_json& params = nullptr,
+                                          int limitMs = SsiLink::kNoLimit);
+    /// Запит, що сам є командою. nullopt - у response відповідь без помилки, інакше конверт невдачі.
+    std::optional<ResultEnvelope> AskPlain(const std::string& method, SsiResponse& response);
+    /// Стан перед командою звіту. nullopt - можна слати.
+    std::optional<ResultEnvelope> RefuseReport(bool zReport);
+    nlohmann::ordered_json ReportParams() const;
+    /// Чекати після команди звіту, доки в S00 не спрацює done. false - ліміт вичерпано або пристрій закривають.
+    bool PollIdle(int limitMs, const std::function<bool(int leftMs)>& done);
+    ResultEnvelope RunAudit();
+    ResultEnvelope RunZReport();
 
     const EcrSsiTimings timings_;
     SsiLink link_;
@@ -128,5 +152,6 @@ private:
     std::string merchant_;
     std::string target_;   ///< пише дія Open; доступ - лише у власника слота
     Trail trail_;
+    std::atomic<int> stops_{ 0 };   ///< скільки Close чи Open зараз чекають: очікування звіту припиняється
     AcquiringOperation op_;   ///< останнім: зупиняється раніше за все, чим користується порт
 };

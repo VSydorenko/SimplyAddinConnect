@@ -143,8 +143,11 @@ public:
     /// Фінансова команда в робочому потоці. false - слот зайнятий або потік не стартував;
     /// ідентифікатор запиту спожито в обох випадках.
     bool Start(AcquiringIntent intent);
-    /// Звичайна команда: займає слот, гейта й знімка не має.
-    ResultEnvelope RunPlain(const std::function<ResultEnvelope()>& command);
+    /// Текст гейта про попередню операцію; resolution == nullptr - ще невідомо.
+    using GateTextFn = std::function<std::string(const AcquiringIntent&, const AcquiringResolution*)>;
+    /// Звичайна команда: займає слот, знімка не пише. Із gateText - команда з гейтом, як фінансова: доки доля
+    /// невідома чи не віддана касі, відповідь - 17 зі знімком і цим текстом, а command не кличеться.
+    ResultEnvelope RunPlain(const std::function<ResultEnvelope()>& command, const GateTextFn& gateText = {});
 
     /// Просить перервати активну фінансову операцію. Без неї - нічого не робить.
     void Cancel();
@@ -193,13 +196,15 @@ private:
     /// Вхід фінансової команди: забрати ідентифікатор, зайняти слот, скинути скасування.
     bool EnterFinancial(AcquiringIntent& intent);
 
+    /// Єдина перевірка гейта. Порожньо - команда проходить; інакше відповідь замість неї.
+    std::optional<Reply> HoldAtGate(const std::string& currentTarget, const GateTextFn& gateText);
     Reply Execute(AcquiringIntent& intent);
     void NotifyPending(std::uint64_t generation, const AcquiringIntent& intent);
     void ResolveOnce(const std::string& currentTarget, std::chrono::milliseconds limit);
     bool ApplyResolution(std::uint64_t generation, AcquiringResolution resolution);
     Snapshot CopySnapshot() const;
     Reply DescribeOutcome(const Snapshot& s);
-    std::string SafeGateText(const Snapshot& s);
+    std::string SafeGateText(const Snapshot& s, const GateTextFn& gateText);
     void MarkDelivered(std::uint64_t generation) const;
 
     IAcquiringPort&       port_;

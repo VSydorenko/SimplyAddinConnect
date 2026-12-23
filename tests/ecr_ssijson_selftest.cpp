@@ -588,6 +588,20 @@ static void TestGateText(const std::vector<Fixture>& fixtures) {
         CHECK(unclear[i].factsCode == codes[i] && has(text, "Перевірте операцію на терміналі") && !has(text, "Повторіть"),
               std::string("12. Гейт: перевірити на терміналі - ") + codes[i]);
     }
+
+    // Гейт звірки: ті самі факти, але повторити - звірку.
+    CHECK(SsiReportGateText(intent, nullptr, 6) == "Доля попередньої операції невідома. Перевірте її на терміналі, "
+              "потім зробіть Z-звіт на терміналі й повторіть звірку", "12. Гейт звірки: «очікує» в S06 - Z-звіт на терміналі");
+    const AcquiringResolution paid = SsiResolutionOf(intent, Response(okJson), SsiAck::Accepted);
+    const AcquiringResolution refused = SsiResolutionOf(intent,
+        Changed(okJson, { { "error", true }, { "transactionResult", "FAILED" }, { "responseCode", "" } }), SsiAck::Accepted);
+    const std::string reportTexts[] = { SsiReportGateText(intent, nullptr, 0), SsiReportGateText(intent, &paid, 6),
+        SsiReportGateText(intent, &refused, 0), SsiReportGateText(intent, &unclear[0], 0) };
+    const char* facts[] = { "ще з'ясовується", "СХВАЛЕНО", "гроші не списано", "Перевірте операцію на терміналі" };
+    for (std::size_t i = 0; i < std::size(reportTexts); ++i)
+        CHECK(has(reportTexts[i], facts[i]) && has(reportTexts[i], "овторіть звірку")
+              && !has(reportTexts[i], "команду") && !has(reportTexts[i], "Z-звіт"),
+              std::string("12. Гейт звірки: повторити звірку - ") + facts[i]);
 }
 
 static void TestMaskAndTotals(const std::vector<Fixture>& fixtures) {
@@ -839,7 +853,7 @@ using Clock = std::chrono::steady_clock;
 static EcrSsiTimings Scaled(int k) {
     EcrSsiTimings t;
     for (int* ms : { &t.link.connectMs, &t.link.replyMs, &t.link.pauseMs, &t.link.idleMs, &t.operationMs, &t.offlineMs,
-                     &t.maturityMs, &t.unusableMs, &t.firstPollMs, &t.pollMs, &t.reconnectMs, &t.gateMs, &t.inquireMs })
+                     &t.maturityMs, &t.unusableMs, &t.firstPollMs, &t.pollMs, &t.reconnectMs, &t.gateMs, &t.inquireMs, &t.reportMs })
         *ms /= k;
     return t;
 }
@@ -1184,6 +1198,9 @@ static void TestExclusive() {
     const bool running = rig.Running() && rig.emulator.Status() == "S02";
     CHECK(started && second.code == "CONCURRENT" && !secondAsync && running && HasNoOutcome(rig.driver),
           "О18: оплата під час асинхронної - CONCURRENT, та триває");
+    const int pings = rig.emulator.Count("PingDevice");
+    CHECK(rig.driver.Probe().code == "CONCURRENT" && rig.emulator.Count("PingDevice") == pings,
+          "О18: Probe під час асинхронної - CONCURRENT, на дріт не йде");
     const ResultEnvelope env = rig.AwaitResult();
     CHECK(env.ok && env.payload["amount"] == "1.00" && rig.emulator.Count("Purchase") == 1,
           "О18: результат асинхронної не змінився");
@@ -1339,6 +1356,32 @@ static void TestUnusableAnswers() {
     }
 }
 
+static void TestReports() {
+    {
+        Rig rig;
+        const bool paid = rig.driver.Purchase(1.0).ok;
+        const ResultEnvelope env = rig.driver.Audit();
+        const Json asked = { { "merchantId", "MERCHANT0000001" }, { "isDetailReport", true } };
+        CHECK(paid && env.ok && Has(env.payload.value("receipt", ""), "Оплати: 1, 1.00 грн")
+              && rig.LastParams("XReport") == asked,
+              "О20: X-звіт - підсумки після XReport, не порожній чек звіту");
+    }
+    // О39: пошук за номером мовчить на першому гейті звірки, тож доля лишається «очікує».
+    Rig rig;
+    rig.BreakAndClose("Purchase", "S04", [&] { return rig.driver.Purchase(1.0); });
+    const bool ready = rig.AwaitStatus("S00") && rig.Reopen();
+    rig.emulator.SilenceNext("GetResultByUid");
+    const ResultEnvelope waiting = rig.driver.DayTotals();
+    CHECK(ready && IsPending(waiting, "STOPPED") && Has(waiting.description, "повторіть звірку")
+          && rig.emulator.Count("ZReport") == 0, "О39: доля «очікує» - звірка дає 17, ZReport на дроті немає");
+    const ResultEnvelope known = rig.driver.DayTotals();
+    CHECK(IsResolved(known, "OK") && Has(known.description, "СХВАЛЕНО") && rig.emulator.Count("ZReport") == 0,
+          "О39: доля з'ясована - ще 17 з фактами, ZReport на дроті немає");
+    const ResultEnvelope done = rig.driver.DayTotals();
+    CHECK(done.ok && rig.emulator.Count("ZReport") == 1 && Has(done.payload.value("receipt", ""), "Оплати: 1, 1.00 грн"),
+          "О39: факти віддано - наступна звірка шле рівно один ZReport");
+}
+
 /// О5, О6, О26 чекають повних лімітів, тож ідуть паралельно з рештою; CHECK - лише в головному потоці.
 struct SlowResult {
     ResultEnvelope env, later;
@@ -1416,6 +1459,7 @@ int main() {
     TestTargets();
     TestMaturity();
     TestUnusableAnswers();
+    TestReports();
     CheckSlow(std::move(offline), std::move(stuck), std::move(silent));
     std::printf("\n%s (FAIL: %d)\n", g_failed ? "FAILED" : "OK", g_failed);
     return g_failed ? 1 : 0;
