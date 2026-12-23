@@ -250,7 +250,7 @@ target_compile_definitions(acquiring_operation_component PRIVATE _WINDOWS UNICOD
 add_dependencies(acquiring_operation_component base_component spdlog nlohmann_json platform_component helpers_component)
 
 ## @var driver_ecr_ssijson_component
-## @brief Драйвер SSI ECR JSON: кадрувальник, кодек, класифікатор, суми, чек.
+## @brief Драйвер SSI ECR JSON: кадрувальник, кодек, класифікатор, суми, чек, вердикт.
 ## @note Уся SSI-специфіка; у фінальну DLL поки не входить (лише selftest).
 add_library(driver_ecr_ssijson_component OBJECT
     src/drivers/ecr_ssijson/SsiFramer.h
@@ -262,6 +262,8 @@ add_library(driver_ecr_ssijson_component OBJECT
     src/drivers/ecr_ssijson/SsiMoney.h
     src/drivers/ecr_ssijson/SsiReceipt.h
     src/drivers/ecr_ssijson/SsiReceipt.cpp
+    src/drivers/ecr_ssijson/SsiOutcome.h
+    src/drivers/ecr_ssijson/SsiOutcome.cpp
 )
 set_target_properties(driver_ecr_ssijson_component PROPERTIES
     POSITION_INDEPENDENT_CODE ON
