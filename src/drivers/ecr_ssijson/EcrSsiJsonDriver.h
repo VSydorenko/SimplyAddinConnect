@@ -119,7 +119,6 @@ private:
     std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query, const AcquiringContext& ctx) override;
     AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
     std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
-    void OnResultDropped(const ResultEnvelope& envelope) override;
 
     AcquiringIntent MakeIntent(const char* method, double amount, const OriginalRef& orig = {}) const;
     std::string Merchant() const;
