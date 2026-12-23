@@ -42,6 +42,22 @@ protected:
     /// налаштування, а не зашите рішення.
     ResultEnvelope RunVoid(double amount, const OriginalRef& orig);
 
+    /// ИдентификаторЗапроса живе одну команду (ADR-0007): його гасить КОЖЕН вихід фінансового методу, і тоді,
+    /// коли команда до драйвера не дійшла, - інакше він прилип би до чужої. Ставити другим рядком, після
+    /// TakeOriginalRef. Асинхронний метод після успішного старту кличе Release: ПриватБанк забирає
+    /// ідентифікатор уже в робочому потоці.
+    class RequestIdGuard {
+    public:
+        explicit RequestIdGuard(IAcquiringDriver& driver) : driver_(&driver) {}
+        ~RequestIdGuard() { if (driver_) driver_->SetRequestId(std::string()); }
+        RequestIdGuard(const RequestIdGuard&) = delete;
+        RequestIdGuard& operator=(const RequestIdGuard&) = delete;
+        void Release() { driver_ = nullptr; }
+
+    private:
+        IAcquiringDriver* driver_;
+    };
+
     // ---- вихідні реквізити (ADR-0017) ----
     /// Забрати значення сеттера УстановитьРеквизитыИсходнойОперации. Кличе КОЖЕН фінансовий метод
     /// ПЕРШИМ рядком, до CheckDeviceId: відбита команда теж спалює значення. Інакше воно дожило б до
