@@ -411,6 +411,8 @@ static void TestControls() {
     Sleep_(900);
     CHECK(accepted && pending && WaitIdle(t) && found("late") == "APPROVED_ONLINE",
           "SetStartDelayMs: прийнято, спершу S00 без результату, друга команда E06");
+    c.Call("Echo", Json{ { "merchantId", "MERCHANT0000001" } });
+    CHECK(t.Status() == "S04" && WaitIdle(t), "SetStartDelayMs: не фінансова команда без затримки");
     t.SetStartDelayMs(0);
 
     t.SetSilent("PingDevice", true);

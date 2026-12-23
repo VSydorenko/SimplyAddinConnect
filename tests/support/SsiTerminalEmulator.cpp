@@ -335,7 +335,7 @@ struct SsiTerminalEmulator::Impl {
         op.request = params;
         op.outcome = method == "Echo" ? Outcome::Approve : outcome;
         // Затримка старту (spec): операцію прийнято, а термінал ще S00.
-        if (startDelayMs > 0) op.phases.push_back({ "S00", startDelayMs });
+        if (startDelayMs > 0 && method != "Echo") op.phases.push_back({ "S00", startDelayMs });
         if (method == "Echo") {
             op.phases.push_back({ "S04", bankMs });
             op.phases.push_back({ "S01", transit });
