@@ -16,5 +16,5 @@ public:
 private:
     void RegisterMethods();
     EcrPrivatJsonDriver driver_;
-    std::string lastResultJson_;   ///< останній ResultEnvelope у JSON (для РезультатОперацииJSON)
+    std::string lastResultJson_;   ///< останній результат СИНХРОННОЇ команди: РезультатОперацииJSON без асинхронного
 };

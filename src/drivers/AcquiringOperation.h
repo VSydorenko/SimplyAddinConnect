@@ -42,7 +42,7 @@ struct AcquiringOutcome {
     /// Факти. Доля невідома - вони вже є. Результат відомий - гроші рухались або могли рухатись: доки каса
     /// такого асинхронного результату не прочитала, гейт закритий. Однозначна відмова розв'язки не має.
     std::optional<AcquiringResolution> resolution;
-    std::string                        description;   ///< текст для касира; "" - загальний текст класу
+    std::string                        description;   ///< текст для касира; "" - текст порту UnknownOutcomeText, а без нього загальний текст класу
 
     static AcquiringOutcome Known(ResultEnvelope env,
                                   std::optional<AcquiringResolution> resolution = std::nullopt) {

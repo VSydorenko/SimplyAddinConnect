@@ -798,6 +798,11 @@ static void TestPortDataAndText(bool background) {
     const std::string failed = op.Inquire().description;
     port.unknownText = {};
     CHECK(!failed.empty() && failed == op.Inquire().description, "Текст 17: виняток порту - текст класу");
+
+    port.unknownText = [](const std::string&, const AcquiringResolution*) { return std::string("текст порту"); };
+    port.perform = [](AcquiringIntent&, AcquiringContext& ctx) {
+        ctx.OnWire(); return AcquiringOutcome::Unknown("TIMEOUT", std::nullopt, "свій текст"); };
+    CHECK(op.Run(Payment()).description == "свій текст", "Текст 17: description команди має перевагу над текстом порту");
 }
 
 int main() {

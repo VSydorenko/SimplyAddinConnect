@@ -122,9 +122,14 @@ void AddinECRPrivatJSON::RegisterMethods() {
 
     AddFunction(u"OperationResult", u"РезультатОперацииJSON",
         Ret([this]() -> std::string {
+            // Стан - ДО читання: операція, що завершилась між двома кроками, інакше віддала б старий синхронний
+            // результат замість свого.
+            const JobState state = driver_.OperationState();
             ResultEnvelope out;
             if (driver_.TryGetOperationResult(out))
                 return out.ToJson().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+            // Поки операція йде, результату немає: попередній каса прочитала б як відповідь на неї.
+            if (state == JobState::Running || state == JobState::Interrupting) return std::string("{}");
             return lastResultJson_;
         }));
 

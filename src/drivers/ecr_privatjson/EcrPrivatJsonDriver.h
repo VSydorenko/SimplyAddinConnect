@@ -7,11 +7,13 @@
 #include <chrono>
 #include <atomic>
 #include <functional>
+#include <optional>
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include "../../platform/ResultEnvelope.h"
 #include "../../platform/JobEngine.h"
 #include "../../transport/RequestTypes.h"
+#include "../AcquiringOperation.h"
 
 class DeviceSession;
 class ITransport;
@@ -25,44 +27,21 @@ struct EcrConnParams {
     int baud = 115200;       ///< для Com
 };
 
-/// Доля останньої фінансової операції (ecrprivatjson.md §6.7). None - питання не стояло;
-/// Pending - з'ясовуємо; Resolved - знімок готовий (успіх/невдача з'ясування читається
-/// з facts.ok/facts.code, окремий стан для цього зайвий).
-enum class OutcomeState { None, Pending, Resolved };
-
-/// Намір каси: що саме ми відправляли на дріт, коли зв'язок обірвався.
-struct OperationIntent {
-    std::string method;      ///< "Purchase" | "Refund"
-    std::string amount;      ///< рядком, як пішло на дріт (MoneyToString)
-    std::string rrn;         ///< для Refund; інакше порожньо
-    std::string requestId;   ///< ИдентификаторЗапроса з 1С, прозорий; "" якщо не задано
-    std::string targetKey;       ///< ключ цілі НА СТАРТІ операції: відповідність мерчанта читається за ним, не за поточним (docs/architecture/ecrprivatjson.md §6.9)
-    std::string merchantIndex;   ///< індекс мерчанта на дроті (merchantId запиту); "" = "0"/не задано (docs/architecture/ecrprivatjson.md §6.9)
-    std::chrono::system_clock::time_point startedAt{};
-};
-
 /// Стан зв'язку з терміналом (ecrprivatjson.md §5.2). НЕ дублює connected_ транспорту:
 /// Ready означає «термінал відповів на Ping», а не «сокет відкрився».
 enum class LinkState { Disconnected, Connecting, Ready };
 
-struct LastOutcome {
-    OutcomeState    state = OutcomeState::None;
-    std::uint64_t   generation = 0;    ///< ++ на кожен перехід у Pending; ідентифікатор питання для 1С
-    OperationIntent intent;
-    std::string     reason;            ///< TIMEOUT|DISCONNECTED|SEND_FAILED|STOPPED|DESYNC
-    bool            terminalIdle = false;
-    ResultEnvelope  facts;             ///< результат RequestReceiptFacts (поля §5.30)
-};
-
 /// Пілотний драйвер ECRPrivatJSON: розбір підключення, фабрика транспорту, життєвий
 /// цикл за еталонною схемою протоколу, операції (ecrprivatjson.md §6).
-class EcrPrivatJsonDriver {
+/// Життєвий цикл фінансової операції (слот, ідентифікатор, гейт, знімок долі, скасування, асинхронне
+/// виконання) веде AcquiringOperation (ADR-0020); драйвер - її порт із фоновим з'ясуванням.
+class EcrPrivatJsonDriver : private IAcquiringPort {
 public:
     // Конструктор/деструктор — поза класом (у .cpp): unique_ptr<DeviceSession> над
     // forward-оголошеним типом вимагає повного типу при інстанціюванні спецчленів;
     // out-of-line визначення тримає цю вимогу в TU драйвера (не протікає у фасад).
     EcrPrivatJsonDriver();
-    ~EcrPrivatJsonDriver();
+    ~EcrPrivatJsonDriver() override;
 
     /// Розбір рядка підключення → out. false, якщо не розібрано:
     ///   tcp://host:port — host як IPv4/hostname (IPv6-літерали не підтримуються);
@@ -94,6 +73,18 @@ public:
     /// Публічний для тесту матриці в ecr_privatjson_selftest.
     static ResultEnvelope MapResult(const RequestResult& r, const std::string& method = std::string{});
 
+    /// Звідки результат, за яким вирішується доля грошей.
+    enum class FactsOrigin {
+        Answer,    ///< відповідь на саму команду
+        Receipt    ///< чек, дістаний фоновим з'ясуванням: останній на терміналі, можливо чужий
+    };
+    /// Єдина точка «конверт -> розв'язка» (ADR-0020 п. 8, 10). nullopt - однозначна відмова: гроші не рухались,
+    /// і каса може її не прочитати. Решта відповідей, зокрема нерозібрана й суперечлива, гейт тримає.
+    /// factsOk:true - результат можна зарахувати за таблицею 1С; для Answer це ще й збіг суми з intentAmount.
+    /// Публічна для тесту матриці, як MapResult.
+    static std::optional<AcquiringResolution> ResolutionOf(const ResultEnvelope& env, FactsOrigin origin,
+                                                           const std::string& intentAmount, bool terminalIdle);
+
     /// Увімкнути/вимкнути wire-трасування (діє з наступного Connect).
     void SetTrace(bool on) { traceEnabled_.store(on); }
 
@@ -121,22 +112,25 @@ public:
     /// Останній прочитаний getLastStatMsgCode (-1, якщо ще не було).
     int LastStatus() const;
 
-    /// Запит на скасування активної операції: poller надішле interrupt на service-доріжці.
+    /// Запит на скасування активної фінансової операції: poller надішле interrupt на service-доріжці.
     void RequestInterrupt();
 
-    // Асинхронний API поверх JobEngine (неблокуючий; результат — TryGetOperationResult).
+    // Асинхронний API (неблокуючий; результат — TryGetOperationResult). Лише фінансові методи.
+    /// false - зв'язку немає, слот зайнятий або метод не фінансовий; ідентифікатор запиту гине разом із відмовою.
     bool StartOperation(const std::string& method, const nlohmann::json& params, int timeoutMs);
     bool StartPurchase(const std::string& amount, const nlohmann::json& extra = {});
     bool StartRefund(const std::string& amount, const std::string& rrn, const nlohmann::json& extra = {});
+    /// Стан і результат останньої асинхронної операції. Прочитаний або заміщений новою оплатою результат
+    /// не повертається (Idle і false): інакше каса прочитала б старий ok:true як відповідь на нову команду.
     JobState OperationState() const;
     bool TryGetOperationResult(ResultEnvelope& out) const;
-    void CancelOperation();   ///< RequestInterrupt() + JobEngine → Interrupting
+    void CancelOperation();   ///< те саме, що RequestInterrupt
 
     // Send-арбітр (ecrprivatjson.md §6.1): мін. інтервал 0.1с між ФАКТИЧНИМИ відправленнями.
     void GateSend();   // блокує до дозволеного моменту, оновлює мітку
 
-    /// Знімок долі останньої операції для 1С. Мережею не ходить, працює в будь-якому стані.
-    /// НЕ const: самозцілення мутує recoveryJob_.
+    /// Знімок долі останньої операції для 1С. Сам мережею не ходить, працює в будь-якому стані;
+    /// самозцілення може розбудити recoveryJob_. Віддані тут факти відкривають гейт нової оплати.
     ResultEnvelope InquireLastOutcome();
 
     /// ИдентификаторЗапроса каси, що пройде у знімок прозорим рядком. Забирається
@@ -157,6 +151,7 @@ public:
     /// тесту Ping-backoff, щоб джоб гарантовано ДІЙШОВ до backoff-сну, а не стояв у чеканні відповіді.
     void SetOutcomeTimingForTest(int idleWaitMs, int syncWaitMs, int pingTimeoutMs = -1);
     /// Зафіксувати намір БЕЗ старту джоба - модель вікна «Pending без виконавця» (ecrprivatjson.md §6.6).
+    /// Іде через клас, тож під закритим гейтом нічого не фіксує.
     void MarkPendingForTest(const std::string& method, const std::string& amount, const std::string& reason,
                             const std::string& merchantIndex = std::string{});
     /// Шов для детермінованого тесту епохи: хук викликається в EnsureReady МІЖ
@@ -184,41 +179,63 @@ private:
     EcrConnParams params_{};
     std::unique_ptr<DeviceSession> session_;   ///< постійна сесія (після Connect)
     std::string vendor_, model_;
-    JobEngine job_;                            ///< одне активне асинхронне завдання
 
     static constexpr int kOperationTimeoutMs = 120000;   ///< до 120с на фінансову операцію
 
     /// Poller-цикл: під час активної primary-операції полить getLastStatMsgCode на
-    /// service-доріжці й оновлює lastStatus_. Єдиний власник service-доріжки.
-    void PollerLoop(std::atomic<bool>& stop);
+    /// service-доріжці й оновлює lastStatus_. Єдиний власник service-доріжки. Скасування каси
+    /// (лише фінансової операції) - один interrupt на операцію.
+    void PollerLoop(std::atomic<bool>& stop, const AcquiringContext& ctx);
     std::atomic<int> lastStatus_{ -1 };
     static constexpr int kPollIntervalMs = 500;    ///< 0.5с полінг статусу
     static constexpr int kServiceTimeoutMs = 3000;
 
-    // Скасування: 1С ставить interruptRequested_, poller шле interrupt один раз (interruptSent_).
-    std::atomic<bool> interruptRequested_{ false };
-    std::atomic<bool> interruptSent_{ false };
+    // IAcquiringPort
+    std::string TargetKey() override;
+    AcquiringOutcome Perform(AcquiringIntent& intent, AcquiringContext& ctx) override;
+    /// Лише будить фонове з'ясування: гейт відповідає одразу, а не тримає касу до ліміту класу.
+    std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query, const AcquiringContext& ctx) override;
+    void OnPending(std::uint64_t generation, const AcquiringIntent& intent) override;
+    void OnAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) override;
+    AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
+    std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
+    std::string UnknownOutcomeText(const AcquiringIntent& intent, const std::string& reason,
+                                   const AcquiringResolution* resolution) override;
 
-    /// Внутрішній виконавець (без ре-ресету interruptRequested_): sync-шлях і worker
-    /// асинхронного завдання кличуть саме його. Публічний Execute робить reset ПЕРЕД цим.
-    ResultEnvelope ExecuteInternal(const std::string& method, const nlohmann::json& params, int timeoutMs);
+    static AcquiringIntent MakeIntent(const std::string& method, const nlohmann::json& params, int timeoutMs);
+
+    /// NOT_CONNECTED / RECONNECTING, коли команду слати не можна; nullopt - можна.
+    std::optional<ResultEnvelope> RefuseByLink();
+    /// Спільний хід команди primary-доріжкою: подія state, poller, GateSend, відправка, відповідь.
+    /// onWire кличеться безпосередньо перед відправкою.
+    RequestResult Exchange(const std::string& method, const nlohmann::json& params, int timeoutMs,
+                           const AcquiringContext& ctx, const std::function<void()>& onWire = {});
+    /// Звичайна (нефінансова) команда; слот уже зайнято.
+    ResultEnvelope RunPlainCommand(const std::string& method, const nlohmann::json& params, int timeoutMs,
+                                   const AcquiringContext& ctx);
+    void EmitResult(const ResultEnvelope& env);
+
+    /// Тіло закриття БЕЗ op_.Close: його кличуть дії Close з Connect і Disconnect, а Close із дії чекав би сам себе.
+    void CloseSession();
+    /// Хендшейк, Identify і постійна сесія; старої вже немає.
+    bool OpenSession();
 
     /// Вузький запит чека для з'ясування долі операції: БЕЗ EmitEvent, без дотику до
-    /// lastStatus_/interruptSent_/job_. Публічний GetReceiptInfo (ПолучитьЧек) лишається як є.
+    /// lastStatus_ і без слота. Публічний GetReceiptInfo (ПолучитьЧек) лишається як є.
     ResultEnvelope RequestReceiptFacts(const std::string& invoiceNumber);
 
     /// Єдина точка старту фонового відновлення (ecrprivatjson.md §6.6). Ідемпотентна: якщо джоб іде -
-    /// нічого не робить. Кличуть: ExecuteInternal після MarkPending, dispatcher-хук (up=true),
-    /// гейт нової оплати, InquireLastOutcome, Connect() після старту сесії.
+    /// нічого не робить. Кличуть: OnPending, dispatcher-хук (up=true), гейт нової оплати (TryResolve),
+    /// InquireLastOutcome, команда під RECONNECTING, Connect() після старту сесії.
     void EnsureRecoveryRunning();
     /// Тіло фонового джоба: крок 0 - готовність (Ping), крок 1 - з'ясування долі.
     /// БЕЗ параметра покоління: намір з'ясовується той, що існує НА МОМЕНТ ГОТОВНОСТІ, а не
-    /// на момент старту джоба (джоб міг стартувати з хука up=true ще до MarkPending) - див.
+    /// на момент старту джоба (джоб міг стартувати з хука up=true ще до OnPending) - див.
     /// коментар у .cpp.
     ResultEnvelope RecoveryJob();
     /// Крок 0: цикл Ping із backoff, доки термінал не відповість (Response або deviceBusy).
     bool EnsureReady();
-    /// Крок 1: полінг статусу до спокою -> MarkSynchronized -> RequestReceiptFacts -> знімок.
+    /// Крок 1: полінг статусу до спокою -> MarkSynchronized -> RequestReceiptFacts -> Complete.
     ResultEnvelope CaptureOutcome(std::uint64_t generation);
     /// Bounded очікування знімка в синхронному виклику (ecrprivatjson.md §6.7).
     void WaitOutcomeBounded(std::uint64_t generation);
@@ -227,7 +244,10 @@ private:
     /// висів би на recoveryJob_.Join() до кінця інтервалу, а Disconnect() має повертатись швидко (ecrprivatjson.md §5).
     void SleepInterruptible(int ms);
 
-    JobEngine          recoveryJob_;      ///< ДРУГИЙ движок: job_ несе контракт СостояниеОперации
+    JobEngine          recoveryJob_;      ///< окремо від класу: слота не займає, op_.Close не кличе
+    /// Покоління, яке з'ясовує recoveryJob_; 0 - нічого. Пише OnPending; обнуляє джоб після Complete, і лише
+    /// якщо воно ще те саме. TryResolve його не пише: на щойно з'ясованому це дало б зайвий GetReceiptInfo.
+    std::atomic<std::uint64_t> resolving_{ 0 };
     std::atomic<bool>  closing_{ false }; ///< Disconnect у процесі: джоб і хук виходять
     TransportFactory   transportFactory_; ///< тестовий шов; nullptr -> справжні транспорти
     /// Тестовий шов епохи: кличеться в EnsureReady МІЖ Response на Ping і SetLinkState(Ready).
@@ -246,27 +266,17 @@ private:
     static constexpr int kReconnectDelayMs    = 1000;
     static constexpr int kReconnectMaxDelayMs = 15000;
 
-    static bool IsFinancial(const std::string& method);   ///< WHITELIST {Purchase, Refund}: гейт нової оплати + requestId + тригер Pending; новий фінансовий метод — сюди, інакше тихо випаде; Withdrawal свідомо поза ним (див. .cpp)
+    static bool IsFinancial(const std::string& method);   ///< WHITELIST {Purchase, Refund}: гейт нової оплати + requestId + тригер «доля невідома»; новий фінансовий метод — сюди, інакше тихо випаде; Withdrawal свідомо поза ним (див. .cpp)
 
-    /// Зафіксувати намір: state=Pending, generation++, reason. Повертає нове покоління.
-    std::uint64_t MarkPending(const OperationIntent& intent, const std::string& reason);
-    /// Об'єкт payload.outcome (ecrprivatjson.md §6.7). Бере outcomeMutex_; мережею не ходить.
-    nlohmann::json OutcomeSnapshotJson();
     /// Назва поточного стану зв'язку ("disconnected"|"connecting"|"ready") для поля linkState
-    /// у знімку (ecrprivatjson.md §6.7). Бере linkMutex_, тому кличеться ЛИШЕ ПОЗА outcomeMutex_ — так само,
-    /// як IsConnected() у OutcomeSnapshotJson: вкладення цих двох локів у драйвері немає ніде,
-    /// і заводити його заради одного поля не можна.
+    /// у знімку (ecrprivatjson.md §6.7). Бере linkMutex_, тому кличеться ЛИШЕ ПОЗА merchantMutex_:
+    /// вкладення цих двох локів у драйвері немає ніде, і заводити його заради одного поля не можна.
     const char* LinkStateNameNow() const;
-    /// Конверт коду 17 зі знімком усередині.
-    ResultEnvelope BuildUnknownOutcome();
-
     /// Один цикл getLastStatMsgCode на service-доріжці. Спільний для PollerLoop і
     /// з'ясування долі. code валідний ЛИШЕ при Response; інакше не чіпається.
     RequestStatus PollStatusOnce(int& code);
 
-    mutable std::mutex outcomeMutex_;   ///< lastOutcome_ + pendingRequestId_ + targetKey_ + merchantNames_
-    LastOutcome        lastOutcome_;
-    std::string        pendingRequestId_;
+    mutable std::mutex merchantMutex_;  ///< targetKey_ + merchantNames_
     std::string        targetKey_;      ///< ключ цілі для merchantNames_ (SetTargetKey)
     /// (targetKey_, індекс мерчанта) -> номер мерчанта банку з params.merchant успішної Purchase
     /// (docs/architecture/ecrprivatjson.md §6.9). Живе стільки, скільки драйвер: не чиститься в Connect/Disconnect.
@@ -308,4 +318,15 @@ private:
     mutable std::mutex sendGateMutex_;
     std::chrono::steady_clock::time_point lastSend_{};
     static constexpr int kSendGapMs = 100;     ///< 0.1с між командами (протокол)
+
+    // Видимість завершеного асинхронного результату. Клас його не стирає, а старий ok:true після нової оплати
+    // каса прочитала б як її успіх. Приховування результату в класі «прочитаним» НЕ робить: гейт про
+    // незабраний лишається.
+    static bool IsLive(JobState s) { return s == JobState::Running || s == JobState::Interrupting; }
+    /// Після синхронної команди. before - стан асинхронної операції ДО неї: під живою не ховаємо нічого.
+    void HideAsyncResultAfter(JobState before, const std::string& code, bool financial);
+    mutable std::atomic<bool> asyncRead_{ false };   ///< каса результат прочитала
+    std::atomic<bool>         asyncHidden_{ false };
+
+    AcquiringOperation op_;   ///< останнім: зупиняється раніше за все, чим користується порт
 };
