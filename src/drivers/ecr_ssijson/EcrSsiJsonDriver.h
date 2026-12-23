@@ -91,8 +91,9 @@ private:
         const AcquiringContext& ctx;
         Clock::time_point deadline;
         Clock::time_point silentUntil;   ///< рухає кожна відповідь
-        bool single = false;             ///< одна спроба: сесію не перевідкривати, зупинка перериває завжди
-        bool answered = true;            ///< останній запит дістав відповідь
+        bool single = false;             ///< одна спроба: після запиту без відповіді далі не йти, зупинка перериває завжди
+        Clock::time_point reopenUntil{}; ///< лише single: пізніше сесії не перевідкривати - з'єднання вийшло б за межу гейта
+        bool answered = true;            ///< останній запит дістав відповідь, хоч би й непридатну
         int LeftMs() const;
         /// Операцію, що отримує відповіді, зупинка не перериває.
         bool Stopped() const { return ctx.StopRequested() && (single || !answered); }
@@ -140,8 +141,17 @@ private:
     /// Стан перед командою звіту. nullopt - можна слати.
     std::optional<ResultEnvelope> RefuseReport(bool zReport);
     nlohmann::ordered_json ReportParams() const;
-    /// Чекати після команди звіту, доки в S00 не спрацює done. false - ліміт вичерпано або пристрій закривають.
+    /// Чекати після команди звіту, доки в S00 не спрацює done. false - ліміт вичерпано, термінал не відповідає
+    /// довше за offlineMs або пристрій закривають.
     bool PollIdle(int limitMs, const std::function<bool(int leftMs)>& done);
+    /// Підсумок команди звіту: failure - команди не прийнято, не надіслано або на неї не відповіли.
+    struct ReportRun {
+        std::optional<ResultEnvelope> failure;
+        bool maybeSent = false;   ///< лише за failure: команда могла дійти
+        std::optional<nlohmann::ordered_json> report;   ///< остання прочитана відповідь GetLastReport
+        bool changed = false;     ///< report - новий, а не той, що був до команди
+    };
+    ReportRun RunReport(const char* method, int limitMs);
     ResultEnvelope RunAudit();
     ResultEnvelope RunZReport();
 
