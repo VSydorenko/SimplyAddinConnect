@@ -503,7 +503,8 @@ if (!IsReady()) { EnsureRecoveryRunning(); return Fail("RECONNECTING", …); } /
 4. `facts = RequestReceiptFacts("")` — **вузький** приватний виклик (`GateSend` → `BuildRequest` →
    `RequestPrimary` з **операційним** таймаутом 120 с → `MapResult`), **без** `EmitEvent`, без
    дотику до `lastStatus_` і без слота класу. Публічний `GetReceiptInfo` (`ПолучитьЧек`)
-   лишається як був. При `terminalIdle == false` замість запиту — `Fail("TERMINAL_BUSY", …)`.
+   лишається як був. При `terminalIdle == false` замість запиту — `Fail("TERMINAL_BUSY", …)`. Якщо сам запит
+   чека повернув `DISCONNECTED` чи `STOPPED`, вихід так само **без запису** (`ABORTED`).
 5. `AcquiringOperation::Complete(generation, ResolutionOf(…))` — клас приймає факти, лише якщо це покоління ще
    «очікує»; розв'язка (§6.7) несе `terminalIdle`, `facts`, `factsOk`, `factsCode`.
 6. Один рядок `NEUTRAL_REPORT_WARN` «Доля операції з'ясована» зі знімком (`generation`, `reason`,
