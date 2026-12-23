@@ -6,6 +6,8 @@
 #include <ws2tcpip.h>
 #include "TestTcpServer.h"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <set>
@@ -17,17 +19,33 @@
 struct TestTcpConnection::State {
     SOCKET socket = INVALID_SOCKET;
     std::mutex sendMutex;
+    std::atomic<bool> dropped{ false };
+
+    // Прапор обов'язковий: на Windows власний shutdown не будить select - без нього обробник
+    // чекав би, доки другий бік сам не закриє сокет.
+    void Drop() {
+        dropped = true;
+        shutdown(socket, SD_BOTH);
+    }
 };
 
 int TestTcpConnection::Read(char* buffer, int size, int timeoutMs) {
-    fd_set set;
-    FD_ZERO(&set);
-    FD_SET(state_.socket, &set);
-    timeval wait{ timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
-    const int ready = select(0, &set, nullptr, nullptr, &wait);
-    if (ready == 0) return 0;
-    const int n = ready > 0 ? recv(state_.socket, buffer, size, 0) : -1;
-    return n > 0 ? n : -1;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    for (;;) {
+        if (state_.dropped) return -1;
+        const auto left = std::chrono::duration_cast<std::chrono::microseconds>(until - std::chrono::steady_clock::now());
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(state_.socket, &set);
+        timeval wait{ 0, static_cast<long>(std::max<long long>(0, std::min<long long>(left.count(), 10000))) };
+        const int ready = select(0, &set, nullptr, nullptr, &wait);
+        if (ready < 0) return -1;
+        if (ready > 0) {
+            const int n = recv(state_.socket, buffer, size, 0);
+            return n > 0 ? n : -1;
+        }
+        if (std::chrono::steady_clock::now() >= until) return state_.dropped ? -1 : 0;
+    }
 }
 
 bool TestTcpConnection::Send(const std::string& bytes) {
@@ -40,13 +58,13 @@ bool TestTcpConnection::Send(const std::string& bytes) {
     return true;
 }
 
-void TestTcpConnection::Close() { shutdown(state_.socket, SD_BOTH); }
+void TestTcpConnection::Close() { state_.Drop(); }
 
 struct TestTcpServer::Impl {
     mutable std::mutex mutex;
     Handler handler;
     SOCKET listener = INVALID_SOCKET;
-    std::set<SOCKET> clients;
+    std::set<std::shared_ptr<TestTcpConnection::State>> clients;
     std::vector<std::thread> threads;
     std::thread acceptThread;
     bool running = false;
@@ -80,18 +98,16 @@ struct TestTcpServer::Impl {
     }
 
     void DropAll() {
-        for (SOCKET s : clients) shutdown(s, SD_BOTH);
+        for (const auto& client : clients) client->Drop();
     }
 
-    void Run(SOCKET s) {
-        TestTcpConnection::State state;
-        state.socket = s;
-        TestTcpConnection connection(state);
+    void Run(const std::shared_ptr<TestTcpConnection::State>& state) {
+        TestTcpConnection connection(*state);
         handler(connection);
         std::lock_guard<std::mutex> lock(mutex);
-        clients.erase(s);
-        shutdown(s, SD_BOTH);
-        closesocket(s);
+        clients.erase(state);          // після цього DropAll сокет не чіпає - можна закривати
+        shutdown(state->socket, SD_BOTH);
+        closesocket(state->socket);
     }
 
     void Accept() {
@@ -103,9 +119,11 @@ struct TestTcpServer::Impl {
                 if (s != INVALID_SOCKET) {
                     u_long blocking = 0;            // прийнятий сокет успадковує неблокувальний режим
                     ioctlsocket(s, FIONBIO, &blocking);
-                    clients.insert(s);
+                    auto state = std::make_shared<TestTcpConnection::State>();
+                    state->socket = s;
+                    clients.insert(state);
                     ++connections;
-                    threads.emplace_back([this, s] { Run(s); });
+                    threads.emplace_back([this, state] { Run(state); });
                 }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
