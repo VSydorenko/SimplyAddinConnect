@@ -366,7 +366,8 @@ void AcquiringOperation::PromoteUnread() {
         asyncReply_.facts.reset();
     }
     NEUTRAL_REPORT_WARN(kLog, "Каса не прочитала результату операції: " + s.intent.method + ", сума " + s.intent.amount
-                        + ", покоління " + std::to_string(s.generation) + ", факти " + s.resolution.factsCode);
+                        + ", ідентифікатор запиту " + s.intent.requestId + ", покоління " + std::to_string(s.generation)
+                        + ", факти " + s.resolution.factsCode);
 }
 
 AcquiringOperation::Snapshot AcquiringOperation::CopySnapshot() const {
@@ -401,9 +402,10 @@ AcquiringOperation::Reply AcquiringOperation::DescribeOutcome(const Snapshot& s)
     if (s.fate == Fate::None) {
         reply.envelope = ResultEnvelope::Ok();
     } else {
-        reply.envelope = ResultEnvelope::Fail("UNKNOWN_OUTCOME", s.Known()
-            ? "Операція завершилась; звірте її факти, перш ніж повторювати"
-            : "Зв'язок із терміналом обірвався під час операції; доля невідома");
+        reply.envelope = ResultEnvelope::Fail("UNKNOWN_OUTCOME",
+              !s.Known()           ? "Зв'язок із терміналом обірвався під час операції; доля невідома"
+            : s.resolution.factsOk ? "Операція завершилась; звірте її факти, перш ніж повторювати"
+                                   : "Операція завершилась без однозначної відповіді; перевірте її, перш ніж повторювати");
         reply.delivers = s.Known() ? s.generation : 0;
     }
     reply.envelope.payload["outcome"] = std::move(outcome);
