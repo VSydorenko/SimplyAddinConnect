@@ -78,6 +78,29 @@ static void TestEcrJsonCodec() {
             "PeekMethod типово-неправильного → false, без кидка"); }
 }
 
+// Н9 (#103): кадр із надмірною вкладеністю відкидається до побудови дерева й не валить процес.
+static void TestDeepJsonFrame() {
+    // Корінь і params - два рівні, решту добирають масиви всередині params.
+    auto frame = [](std::size_t arrays) {
+        return Bytes(R"({"method":"Purchase","step":0,"params":{"a":)" + std::string(arrays, '[') +
+                     std::string(arrays, ']') + "}}");
+    };
+    const auto deep = frame(100000);
+    std::string m, mt;
+    CHECK(EcrJsonCodec::PeekMethod(deep, m, mt) == false, "Н9: PeekMethod кадру зі 100000 рівнів → false");
+    std::fflush(stdout);   // падіння в Parse не має з'їсти вже надруковане
+    CHECK(EcrJsonCodec::Parse(deep).valid == false, "Н9: Parse кадру зі 100000 рівнів → valid=false");
+
+    const auto atLimit = frame(kEcrMaxJsonDepth - 2);
+    CHECK(EcrJsonCodec::Parse(atLimit).valid, "Н9: Parse кадру рівно на межі вкладення → valid");
+    CHECK(EcrJsonCodec::PeekMethod(atLimit, m, mt) && m == "Purchase",
+          "Н9: PeekMethod кадру рівно на межі вкладення → method");
+
+    const auto usual = Bytes(R"({"method":"Purchase","step":0,"params":{"responseCode":"0000"},"error":false,"errorDescription":""})");
+    CHECK(EcrJsonCodec::Parse(usual).valid, "Н9: Parse звичайного кадру → valid");
+    CHECK(EcrJsonCodec::PeekMethod(usual, m, mt) && m == "Purchase", "Н9: PeekMethod звичайного кадру → method");
+}
+
 static void TestEcrClassifier() {
     EcrPrivatJsonClassifier clf;
     auto purchaseReq = EcrJsonCodec::BuildRequest("Purchase", 0, {{"amount","1.00"}});
@@ -2935,6 +2958,11 @@ int main(int argc, char** argv) {
         std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed);
         return g_failed ? 1 : 0;
     }
+    if (only == "--depth") {                               // лише Н9: падіння тут забрало б увесь прогін
+        TestDeepJsonFrame();
+        std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed);
+        return g_failed ? 1 : 0;
+    }
     RUN(TestResultEnvelope);
     RUN(TestMapResultMatrix);
     RUN(TestPurchasePartialRequestedAmount);
@@ -2943,6 +2971,7 @@ int main(int argc, char** argv) {
     RUN(TestConnectingSelfHeals);
     RUN(TestMerchantCheck);
     RUN(TestEcrJsonCodec);
+    RUN(TestDeepJsonFrame);
     RUN(TestEcrClassifier);
     RUN(TestEmulatorPing);
     RUN(TestConnStringParse);

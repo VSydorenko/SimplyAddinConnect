@@ -4,6 +4,10 @@
 #include <cstdint>
 #include <nlohmann/json.hpp>
 
+/// Найбільше вкладення об'єктів і масивів у кадрі термінала. Глибший кадр не розбирається:
+/// копіювання такого дерева переповнює стек процесу. Кадри протоколу значно мілкіші.
+constexpr std::size_t kEcrMaxJsonDepth = 32;
+
 /// Розібрана відповідь термінала (кадр без делімітера).
 struct ParsedResponse {
     std::string method;

@@ -1,5 +1,12 @@
 #include "../../core/pch.h"
 #include "EcrJsonCodec.h"
+#include "../../platform/JsonDepth.h"
+
+namespace {
+bool FrameDepthWithin(const std::vector<uint8_t>& frame) {
+    return JsonDepthWithin({ reinterpret_cast<const char*>(frame.data()), frame.size() }, kEcrMaxJsonDepth);
+}
+} // namespace
 
 std::vector<uint8_t> EcrJsonCodec::BuildRequest(const std::string& method, int step,
                                                 const nlohmann::json& params) {
@@ -15,6 +22,7 @@ std::vector<uint8_t> EcrJsonCodec::BuildRequest(const std::string& method, int s
 
 ParsedResponse EcrJsonCodec::Parse(const std::vector<uint8_t>& frame) {
     ParsedResponse r;
+    if (!FrameDepthWithin(frame)) return r;   // до побудови дерева
     // try/catch: allow_exceptions=false гасить лише синтаксис parse(); .value<T>() усе одно
     // кидає type_error(302) при типовій невідповідності поля ("step":"1" тощо). Ненадійний
     // кадр термінала не має пробивати виняток за межу 1С — тихо повертаємо valid=false
@@ -38,6 +46,11 @@ ParsedResponse EcrJsonCodec::Parse(const std::vector<uint8_t>& frame) {
 
 bool EcrJsonCodec::PeekMethod(const std::vector<uint8_t>& frame,
                               std::string& method, std::string& msgType) {
+    if (!FrameDepthWithin(frame)) {   // до побудови дерева
+        method.clear();
+        msgType.clear();
+        return false;
+    }
     try {
         auto j = nlohmann::json::parse(frame.begin(), frame.end(), nullptr, false);
         if (j.is_discarded() || !j.is_object()) return false;
