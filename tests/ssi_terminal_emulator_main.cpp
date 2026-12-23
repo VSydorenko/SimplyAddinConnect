@@ -1,6 +1,7 @@
 // Консольний емулятор термінала SSI JSON (порт за замовчуванням 3000): ті самі сценарії, що в
 // тестах, командами stdin, тривалості - як на живому терміналі. pch НЕ підключаємо.
 //   ssi_terminal_emulator.exe [порт]
+#include "support/ConsoleLine.h"
 #include "support/SsiTerminalEmulator.h"
 #include <windows.h>
 
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <vector>
 
 using Outcome = SsiTerminalEmulator::Outcome;
 
@@ -62,6 +64,9 @@ void Help() {
                 "  lose <method>              раз: закрити з'єднання, команду не виконати\n"
                 "  silence <method>           раз: не відповісти\n"
                 "  dropat <Sxx>               раз: закрити з'єднання на стані\n"
+                "  startdelay <мс>            прийняту операцію почати із затримкою (0 - ні)\n"
+                "  mute <method> [off]        не відповідати на method, доки не скасовано\n"
+                "  error <method> [код]       щоразу відповідати кодом; без коду - скасувати\n"
                 "  offline | online           недосяжність термінала\n"
                 "  idle <мс>                  закривати простій (0 - ні)\n"
                 "  foreign | echo | reset     чужа операція | запис Echo | порожній термінал\n"
@@ -87,7 +92,7 @@ int main(int argc, char** argv) {
     Help();
 
     std::string line;
-    while (std::getline(std::cin, line)) {
+    while (ReadConsoleLine(std::cin, line)) {
         std::istringstream in(line);
         std::string command, a, b;
         in >> command >> a >> b;
@@ -117,6 +122,9 @@ int main(int argc, char** argv) {
         else if (command == "lose" && !a.empty()) terminal.LoseNext(a);
         else if (command == "silence" && !a.empty()) terminal.SilenceNext(a);
         else if (command == "dropat" && !a.empty()) terminal.DropWhenStatus(a);
+        else if (command == "startdelay" && !a.empty()) terminal.SetStartDelayMs(std::atoi(a.c_str()));
+        else if (command == "mute" && !a.empty()) terminal.SetSilent(a, b != "off");
+        else if (command == "error" && !a.empty()) terminal.SetError(a, b);
         else if (command == "offline") terminal.SetOnline(false);
         else if (command == "online") terminal.SetOnline(true);
         else if (command == "idle" && !a.empty()) terminal.SetIdleCloseMs(std::atoi(a.c_str()));

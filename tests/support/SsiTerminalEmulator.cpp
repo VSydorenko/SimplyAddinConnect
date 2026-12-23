@@ -1,10 +1,6 @@
 // pch НЕ підключаємо (правило tests/).
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #include "SsiTerminalEmulator.h"
+#include "TestTcpServer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -16,8 +12,6 @@
 #include <mutex>
 #include <set>
 #include <thread>
-
-#pragma comment(lib, "ws2_32.lib")
 
 using Json = nlohmann::ordered_json;
 using Clock = std::chrono::steady_clock;
@@ -152,6 +146,8 @@ struct Faults {
     std::set<std::string> lose;
     std::set<std::string> silence;
     std::string dropStatus;
+    std::set<std::string> muted;
+    std::map<std::string, std::string> errors;
 };
 
 struct Action {
@@ -166,19 +162,14 @@ struct SsiTerminalEmulator::Impl {
     mutable std::mutex mutex;
     std::function<void(const std::string&)> log;
 
-    SOCKET listener = INVALID_SOCKET;
-    std::set<SOCKET> clients;
-    std::vector<std::thread> connThreads;
-    std::thread acceptThread;
+    TestTcpServer server;
     std::thread timerThread;
     bool running = false;
-    bool wsa = false;
-    int port = 0;
-    int connections = 0;
 
     Outcome outcome = Outcome::Approve;
     int cardMs = 60;
     int bankMs = 60;
+    int startDelayMs = 0;
     int idleMs = 0;
     std::vector<std::string> merchants{ "MERCHANT0000001" };
     Faults faults;
@@ -199,10 +190,6 @@ struct SsiTerminalEmulator::Impl {
 
     void Log(const std::string& line) { if (log) log(line); }
 
-    void ShutdownClients() {
-        for (SOCKET s : clients) shutdown(s, SD_BOTH);
-    }
-
     void SetStatus(const std::string& value) {
         if (status == value) return;
         status = value;
@@ -210,7 +197,7 @@ struct SsiTerminalEmulator::Impl {
         if (faults.dropStatus == value) {
             faults.dropStatus.clear();
             Log("DROP на стані " + value);
-            ShutdownClients();
+            server.DropAll();
         }
     }
 
@@ -347,11 +334,15 @@ struct SsiTerminalEmulator::Impl {
         op.method = method;
         op.request = params;
         op.outcome = method == "Echo" ? Outcome::Approve : outcome;
+        // Затримка старту (spec): операцію прийнято, а термінал ще S00.
+        if (startDelayMs > 0) op.phases.push_back({ "S00", startDelayMs });
         if (method == "Echo") {
-            op.phases = { { "S04", bankMs }, { "S01", transit } };
+            op.phases.push_back({ "S04", bankMs });
+            op.phases.push_back({ "S01", transit });
         }
         else if (op.outcome == Outcome::CardTimeout || op.outcome == Outcome::CancelOnTerminal) {
-            op.phases = { { "S02", cardMs }, { "S01", transit } };
+            op.phases.push_back({ "S02", cardMs });
+            op.phases.push_back({ "S01", transit });
         }
         else {
             op.phases.push_back({ "S02", cardMs });
@@ -446,6 +437,8 @@ struct SsiTerminalEmulator::Impl {
     }
 
     Json Execute(const std::string& method, const Json& params) {
+        const auto error = faults.errors.find(method);
+        if (error != faults.errors.end()) return Fail(method, error->second);
         const auto rejected = faults.reject.find(method);
         if (rejected != faults.reject.end()) {
             const std::string code = rejected->second;
@@ -487,7 +480,8 @@ struct SsiTerminalEmulator::Impl {
         const bool query = method == "GetLastResult" || method == "GetResultByUid" || method == "GetLastReceipt"
                            || method == "GetLastReport" || method == "GetLastReportReceipt";
         if (!financial && !query) return Fail("unknown", "E05");
-        if (op.active) return Fail(method, "E06");
+        // S00 з активною операцією буває лише під час затримки старту: пошук тоді ще нової операції не бачить.
+        if (op.active && (financial || status != "S00")) return Fail(method, "E06");
         if (financial) return Financial(method, params);
 
         if (method == "GetLastResult") return last.present ? LastReply(method, last) : EmptyLast();
@@ -527,11 +521,11 @@ struct SsiTerminalEmulator::Impl {
             action.close = true;
             faults.dropAfter.erase(drop);
         }
-        if (faults.silence.erase(method)) action.reply = false;
+        if (faults.silence.erase(method) || faults.muted.count(method)) action.reply = false;
         return action;
     }
 
-    bool Send(SOCKET s, const Json& reply) {
+    bool Send(TestTcpConnection& connection, const Json& reply) {
         const std::string data = reply.dump();
         std::string frame{ '\x02', '\x66', '\x01', static_cast<char>(data.size() >> 8),
                            static_cast<char>(data.size() & 0xFF) };
@@ -543,16 +537,11 @@ struct SsiTerminalEmulator::Impl {
             std::lock_guard<std::mutex> lock(mutex);
             Log("SEND " + data);
         }
-        for (size_t sent = 0; sent < frame.size();) {
-            const int n = send(s, frame.data() + sent, static_cast<int>(frame.size() - sent), 0);
-            if (n <= 0) return false;
-            sent += n;
-        }
-        return true;
+        return connection.Send(frame);
     }
 
     // Один повний кадр. false - з'єднання слід закрити.
-    bool Frame(SOCKET s, const std::string& frame) {
+    bool Frame(TestTcpConnection& s, const std::string& frame) {
         const unsigned char version = static_cast<unsigned char>(frame[2]);
         const std::string data = frame.substr(5, frame.size() - 6);
         unsigned char lrc = 0;
@@ -582,27 +571,25 @@ struct SsiTerminalEmulator::Impl {
         return sent && !action.close;
     }
 
-    void Serve(SOCKET s) {
+    void Serve(TestTcpConnection& connection) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            Log("CONNECT");
+        }
         std::string buffer;
         auto lastRequest = Clock::now();
         for (bool open = true; open;) {
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                if (!running) break;
                 if (idleMs > 0 && Clock::now() - lastRequest > std::chrono::milliseconds(idleMs)) {
                     Log("CLOSE простій");
                     break;
                 }
             }
-            fd_set set;
-            FD_ZERO(&set);
-            FD_SET(s, &set);
-            timeval wait{ 0, 10000 };
-            const int ready = select(0, &set, nullptr, nullptr, &wait);
-            if (ready == 0) continue;
             char chunk[4096];
-            const int n = ready > 0 ? recv(s, chunk, sizeof(chunk), 0) : -1;
-            if (n <= 0) break;
+            const int n = connection.Read(chunk, sizeof(chunk), 10);
+            if (n == 0) continue;
+            if (n < 0) break;
             buffer.append(chunk, n);
 
             while (open) {
@@ -620,58 +607,11 @@ struct SsiTerminalEmulator::Impl {
                 const std::string frame = buffer.substr(0, length);
                 buffer.erase(0, length);
                 lastRequest = Clock::now();
-                open = Frame(s, frame);
+                open = Frame(connection, frame);
             }
         }
         std::lock_guard<std::mutex> lock(mutex);
-        clients.erase(s);
-        shutdown(s, SD_BOTH);
-        closesocket(s);
         Log("CLOSE");
-    }
-
-    bool Listen() {
-        const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (s == INVALID_SOCKET) return false;
-        sockaddr_in address{};
-        address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        address.sin_port = htons(static_cast<u_short>(port));
-        u_long nonBlocking = 1;
-        if (bind(s, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || listen(s, 8) != 0
-            || ioctlsocket(s, FIONBIO, &nonBlocking) != 0) {
-            closesocket(s);
-            return false;
-        }
-        int size = sizeof(address);
-        getsockname(s, reinterpret_cast<sockaddr*>(&address), &size);
-        port = ntohs(address.sin_port);
-        listener = s;
-        return true;
-    }
-
-    void CloseListener() {
-        if (listener != INVALID_SOCKET) closesocket(listener);
-        listener = INVALID_SOCKET;
-    }
-
-    void Accept() {
-        for (;;) {
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (!running) return;
-                const SOCKET s = listener == INVALID_SOCKET ? INVALID_SOCKET : accept(listener, nullptr, nullptr);
-                if (s != INVALID_SOCKET) {
-                    u_long blocking = 0;
-                    ioctlsocket(s, FIONBIO, &blocking);
-                    clients.insert(s);
-                    ++connections;
-                    Log("CONNECT");
-                    connThreads.emplace_back([this, s] { Serve(s); });
-                }
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
     }
 
     void Timer() {
@@ -690,39 +630,25 @@ SsiTerminalEmulator::SsiTerminalEmulator() : impl_(std::make_unique<Impl>()) {}
 SsiTerminalEmulator::~SsiTerminalEmulator() { Stop(); }
 
 bool SsiTerminalEmulator::Start(int port) {
-    WSADATA data;
-    if (!impl_->wsa) impl_->wsa = WSAStartup(MAKEWORD(2, 2), &data) == 0;
-    if (!impl_->wsa || impl_->running) return false;
-    impl_->port = port;
-    if (!impl_->Listen()) return false;
+    if (!impl_->server.Start(port, [this](TestTcpConnection& connection) { impl_->Serve(connection); }))
+        return false;
     impl_->running = true;
-    impl_->acceptThread = std::thread([this] { impl_->Accept(); });
     impl_->timerThread = std::thread([this] { impl_->Timer(); });
     return true;
 }
 
 void SsiTerminalEmulator::Stop() {
-    std::vector<std::thread> threads;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->running = false;
-        impl_->CloseListener();
-        impl_->ShutdownClients();
     }
-    if (impl_->acceptThread.joinable()) impl_->acceptThread.join();
+    impl_->server.Stop();
     if (impl_->timerThread.joinable()) impl_->timerThread.join();
-    {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        threads.swap(impl_->connThreads);
-    }
-    for (auto& thread : threads) thread.join();
-    if (impl_->wsa) WSACleanup();
-    impl_->wsa = false;
 }
 
 #define SSI_LOCK std::lock_guard<std::mutex> lock(impl_->mutex)
 
-int SsiTerminalEmulator::Port() const { SSI_LOCK; return impl_->port; }
+int SsiTerminalEmulator::Port() const { return impl_->server.Port(); }
 void SsiTerminalEmulator::SetOutcome(Outcome o) { SSI_LOCK; impl_->outcome = o; }
 void SsiTerminalEmulator::SetStepMs(int cardMs, int bankMs) { SSI_LOCK; impl_->cardMs = cardMs; impl_->bankMs = bankMs; }
 void SsiTerminalEmulator::SetMerchants(std::vector<std::string> ids) { SSI_LOCK; impl_->merchants = std::move(ids); }
@@ -735,17 +661,24 @@ void SsiTerminalEmulator::DropAfter(const std::string& method, bool beforeReply)
 void SsiTerminalEmulator::LoseNext(const std::string& method) { SSI_LOCK; impl_->faults.lose.insert(method); }
 void SsiTerminalEmulator::SilenceNext(const std::string& method) { SSI_LOCK; impl_->faults.silence.insert(method); }
 void SsiTerminalEmulator::DropWhenStatus(const std::string& status) { SSI_LOCK; impl_->faults.dropStatus = status; }
+void SsiTerminalEmulator::SetStartDelayMs(int ms) { SSI_LOCK; impl_->startDelayMs = ms; }
+void SsiTerminalEmulator::SetSilent(const std::string& method, bool on) {
+    SSI_LOCK;
+    if (on) impl_->faults.muted.insert(method);
+    else impl_->faults.muted.erase(method);
+}
+void SsiTerminalEmulator::SetError(const std::string& method, const std::string& errorCode) {
+    SSI_LOCK;
+    if (errorCode.empty()) impl_->faults.errors.erase(method);
+    else impl_->faults.errors[method] = errorCode;
+}
 void SsiTerminalEmulator::SetIdleCloseMs(int ms) { SSI_LOCK; impl_->idleMs = ms; }
 void SsiTerminalEmulator::SetLog(std::function<void(const std::string&)> log) { SSI_LOCK; impl_->log = std::move(log); }
 
 void SsiTerminalEmulator::SetOnline(bool on) {
-    SSI_LOCK;
-    if (!on) {
-        impl_->CloseListener();
-        impl_->ShutdownClients();
-    }
-    else if (impl_->running && impl_->listener == INVALID_SOCKET && !impl_->Listen()) {
-        impl_->Log("ПОМИЛКА: порт " + std::to_string(impl_->port) + " не вдалося відкрити знову");
+    if (!impl_->server.SetOnline(on)) {
+        SSI_LOCK;
+        impl_->Log("ПОМИЛКА: порт " + std::to_string(impl_->server.Port()) + " не вдалося відкрити знову");
     }
 }
 
@@ -779,6 +712,9 @@ void SsiTerminalEmulator::Reset() {
     SSI_LOCK;
     impl_->op = Op{};
     impl_->SetStatus("S00");
+    impl_->startDelayMs = 0;
+    impl_->faults.muted.clear();
+    impl_->faults.errors.clear();
     impl_->last = Result{};
     impl_->lastReceipt.clear();
     impl_->journal.clear();
@@ -795,4 +731,4 @@ int SsiTerminalEmulator::Count(const std::string& method) const {
     return it == impl_->counts.end() ? 0 : it->second;
 }
 std::vector<nlohmann::ordered_json> SsiTerminalEmulator::Received() const { SSI_LOCK; return impl_->received; }
-int SsiTerminalEmulator::Connections() const { SSI_LOCK; return impl_->connections; }
+int SsiTerminalEmulator::Connections() const { return impl_->server.Connections(); }

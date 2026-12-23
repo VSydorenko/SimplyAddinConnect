@@ -4,7 +4,9 @@
 #include <ws2tcpip.h>
 #include "support/SsiTerminalEmulator.h"
 
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -376,9 +378,11 @@ static void TestControls() {
     Client other;
     const bool refused = !other.Open(t.Port());
     const bool finished = WaitIdle(t);
+    const int port = t.Port();
     t.SetOnline(true);
     reopen();
-    CHECK(gone && refused && finished && found("offline") == "APPROVED_ONLINE", "SetOnline: недосяжний, операція триває");
+    CHECK(gone && refused && finished && t.Port() == port && c.IsOpen() && found("offline") == "APPROVED_ONLINE",
+          "SetOnline: недосяжний, операція триває, повертається на той самий порт");
     CHECK(t.Connections() == connections + 1, "Connections: лише прийняті");
     const auto wire = t.Received();
     CHECK(wire.size() > received && Str(wire[received], "method") == "Purchase"
@@ -395,10 +399,63 @@ static void TestControls() {
     CHECK(Str(echo, "originalTrnName") == "Echo" && Str(echo, "responseCode") == "00" && !echo.contains("transactionUid"),
           "EchoLastResult: успіх без номера");
 
+    t.SetStartDelayMs(600);
+    const bool accepted = Str(c.Call("Purchase", Purchase("late")), "errorCode").empty();
+    const bool pending = t.Status() == "S00" && found("late").empty()
+                         && Str(Params(c.Call("GetLastResult")), "transactionUid") != "late"
+                         && Str(c.Call("Purchase", Purchase("late-second")), "errorCode") == "E06";
+    Sleep_(900);
+    CHECK(accepted && pending && WaitIdle(t) && found("late") == "APPROVED_ONLINE",
+          "SetStartDelayMs: прийнято, спершу S00 без результату, друга команда E06");
+    t.SetStartDelayMs(0);
+
+    t.SetSilent("PingDevice", true);
+    const bool muted = c.Call("PingDevice", Json(), 200).is_null() && c.Call("PingDevice", Json(), 200).is_null()
+                       && !c.Call("GetStatus").is_null();
+    t.SetSilent("PingDevice", false);
+    CHECK(muted && !c.Call("PingDevice").is_null(), "SetSilent: мовчить до скасування, з'єднання живе");
+
+    t.SetError("Purchase", "E07");
+    const bool failing = Str(c.Call("Purchase", Purchase("error")), "errorCode") == "E07"
+                         && Str(c.Call("Purchase", Purchase("error")), "errorCode") == "E07"
+                         && t.Status() == "S00" && found("error").empty();
+    t.SetError("Purchase", "");
+    CHECK(failing && Str(c.Call("Purchase", Purchase("error")), "errorCode").empty() && WaitIdle(t),
+          "SetError: щоразу код без виконання, порожній скасовує");
+
+    t.SetStartDelayMs(5000);
+    t.SetSilent("PingDevice", true);
+    t.SetError("Purchase", "E07");
+    t.Reset();
+    CHECK(!c.Call("PingDevice").is_null() && Str(c.Call("Purchase", Purchase("after-reset")), "errorCode").empty()
+              && t.Status() == "S02" && WaitIdle(t), "Reset: скидає затримку, мовчання й помилку");
+
     t.SetIdleCloseMs(100);
     reopen();
     c.Call("PingDevice");
     CHECK(closed(), "SetIdleCloseMs: простій закриває з'єднання");
+}
+
+// Stop при відкритих з'єднаннях, команді без відповіді й незавершеній операції не зависає.
+static void TestStop() {
+    SsiTerminalEmulator t;
+    if (!t.Start()) { CHECK(false, "Емулятор стартує"); return; }
+    Client operation, waiting;
+    operation.Open(t.Port());
+    waiting.Open(t.Port());
+    t.SetOutcome(Outcome::StayInBank);
+    operation.Call("Purchase", Purchase("stop"));
+    t.SilenceNext("PingDevice");
+    waiting.Send(std::string("PingDevice"));
+    Sleep_(200);
+    std::atomic<bool> stopped{ false };
+    std::thread stopper([&] { t.Stop(); stopped = true; });
+    for (int i = 0; i < 600 && !stopped; ++i) Sleep_(5);
+    CHECK(stopped.load(), "Stop: не зависає при відкритих з'єднаннях");
+    if (!stopped) std::_Exit(1);          // потік не приєднати - далі процес лише зависне
+    stopper.join();
+    std::string frame;
+    CHECK(operation.Receive(frame) == "closed" && waiting.Receive(frame) == "closed", "Stop: клієнти бачать обрив");
 }
 
 int main() {
@@ -408,6 +465,7 @@ int main() {
     WSAStartup(MAKEWORD(2, 2), &wsa);
     TestFixtures();
     TestControls();
+    TestStop();
     std::printf("\n=== ssi_emulator_selftest: %s (FAIL: %d) ===\n", g_failed ? "FAIL" : "PASS", g_failed);
     WSACleanup();
     return g_failed ? 1 : 0;

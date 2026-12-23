@@ -42,6 +42,14 @@ public:
     std::vector<nlohmann::ordered_json> Received() const;
     int Connections() const;                          // скільки з'єднань прийнято від старту
 
+    /// (spec) Фінансову команду прийнято зі звичайним підтвердженням, але ms мс GetStatus ще S00, а пошук
+    /// результату нової операції не бачить; далі звичайний хід. Друга фінансова команда - E06. 0 - вимкнути.
+    void SetStartDelayMs(int ms);
+    void SetSilent(const std::string& method, bool on);   // не відповідати на method, доки не скасовано (команду виконано)
+    /// Щоразу відповідати на method цим errorCode, команду не виконувати; порожній - скасувати.
+    void SetError(const std::string& method, const std::string& errorCode);
+    // Reset скидає ці три.
+
     /// Журнал обміну й станів (консольний емулятор). Викликається під замком емулятора:
     /// з логера методи емулятора не кликати. Ставити до Start.
     void SetLog(std::function<void(const std::string&)> log);

@@ -140,8 +140,10 @@ endif()
 # Емулятор термінала SSI JSON (спека SSI §5.5): самотест проти фікстур tests/data/ssi і
 # консольний exe для ручних прогонів. Кадр свій - драйверні об'єкти свідомо НЕ лінкуються.
 # ---------------------------------------------------------------------------
-add_executable(ssi_emulator_selftest ssi_emulator_selftest.cpp support/SsiTerminalEmulator.cpp)
-add_executable(ssi_terminal_emulator ssi_terminal_emulator_main.cpp support/SsiTerminalEmulator.cpp)
+add_executable(ssi_emulator_selftest ssi_emulator_selftest.cpp support/SsiTerminalEmulator.cpp
+    support/TestTcpServer.cpp)
+add_executable(ssi_terminal_emulator ssi_terminal_emulator_main.cpp support/SsiTerminalEmulator.cpp
+    support/TestTcpServer.cpp)
 foreach(_target ssi_emulator_selftest ssi_terminal_emulator)
     set_target_properties(${_target} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
         OUTPUT_NAME "${_target}${_TEST_ARCH_SUFFIX}")
