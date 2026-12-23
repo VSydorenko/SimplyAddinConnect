@@ -25,6 +25,6 @@
 | [0018](0018-ssi-own-fate-shared-snapshot-shape.md) | Драйвер SSI має власну машину долі; спільна лише форма знімка | superseded by 0020 |
 | [0019](0019-ssi-protocol-description-and-field-records.md) | Опис протоколу SSI — власний, у публічному репо; документ SSI і сирі записи — поза ним | accepted |
 | [0020](0020-shared-acquiring-operation.md) | Життєвий цикл фінансової операції — один клас `AcquiringOperation` для всіх драйверів еквайрингу | accepted |
-| [0021](0021-component-gives-operation-verdict.md) | Чим закінчилась операція, каже компонента: вердикт драйвера і підсумок за ідентифікатором запиту | proposed |
-| [0022](0022-opaque-payment-reference.md) | Реквізити для повернення й скасування — один непрозорий рядок `reference` | proposed |
-| [0023](0023-ssi-device-id-by-target.md) | SSI: `ИДУстройства` залежить від термінала й мерчанта; один об'єкт — кілька терміналів почергово | proposed |
+| [0021](0021-component-gives-operation-verdict.md) | Чим закінчилась операція, каже компонента: вердикт драйвера і підсумок за ідентифікатором запиту | accepted |
+| [0022](0022-opaque-payment-reference.md) | Реквізити для повернення й скасування — один непрозорий рядок `reference` | accepted |
+| [0023](0023-ssi-device-id-by-target.md) | SSI: `ИДУстройства` залежить від термінала й мерчанта; один об'єкт — кілька терміналів почергово | accepted |

@@ -1,7 +1,7 @@
 # ADR-0021: Чим закінчилась операція, каже компонента: вердикт драйвера і підсумок за ідентифікатором запиту
 
-Status: proposed
-Decided by: architect (приймає власник разом зі спекою); п. 3 для ПриватБанку — owner 2026-12-23
+Status: accepted 2026-12-23
+Decided by: architect (прийняв власник 2026-12-23 разом зі спекою); п. 3 для ПриватБанку — owner 2026-12-23
 Amends: принцип «компонента з'ясовує факти, каса вирішує» (docs/architecture/ecrprivatjson.md §6.7); ADR-0020 п. 6, 8
 Spec: docs/specs/2026-12-23-acquiring-standard-design.md §5.1, §5.2
 

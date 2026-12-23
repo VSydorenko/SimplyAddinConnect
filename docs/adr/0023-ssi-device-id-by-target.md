@@ -1,7 +1,7 @@
 # ADR-0023: SSI: `ИДУстройства` залежить від термінала й мерчанта; один об'єкт обслуговує кілька терміналів почергово
 
-Status: proposed
-Decided by: architect (приймає власник разом зі спекою)
+Status: accepted 2026-12-23
+Decided by: architect (прийняв власник 2026-12-23 разом зі спекою)
 Amends: ADR-0012, лише для драйвера SSI
 Spec: docs/specs/2026-12-23-acquiring-standard-design.md §5.4
 
