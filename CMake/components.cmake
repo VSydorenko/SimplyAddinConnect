@@ -227,6 +227,28 @@ target_include_directories(driver_ecr_privatjson_component PRIVATE
 target_compile_definitions(driver_ecr_privatjson_component PRIVATE _WINDOWS UNICODE _UNICODE)
 add_dependencies(driver_ecr_privatjson_component base_component spdlog nlohmann_json wire_component transport_component helpers_component)
 
+## @var acquiring_operation_component
+## @brief Життєвий цикл фінансової операції (AcquiringOperation), спільний для драйверів еквайрингу.
+## @note Протоколу й транспорту не знає; у фінальну DLL поки не входить (лише selftest).
+add_library(acquiring_operation_component OBJECT
+    src/drivers/AcquiringOperation.h
+    src/drivers/AcquiringOperation.cpp
+)
+set_target_properties(acquiring_operation_component PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(acquiring_operation_component PRIVATE
+    include
+    ${CMAKE_SOURCE_DIR}
+    src
+    ${SPDLOG_INCLUDE_DIR}
+    ${NLOHMANN_JSON_INCLUDE_DIR}
+)
+target_compile_definitions(acquiring_operation_component PRIVATE _WINDOWS UNICODE _UNICODE)
+add_dependencies(acquiring_operation_component base_component spdlog nlohmann_json platform_component helpers_component)
+
 ## @var driver_ecr_ssijson_component
 ## @brief Драйвер SSI ECR JSON: кадрувальник, кодек, класифікатор, суми, чек.
 ## @note Уся SSI-специфіка; у фінальну DLL поки не входить (лише selftest).

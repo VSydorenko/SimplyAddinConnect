@@ -1,0 +1,393 @@
+#include "../core/pch.h"
+#include "AcquiringOperation.h"
+#include "../helpers/ServiceTools.h"
+#include <cstdio>
+#include <ctime>
+#include <exception>
+
+namespace {
+constexpr const char* kLog = "AcquiringOperation";
+
+ResultEnvelope Concurrent() {
+    return ResultEnvelope::Fail("CONCURRENT", "Операція вже виконується");
+}
+
+/// ISO 8601 UTC з мілісекундами; порожній рядок - час не задано.
+std::string IsoUtc(std::chrono::system_clock::time_point tp) {
+    if (tp == std::chrono::system_clock::time_point{}) return std::string{};
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()) % 1000;
+    const std::time_t t = std::chrono::system_clock::to_time_t(tp);
+    std::tm tmv{};
+    gmtime_s(&tmv, &t);
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec, static_cast<int>(ms.count()));
+    return std::string(buf);
+}
+
+/// Спільні поля й поля протоколу одним об'єктом. Спільні мають перевагу: порт їх не перекриє.
+nlohmann::json IntentJson(const AcquiringIntent& intent) {
+    nlohmann::json j = intent.fields.is_object() ? intent.fields : nlohmann::json::object();
+    j["method"]    = intent.method;
+    j["amount"]    = intent.amount;
+    j["requestId"] = intent.requestId;
+    j["startedAt"] = IsoUtc(intent.startedAt);
+    return j;
+}
+}
+
+bool AcquiringContext::CancelRequested() const { return owner_.cancel_.load(); }
+bool AcquiringContext::StopRequested() const { return owner_.stopping_.load() > 0; }
+
+/// Звільняє слот на будь-якому виході, зокрема після винятку.
+class AcquiringOperation::SlotLease {
+public:
+    explicit SlotLease(AcquiringOperation& op, bool closing = false) : op_(&op), closing_(closing) {}
+    SlotLease(const SlotLease&) = delete;
+    SlotLease& operator=(const SlotLease&) = delete;
+    ~SlotLease() {
+        if (!op_) return;
+        std::lock_guard<std::mutex> lk(op_->m_);
+        op_->busy_ = false;
+        if (closing_) --op_->stopping_;
+        op_->slotFree_.notify_all();
+    }
+    void HandOver() { op_ = nullptr; }   ///< слот далі звільняє робочий потік
+
+private:
+    AcquiringOperation* op_;
+    bool closing_;
+};
+
+AcquiringOperation::AcquiringOperation(IAcquiringPort& port, AcquiringLimits limits)
+    : port_(port), limits_(limits), job_(std::make_unique<JobEngine>()) {}
+
+AcquiringOperation::~AcquiringOperation() { Close(); }
+
+void AcquiringOperation::SetRequestId(std::string id) {
+    std::lock_guard<std::mutex> lk(m_);
+    pendingRequestId_ = std::move(id);
+}
+
+bool AcquiringOperation::AcquireSlot() {
+    std::lock_guard<std::mutex> lk(m_);
+    if (busy_ || stopping_.load() > 0) return false;
+    busy_ = true;
+    financial_ = false;
+    return true;
+}
+
+bool AcquiringOperation::EnterFinancial(AcquiringIntent& intent) {
+    std::lock_guard<std::mutex> lk(m_);
+    // Ідентифікатор забираємо ДО відмови: інакше він прилип би до наступної, чужої команди.
+    intent.requestId = std::exchange(pendingRequestId_, std::string{});
+    intent.startedAt = std::chrono::system_clock::now();
+    if (busy_ || stopping_.load() > 0) return false;
+    busy_ = true;
+    financial_ = true;
+    // Скидає вхід, а не робочий потік: Cancel одразу після Start не має губитись.
+    cancel_.store(false);
+    return true;
+}
+
+ResultEnvelope AcquiringOperation::Run(AcquiringIntent intent) {
+    if (!EnterFinancial(intent)) return Concurrent();
+    SlotLease lease(*this);
+    try {
+        intent.targetKey = port_.TargetKey();
+    } catch (const std::exception& e) {
+        return ResultEnvelope::Fail("EXCEPTION", e.what());
+    }
+    Reply reply = Execute(intent);
+    MarkDelivered(reply.delivers);
+    return std::move(reply.envelope);
+}
+
+bool AcquiringOperation::Start(AcquiringIntent intent) {
+    if (!EnterFinancial(intent)) return false;
+    SlotLease lease(*this);
+    JobState previousState = JobState::Idle;
+    Reply previousReply;
+    bool replaced = false;
+    try {
+        intent.targetKey = port_.TargetKey();
+        // Попередній робочий потік звільнив слот, але міг ще не вийти: без Join рушій
+        // вважав би його активним і відмовив би.
+        job_->Join();
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            previousState = asyncState_;
+            previousReply = std::exchange(asyncReply_, Reply{});
+            asyncState_ = cancel_.load() ? JobState::Interrupting : JobState::Running;
+            replaced = true;
+        }
+        const bool started = job_->Start([this, intent]() mutable {
+            Reply reply;
+            JobState state = JobState::Done;
+            try {
+                reply = Execute(intent);
+            } catch (...) {
+                // Винятки порту сюди не доходять. Команда могла піти на дріт, тож це не відмова.
+                reply = Reply{ ResultEnvelope::Fail("UNKNOWN_OUTCOME",
+                                                    "Збій під час завершення операції; її доля невідома"), 0 };
+                state = JobState::Error;
+            }
+            // Результат і слот - одним кроком: хто побачив вільний слот, той уже має результат.
+            std::lock_guard<std::mutex> lk(m_);
+            asyncReply_ = std::move(reply);
+            asyncState_ = state;
+            busy_ = false;
+            slotFree_.notify_all();
+            return ResultEnvelope::Ok();
+        });
+        if (started) {
+            lease.HandOver();
+            return true;
+        }
+        NEUTRAL_REPORT_ERROR(kLog, "Робочий потік не стартував");
+    } catch (const std::exception& e) {
+        NEUTRAL_REPORT_ERROR(kLog, std::string("Асинхронна операція не стартувала: ") + e.what());
+        // Рушій, чий потік не створився, назавжди лишається «виконується».
+        job_ = std::make_unique<JobEngine>();
+    }
+    if (replaced) {
+        std::lock_guard<std::mutex> lk(m_);
+        asyncState_ = previousState;
+        asyncReply_ = std::move(previousReply);
+    }
+    return false;
+}
+
+ResultEnvelope AcquiringOperation::RunPlain(const std::function<ResultEnvelope()>& command) {
+    if (!AcquireSlot()) return Concurrent();
+    SlotLease lease(*this);
+    try {
+        return command();
+    } catch (const std::exception& e) {
+        return ResultEnvelope::Fail("EXCEPTION", e.what());
+    } catch (...) {
+        return ResultEnvelope::Fail("EXCEPTION", "Unknown");
+    }
+}
+
+void AcquiringOperation::Cancel() {
+    std::lock_guard<std::mutex> lk(m_);
+    if (!busy_ || !financial_) return;
+    cancel_.store(true);
+    if (asyncState_ == JobState::Running) asyncState_ = JobState::Interrupting;
+}
+
+bool AcquiringOperation::Busy() const {
+    std::lock_guard<std::mutex> lk(m_);
+    return busy_;
+}
+
+JobState AcquiringOperation::State() const {
+    std::lock_guard<std::mutex> lk(m_);
+    return asyncState_;
+}
+
+bool AcquiringOperation::TryGetResult(ResultEnvelope& out) const {
+    std::uint64_t delivers = 0;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        if (asyncState_ != JobState::Done && asyncState_ != JobState::Error) return false;
+        out = asyncReply_.envelope;
+        delivers = asyncReply_.delivers;
+    }
+    MarkDelivered(delivers);
+    return true;
+}
+
+ResultEnvelope AcquiringOperation::Inquire() {
+    if (CopySnapshot().fate == Fate::Pending && AcquireSlot()) {
+        SlotLease lease(*this);
+        try {
+            ResolveOnce(port_.TargetKey(), limits_.inquire);
+        } catch (const std::exception& e) {
+            NEUTRAL_REPORT_WARN(kLog, std::string("З'ясування долі перервано винятком: ") + e.what());
+        }
+    }
+    Reply reply = DescribeOutcome(CopySnapshot());
+    MarkDelivered(reply.delivers);
+    return std::move(reply.envelope);
+}
+
+bool AcquiringOperation::Complete(std::uint64_t generation, AcquiringResolution resolution) {
+    return ApplyResolution(generation, std::move(resolution));
+}
+
+void AcquiringOperation::Close(const std::function<void()>& exclusive) {
+    {
+        std::unique_lock<std::mutex> lk(m_);
+        ++stopping_;
+        slotFree_.wait(lk, [this] { return !busy_; });
+        busy_ = true;
+        financial_ = false;
+    }
+    SlotLease lease(*this, /*closing=*/true);
+    job_->Join();   // слот вільний, але потік міг ще не вийти, а він тримає this
+    if (exclusive) exclusive();
+}
+
+AcquiringOperation::Reply AcquiringOperation::Execute(AcquiringIntent& intent) {
+    // Гейт: доля попередньої операції невідома або каса про неї ще не знає. Нова команда в цьому
+    // виклику не йде, навіть коли долю щойно з'ясовано: попередню могло бути схвалено.
+    bool gateClosed = false;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        gateClosed = snapshot_.fate == Fate::Pending || (snapshot_.fate == Fate::Resolved && !delivered_);
+    }
+    if (gateClosed) {
+        ResolveOnce(intent.targetKey, limits_.gate);
+        const Snapshot s = CopySnapshot();   // текст і знімок - з однієї копії: Complete може вклинитись
+        Reply reply = DescribeOutcome(s);
+        reply.envelope.description = SafeGateText(s);
+        NEUTRAL_REPORT_INFO(kLog, "Нову команду не пущено: попередня операція, покоління "
+                            + std::to_string(s.generation) + (s.Known() ? ", з'ясовано" : ", доля невідома"));
+        return reply;
+    }
+
+    AcquiringContext ctx(*this);
+    AcquiringOutcome outcome;
+    std::string failure;
+    try {
+        outcome = port_.Perform(intent, ctx);
+    } catch (const std::exception& e) {
+        failure = *e.what() ? e.what() : "exception";
+    } catch (...) {
+        failure = "Unknown";
+    }
+    if (!failure.empty()) {
+        if (!ctx.onWire_) return Reply{ ResultEnvelope::Fail("EXCEPTION", failure), 0 };
+        NEUTRAL_REPORT_ERROR(kLog, "Виняток після відправки команди, доля невідома: " + failure);
+        outcome = AcquiringOutcome::Unknown("STOPPED");
+    }
+    if (outcome.known) return Reply{ std::move(outcome.envelope), 0 };
+
+    const bool resolvedAtOnce = outcome.resolution.has_value();
+    std::uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        ++snapshot_.generation;
+        generation = snapshot_.generation;
+        snapshot_.fate       = resolvedAtOnce ? Fate::Resolved : Fate::Pending;
+        snapshot_.reason     = outcome.reason;
+        snapshot_.intent     = intent;
+        snapshot_.resolution = resolvedAtOnce ? std::move(*outcome.resolution) : AcquiringResolution{};
+        delivered_ = false;
+    }
+    NEUTRAL_REPORT_WARN(kLog, "Доля операції невідома: " + intent.method + ", сума " + intent.amount
+                        + ", покоління " + std::to_string(generation) + ", причина " + outcome.reason
+                        + (resolvedAtOnce ? ", факти вже є" : ""));
+    if (!resolvedAtOnce) NotifyPending(generation, intent);
+    // Копія - ПІСЛЯ OnPending: якщо фонове з'ясування встигло, каса дістає факти вже тут.
+    const Snapshot s = CopySnapshot();
+    Reply reply = DescribeOutcome(s);
+    // Текст порту писався до OnPending: якщо доля відтоді з'ясувалась, він уже неправда.
+    if (!outcome.description.empty() && (s.Known() != nullptr) == resolvedAtOnce)
+        reply.envelope.description = outcome.description;
+    return reply;
+}
+
+void AcquiringOperation::NotifyPending(std::uint64_t generation, const AcquiringIntent& intent) {
+    try {
+        port_.OnPending(generation, intent);
+    } catch (const std::exception& e) {
+        NEUTRAL_REPORT_ERROR(kLog, std::string("Фонове з'ясування не запущено: ") + e.what());
+    } catch (...) {
+        NEUTRAL_REPORT_ERROR(kLog, "Фонове з'ясування не запущено");
+    }
+}
+
+void AcquiringOperation::ResolveOnce(const std::string& currentTarget, std::chrono::milliseconds limit) {
+    const Snapshot s = CopySnapshot();
+    if (s.fate != Fate::Pending) return;
+    const AcquiringContext ctx(*this);
+    std::optional<AcquiringResolution> resolution;
+    try {
+        resolution = port_.TryResolve(
+            AcquiringQuery{ s.intent, s.generation, s.intent.targetKey == currentTarget, limit }, ctx);
+    } catch (const std::exception& e) {
+        NEUTRAL_REPORT_WARN(kLog, std::string("З'ясування долі перервано винятком: ") + e.what());
+    } catch (...) {
+        NEUTRAL_REPORT_WARN(kLog, "З'ясування долі перервано невідомим винятком");
+    }
+    if (resolution) ApplyResolution(s.generation, std::move(*resolution));
+}
+
+bool AcquiringOperation::ApplyResolution(std::uint64_t generation, AcquiringResolution resolution) {
+    const std::string code = resolution.factsCode;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        if (snapshot_.fate != Fate::Pending || snapshot_.generation != generation) return false;
+        snapshot_.fate = Fate::Resolved;
+        snapshot_.resolution = std::move(resolution);
+        delivered_ = false;
+    }
+    NEUTRAL_REPORT_INFO(kLog, "Долю операції з'ясовано: покоління " + std::to_string(generation)
+                        + ", факти " + code);
+    return true;
+}
+
+AcquiringOperation::Snapshot AcquiringOperation::CopySnapshot() const {
+    std::lock_guard<std::mutex> lk(m_);
+    return snapshot_;
+}
+
+AcquiringOperation::Reply AcquiringOperation::DescribeOutcome(const Snapshot& s) {
+    AcquiringLinkInfo link;
+    try {
+        link = port_.Describe(s.intent, s.Known());
+    } catch (const std::exception& e) {
+        NEUTRAL_REPORT_WARN(kLog, std::string("Стан зв'язку для знімка недоступний: ") + e.what());
+    } catch (...) {
+        NEUTRAL_REPORT_WARN(kLog, "Стан зв'язку для знімка недоступний");
+    }
+
+    nlohmann::json outcome = nlohmann::json::object();
+    outcome["state"]            = s.fate == Fate::None ? "none" : s.Known() ? "resolved" : "pending";
+    outcome["generation"]       = s.generation;
+    outcome["reason"]           = s.reason;
+    outcome["intent"]           = IntentJson(s.intent);
+    outcome["merchantCheck"]    = link.merchantCheck;
+    outcome["terminalIdle"]     = s.resolution.terminalIdle;
+    outcome["facts"]            = s.resolution.facts;
+    outcome["factsOk"]          = s.resolution.factsOk;
+    outcome["factsCode"]        = s.resolution.factsCode;
+    outcome["channelConnected"] = link.channelConnected;
+    outcome["linkState"]        = link.linkState;
+
+    Reply reply;
+    if (s.fate == Fate::None) {
+        reply.envelope = ResultEnvelope::Ok();
+    } else {
+        reply.envelope = ResultEnvelope::Fail("UNKNOWN_OUTCOME", s.Known()
+            ? "Операція завершилась без однозначної відповіді; звірте її факти, перш ніж повторювати"
+            : "Зв'язок із терміналом обірвався під час операції; доля невідома");
+        reply.delivers = s.Known() ? s.generation : 0;
+    }
+    reply.envelope.payload["outcome"] = std::move(outcome);
+    return reply;
+}
+
+std::string AcquiringOperation::SafeGateText(const Snapshot& s) {
+    std::string text;
+    try {
+        text = port_.GateText(s.intent, s.Known());
+    } catch (const std::exception& e) {
+        NEUTRAL_REPORT_WARN(kLog, std::string("Текст для касира недоступний: ") + e.what());
+    } catch (...) {
+        NEUTRAL_REPORT_WARN(kLog, "Текст для касира недоступний");
+    }
+    if (!text.empty()) return text;
+    return "Доля попередньої карткової операції потребує перевірки; "
+           "перевірте операцію на терміналі, перш ніж повторювати";
+}
+
+void AcquiringOperation::MarkDelivered(std::uint64_t generation) const {
+    if (generation == 0) return;
+    std::lock_guard<std::mutex> lk(m_);
+    if (snapshot_.fate == Fate::Resolved && snapshot_.generation == generation) delivered_ = true;
+}

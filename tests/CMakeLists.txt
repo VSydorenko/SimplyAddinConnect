@@ -137,6 +137,36 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
+# acquiring_operation_selftest — правила життєвого циклу фінансової операції на підставних
+# портах (без UAPKI, без мережі). Драйвер ECRPrivatJSON тут лише еталон форми знімка.
+# ---------------------------------------------------------------------------
+add_executable(acquiring_operation_selftest acquiring_operation_selftest.cpp
+    $<TARGET_OBJECTS:acquiring_operation_component>
+    $<TARGET_OBJECTS:driver_ecr_privatjson_component>
+    $<TARGET_OBJECTS:platform_component>
+    $<TARGET_OBJECTS:transport_component>
+    $<TARGET_OBJECTS:wire_component>
+    $<TARGET_OBJECTS:helpers_component>
+    $<TARGET_OBJECTS:base_component>
+)
+set_target_properties(acquiring_operation_selftest PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    OUTPUT_NAME "acquiring_operation_selftest${_TEST_ARCH_SUFFIX}"
+)
+target_include_directories(acquiring_operation_selftest PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src
+    ${SPDLOG_INCLUDE_DIR}
+    ${NLOHMANN_JSON_INCLUDE_DIR}
+)
+target_compile_definitions(acquiring_operation_selftest PRIVATE _WINDOWS UNICODE _UNICODE)
+target_link_libraries(acquiring_operation_selftest PRIVATE spdlog::spdlog ws2_32)
+if(MSVC)
+    target_compile_options(acquiring_operation_selftest PRIVATE /utf-8)
+endif()
+
+# ---------------------------------------------------------------------------
 # label_printer_selftest — L-p1-харнес драйвера LabelPrinter (ZPL, без UAPKI).
 # Одиниці/^GF-енкодер/штрихкоди/растр GDI+/генератор/XML-адаптер/драйвер (batch SM,
 # concurrency) + transport-e2e проти LabelEmulator + смоук БПО-фасаду AddinLabelPrinter.
