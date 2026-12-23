@@ -2,8 +2,8 @@
 // Слухає TCP (default 9100), накопичує сирий вхідний ZPL-потік і друкує нові
 // байти у stdout доти, доки не Ctrl-C. Аналог ecr_terminal_emulator_main.cpp.
 // pch НЕ підключаємо (правило tests/).
-#include "support/LabelEmulator.h"   // тягне winsock2.h ПЕРШИМ (до windows.h)
-#include <windows.h>                 // SetConsoleOutputCP (winsock2 уже підключено вище)
+#include "support/LabelEmulator.h"
+#include <windows.h>                 // SetConsoleOutputCP
 #include <cstdio>
 #include <cstdlib>
 #include <string>

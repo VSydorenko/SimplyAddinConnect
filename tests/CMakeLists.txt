@@ -51,7 +51,7 @@ endif()
 # wire_selftest — L0.6-харнес device-facing ядра (framer/classifier/session).
 # Не залежить від UAPKI; лінкує wire_component+helpers+base напряму.
 # ---------------------------------------------------------------------------
-add_executable(wire_selftest wire_selftest.cpp
+add_executable(wire_selftest wire_selftest.cpp support/TestTcpServer.cpp
     $<TARGET_OBJECTS:wire_component>
     $<TARGET_OBJECTS:transport_component>   # реальні TransportTCP/COM для смоук-тестів
     $<TARGET_OBJECTS:helpers_component>
@@ -81,6 +81,7 @@ endif()
 # ---------------------------------------------------------------------------
 add_executable(ecr_privatjson_selftest ecr_privatjson_selftest.cpp
     support/TerminalEmulator.cpp
+    support/TestTcpServer.cpp
     $<TARGET_OBJECTS:ecr_facade_component>       # 1С-фасад AddinECRPrivatJSON (смоук через CreateObject)
     $<TARGET_OBJECTS:driver_ecr_privatjson_component>
     $<TARGET_OBJECTS:platform_component>
@@ -199,6 +200,7 @@ endif()
 # concurrency) + transport-e2e проти LabelEmulator + смоук БПО-фасаду AddinLabelPrinter.
 # ---------------------------------------------------------------------------
 add_executable(label_printer_selftest ${CMAKE_SOURCE_DIR}/tests/label_printer_selftest.cpp
+    support/TestTcpServer.cpp
     support/LabelEmulator.cpp                          # TCP-емулятор-захоплювач ZPL (L-p2 e2e)
 )
 target_sources(label_printer_selftest PRIVATE
@@ -232,7 +234,7 @@ endif()
 # ecr_terminal_emulator — standalone-EXE емулятора термінала (ручний інструмент
 # для тестування ECRPrivatJSON з реальної 1С без обладнання). Не залежить від UAPKI.
 # ---------------------------------------------------------------------------
-add_executable(ecr_terminal_emulator ecr_terminal_emulator_main.cpp support/TerminalEmulator.cpp)
+add_executable(ecr_terminal_emulator ecr_terminal_emulator_main.cpp support/TerminalEmulator.cpp support/TestTcpServer.cpp)
 set_target_properties(ecr_terminal_emulator PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     OUTPUT_NAME "ecr_terminal_emulator${_TEST_ARCH_SUFFIX}")
 target_include_directories(ecr_terminal_emulator PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR} ${NLOHMANN_JSON_INCLUDE_DIR})
@@ -248,7 +250,7 @@ endif()
 # викликає компоненту через IComponentBase (Подключить/Оплата). Термінал —
 # in-process TerminalEmulator. Не залежить від UAPKI — тому ДО гейта нижче.
 # ---------------------------------------------------------------------------
-add_executable(ecr_native_host ecr_native_host.cpp support/TerminalEmulator.cpp)
+add_executable(ecr_native_host ecr_native_host.cpp support/TerminalEmulator.cpp support/TestTcpServer.cpp)
 set_target_properties(ecr_native_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     OUTPUT_NAME "ecr_native_host${_TEST_ARCH_SUFFIX}")
 target_include_directories(ecr_native_host PRIVATE
@@ -270,7 +272,7 @@ endif()
 # інструмент для тестування LabelPrinter з реальної 1С без обладнання).
 # Слухає TCP (default 9100), друкує отриманий ZPL у stdout. Не залежить від UAPKI.
 # ---------------------------------------------------------------------------
-add_executable(label_printer_emulator label_printer_emulator.cpp support/LabelEmulator.cpp)
+add_executable(label_printer_emulator label_printer_emulator.cpp support/LabelEmulator.cpp support/TestTcpServer.cpp)
 set_target_properties(label_printer_emulator PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     OUTPUT_NAME "label_printer_emulator${_TEST_ARCH_SUFFIX}")
 target_include_directories(label_printer_emulator PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
@@ -291,7 +293,7 @@ endif()
 # ZPL-принтер — in-process LabelEmulator. Драйвер/фасад НЕ лінкуються (усе через DLL).
 # Не залежить від UAPKI — тому ДО гейта нижче.
 # ---------------------------------------------------------------------------
-add_executable(label_native_host label_native_host.cpp support/LabelEmulator.cpp)
+add_executable(label_native_host label_native_host.cpp support/LabelEmulator.cpp support/TestTcpServer.cpp)
 set_target_properties(label_native_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     OUTPUT_NAME "label_native_host${_TEST_ARCH_SUFFIX}")
 target_include_directories(label_native_host PRIVATE

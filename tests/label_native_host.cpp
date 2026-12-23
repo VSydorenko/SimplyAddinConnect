@@ -26,7 +26,7 @@ int main() {
 
 #else // _WIN32
 
-#include "support/LabelEmulator.h"   // тягне winsock2.h ПЕРШИМ (до windows.h)
+#include "support/LabelEmulator.h"
 #include <windows.h>
 #include <string>
 #include <vector>

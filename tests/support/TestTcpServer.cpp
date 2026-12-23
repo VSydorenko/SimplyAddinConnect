@@ -110,21 +110,27 @@ struct TestTcpServer::Impl {
         closesocket(state->socket);
     }
 
+    // Під замком: забрати з черги всіх, чий connect() уже завершився.
+    void AcceptPending() {
+        while (listener != INVALID_SOCKET) {
+            const SOCKET s = accept(listener, nullptr, nullptr);
+            if (s == INVALID_SOCKET) return;
+            u_long blocking = 0;                    // прийнятий сокет успадковує неблокувальний режим
+            ioctlsocket(s, FIONBIO, &blocking);
+            auto state = std::make_shared<TestTcpConnection::State>();
+            state->socket = s;
+            clients.insert(state);
+            ++connections;
+            threads.emplace_back([this, state] { Run(state); });
+        }
+    }
+
     void Accept() {
         for (;;) {
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (!running) return;
-                const SOCKET s = listener == INVALID_SOCKET ? INVALID_SOCKET : accept(listener, nullptr, nullptr);
-                if (s != INVALID_SOCKET) {
-                    u_long blocking = 0;            // прийнятий сокет успадковує неблокувальний режим
-                    ioctlsocket(s, FIONBIO, &blocking);
-                    auto state = std::make_shared<TestTcpConnection::State>();
-                    state->socket = s;
-                    clients.insert(state);
-                    ++connections;
-                    threads.emplace_back([this, state] { Run(state); });
-                }
+                AcceptPending();
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
@@ -174,6 +180,7 @@ int TestTcpServer::Port() const {
 bool TestTcpServer::SetOnline(bool on) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!on) {
+        impl_->AcceptPending();
         impl_->CloseListener();
         impl_->DropAll();
         return true;
@@ -183,6 +190,8 @@ bool TestTcpServer::SetOnline(bool on) {
 
 void TestTcpServer::DropAll() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    // Клієнт, якому connect() уже вдався, для тесту з'єднаний - обрив мусить зачепити і його.
+    if (impl_->running) impl_->AcceptPending();
     impl_->DropAll();
 }
 
