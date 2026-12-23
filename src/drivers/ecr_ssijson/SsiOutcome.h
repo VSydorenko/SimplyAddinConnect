@@ -41,6 +41,7 @@ SsiLookupVerdict SsiClassifyLookup(const AcquiringIntent& intent, const SsiAskRe
 struct SsiSearchVerdict {
     SsiLookup                  kind = SsiLookup::NoAnswer;   ///< UidTaken - лише після E22, інакше None
     /// Свій запис. При NoAnswer - успішний запис за номером: він стає результатом, коли ліміт вичерпано.
+    /// При Unusable - свій несхвалений запис з іншого запиту: коли непридатні стали сталими, діє він, а не код.
     std::optional<SsiResponse> record;
     bool                       receiptIsOwn = false;   ///< GetLastReceipt належить нашій операції
     bool                       conflicting = false;    ///< свої записи суперечать: один схвалений, другий ні; діє схвалений

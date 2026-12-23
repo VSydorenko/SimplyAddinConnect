@@ -75,6 +75,7 @@ bool AcquiringOperation::AcquireSlot() {
     if (busy_ || stopping_.load() > 0) return false;
     busy_ = true;
     financial_ = false;
+    cancel_.store(false);   // інакше спроба з'ясування бачила б скасування попередньої операції
     return true;
 }
 

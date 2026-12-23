@@ -1,5 +1,6 @@
 // ecr_ssijson_selftest - кадрувальник, кодек, класифікатор, суми, чек і вердикт SSI JSON на фікстурах
-// tests/data/ssi і зв'язок SsiLink на loopback, без 1С і без термінала. pch тут НЕ підключаємо.
+// tests/data/ssi, зв'язок SsiLink на loopback і хід операції EcrSsiJsonDriver проти емулятора, без 1С і
+// без термінала. pch тут НЕ підключаємо.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -14,6 +15,7 @@
 #include "../src/drivers/ecr_ssijson/SsiReceipt.h"
 #include "../src/drivers/ecr_ssijson/SsiOutcome.h"
 #include "../src/drivers/ecr_ssijson/SsiLink.h"
+#include "../src/drivers/ecr_ssijson/EcrSsiJsonDriver.h"
 #include "support/SsiTerminalEmulator.h"
 
 #include <algorithm>
@@ -22,6 +24,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -337,6 +341,9 @@ static void TestAck(const std::vector<Fixture>& fixtures) {
     CHECK(SsiClassifyAck(kSilence).ack == SsiAck::Unknown && SsiClassifyAck(kBadResponse).ack == SsiAck::Unknown,
           "8. Відповіді на команду немає або вона непридатна - доля невідома");
     CHECK(ack("duplicate_uid", 6).ack == SsiAck::Duplicate, "8. E22 - не відмова");
+    const SsiAckVerdict tooLarge = SsiClassifyAck({ SsiAskStatus::TooLarge, {} });
+    CHECK(tooLarge.ack == SsiAck::Rejected && tooLarge.envelope.code == "BAD_INPUT",
+          "8. Запит не вміщується в кадр - не надіслано, BAD_INPUT");
     CHECK(rejected(ack("void_ok_and_rejected", 26), "TERMINAL_ERROR", "E21"), "8. E21 на скасування - TERMINAL_ERROR");
     CHECK(rejected(ack("purchase_rejected", 6), "BAD_INPUT", "E07"), "8. E07 - BAD_INPUT");
     Json refusal = StepJson(fixtures, "purchase_rejected", 6);
@@ -381,6 +388,10 @@ static void TestLookup(const std::vector<Fixture>& fixtures) {
     CHECK(unusable(Answer(Changed(StepJson(fixtures, "purchase_ok", 18), { { "originalTrnName", nullptr } })), "BAD_RESPONSE")
           && unusable(Answer(Changed(error, { { "transactionUid", "uid-000000000012" } })), "E05"),
           "9. Наш номер без методу - не «немає»");
+    const Json uidTypes = { { "число", 12 }, { "null", nullptr } };
+    for (const auto& type : uidTypes.items())
+        CHECK(unusable(Answer(Changed(StepJson(fixtures, "purchase_ok", 18), { { "transactionUid", type.value() } })),
+                       "BAD_RESPONSE"), "9. transactionUid - " + type.key() + ": не «немає»");
     error["errorCode"] = "E06";
     CHECK(SsiClassifyLookup(paid, Answer(Response(error))).kind == SsiLookup::NoAnswer
           && SsiClassifyLookup(paid, kSilence).kind == SsiLookup::NoAnswer, "9. E06 і тиша - без відповіді");
@@ -423,6 +434,23 @@ static void TestSearch(const std::vector<Fixture>& fixtures) {
     v = SsiJudgeSearch(paid, failed, own, SsiAck::Accepted);
     CHECK(v.kind == SsiLookup::Own && v.record && SsiIsSuccess(*v.record) && v.conflicting && v.receiptIsOwn,
           "10. Неуспішний за номером, схвалений останній - діє схвалений");
+
+    v = SsiJudgeSearch(paid, error, failed, SsiAck::Accepted);
+    CHECK(v.kind == SsiLookup::Unusable && v.code == "E05" && v.record && v.receiptIsOwn
+          && SsiJudgeSearch(paid, error, own, SsiAck::Accepted).kind == SsiLookup::Own,
+          "10. За номером непридатна: неуспішний останній чекає, схвалений - ні");
+    v = SsiJudgeSearch(paid, failed, error, SsiAck::Accepted);
+    CHECK(v.kind == SsiLookup::Unusable && v.code == "E05" && v.record && !v.receiptIsOwn
+          && SsiJudgeSearch(paid, own, error, SsiAck::Accepted).kind == SsiLookup::Own,
+          "10. Останній непридатний: неуспішний за номером чекає, схвалений - ні");
+    const SsiAskResult unclear = Answer(Changed(ownJson, { { "error", true }, { "transactionResult", "FAILED" } }));
+    const auto isUnclear = [&](const SsiSearchVerdict& s) {
+        return s.kind == SsiLookup::Own && s.record && s.record->params["responseCode"] == "00" && !SsiIsSuccess(*s.record);
+    };
+    CHECK(isUnclear(SsiJudgeSearch(paid, unclear, failed, SsiAck::Accepted)),
+          "10. Суперечливий за номером, відмова останньою - діє суперечливий");
+    CHECK(isUnclear(SsiJudgeSearch(paid, failed, unclear, SsiAck::Accepted)),
+          "10. Відмова за номером, суперечливий останній - діє суперечливий");
 
     AcquiringIntent cancel = paid;
     cancel.method = "Void";
@@ -800,6 +828,534 @@ static void TestLinkReconnect() {
           "20. Наступний запит - новим з'єднанням і дістає відповідь");
 }
 
+// ---------------------------------------------------------------------------
+// Хід операції EcrSsiJsonDriver проти емулятора. «О<N>» - номер тесту в §5.3.8 спеки.
+// ---------------------------------------------------------------------------
+
+using Outcome = SsiTerminalEmulator::Outcome;
+using Clock = std::chrono::steady_clock;
+
+/// Робочі числа, усі в k разів менші.
+static EcrSsiTimings Scaled(int k) {
+    EcrSsiTimings t;
+    for (int* ms : { &t.link.connectMs, &t.link.replyMs, &t.link.pauseMs, &t.link.idleMs, &t.operationMs, &t.offlineMs,
+                     &t.maturityMs, &t.unusableMs, &t.firstPollMs, &t.pollMs, &t.reconnectMs, &t.gateMs, &t.inquireMs })
+        *ms /= k;
+    return t;
+}
+
+static int MsSince(Clock::time_point from) {
+    return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - from).count());
+}
+
+/// Емулятор і драйвер, уже з'єднані.
+struct Rig {
+    const EcrSsiTimings timings;
+    SsiTerminalEmulator emulator;
+    EcrSsiJsonDriver driver;
+
+    explicit Rig(int k = 20) : timings(Scaled(k)), driver(timings) {
+        emulator.SetStepMs(100, 120);
+        driver.SetMerchant("MERCHANT0000001");
+        if (!emulator.Start() || !Reopen()) std::printf("[FAIL] Стенд не піднявся\n"), ++g_failed;
+    }
+    bool Reopen() { return driver.Open(kHost, emulator.Port()).ok; }
+    bool AwaitStatus(const char* status) {
+        return WaitFor([&] { return emulator.Status() == status; });
+    }
+    bool Running() const { return driver.OperationState() == JobState::Running; }
+    ResultEnvelope AwaitResult() {
+        ResultEnvelope env;
+        for (int i = 0; i < 2000 && !driver.TryGetOperationResult(env); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return env;
+    }
+    /// params останньої команди method, що дійшла до термінала.
+    Json LastParams(const std::string& method) const {
+        Json params = Json::object();
+        for (const Json& request : emulator.Received())
+            if (request.value("method", "") == method) params = request.value("params", Json::object());
+        return params;
+    }
+    /// Обрив у стані at, потім Close під час перепідключення. Після повернення термінал знову на зв'язку, драйвер закрито.
+    ResultEnvelope BreakAndClose(const char* method, const char* at, const std::function<ResultEnvelope()>& command) {
+        const int before = emulator.Count(method);
+        ResultEnvelope env;
+        std::thread runner([&] { env = command(); });
+        // Стан мусить побачити й драйвер: інакше неуспіх дозріває лише за часом.
+        WaitFor([&] { return emulator.Count(method) > before && emulator.Status() == at && driver.LastStatus() == at[2] - '0'; });
+        emulator.SetOnline(false);
+        WaitFor([&] { return !driver.IsReady(); });
+        driver.Close();
+        runner.join();
+        emulator.SetOnline(true);
+        return env;
+    }
+};
+
+static nlohmann::json OutcomeOf(const ResultEnvelope& env) {
+    return env.payload.value("outcome", nlohmann::json::object());
+}
+static bool IsPending(const ResultEnvelope& env, const char* reason) {
+    const nlohmann::json o = OutcomeOf(env);
+    return env.code == "UNKNOWN_OUTCOME" && o.value("state", "") == "pending" && o.value("reason", "") == reason;
+}
+static bool IsResolved(const ResultEnvelope& env, const std::string& factsCode) {
+    const nlohmann::json o = OutcomeOf(env);
+    return env.code == "UNKNOWN_OUTCOME" && o.value("state", "") == "resolved" && o.value("factsCode", "") == factsCode;
+}
+static bool HasNoOutcome(EcrSsiJsonDriver& driver) {
+    return OutcomeOf(driver.InquireLastOutcome()).value("state", "") == "none";
+}
+static bool Has(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
+static OriginalRef OriginalOf(const ResultEnvelope& paid) {
+    OriginalRef orig;
+    orig.rrn = paid.payload.value("rrn", "");
+    orig.approvalCode = paid.payload.value("approvalCode", "");
+    orig.invoiceNumber = paid.payload.value("invoiceNumber", "");
+    return orig;
+}
+
+static void TestPurchase() {
+    {
+        std::mutex mutex;
+        std::string states;
+        SsiTerminalEmulator emulator;
+        emulator.SetLog([&](const std::string& line) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (line.rfind("STATE ", 0) == 0) states += line.substr(6) + " ";
+        });
+        EcrSsiJsonDriver driver(Scaled(20));
+        driver.SetMerchant("MERCHANT0000001");
+        const bool open = emulator.Start() && driver.Open(kHost, emulator.Port()).ok && driver.IsReady();
+        const ResultEnvelope env = driver.Purchase(12.34);
+        emulator.Stop();
+        const Json sent = [&] {
+            for (const Json& r : emulator.Received()) if (r["method"] == "Purchase") return r["params"];
+            return Json::object();
+        }();
+        CHECK(open && env.ok && env.code == "OK" && env.payload["amount"] == "12.34" && env.payload["invoiceNumber"] == "000102"
+              && env.payload["rrn"] == "900000000001" && env.payload["approvalCode"] == "A00001"
+              && Has(env.payload["receiptText"].get<std::string>(), "ОПЕРАЦІЮ СХВАЛЕНО"), "О1: оплата - OK з реквізитами й чеком");
+        CHECK(states == "S02 S01 S04 S01 S00 " && driver.LastStatus() == 0 && emulator.Count("Purchase") == 1,
+              "О1: хід станів: " + states);
+        CHECK(sent.value("transAmount", "") == "1234" && sent.value("transCurrency", "") == "980"
+              && sent.value("merchantId", "") == "MERCHANT0000001" && sent.value("transactionUid", "").size() == 36,
+              "О1: запит на дроті");
+    }
+    const struct { Outcome outcome; const char* code; const char* name; } failures[] = {
+        { Outcome::CardTimeout, "TERMINAL_ERROR", "тайм-аут картки" },
+        { Outcome::CancelOnTerminal, "CANCELLED_ON_TERMINAL", "кнопка на терміналі" },
+        { Outcome::NoBank, "TERMINAL_ERROR", "немає зв'язку з банком" } };
+    for (const auto& f : failures) {
+        Rig rig;
+        rig.emulator.SetOutcome(f.outcome);
+        const ResultEnvelope env = rig.driver.Purchase(1.0);
+        CHECK(env.code == f.code && !env.ok && NoRequisites(env.payload) && HasNoOutcome(rig.driver),
+              std::string("О2: неуспіх - ") + f.name);
+    }
+    Rig rig;
+    rig.emulator.SetStepMs(1000, 100);
+    const bool started = rig.driver.StartPurchase(1.0) && rig.AwaitStatus("S02");
+    rig.driver.CancelOperation();
+    const ResultEnvelope env = rig.AwaitResult();
+    CHECK(started && env.code == "CANCELLED_ON_TERMINAL" && NoRequisites(env.payload)
+          && rig.emulator.Count("Interrupt") == 1, "О2: переривання з каси - один Interrupt");
+}
+
+static void TestRefusedAndInput() {
+    const struct { const char* errorCode; const char* code; } refusals[] = {
+        { "E06", "DEVICE_BUSY" }, { "E07", "BAD_INPUT" }, { "E04", "TERMINAL_ERROR" } };
+    for (const auto& r : refusals) {
+        Rig rig;
+        rig.emulator.RejectNext("Purchase", r.errorCode);
+        const ResultEnvelope env = rig.driver.Purchase(1.0);
+        CHECK(env.code == r.code && env.deviceCode == r.errorCode && rig.emulator.Count("Purchase") == 1
+              && HasNoOutcome(rig.driver), std::string("О3: команду не прийнято - ") + r.errorCode);
+    }
+    Rig rig;
+    OriginalRef orig;
+    orig.invoiceNumber = "000999";
+    const ResultEnvelope env = rig.driver.Void(1.0, orig);
+    CHECK(env.code == "TERMINAL_ERROR" && env.deviceCode == "E21" && rig.emulator.Count("Void") == 1,
+          "О3: E21 на скасування - одна команда на дроті");
+
+    // О16, О22
+    const ResultEnvelope paid = rig.driver.Purchase(1.0);
+    orig = OriginalOf(paid);
+    CHECK(rig.driver.Void(1.0, orig).ok && rig.LastParams("Void").value("invoiceNum", "") == orig.invoiceNumber,
+          "О16: скасування за номером чека");
+    OriginalRef noInvoice;
+    noInvoice.rrn = orig.rrn;
+    noInvoice.approvalCode = orig.approvalCode;
+    rig.driver.SetRequestId("req-22");
+    const ResultEnvelope unsupported = rig.driver.Void(1.0, noInvoice);
+    const ResultEnvelope refunded = rig.driver.Refund(1.0, noInvoice);
+    const Json sent = rig.LastParams("Refund");
+    CHECK(refunded.ok && sent.value("authCode", "") == orig.approvalCode && !sent.contains("rrn"),
+          "О16: повернення за кодом авторизації, без rrn");
+    CHECK(unsupported.code == "UNSUPPORTED" && rig.emulator.Count("Void") == 2 && sent.value("transactionUid", "") == "req-22",
+          "О22: скасування без номера чека лишає ідентифікатор поверненню");
+    CHECK(rig.driver.Refund(1.0, {}).code == "BAD_INPUT" && rig.emulator.Count("Refund") == 1,
+          "О16: повернення без коду авторизації не йде на дріт");
+}
+
+static void TestLostReply() {
+    Rig rig;
+    rig.emulator.DropAfter("Purchase", /*beforeReply=*/true);
+    ResultEnvelope env = rig.driver.Purchase(1.0);
+    CHECK(env.ok && !env.payload["receiptText"].get<std::string>().empty() && rig.emulator.Count("Purchase") == 1
+          && rig.emulator.Connections() == 2, "О4: обрив одразу після надсилання - OK за номером");
+    rig.emulator.DropWhenStatus("S04");
+    env = rig.driver.Purchase(1.0);
+    CHECK(env.ok && rig.emulator.Count("Purchase") == 2 && rig.emulator.Connections() == 3, "О4: обрив у S04 - OK за номером");
+
+    // О12: чужа операція стала останньою, доки зв'язку не було.
+    const bool started = rig.driver.StartPurchase(1.0) && rig.AwaitStatus("S04");
+    rig.emulator.SetOnline(false);
+    const bool done = rig.AwaitStatus("S00");
+    rig.emulator.ForeignOperation();
+    const int receipts = rig.emulator.Count("GetLastReceipt");
+    rig.emulator.SetOnline(true);
+    env = rig.AwaitResult();
+    CHECK(started && done && env.ok && env.payload["amount"] == "1.00" && env.payload["receiptText"] == ""
+          && rig.emulator.Count("GetLastReceipt") == receipts, "О12: свій запис лише за номером - результат без чека");
+
+    // О37: без підтвердження команди часткове схвалення не доведено.
+    rig.emulator.SetOutcome(Outcome::Partial);
+    rig.emulator.DropAfter("Purchase", true);
+    env = rig.driver.Purchase(1.0);
+    CHECK(IsResolved(env, "UNKNOWN_OUTCOME") && OutcomeOf(env)["facts"]["amount"] == "0.50"
+          && rig.emulator.Count("Void") == 0, "О37: менша сума після втраченої відповіді - 17 з фактами");
+}
+
+static void TestNotFound() {
+    const struct { const char* name; void (*prepare)(SsiTerminalEmulator&); } cases[] = {
+        { "О7: останній результат чужий", [](SsiTerminalEmulator& e) { e.ForeignOperation(); } },
+        { "О7, О31: порожній термінал (E20)", [](SsiTerminalEmulator&) {} },
+        { "О9: останній - успішний Echo без номера", [](SsiTerminalEmulator& e) { e.EchoLastResult(); } } };
+    for (const auto& c : cases) {
+        Rig rig;
+        c.prepare(rig.emulator);
+        rig.emulator.LoseNext("Purchase");
+        const auto started = Clock::now();
+        const ResultEnvelope env = rig.driver.Purchase(5.0);
+        const int took = MsSince(started);
+        CHECK(IsResolved(env, "NOT_FOUND") && OutcomeOf(env)["facts"].is_null() && OutcomeOf(env)["reason"] == ""
+              && took >= rig.timings.maturityMs, std::string(c.name) + " - NOT_FOUND, не раніше дозрілості");
+        CHECK(rig.driver.Purchase(1.0).ok && rig.emulator.Count("Purchase") == 2, std::string(c.name) + ", гейт знято");
+    }
+}
+
+static void TestDuplicate() {
+    Rig rig;
+    rig.driver.SetRequestId("req-10");
+    const ResultEnvelope paid = rig.driver.Purchase(1.0);
+    rig.driver.SetRequestId("req-10");
+    ResultEnvelope env = rig.driver.Purchase(1.0);
+    CHECK(paid.ok && env.ok && env.payload["invoiceNumber"] == paid.payload["invoiceNumber"]
+          && env.payload["transactionUid"] == "req-10" && rig.emulator.Count("Purchase") == 2,
+          "О10: E22 на тій самій оплаті - її результат, команди не повторено");
+
+    rig.driver.SetRequestId("req-10");
+    env = rig.driver.Purchase(3.0);
+    CHECK(IsResolved(env, "UNKNOWN_OUTCOME") && OutcomeOf(env)["facts"]["amount"] == "1.00"
+          && rig.emulator.Count("Purchase") == 3 && rig.emulator.Count("Void") == 0, "О33: E22 з іншою сумою - 17 з фактами");
+
+    rig.driver.SetRequestId("req-10");
+    env = rig.driver.Void(1.0, OriginalOf(paid));
+    CHECK(env.code == "BAD_INPUT" && env.deviceCode == "E22" && rig.emulator.Count("Void") == 1,
+          "О11: E22 на скасуванні, за номером - оплата: BAD_INPUT");
+}
+
+static void TestContradictory() {
+    for (const Outcome outcome : { Outcome::ErrorButApproved, Outcome::ApprovedNonZeroCode }) {
+        Rig rig;
+        rig.emulator.SetOutcome(outcome);
+        const ResultEnvelope env = rig.driver.Purchase(1.0);
+        CHECK(IsResolved(env, "UNKNOWN_OUTCOME") && OutcomeOf(env)["facts"]["approved"] == false,
+              std::string("О14: суперечливе схвалення - 17 з фактами, ")
+              + (outcome == Outcome::ErrorButApproved ? "error:true" : "код 10"));
+    }
+    {
+        Rig rig;
+        const OriginalRef orig = OriginalOf(rig.driver.Purchase(1.0));
+        rig.emulator.SetOutcome(Outcome::WrongRrn);
+        const ResultEnvelope env = rig.driver.Void(1.0, orig);
+        const nlohmann::json facts = OutcomeOf(env).value("facts", nlohmann::json::object());
+        CHECK(IsResolved(env, "UNKNOWN_OUTCOME") && facts["approved"] == false && facts["partial"] == true
+              && Has(env.description, "RRN"), "О13: скасовано інший RRN - 17 з фактами");
+    }
+    {
+        Rig rig;
+        rig.emulator.SetOutcome(Outcome::ErrorButApproved);
+        rig.BreakAndClose("Purchase", "S04", [&] { return rig.driver.Purchase(1.0); });
+        const bool ready = rig.AwaitStatus("S00") && rig.Reopen();
+        const ResultEnvelope gate = rig.driver.Purchase(1.0);
+        CHECK(ready && IsResolved(gate, "UNKNOWN_OUTCOME") && Has(gate.description, "Перевірте операцію на терміналі")
+              && !Has(gate.description, "не списано") && rig.emulator.Count("Purchase") == 1,
+              "О32: суперечливий запис на гейті - перевірити на терміналі");
+    }
+}
+
+static void TestPartial() {
+    Rig rig;
+    rig.emulator.SetOutcome(Outcome::Partial);
+    const ResultEnvelope part = rig.driver.Purchase(2.0);
+    CHECK(part.ok && part.code == "PARTIAL_APPROVED" && part.payload["approvedAmount"] == "1.00"
+          && part.payload["requestedAmount"] == "2.00" && HasNoOutcome(rig.driver), "О15: часткове схвалення знімка не міняє");
+
+    rig.emulator.SetOutcome(Outcome::Approve);
+    rig.driver.SetRequestId("stale");
+    const ResultEnvelope cancelled = rig.driver.CancelByReceipt(part.payload["invoiceNumber"]);
+    const Json sent = rig.LastParams("Void");
+    CHECK(cancelled.ok && sent.value("invoiceNum", "") == part.payload["invoiceNumber"]
+          && sent.value("transactionUid", "").size() == 36, "О27: автоскасування проходить гейт, номер згенеровано");
+
+    rig.emulator.SetOutcome(Outcome::Partial);
+    const ResultEnvelope again = rig.driver.Purchase(2.0);
+    rig.driver.SetRequestId("stale");
+    const ResultEnvelope lost = rig.BreakAndClose("Void", "S04",
+        [&] { return rig.driver.CancelByReceipt(again.payload["invoiceNumber"]); });
+    const nlohmann::json intent = OutcomeOf(lost).value("intent", nlohmann::json::object());
+    CHECK(IsPending(lost, "STOPPED") && intent["method"] == "Void" && intent["requestId"] == ""
+          && intent["invoiceNumber"] == again.payload["invoiceNumber"], "О27: невідома доля автоскасування - «очікує»");
+
+    Rig broken;
+    broken.emulator.SetOutcome(Outcome::Partial);
+    broken.BreakAndClose("Purchase", "S04", [&] { return broken.driver.Purchase(2.0); });
+    const bool ready = broken.AwaitStatus("S00") && broken.Reopen();
+    const ResultEnvelope env = broken.driver.InquireLastOutcome();
+    CHECK(ready && IsResolved(env, "PARTIAL_APPROVED") && OutcomeOf(env)["facts"]["approved"] == false
+          && OutcomeOf(env)["facts"]["partial"] == true, "О15: часткове схвалення через обрив - факти в знімку");
+}
+
+static void TestGateOnWire() {
+    Rig rig;
+    const auto started = Clock::now();
+    const ResultEnvelope lost = rig.BreakAndClose("Purchase", "S04", [&] { return rig.driver.Purchase(1.0); });
+    CHECK(IsPending(lost, "STOPPED") && MsSince(started) < rig.timings.offlineMs / 2 && !rig.driver.IsReady()
+          && OutcomeOf(lost)["linkState"] != "ready", "О23: Close під час перепідключення не чекає ліміту");
+    CHECK(IsPending(rig.driver.Purchase(1.0), "STOPPED") && rig.emulator.Count("Purchase") == 1,
+          "О17: доля невідома - нова оплата не йде на дріт");
+
+    const bool ready = rig.AwaitStatus("S00") && rig.Reopen();
+    // О8: у з'ясуванні мовчить лише GetResultByUid; ліміт коротший за тайм-аут відповіді.
+    const int searches = rig.emulator.Count("GetResultByUid");
+    rig.emulator.SilenceNext("GetResultByUid");
+    CHECK(ready && IsPending(rig.driver.InquireLastOutcome(), "STOPPED") && rig.emulator.Count("GetResultByUid") == searches + 1,
+          "О8: пошук без відповіді - «очікує», не NOT_FOUND");
+
+    const ResultEnvelope gate = rig.driver.Purchase(1.0);
+    CHECK(IsResolved(gate, "OK") && Has(gate.description, "СХВАЛЕНО") && !Has(gate.description, "овторіть")
+          && OutcomeOf(gate)["merchantCheck"] == "match" && rig.emulator.Count("Purchase") == 1,
+          "О17, О23: з'ясовано - 17 з фактами, на дріт не йде");
+    const ResultEnvelope paid = rig.driver.Purchase(1.0);
+    CHECK(paid.ok && rig.emulator.Count("Purchase") == 2, "О17: наступна команда йде на дріт");
+
+    rig.emulator.SetOutcome(Outcome::CardTimeout);
+    rig.BreakAndClose("Void", "S02", [&] { return rig.driver.Void(1.0, OriginalOf(paid)); });
+    const bool again = rig.AwaitStatus("S00") && rig.Reopen();
+    const ResultEnvelope failed = rig.driver.Purchase(1.0);
+    CHECK(again && IsResolved(failed, "TERMINAL_ERROR") && Has(failed.description, "чинна")
+          && !Has(failed.description, "не списано") && NoRequisites(OutcomeOf(failed)["facts"])
+          && rig.emulator.Count("Purchase") == 2, "О17: неуспішне скасування на гейті - оплата чинна");
+}
+
+static void TestExclusive() {
+    Rig rig;
+    rig.emulator.SetStepMs(500, 100);
+    const bool started = rig.driver.StartPurchase(1.0) && rig.AwaitStatus("S02");
+    const ResultEnvelope second = rig.driver.Purchase(2.0);
+    const bool secondAsync = rig.driver.StartPurchase(2.0);
+    const bool running = rig.Running() && rig.emulator.Status() == "S02";
+    CHECK(started && second.code == "CONCURRENT" && !secondAsync && running && HasNoOutcome(rig.driver),
+          "О18: оплата під час асинхронної - CONCURRENT, та триває");
+    const ResultEnvelope env = rig.AwaitResult();
+    CHECK(env.ok && env.payload["amount"] == "1.00" && rig.emulator.Count("Purchase") == 1,
+          "О18: результат асинхронної не змінився");
+
+    // О28: термінал веде операцію іншої каси.
+    EcrSsiJsonDriver other(Scaled(20));
+    other.SetMerchant("MERCHANT0000001");
+    const bool busy = other.Open(kHost, rig.emulator.Port()).ok && other.StartPurchase(1.0) && rig.AwaitStatus("S02");
+    const ResultEnvelope refused = rig.driver.Purchase(1.0);
+    CHECK(busy && refused.code == "DEVICE_BUSY" && rig.emulator.Status() == "S02" && rig.emulator.Count("Purchase") == 2
+          && HasNoOutcome(rig.driver), "О28: термінал зайнятий іншою касою - DEVICE_BUSY, на дріт не йде");
+}
+
+static void TestTargets() {
+    {
+        Rig rig(10);
+        rig.BreakAndClose("Purchase", "S04", [&] { return rig.driver.Purchase(1.0); });
+        const int connections = rig.emulator.Connections();
+        // localhost може спершу дати ::1, де ніхто не слухає: доводимо, що запит дійшов до емулятора.
+        const bool reached = rig.AwaitStatus("S00") && rig.driver.Open("localhost", rig.emulator.Port()).ok
+            && rig.emulator.Connections() > connections;
+        CHECK(reached && IsResolved(rig.driver.InquireLastOutcome(), "OK"), "О24: інша адреса, власний запис є - факти");
+    }
+    Rig rig;
+    SsiTerminalEmulator second;
+    second.SetStepMs(50, 50);
+    const bool started = second.Start() && rig.driver.StartPurchase(1.0) && rig.AwaitStatus("S04");
+    rig.emulator.SetOnline(false);
+    const bool lost = WaitFor([&] { return !rig.driver.IsReady(); });
+    const bool opened = rig.driver.Open(kHost, second.Port()).ok;
+    ResultEnvelope env;
+    CHECK(started && lost && opened && rig.driver.TryGetOperationResult(env) && IsPending(env, "STOPPED"),
+          "О34: Open на іншу ціль під час перепідключення - «очікує», STOPPED");
+    env = rig.driver.InquireLastOutcome();
+    CHECK(IsResolved(env, "TARGET_CHANGED") && OutcomeOf(env)["facts"].is_null(), "О24, О34: на іншій цілі не знайдено - TARGET_CHANGED");
+    CHECK(rig.driver.Purchase(1.0).ok && second.Count("Purchase") == 1, "О34: гейт знято, оплата йде на новий термінал");
+}
+
+static void TestMaturity() {
+    {
+        Rig rig;
+        rig.emulator.SetStepMs(400, 100);
+        rig.emulator.DropAfter("Purchase", true);
+        rig.BreakAndClose("Purchase", "S02", [&] { return rig.driver.Purchase(1.0); });
+        const bool ready = rig.Reopen();
+        const ResultEnvelope early = rig.driver.InquireLastOutcome();
+        const bool busy = rig.emulator.Status() != "S00";
+        CHECK(ready && busy && IsPending(early, "STOPPED"), "О25: операція ще йде - «очікує»");
+        CHECK(rig.AwaitStatus("S00") && IsResolved(rig.driver.InquireLastOutcome(), "OK"), "О25: операція була - факти");
+    }
+    for (const bool repeated : { false, true }) {
+        const std::string name = repeated ? "О30: повтор загублено, за номером - стара невдача" : "О25: команду загублено";
+        Rig rig(5);
+        bool prepared = true;
+        if (repeated) {
+            rig.emulator.SetOutcome(Outcome::CardTimeout);
+            rig.driver.SetRequestId("req-30");
+            prepared = rig.driver.Purchase(1.0).code == "TERMINAL_ERROR";
+            rig.emulator.SetOutcome(Outcome::Approve);
+            rig.driver.SetRequestId("req-30");
+        }
+        rig.emulator.LoseNext("Purchase");
+        const auto sent = Clock::now();
+        rig.BreakAndClose("Purchase", "S00", [&] { return rig.driver.Purchase(1.0); });
+        prepared = rig.Reopen() && prepared;
+        const int searches = rig.emulator.Count("GetLastResult");
+        const ResultEnvelope early = rig.driver.InquireLastOutcome();
+        const int took = MsSince(sent);
+        CHECK(prepared && IsPending(early, "STOPPED") && rig.emulator.Count("GetLastResult") == searches + 1
+              && took < rig.timings.maturityMs, name + " - до дозрілості «очікує» (" + std::to_string(took) + " мс)");
+        ResultEnvelope late;
+        const bool resolved = WaitFor([&] { late = rig.driver.InquireLastOutcome(); return !IsPending(late, "STOPPED"); });
+        CHECK(resolved && IsResolved(late, repeated ? "TERMINAL_ERROR" : "NOT_FOUND")
+              && MsSince(sent) >= rig.timings.maturityMs, name + " - після дозрілості з'ясовано");
+        CHECK(rig.driver.Purchase(1.0).ok, name + " - гейт знято");
+    }
+    Rig rig(8);
+    rig.emulator.SetStartDelayMs(rig.timings.maturityMs / 2);
+    const bool started = rig.driver.StartPurchase(1.0)
+        && WaitFor([&] { return rig.emulator.Count("GetLastResult") >= 1; });
+    const bool early = rig.emulator.Status() == "S00" && rig.Running();
+    const ResultEnvelope env = rig.AwaitResult();
+    CHECK(started && early && env.ok && rig.emulator.Count("Purchase") == 1, "О29: термінал ще в S00, потім веде операцію - OK");
+}
+
+static void TestUnusableAnswers() {
+    const auto fail = [](Rig& rig, const char* byUid, const char* last) {
+        rig.emulator.SetError("GetResultByUid", byUid);
+        rig.emulator.SetError("GetLastResult", last);
+    };
+    const auto searched = [](Rig& rig, int times) {
+        return WaitFor([&] { return rig.emulator.Count("GetLastResult") >= times; }) && rig.Running();
+    };
+    {
+        Rig rig(10);
+        fail(rig, "E05", "E05");
+        const bool waited = rig.driver.StartPurchase(1.0) && searched(rig, 2);
+        fail(rig, "", "");
+        CHECK(waited && rig.AwaitResult().ok, "О31: непридатні менше 8 с, потім свій запис - OK");
+    }
+    {
+        Rig rig(10);
+        rig.BreakAndClose("Purchase", "S04", [&] { return rig.driver.Purchase(1.0); });
+        fail(rig, "E05", "E04");
+        const bool ready = rig.AwaitStatus("S00") && rig.Reopen();
+        const auto first = Clock::now();
+        const bool early = IsPending(rig.driver.InquireLastOutcome(), "STOPPED") && MsSince(first) < rig.timings.unusableMs;
+        ResultEnvelope late;
+        WaitFor([&] { late = rig.driver.InquireLastOutcome(); return !IsPending(late, "STOPPED"); });
+        const int took = MsSince(first);
+        fail(rig, "", "");
+        CHECK(ready && early && IsResolved(late, "E04") && OutcomeOf(late)["facts"].is_null()
+              && OutcomeOf(late)["factsOk"] == false && took >= rig.timings.unusableMs,
+              "О31: непридатні 8 с через кілька спроб - код останньої, раніше «очікує»");
+        CHECK(rig.driver.Purchase(1.0).ok && rig.emulator.Count("Purchase") == 2, "О31: гейт знято");
+    }
+    for (const bool approvedLater : { true, false }) {
+        // О38: за номером непридатна, останній - свій неуспішний.
+        Rig rig(10);
+        rig.emulator.SetOutcome(Outcome::CardTimeout);
+        fail(rig, "E05", "");
+        rig.driver.SetRequestId("req-38");
+        const bool first = rig.driver.StartPurchase(1.0) && searched(rig, 1);
+        const auto since = Clock::now();
+        const bool waited = first && searched(rig, 3) && MsSince(since) < rig.timings.unusableMs;
+        if (!approvedLater) {
+            const ResultEnvelope env = rig.AwaitResult();
+            CHECK(waited && env.code == "TERMINAL_ERROR" && env.deviceCode == "E21"
+                  && MsSince(since) >= rig.timings.unusableMs * 3 / 4, "О38: непридатна весь час - відмова за своїм записом, не раніше 8 с");
+            continue;
+        }
+        // Той самий номер проводить інша каса: емулятор не вміє тримати схвалений запис поруч зі своїм неуспішним останнім.
+        EcrSsiJsonDriver other(rig.timings);
+        other.SetMerchant("MERCHANT0000001");
+        rig.emulator.SetOutcome(Outcome::Approve);
+        other.SetRequestId("req-38");
+        const bool second = other.Open(kHost, rig.emulator.Port()).ok && other.StartPurchase(1.0) && rig.AwaitStatus("S02");
+        const bool still = rig.Running() && MsSince(since) < rig.timings.unusableMs;
+        fail(rig, "", "");
+        const ResultEnvelope env = rig.AwaitResult();
+        CHECK(waited && second && still && env.ok && env.code == "OK", "О38: непридатна менше 8 с, потім схвалений - OK");
+    }
+}
+
+/// О5, О6, О26 чекають повних лімітів, тож ідуть паралельно з рештою; CHECK - лише в головному потоці.
+struct SlowResult {
+    ResultEnvelope env, later;
+    int took = 0;
+    std::string status;
+    int receipts = 0;
+};
+static SlowResult RunSlow(int number) {
+    Rig rig;
+    SlowResult r;
+    if (number == 6) rig.emulator.SetOutcome(Outcome::StayInBank);
+    if (number == 26) rig.emulator.SetSilent("GetLastResult", true);
+    const auto started = Clock::now();
+    rig.driver.StartPurchase(1.0);
+    if (number == 5) {
+        rig.AwaitStatus("S04");
+        rig.emulator.SetOnline(false);
+    }
+    r.env = rig.AwaitResult();
+    r.took = MsSince(started);
+    r.status = rig.emulator.Status();
+    r.receipts = rig.emulator.Count("GetLastReceipt");
+    rig.emulator.SetOnline(true);
+    if (number == 5) r.later = rig.driver.InquireLastOutcome();
+    return r;
+}
+
+static void CheckSlow(std::future<SlowResult> offline, std::future<SlowResult> stuck, std::future<SlowResult> silent) {
+    const EcrSsiTimings t = Scaled(20);
+    const SlowResult five = offline.get();
+    CHECK(IsPending(five.env, "DISCONNECTED") && five.took >= t.offlineMs && five.took < t.operationMs
+          && OutcomeOf(five.env)["linkState"] == "connecting", "О5: термінал недосяжний до ліміту - «очікує», DISCONNECTED");
+    CHECK(five.status == "S00" && IsResolved(five.later, "OK") && OutcomeOf(five.later)["facts"]["approved"] == true
+          && OutcomeOf(five.later)["terminalIdle"] == true, "О5: знову на зв'язку - факти");
+    const SlowResult six = stuck.get();
+    CHECK(IsPending(six.env, "TIMEOUT") && six.status == "S04" && six.took >= t.operationMs, "О6: увесь ліміт у S04 - «очікує», TIMEOUT");
+    const SlowResult last = silent.get();
+    CHECK(last.env.ok && last.env.payload["receiptText"] == "" && last.receipts == 0 && last.took >= t.operationMs,
+          "О26: GetLastResult мовчить до кінця ліміту - OK без чека");
+}
+
 int main() {
     const std::vector<Fixture> fixtures = LoadFixtures();
     TestFixtureFrames(fixtures);
@@ -820,6 +1376,23 @@ int main() {
     TestLinkThreads();
     TestLinkReset();
     TestLinkReconnect();
+
+    auto offline = std::async(std::launch::async, RunSlow, 5);
+    auto stuck = std::async(std::launch::async, RunSlow, 6);
+    auto silent = std::async(std::launch::async, RunSlow, 26);
+    TestPurchase();
+    TestRefusedAndInput();
+    TestLostReply();
+    TestNotFound();
+    TestDuplicate();
+    TestContradictory();
+    TestPartial();
+    TestGateOnWire();
+    TestExclusive();
+    TestTargets();
+    TestMaturity();
+    TestUnusableAnswers();
+    CheckSlow(std::move(offline), std::move(stuck), std::move(silent));
     std::printf("\n%s (FAIL: %d)\n", g_failed ? "FAILED" : "OK", g_failed);
     return g_failed ? 1 : 0;
 }

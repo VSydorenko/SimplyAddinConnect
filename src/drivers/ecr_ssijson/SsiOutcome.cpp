@@ -241,6 +241,17 @@ std::string MaskText(const std::string& s, Mask mask) {
     return out;
 }
 
+/// Сила запису пошуку: чужий чи відсутній < чиста відмова < суперечливий < схвалений.
+enum class Strength { NotOwn, Refused, Unclear, Approved };
+
+Strength StrengthOf(const AcquiringIntent& intent, const SsiLookupVerdict& lookup, const SsiAskResult& reply,
+                    SsiAck ack) {
+    if (lookup.kind != SsiLookup::Own) return Strength::NotOwn;
+    if (SsiIsSuccess(reply.response)) return Strength::Approved;
+    return std::string("UNKNOWN_OUTCOME") == Judge(intent, reply.response, ack).code ? Strength::Unclear
+                                                                                    : Strength::Refused;
+}
+
 std::string LengthOnly(std::size_t bytes) { return "<" + std::to_string(bytes) + " байтів>"; }
 
 std::string Dump(const nlohmann::ordered_json& j) {
@@ -328,27 +339,33 @@ SsiSearchVerdict SsiJudgeSearch(const AcquiringIntent& intent, const SsiAskResul
     const SsiLookupVerdict u = SsiClassifyLookup(intent, byUid);
     const SsiLookupVerdict l = SsiClassifyLookup(intent, last);
     const auto any = [&](SsiLookup kind) { return u.kind == kind || l.kind == kind; };
-    const bool ownByUid = u.kind == SsiLookup::Own;
-    const bool ownLast = l.kind == SsiLookup::Own;
-    const bool approvedByUid = ownByUid && SsiIsSuccess(byUid.response);
-    const bool approvedLast = ownLast && SsiIsSuccess(last.response);
+    const Strength byUidIs = StrengthOf(intent, u, byUid, ack);
+    const Strength lastIs = StrengthOf(intent, l, last, ack);
+    const bool approved = byUidIs == Strength::Approved || lastIs == Strength::Approved;
 
     SsiSearchVerdict v;
     v.code = l.code.empty() ? u.code : l.code;
-    v.conflicting = ownByUid && ownLast && approvedByUid != approvedLast;
-    // Схвалений запис сильніший за неуспішний, де б він не був: інакше списані гроші стали б відмовою.
-    // Неуспішному останньому віримо, лише коли пошук за номером відповів: там міг бути схвалений.
-    if (approvedLast || (ownLast && !approvedByUid && u.kind != SsiLookup::NoAnswer)) {
-        v.kind = SsiLookup::Own;
+    v.conflicting = approved && byUidIs != Strength::NotOwn && lastIs != Strength::NotOwn && byUidIs != lastIs;
+    // Діє сильніший запис, де б він не був: інакше списані гроші стали б відмовою.
+    if (lastIs != Strength::NotOwn && lastIs >= byUidIs) {
         v.record = last.response;
         v.receiptIsOwn = true;
-    } else if (any(SsiLookup::NoAnswer)) {
-        if (approvedByUid) v.record = byUid.response;
-    } else if (ownByUid) {
-        v.kind = SsiLookup::Own;
+    } else if (byUidIs != Strength::NotOwn) {
         v.record = byUid.response;
+    }
+
+    if (lastIs == Strength::Approved || (approved && l.kind != SsiLookup::NoAnswer)) {
+        v.kind = SsiLookup::Own;
+    } else if (any(SsiLookup::NoAnswer)) {
+        // Несхваленому запису не віримо, доки другий запит мовчить: там міг бути схвалений.
+        if (!approved) {
+            v.record.reset();
+            v.receiptIsOwn = false;
+        }
     } else if (any(SsiLookup::Unusable)) {
         v.kind = SsiLookup::Unusable;
+    } else if (v.record) {
+        v.kind = SsiLookup::Own;
     } else {
         v.kind = ack == SsiAck::Duplicate && any(SsiLookup::UidTaken) ? SsiLookup::UidTaken : SsiLookup::None;
     }

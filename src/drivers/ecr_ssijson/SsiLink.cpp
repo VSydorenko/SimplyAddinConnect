@@ -114,8 +114,12 @@ SsiAskResult SsiLink::Send(const std::string& method, const nlohmann::ordered_js
 }
 
 SsiAskResult SsiLink::Ask(const std::string& method, const nlohmann::ordered_json& params, int limitMs) {
-    if (limitMs > 0) EnsureSession();   // не вдалося - Send віддасть "немає відповіді"
-    return Send(method, params, limitMs);
+    if (limitMs <= 0) return {};
+    const Clock::time_point started = Clock::now();
+    EnsureSession();   // не вдалося - Send віддасть "немає відповіді"
+    // З'єднання теж витрачає ліміт викликача; залишок не додатний - Send нічого не надішле.
+    const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+    return Send(method, params, limitMs - static_cast<int>(spent.count()));
 }
 
 void SsiLink::Drop(bool abortive) {

@@ -59,7 +59,7 @@ public:
     /// limitMs - залишок ліміту викликача: чекати не довше; не додатний - нічого не надсилати.
     SsiAskResult Send(const std::string& method, const nlohmann::ordered_json& params = nullptr,
                       int limitMs = kNoLimit);
-    /// EnsureSession + Send: перевідкриває лише до відправки.
+    /// EnsureSession + Send: перевідкриває лише до відправки. Час відкриття віднімається від limitMs.
     SsiAskResult Ask(const std::string& method, const nlohmann::ordered_json& params = nullptr,
                      int limitMs = kNoLimit);
 

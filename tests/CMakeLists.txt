@@ -111,12 +111,13 @@ endif()
 
 # ---------------------------------------------------------------------------
 # ecr_ssijson_selftest — кадрувальник/кодек/класифікатор/суми/чек SSI JSON на фікстурах
-# tests/data/ssi і зв'язок SsiLink на loopback (власний слухач і емулятор термінала; без UAPKI).
+# tests/data/ssi, зв'язок SsiLink на loopback і хід операції EcrSsiJsonDriver проти емулятора термінала (без UAPKI).
 # ---------------------------------------------------------------------------
 add_executable(ecr_ssijson_selftest ecr_ssijson_selftest.cpp
     support/SsiTerminalEmulator.cpp
     support/TestTcpServer.cpp
     $<TARGET_OBJECTS:driver_ecr_ssijson_component>
+    $<TARGET_OBJECTS:acquiring_operation_component>
     $<TARGET_OBJECTS:platform_component>
     $<TARGET_OBJECTS:transport_component>
     $<TARGET_OBJECTS:wire_component>

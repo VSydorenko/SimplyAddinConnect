@@ -1,0 +1,132 @@
+#pragma once
+// Драйвер термінала SSI JSON: хід фінансової команди й з'ясування її долі. Правила -
+// docs/specs/2026-12-18-ssi-json-acquiring-design.md §5.3.3-§5.3.5, §5.3.10. Рішення про гроші тут не
+// дублюються: чий запис і яка категорія - SsiOutcome; гейт, слот, покоління, знімок - AcquiringOperation.
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <string>
+#include "../AcquiringOperation.h"
+#include "../IAcquiringDriver.h"
+#include "SsiLink.h"
+#include "SsiOutcome.h"
+
+/// Числа часу в мілісекундах. Тести скорочують усі разом, зберігаючи співвідношення.
+struct EcrSsiTimings {
+    SsiLinkTimings link;
+    int operationMs = 180000;   ///< уся фінансова команда
+    int offlineMs = 60000;      ///< без жодної відповіді термінала
+    int maturityMs = 8000;      ///< доки неуспіх не остаточний, якщо термінал не виходив із S00
+    int unusableMs = 8000;      ///< скільки мусять тривати непридатні відповіді на пошук
+    int firstPollMs = 500;      ///< від підтвердження команди до першого GetStatus
+    int pollMs = 300;           ///< між наступними GetStatus
+    int reconnectMs = 700;      ///< між спробами після запиту без відповіді
+    int gateMs = 8000;          ///< з'ясування на гейті, разом із відкриттям зв'язку
+    int inquireMs = 3000;       ///< з'ясування в InquireLastOutcome, без відкриття зв'язку
+};
+
+/// Публічні методи можна кликати з різних потоків: команди розводить слот AcquiringOperation.
+class EcrSsiJsonDriver : private IAcquiringPort {
+public:
+    explicit EcrSsiJsonDriver(EcrSsiTimings timings = {});
+    ~EcrSsiJsonDriver() override;   ///< як Close
+    EcrSsiJsonDriver(const EcrSsiJsonDriver&) = delete;
+    EcrSsiJsonDriver& operator=(const EcrSsiJsonDriver&) = delete;
+
+    /// Спершу як Close, потім нова ціль, з'єднання й PingDevice. Знімок долі лишається. Невдача ціль не
+    /// скасовує: наступна команда чи InquireLastOutcome відкриє зв'язок сама.
+    ResultEnvelope Open(const std::string& host, int port);
+    /// Чекає активну операцію; перепідключення й з'ясування перериває (§5.3.10 п. 8).
+    void Close();
+    bool IsReady() const;   ///< останній запит дістав відповідь
+
+    /// Мерчант наступних команд; з ним же знімок звіряє merchantCheck.
+    void SetMerchant(const std::string& merchantId);
+    void SetRequestId(const std::string& id);
+
+    ResultEnvelope Purchase(double amount);
+    ResultEnvelope Refund(double amount, const OriginalRef& orig);   ///< обов'язковий approvalCode
+    /// Без invoiceNumber - UNSUPPORTED, і ідентифікатор запиту лишається відкатному Refund (§5.3.3).
+    ResultEnvelope Void(double amount, const OriginalRef& orig);
+    /// Скасувати часткове схвалення: номер операції завжди новий, ідентифікатор каси не вживається.
+    ResultEnvelope CancelByReceipt(const std::string& invoiceNumber);
+
+    bool StartPurchase(double amount);
+    bool StartRefund(double amount, const OriginalRef& orig);
+    void CancelOperation();
+    JobState OperationState() const;
+    bool TryGetOperationResult(ResultEnvelope& out) const;
+
+    int LastStatus() const;   ///< номер стану термінала: S00 -> 0; -1 - ще не було
+    ResultEnvelope InquireLastOutcome();
+    void SetTrace(bool on);
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    /// Що відомо про відправлену команду. Живе між Perform і пізнішими TryResolve; доступ - лише у
+    /// власника слота. uid прив'язує стан до операції: чужого не застосовуємо.
+    struct Trail {
+        std::string uid;
+        SsiAck ack = SsiAck::Unknown;
+        bool sessionAlive = false;       ///< сесія, якою пішла команда, ще відкрита
+        bool leftIdle = false;           ///< після відправки бачили стан, відмінний від S00
+        Clock::time_point matureAt{};    ///< далі неуспіх остаточний, навіть якщо іншого стану не бачили
+        std::optional<Clock::time_point> unusableSince;   ///< перша з непридатних відповідей поспіль
+    };
+
+    /// Межі однієї роботи з терміналом і чи відповідає він.
+    struct Watch {
+        const AcquiringContext& ctx;
+        Clock::time_point deadline;
+        Clock::time_point silentUntil;   ///< рухає кожна відповідь
+        bool single = false;             ///< одна спроба: сесію не перевідкривати, зупинка перериває завжди
+        bool answered = true;            ///< останній запит дістав відповідь
+        int LeftMs() const;
+        /// Операцію, що отримує відповіді, зупинка не перериває.
+        bool Stopped() const { return ctx.StopRequested() && (single || !answered); }
+    };
+
+    /// Підсумок одного пошуку запису.
+    struct Finding {
+        enum class Kind { Unknown, Record, NotFound, UidTaken, Code };
+        Kind kind = Kind::Unknown;
+        /// Для Unknown - схвалений запис за номером, якому бракує лише відповіді GetLastResult.
+        std::optional<SsiResponse> record;
+        bool receiptIsOwn = false;
+        std::string code;
+    };
+
+    // IAcquiringPort
+    std::string TargetKey() override;
+    AcquiringOutcome Perform(AcquiringIntent& intent, AcquiringContext& ctx) override;
+    std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query, const AcquiringContext& ctx) override;
+    AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
+    std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
+
+    AcquiringIntent MakeIntent(const char* method, double amount, const OriginalRef& orig = {}) const;
+    std::string Merchant() const;
+
+    AcquiringOutcome Await(const AcquiringIntent& intent, Watch& watch);
+    AcquiringOutcome Conclude(const AcquiringIntent& intent, const Finding& found, Watch& watch);
+    /// Єдине місце, де вирішується, чи досить доказів: дозрілість і відлік непридатних відповідей.
+    Finding Search(const AcquiringIntent& intent, Watch& watch);
+    std::string OwnReceipt(Watch& watch);
+
+    SsiAskResult Request(Watch& watch, const std::string& method, const nlohmann::ordered_json& params = nullptr);
+    std::string AskStatus(Watch& watch);   ///< порожньо - стану не дізнались
+    void Pause(const Watch& watch, int ms) const;
+    void NoteCommandSession();
+    void CloseLink();
+
+    const EcrSsiTimings timings_;
+    SsiLink link_;
+    std::atomic<int> lastStatus_{ -1 };
+    mutable std::mutex merchantMutex_;
+    std::string merchant_;
+    std::string target_;   ///< пише дія Open; доступ - лише у власника слота
+    Trail trail_;
+    AcquiringOperation op_;   ///< останнім: зупиняється раніше за все, чим користується порт
+};

@@ -349,7 +349,13 @@ static void TestGate(bool background) {   // К3
                   "К3: ще невідомо - 17, команди на порту немає" + how);
             port.Settle(op, *port.answer);
         }
+        // Асинхронно: першу відповідь гейта ніхто не читає, тож gate нижче - вже друга поспіль.
+        const bool unread = async && op.Start(Payment("2.00"))
+            && WaitFor([&] { return op.State() == JobState::Done; });
         const ResultEnvelope gate = command();
+        if (async)
+            CHECK(unread && IsUnknown(gate, "resolved") && port.performs == 1,
+                  "К3: відповідь гейта не прочитано - наступна команда знову 17");
         CHECK(IsUnknown(gate, "resolved") && OutcomeOf(gate)["facts"] == port.answer->facts
               && OutcomeOf(gate)["intent"]["amount"] == "1.00" && port.performs == 1,
               "К3: з'ясовано - 17 з фактами попередньої, команди на порту немає" + how);
@@ -486,7 +492,7 @@ static void TestClose(bool background) {   // К8
         std::this_thread::sleep_for(50ms);
         CHECK(entered && !closed, "К8: Close чекає живу операцію");
         CHECK(stopSeen && !hold.cancelNow, "К8: порт бачить зупинку, скасування Close не просить");
-        CHECK(op.Run(Payment()).code == "CONCURRENT", "К8: поки Close чекає, нових команд немає");
+        CHECK(op.Run(Payment()).code == "CONCURRENT", "К8: під час живої операції нова команда - CONCURRENT, хоч Close і чекає");
         hold.release = true;
         runner.join();
         closer.join();

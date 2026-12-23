@@ -108,7 +108,8 @@ public:
     virtual void OnPending(std::uint64_t generation, const AcquiringIntent& intent) {
         (void)generation; (void)intent;
     }
-    /// Дані знімка. Мережею не ходити. Може йти ПАРАЛЕЛЬНО з Perform: Inquire слота не чекає.
+    /// Дані знімка. Мережею не ходити. Може йти ПАРАЛЕЛЬНО з Perform і з дією Close(exclusive):
+    /// Inquire слота не чекає.
     /// resolution == nullptr - доля ще не з'ясована.
     virtual AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) = 0;
     /// Текст гейта для касира про ПОПЕРЕДНЮ операцію; resolution == nullptr - ще невідомо.
@@ -125,7 +126,8 @@ struct AcquiringLimits {
 /// одноразовий ідентифікатор запиту, гейт нової команди, покоління, знімок долі, скасування й
 /// асинхронне виконання (ADR-0020, docs/specs/2026-12-18-ssi-json-acquiring-design.md §5.3.10).
 ///
-/// Порт мусить пережити об'єкт. Викликачів може бути кілька потоків.
+/// Порт мусить пережити об'єкт. Фонову роботу, запущену з OnPending, драйвер зупиняє сам і до знищення
+/// об'єкта: інакше її Complete прийшов би в уже знищений клас. Викликачів може бути кілька потоків.
 class AcquiringOperation {
 public:
     explicit AcquiringOperation(IAcquiringPort& port, AcquiringLimits limits = {});
@@ -164,7 +166,8 @@ public:
 
     /// Дочекатись активної операції, перервавши її перепідключення чи з'ясування. Потім виконати
     /// exclusive, ще тримаючи слот: там драйвер закриває сесію або міняє ціль, і жодна команда
-    /// між цими кроками не вклиниться. Далі клас знову приймає команди.
+    /// між цими кроками не вклиниться. Далі клас знову приймає команди. З самої exclusive кликати
+    /// Close не можна: він чекав би слота, який тримає сам.
     void Close(const std::function<void()>& exclusive = {});
 
 private:
