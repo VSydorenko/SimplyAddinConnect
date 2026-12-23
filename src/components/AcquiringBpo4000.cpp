@@ -61,6 +61,7 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
                                          VH cardNo, VH receiptNo, VH rrn,
                                          VH authCode, VH slip) -> bool {
             TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
+            const RequestIdGuard requestId(Driver());
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
             // НомерМерчанта і РеквизитыКартыQR приймаємо (розкладка цієї ревізії
             // того вимагає), але драйверу не передаємо: номер мерчанта — налаштування
@@ -80,6 +81,7 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
                                          VH cardNo, VH receiptNo, VH rrn,
                                          VH authCode, VH slip) -> bool {
             const OriginalRef fromSetter = TakeOriginalRef();
+            const RequestIdGuard requestId(Driver());
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
             OriginalRef orig;
             if (!ResolveOriginalRef(fromSetter, OriginalRef{ VariantToString(rrn), VariantToString(authCode),
@@ -104,6 +106,7 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
                                          VH originalAmount, VH cardNo, VH receiptNo,
                                          VH rrn, VH authCode, VH slip) -> bool {
             const OriginalRef fromSetter = TakeOriginalRef();
+            const RequestIdGuard requestId(Driver());
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
 
             // Часткове скасування дозволено лише коли драйвер його задекларував.
@@ -142,6 +145,7 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
     AddFunction(u"PayByPaymentCardWithCashWithdrawal", u"ОплатитьПлатежнойКартойCВыдачейНаличных",
         Ret([this](VH deviceId, VH, VH, VH, VH, VH, VH, VH, VH, VH) -> bool {
             TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
+            const RequestIdGuard requestId(Driver());
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
             return MapEnvToBool(Unsupported("ОплатитьПлатежнойКартойCВыдачейНаличных"));
         }),

@@ -119,7 +119,7 @@ public:
 // ========================================================================
 // Тест-інфраструктура
 // ========================================================================
-static int g_failed = 0;
+static std::atomic<int> g_failed{ 0 };   // сценарії SSI йдуть паралельно
 // Термінал без getMaskList: емулятор відповідає methodNotImplemented (гілка контракту «Истина + порожній номер»).
 static std::atomic<bool> g_maskListUnsupported{ false };
 #define CHECK(c, n) do { \
@@ -302,6 +302,8 @@ static void TestOriginalRef(GetClassObjectPtr getClass, DestroyObjectPtr destroy
     call(L"Disconnect", { id });
     destroy(&bpo);
 }
+
+#include "ecr_native_host_ssi.h"
 
 int main() {
     // 1) Емулятор термінала в цьому процесі.
@@ -894,6 +896,7 @@ int main() {
                     const json j = lastErrJson();
                     CHECK(!rb && code == 19 && j.value("deviceCode", std::string{}) == "0005",
                           "L3-bpo: відмова 0005 -> Ложь, 19, deviceCode 0005 у ПоследняяОшибкаJSON");
+                    CHECK(!j.contains("protocolViolation"), "L3-bpo: звичайна відмова protocolViolation не несе");
                 }
                 // Колізія: відмова банку з кодом 0017 не стає 17 (UNKNOWN_OUTCOME).
                 emu.OnRequest("Purchase", [](const json&) {
@@ -910,6 +913,8 @@ int main() {
                 {
                     const bool rb = pay(100.50);
                     CHECK(!rb && lastErr() == 19, "L3-bpo: error:false + 05 -> Ложь, 19");
+                    CHECK(lastErrJson().value("protocolViolation", false),
+                          "L3-bpo: error:false + 05 -> protocolViolation у ПоследняяОшибкаJSON");
                 }
 
                 // Часткове схвалення: 30.00 з 100.50, чек 91.
@@ -1469,13 +1474,14 @@ int main() {
 
     TestOriginalRef(pGetClassObject, pDestroyObject, emu, 3004);
     TestOriginalRef(pGetClassObject, pDestroyObject, emu, 4000);
+    TestSsiAndDisconnect(pGetClassObject, pDestroyObject);
 
     // 9) Прибирання: знищити об'єкт компоненти й вивантажити DLL.
     pDestroyObject(&comp);
     FreeLibrary(h);
     emu.Stop();
 
-    std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed);
+    std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed.load());
     return g_failed ? 1 : 0;
 }
 

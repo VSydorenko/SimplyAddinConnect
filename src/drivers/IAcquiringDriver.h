@@ -54,6 +54,9 @@ public:
     virtual ResultEnvelope Open(const std::map<std::string, std::string>& params) = 0;
     virtual void Close() = 0;
     virtual bool IsConnected() const = 0;
+    /// Чи є що закривати на Отключить. Драйвер, у якого канал буває закритий посеред операції
+    /// (з'єднання на запит), перевизначає; інакше Отключить не зупинив би його перепідключення.
+    virtual bool HasSomethingToClose() const { return IsConnected(); }
 
     // ---- ідентичність і опис ----
     virtual std::string Vendor() const = 0;
@@ -137,12 +140,12 @@ public:
     /// 0 Idle, 1 Running, 2 Interrupting, 3 Done, 4 Error (значення JobState).
     virtual int  OperationState() const { return 0; }
     virtual bool TryGetOperationResult(ResultEnvelope& out) const { (void)out; return false; }
-    /// Онлайн-статус термінала, -1..11; -1 = ще не було.
+    /// Онлайн-статус термінала, числа за протоколом драйвера; -1 = ще не було.
     virtual int  LastStatus() const { return -1; }
     virtual void CancelOperation() {}
 
-    /// Доля останньої фінансової операції у вигляді конверта (ecrprivatjson.md §6.7). Мережею не
-    /// ходить. Дефолт - чесна відмова: драйвер, який цього не вміє, лишається чесним.
+    /// Доля останньої фінансової операції у вигляді конверта (ecrprivatjson.md §6.7). ПриватБанк мережею не
+    /// ходить; SSI робить одну коротку спробу з'ясування. Дефолт - чесна відмова: драйвер, який цього не вміє, лишається чесним.
     virtual ResultEnvelope InquireLastOutcome() { return AcquiringUnsupported("Доля останньої операції"); }
     /// Correlation id каси (ИдентификаторЗапроса БПО), що має пройти у знімок прозорим
     /// рядком. Дефолт - no-op: протокол, який його не носить, нічого не втрачає.

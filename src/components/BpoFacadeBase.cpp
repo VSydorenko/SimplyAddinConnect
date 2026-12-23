@@ -108,6 +108,8 @@ void BpoFacadeBase::SetErrorFromEnv(const ResultEnvelope& env) {
         for (const char* key : { "invoiceNumber", "rrn", "approvedAmount", "requestedAmount", "cancelCode" })
             machine[key] = PayloadStr(env, key);
     }
+    // Відмова з порушенням протоколу (error:false) не однозначна: синхронний БПО бачить ознаку лише тут.
+    if (env.payload.is_object() && env.payload.value("protocolViolation", false)) machine["protocolViolation"] = true;
     SetError(code, text, env.source, env.deviceCode, machine);
 }
 

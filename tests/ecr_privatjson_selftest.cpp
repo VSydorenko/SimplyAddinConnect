@@ -1612,7 +1612,6 @@ struct FakeAcquiringState {
     int voidCalls = 0;
     int refundCalls = 0;
     OriginalRef voidRef, refundRef;      ///< що саме дійшло до драйвера
-    std::string requestId;               ///< останнє значення SetRequestId
 };
 
 class FakeAcquiring : public IAcquiringDriver {
@@ -1636,7 +1635,6 @@ public:
         s_->voidRef = orig;
         return s_->voidResult;
     }
-    void SetRequestId(const std::string& id) override { s_->requestId = id; }
     ResultEnvelope Refund(double, const OriginalRef& orig) override {
         ++s_->refundCalls;
         s_->refundRef = orig;
@@ -1703,17 +1701,14 @@ static void TestVoidFallbackOnlyOnUnsupported() {
 // Зведення сеттера з параметрами команди (ADR-0017): порожнє береться з іншого джерела, різні - відмова.
 static void TestResolveOriginalRef() {
     FakeAcquiringState st;
-    st.requestId = "id-1";
     VoidProbeFacade f(&st);
     OriginalRef out;
     CHECK(f.ResolveOriginalRef({ "", "A1", "77" }, { "R1", "", "77 " }, out)
               && out.rrn == "R1" && out.approvalCode == "A1" && out.invoiceNumber == "77 ",
           "реквізити: порожні поля доповнено, крайні пробіли - не суперечність");
-    CHECK(st.requestId == "id-1", "реквізити: вдале зведення ИдентификаторЗапроса не чіпає");
     out = OriginalRef{};
     CHECK(!f.ResolveOriginalRef({ "R2", "", "" }, { "R1", "", "" }, out) && out.rrn.empty(),
           "реквізити: різні непорожні значення - відмова");
-    CHECK(st.requestId.empty(), "реквізити: відмова гасить ИдентификаторЗапроса, до чужої команди він не доживе");
 }
 
 // Під Pending друга оплата не йде на дріт; після Resolved гейт знято.

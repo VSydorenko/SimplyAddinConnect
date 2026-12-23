@@ -245,12 +245,13 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-# ecr_native_host — L3-харнес компоненти ECRPrivatJSON поверх ГОЛОВНОЇ DLL.
+# ecr_native_host — L3-харнес ECRPrivatJSON і БПО-фасадів еквайрингу (ПриватБанк, SSI) поверх ГОЛОВНОЇ DLL.
 # Емулює платформу 1С: вантажить головну DLL через LoadLibraryW у рантаймі й
 # викликає компоненту через IComponentBase (Подключить/Оплата). Термінал —
 # in-process TerminalEmulator. Не залежить від UAPKI — тому ДО гейта нижче.
 # ---------------------------------------------------------------------------
-add_executable(ecr_native_host ecr_native_host.cpp support/TerminalEmulator.cpp support/TestTcpServer.cpp)
+add_executable(ecr_native_host ecr_native_host.cpp ecr_native_host_ssi.h support/TerminalEmulator.cpp
+    support/SsiTerminalEmulator.cpp support/TestTcpServer.cpp)
 set_target_properties(ecr_native_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     OUTPUT_NAME "ecr_native_host${_TEST_ARCH_SUFFIX}")
 target_include_directories(ecr_native_host PRIVATE
