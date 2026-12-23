@@ -239,6 +239,8 @@ bool AcquiringFacadeBase::AcceptEquipmentType(const std::string& value) const {
 bool AcquiringFacadeBase::OpenDevice(std::string& deviceIdOut) {
     const ResultEnvelope env = Driver().Open(Params());
     if (!env.ok) {
+        // Відмова могла закрити й попередній канал: тоді ТестУстройства не має питати закритий драйвер.
+        if (!Driver().HasSomethingToClose()) activeTarget_.clear();
         SetErrorFromEnv(env);
         return false;
     }

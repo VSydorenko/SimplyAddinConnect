@@ -201,6 +201,7 @@ static void TestSsiFacade(GetClassObjectPtr create, DestroyObjectPtr destroy, in
           "після відмови через мерчанта зв'язок закрито: команда -> 1, на дроті нічого");
     emu.SetMerchants({ "MERCHANT0000001" });
     d.Set("MerchantId", "");
+    check(d.Call(L"EquipmentTest", { "", "" }), "після відмови на Подключить ТестУстройства питає термінал, а не закритий драйвер");
     check(d.Connect(), "один мерчант -> Подключить без MerchantId");
 
     // Оплата: OUT на своїх позиціях.
@@ -277,6 +278,15 @@ static void TestSsiFacade(GetClassObjectPtr create, DestroyObjectPtr destroy, in
               && emu.Connections() > links,
           "обрив у S04 -> 0 і результат");
     emu.SetStepMs(60, 60);
+
+    // Результат НачатьОплату не прочитано: перша наступна команда віддає його касі замість другої оплати.
+    before = emu.Count("Purchase");
+    check(d.StartPurchase(8.00) && WaitFor(20000, [&] { return d.Number(L"OperationState") == 3; }),
+          "НачатьОплату завершено");
+    check(!d.Command(D::Pay, 8.00) && d.Error(&text) == 17 && text.find("СХВАЛЕНО") != std::string::npos
+              && emu.Count("Purchase") == before + 1,
+          "результату не прочитано -> наступна оплата 17, у тексті «СХВАЛЕНО», на дріт не пішла");
+    check(d.Command(D::Pay, 8.00) && emu.Count("Purchase") == before + 2, "після віддачі результату оплата проходить");
 
     // Перевірка пристрою й серійний номер.
     std::vector<std::string> out;
