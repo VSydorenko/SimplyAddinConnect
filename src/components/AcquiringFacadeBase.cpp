@@ -467,6 +467,7 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
             try {
                 TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
                 if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
+                if (amount.type() == VTYPE_EMPTY) { SetError(CodeToInt("BAD_INPUT"), "Не передано суму операції"); return false; }
                 ClearError();
                 return Driver().StartPurchase(VariantToDouble(amount));
             } catch (const std::exception& e) {
@@ -475,13 +476,16 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
                 return false;
             }
         }),
-        std::vector<ParamSpec>{ ParamSpec{ u"Amount", u"Сумма", true, {} } });
+        // Обов'язковість НЕ на ParamSpec: порожній required-параметр ядро відбиває ще до хендлера
+        // (AddInNative::ValidateParams), і значення сеттера реквізитів дожило б до чужої команди.
+        std::vector<ParamSpec>{ ParamSpec{ u"Amount", u"Сумма", false, {} } });
 
     AddFunction(u"StartRefund", u"НачатьВозврат",
         Ret([this](VH amount, VH rrn) -> bool {
             try {
                 const OriginalRef fromSetter = TakeOriginalRef();
                 if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
+                if (amount.type() == VTYPE_EMPTY) { SetError(CodeToInt("BAD_INPUT"), "Не передано суму операції"); return false; }
                 ClearError();
                 OriginalRef orig;
                 if (!ResolveOriginalRef(fromSetter, OriginalRef{ VariantToString(rrn), {}, {} }, orig)) return false;
@@ -492,8 +496,8 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
                 return false;
             }
         }),
-        std::vector<ParamSpec>{ ParamSpec{ u"Amount", u"Сумма", true, {} },
-                                ParamSpec{ u"RRN", u"СсылочныйНомер", true, {} } });
+        std::vector<ParamSpec>{ ParamSpec{ u"Amount", u"Сумма", false, {} },   // не required - як у НачатьОплату
+                                ParamSpec{ u"RRN", u"СсылочныйНомер", false, {} } });
 
     // 0 Idle, 1 Running, 2 Interrupting, 3 Done, 4 Error
     AddFunction(u"OperationState", u"СостояниеОперации",
@@ -576,5 +580,5 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
                 return false;
             }
         }),
-        std::vector<ParamSpec>{ ParamSpec{ u"JSON", u"РеквизитыJSON", /*required*/true, {} } });
+        std::vector<ParamSpec>{ ParamSpec{ u"JSON", u"РеквизитыJSON", /*required*/false, {} } });   // порожній теж мусить скинути попереднє значення
 }
