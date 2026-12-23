@@ -35,8 +35,9 @@ void AppendText(const std::string& text, bool center, std::size_t width,
     const std::string left = text.substr(0, split);
     const std::string right = text.substr(split + 2);
     const std::size_t len = Utf8Length(left) + Utf8Length(right);
-    if (len <= width) {
-        lines.push_back(left + std::string(width - len, ' ') + right);
+    // Впритул без пробілу назва й значення злиплися б в одне слово.
+    if (len < width || left.empty() || right.empty()) {
+        lines.push_back(left + std::string(len < width ? width - len : 0, ' ') + right);
         return;
     }
     lines.push_back(Place(left, width, center));
