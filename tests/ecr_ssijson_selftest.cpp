@@ -1541,9 +1541,15 @@ static void TestReports() {
     CHECK(done.ok && rig.emulator.Count("ZReport") == 1 && Has(done.payload.value("receipt", ""), "Оплати: 1, 1.00 грн"),
           "О39: факти віддано - наступна звірка шле рівно один ZReport");
 
-    rig.emulator.RejectNext("GetLastReport", "E05");
+    // Помилка до команди стала: та сама на обох читаннях.
+    GarblingProxy proxy(rig.emulator.Port());
+    proxy.EditReports([reads = 0](Json& report) mutable {
+        if (++reads <= 2) report = { { "method", "GetLastReport" }, { "error", true }, { "errorCode", "E05" } };
+    });
+    rig.port = proxy.Port();
+    const bool reopened = rig.Reopen();
     const ResultEnvelope after = rig.driver.Audit();
-    CHECK(after.ok && rig.emulator.Count("XReport") == 1, "Звіт: попередній - помилка, команда йде, новий - успіх");
+    CHECK(reopened && after.ok && rig.emulator.Count("XReport") == 1, "Звіт: стала помилка до команди - команда йде, новий - успіх");
 }
 
 /// О5, О6, О26 і звірка без нового звіту чекають повних лімітів, тож ідуть паралельно з рештою.
@@ -1559,8 +1565,9 @@ static SlowResult RunSlow(int number) {
     if (number == 6) rig.emulator.SetOutcome(Outcome::StayInBank);
     if (number == 26) rig.emulator.SetSilent("GetLastResult", true);
     const auto started = Clock::now();
-    if (number == 40 || number == 41) {
+    if (number >= 40) {
         // 40 - порожня зміна: GetLastReport після ZReport той самий, що й до нього. 41 - звіт новий, але це X-звіт.
+        // 42 - перше читання до команди дало помилку, далі весь час старий Z-звіт.
         GarblingProxy proxy(rig.emulator.Port());
         if (number == 41) {
             proxy.EditReports([](Json& report) {
@@ -1569,6 +1576,14 @@ static SlowResult RunSlow(int number) {
             });
             rig.port = proxy.Port();
             if (!rig.driver.Purchase(1.0).ok || !rig.Reopen()) return r;
+        }
+        if (number == 42) {
+            proxy.EditReports([reads = 0](Json& report) mutable {
+                report["params"] = { { "originalTrnName", "ZReport" }, { "totalSaleCount", "1" }, { "totalSaleAmount", "100" } };
+                if (++reads == 1) { report["error"] = true; report["errorCode"] = "E05"; }
+            });
+            rig.port = proxy.Port();
+            if (!rig.Reopen()) return r;
         }
         r.env = rig.driver.DayTotals();
         r.took = MsSince(started);
@@ -1591,7 +1606,8 @@ static SlowResult RunSlow(int number) {
 }
 
 static void CheckSlow(std::future<SlowResult> offline, std::future<SlowResult> stuck, std::future<SlowResult> silent,
-                      std::future<SlowResult> sameReport, std::future<SlowResult> otherReport) {
+                      std::future<SlowResult> sameReport, std::future<SlowResult> otherReport,
+                      std::future<SlowResult> oldReport) {
     const EcrSsiTimings t = Scaled(20);
     const SlowResult five = offline.get();
     CHECK(IsPending(five.env, "DISCONNECTED") && five.took >= t.offlineMs && five.took < t.operationMs
@@ -1610,6 +1626,9 @@ static void CheckSlow(std::future<SlowResult> offline, std::future<SlowResult> s
     const SlowResult other = otherReport.get();
     CHECK(!other.env.ok && other.env.code == "TIMEOUT" && Has(other.env.description, "Результат звірки невідомий")
           && other.receipts == 1, "Звірка: новий звіт - чужий XReport - невідомо, не успіх");
+    const SlowResult old = oldReport.get();
+    CHECK(!old.env.ok && old.env.code == "TIMEOUT" && Has(old.env.description, "Результат звірки невідомий")
+          && old.receipts == 1, "Звірка: до команди тимчасова помилка, далі старий Z-звіт - невідомо, не успіх");
 }
 
 int main() {
@@ -1638,6 +1657,7 @@ int main() {
     auto silent = std::async(std::launch::async, RunSlow, 26);
     auto sameReport = std::async(std::launch::async, RunSlow, 40);
     auto otherReport = std::async(std::launch::async, RunSlow, 41);
+    auto oldReport = std::async(std::launch::async, RunSlow, 42);
     TestPurchase();
     TestRefusedAndInput();
     TestLostReply();
@@ -1653,7 +1673,8 @@ int main() {
     TestUnusableAnswers();
     TestGarbledAnswers();
     TestReports();
-    CheckSlow(std::move(offline), std::move(stuck), std::move(silent), std::move(sameReport), std::move(otherReport));
+    CheckSlow(std::move(offline), std::move(stuck), std::move(silent), std::move(sameReport), std::move(otherReport),
+              std::move(oldReport));
     std::printf("\n%s (FAIL: %d)\n", g_failed ? "FAILED" : "OK", g_failed.load());
     return g_failed ? 1 : 0;
 }

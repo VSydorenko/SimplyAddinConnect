@@ -601,14 +601,20 @@ EcrSsiJsonDriver::ReportRun EcrSsiJsonDriver::RunReport(const AcquiringContext& 
     ReportRun run;
     run.failure = RefuseReport();
     if (run.failure) return run;
-    // Попередній звіт може бути й помилкою: новий має від нього лише відрізнятись. Інакше стала помилка
-    // закрила б звіти назавжди.
-    const std::optional<SsiAskResult> before = SendPlain("GetLastReport");
+    // Помилка до команди придатна для порівняння, лише коли стала: повторилась. Стала інакше закрила б звіти
+    // назавжди, а після тимчасової старий звіт здався б новим, і звірка - успішною.
+    std::optional<SsiAskResult> before = SendPlain("GetLastReport");
+    std::string firstError;
+    if (before && before->response.error) {
+        firstError = before->response.errorCode;
+        before = SendPlain("GetLastReport");
+    }
     if (!before || before->status == SsiAskStatus::NoAnswer) {
         run.failure = NotConnected();
         return run;
     }
-    if (before->status != SsiAskStatus::Answer) {   // порівнювати нового звіту не буде з чим
+    const bool steadyError = before->response.error && before->response.errorCode == firstError && firstError != "E06";
+    if (!Succeeded(*before) && !steadyError) {   // порівнювати нового звіту не буде з чим
         run.failure = PlainFailure(*before);
         return run;
     }
