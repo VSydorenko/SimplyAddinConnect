@@ -908,7 +908,7 @@ ResultEnvelope EcrPrivatJsonDriver::CaptureOutcome(std::uint64_t generation) {
     }
 
     // Канал відкриваємо в ОБОХ випадках: після спокою - штатно; після вичерпання ліміту -
-    // бо лишити desync назавжди нікому було б зняти (гейт після Resolved не діє), а нова
+    // бо лишити desync назавжди нікому було б зняти (гейт після віддання фактів касі не діє), а нова
     // операція чесно отримає deviceBusy/Timeout від самого термінала. Різниця видима
     // у знімку: terminalIdle і factsCode.
     if (session_) session_->MarkSynchronized();
