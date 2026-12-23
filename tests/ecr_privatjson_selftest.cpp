@@ -240,7 +240,7 @@ static void TestJobEngine() {
     CHECK(eng2.State() == JobState::Error, "JobEngine: виняток у op → Error");
 }
 
-// Два викликачі Start (ExecuteInternal і dispatcher-хук) на завершеному джобі.
+// Два викликачі Start (OnPending і dispatcher-хук) на завершеному джобі.
 // Без startMutex_ обидва пройдуть перевірку стану, обидва зроблять join того самого
 // потоку й присвоєння joinable-потоку -> std::terminate (ecrprivatjson.md §6.1).
 static void TestJobEngineStartRace() {
@@ -430,7 +430,7 @@ static void TestSilenceAfterReconnect() {
     // (ReconnectLoop, DeviceSession.cpp) робить БЕЗУМОВНИЙ backoff-сон
     // (cfg.reconnectDelayMs=1000 мс, DeviceSession.h:37) ПЕРЕД самою першою спробою Close->Open —
     // це не ретрай після невдачі, а затримка перед першою спробою. У момент виклику Purchase()
-    // сокет фізично ще закритий (IsConnected()=false), тож ExecuteInternal віддав би
+    // сокет фізично ще закритий (IsConnected()=false), тож RefuseByLink віддав би
     // NOT_CONNECTED замість RECONNECTING - тест перевіряв би не той стан. Той самий механізм,
     // що вже врахований у TestThreeStatesThreeCodes (сценарій в) - тут застосовано той самий
     // рецепт: дочекатися реального перепідключення сокета, тоді перевіряти RECONNECTING.
@@ -708,7 +708,7 @@ static void TestSelfHealingFromInquire() {
     EcrPrivatJsonDriver drv;
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "SelfHeal: Connect");
 
-    // Вікно (ecrprivatjson.md §6.6): MarkPending без старту джоба (шов) - Pending, з якого нікому вийти.
+    // Вікно (ecrprivatjson.md §6.6): намір без старту джоба (шов) - Pending, з якого нікому вийти.
     drv.MarkPendingForTest("Purchase", "100.51", "TIMEOUT");
     CHECK(OutcomeOf(drv).value("state", std::string{}) != "none", "SelfHeal: намір зафіксовано");
 
@@ -722,7 +722,7 @@ static void TestSelfHealingFromInquire() {
 }
 
 // Джоб відновлення з'ясовує НАМІР, ЩО ІСНУЄ НА МОМЕНТ ГОТОВНОСТІ. Гонка: обрив посеред оплати -> RAII-join поллера забирає до ~3.5 с ->
-// супервізор устигає реконектитись раніше, і хук up=true стартує джоб ЩЕ ДО MarkPending. Джоб
+// супервізор устигає реконектитись раніше, і хук up=true стартує джоб ЩЕ ДО OnPending. Джоб
 // стартує з поколінням 0 (наміру ще немає); потік операції фіксує намір поколінням 1, а його
 // EnsureRecoveryRunning() повертає false - джоб уже йде. Джоб, що звіряв би покоління,
 // ЗАХОПЛЕНЕ НА СТАРТІ, бачив би 1 != 0 і виходив Ok(): Pending лишався без виконавця, і каса
@@ -731,7 +731,7 @@ static void TestSelfHealingFromInquire() {
 // Відтворюємо ДЕТЕРМІНОВАНО, без гонки потоків: хук SetBeforeReadyHookForTest виконується
 // СИНХРОННО на потоці джоба МІЖ відповіддю на Ping і SetLinkState(Ready) - тобто гарантовано
 // ПІСЛЯ старту джоба й ДО того, як той читає намір. Саме там і фіксуємо намір швом
-// MarkPendingForTest (він НЕ стартує джоба - як і реальний MarkPending, чий
+// MarkPendingForTest (він НЕ стартує джоба - як і реальний OnPending, чий
 // EnsureRecoveryRunning у цій гонці впирається в «джоб уже йде»).
 static void TestRecoveryJobTakesCurrentIntent() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
@@ -916,7 +916,7 @@ static void TestRequestIdIsOneShot() {
 }
 
 // Отключить посеред Pending з активним джобом - без падінь і зависань; знімок переживає
-// перепідключення (Connect НЕ скидає lastOutcome_: факти належать операції, не сесії).
+// перепідключення (Connect НЕ скидає знімка: факти належать операції, не сесії).
 static void TestDisconnectDuringPending() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     st.statusCode.store(10);                       // джоб застрягне в полінгу
@@ -942,7 +942,7 @@ static void TestDisconnectDuringPending() {
     CHECK(drv.Connect(conn), "DisconnectPending: повторний Connect");
     const auto oc = OutcomeOf(drv);
     CHECK(oc.value("state", std::string{}) != "none" && oc.value("generation", 0ull) == beforeGen,
-          "DisconnectPending: lastOutcome_ переживає Отключить/Подключить");
+          "DisconnectPending: знімок долі переживає Отключить/Подключить");
     drv.Disconnect();
     emu.Stop();
 }
@@ -1270,8 +1270,8 @@ static void TestDriverAsync() {
 }
 
 // Скасування асинхронної операції ОДРАЗУ після StartPurchase: перевіряє, що cancel,
-// виставлений негайно після Start, НЕ губиться (fix E — ExecuteInternal не ре-ресетить
-// interruptRequested_) і НЕ зависає (fix A — RequestCancel гардовано).
+// виставлений негайно після Start, НЕ губиться (fix E — робочий потік не ре-ресетить
+// ознаку скасування) і НЕ зависає.
 static void TestDriverAsyncCancel() {
     TerminalEmulator emu;
     emu.OnRequest("PingDevice", [](const nlohmann::json&){ return R"({"method":"PingDevice","params":{"responseCode":"0000"},"error":false})"; });
@@ -2010,7 +2010,7 @@ static void TestWithdrawalRejectBothIsDesync() {
 // ПІСЛЯ того, як джоб відновлення поставив Ready і вийшов, сам себе не лікує: хук up уже
 // відпрацював. У живому коді це гонка (таймаут Withdrawal проти Ping джоба), тут вікно
 // відтворюється детерміновано швом MarkConnectingForTest. Ліки - гілка RECONNECTING в
-// ExecuteInternal: одна команда -> RECONNECTING -> Ready без нових команд.
+// RefuseByLink: одна команда -> RECONNECTING -> Ready без нових команд.
 static void TestConnectingSelfHeals() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     CHECK(emu.Start(), "SelfHealConnecting: емулятор стартував");
@@ -2031,7 +2031,7 @@ static void TestConnectingSelfHeals() {
     const int pingsBefore = st.pings.load();
     drv.MarkConnectingForTest();   // Connecting ліг запізно: виконавця немає
     // Доказ стану (testing-rules, правило 2): Connecting, а не Disconnected - тією парою, якою код
-    // розрізняє стани в ExecuteInternal (IsConnected() і IsReady()); «виконавця немає» - тим, на
+    // розрізняє стани в RefuseByLink (IsConnected() і IsReady()); «виконавця немає» - тим, на
     // чому відбивається EnsureRecoveryRunning (JobEngine::Start: Running/Interrupting).
     CHECK(drv.IsConnected() && !drv.IsReady() && jobIdle(),
           "SelfHealConnecting: стан Connecting при завершеному джобі відновлення");
