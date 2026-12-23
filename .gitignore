@@ -23,6 +23,7 @@ tests/data/local-keys.json
 # Робочі дерева сесій Claude Code (git worktree) — окремі чекаути, не частина репозиторію.
 # Без цього правила `git add -A` затягнув би їх у коміт як вкладений репозиторій.
 /.claude/worktrees/
+/.worktrees/
 # v8storagekit: процес
 .agents/out/
 .agents/sdd/

@@ -7,7 +7,7 @@
     "mergeMethod": "merge"
   },
   "workspace": {
-    "mode": "shared"
+    "mode": "worktree"
   },
   "docs": {
     "specs": "docs/specs",
