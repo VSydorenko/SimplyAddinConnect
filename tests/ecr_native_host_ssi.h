@@ -298,8 +298,9 @@ static void TestSsiDisconnectWhileOffline(GetClassObjectPtr create, DestroyObjec
     CHECK(device->StartPurchase(3.00), "L3-ssi-off: НачатьОплату");
     CHECK(WaitFor(10000, [&] { return emu.Status() == "S04"; }), "L3-ssi-off: операція дійшла до банку");
     emu.SetOnline(false);
-    // Стан перед перевіркою: каналу немає, операція ще йде. Знімка ще немає, тож дивимось на стан операції.
-    Sleep(2000);
+    // Стан перед перевіркою: операція ще йде, а «останній запит дістав відповідь» уже хибне. Останнє стається
+    // лише після першої невдалої спроби з'єднання, до 3 с; раніше тест не відрізнив би IsConnected.
+    Sleep(5000);
     CHECK(device->Number(L"OperationState") == 1, "L3-ssi-off: операція перепідключається");
     const auto started = std::chrono::steady_clock::now();
     const bool closed = device->Disconnect();
