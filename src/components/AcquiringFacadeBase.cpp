@@ -276,7 +276,7 @@ ResultEnvelope AcquiringFacadeBase::RunOnTarget(
     // Умова та сама, що на сусідньому фасаді AddinLabelPrinter::ProbeDevice
     // (там ключем цілі служить SameTarget(profile, activeProfile_)).
     const std::string target = Driver().TargetKey(Params());
-    const bool reuseActive = !DeviceId().empty() && target == activeTarget_;
+    const bool reuseActive = !DeviceId().empty() && !activeTarget_.empty() && target == activeTarget_;
 
     // Ціль інша (або підключення ще немає) — перевіряємо ОКРЕМИМ короткоживучим
     // драйвером, активного не чіпаємо взагалі.

@@ -202,6 +202,9 @@ static void TestSsiFacade(GetClassObjectPtr create, DestroyObjectPtr destroy, in
     emu.SetMerchants({ "MERCHANT0000001" });
     d.Set("MerchantId", "");
     check(d.Call(L"EquipmentTest", { "", "" }), "після відмови на Подключить ТестУстройства питає термінал, а не закритий драйвер");
+    d.SetNumber("Port", 99999);
+    check(!d.Call(L"EquipmentTest", { "", "" }) && d.Error() == 12, "після відмови ТестУстройства з хибним портом -> 12");
+    d.SetNumber("Port", emu.Port());
     check(d.Connect(), "один мерчант -> Подключить без MerchantId");
 
     // Оплата: OUT на своїх позиціях.
