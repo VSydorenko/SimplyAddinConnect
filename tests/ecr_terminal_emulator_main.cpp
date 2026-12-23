@@ -8,8 +8,9 @@
 //     (docs/integration-1c/ecr-privatjson.md §5.5), детерміновано вирішує про гроші навпаки;
 //  2) керування режимами з консолі — обрив, мовчання, відмова, зайнятість — щоб тестувальник
 //     з 1С відтворював аварійні гілки без перезапуску інструмента.
-#include "support/TerminalEmulator.h"   // тягне winsock2.h ПЕРШИМ (до windows.h)
-#include <windows.h>                    // SetConsoleOutputCP (winsock2 уже підключено вище)
+#include "support/ConsoleLine.h"
+#include "support/TerminalEmulator.h"
+#include <windows.h>                    // SetConsoleOutputCP
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -453,13 +454,7 @@ int main(int argc, char** argv) {
     // з блокуючого getline, щоб процес міг вийти, а так вихід із циклу = вихід із main.
     // Робота емулятора при цьому в його власному потоці (TerminalEmulator::Run).
     std::string line;
-    while (std::getline(std::cin, line)) {
-        // Перенаправлений stdin (скрипт, що годує емулятор командами) приносить BOM на
-        // першому рядку й CR у кінці - без цього перша ж команда не розпізнається.
-        if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF
-                             && static_cast<unsigned char>(line[1]) == 0xBB
-                             && static_cast<unsigned char>(line[2]) == 0xBF) line.erase(0, 3);
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+    while (ReadConsoleLine(std::cin, line)) {
         std::istringstream in(line);
         std::string cmd, arg;
         in >> cmd >> arg;

@@ -81,6 +81,7 @@ endif()
 # ---------------------------------------------------------------------------
 add_executable(ecr_privatjson_selftest ecr_privatjson_selftest.cpp
     support/TerminalEmulator.cpp
+    support/TestTcpServer.cpp
     $<TARGET_OBJECTS:ecr_facade_component>       # 1С-фасад AddinECRPrivatJSON (смоук через CreateObject)
     $<TARGET_OBJECTS:driver_ecr_privatjson_component>
     $<TARGET_OBJECTS:platform_component>
@@ -197,7 +198,7 @@ endif()
 # ecr_terminal_emulator — standalone-EXE емулятора термінала (ручний інструмент
 # для тестування ECRPrivatJSON з реальної 1С без обладнання). Не залежить від UAPKI.
 # ---------------------------------------------------------------------------
-add_executable(ecr_terminal_emulator ecr_terminal_emulator_main.cpp support/TerminalEmulator.cpp)
+add_executable(ecr_terminal_emulator ecr_terminal_emulator_main.cpp support/TerminalEmulator.cpp support/TestTcpServer.cpp)
 set_target_properties(ecr_terminal_emulator PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     OUTPUT_NAME "ecr_terminal_emulator${_TEST_ARCH_SUFFIX}")
 target_include_directories(ecr_terminal_emulator PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR} ${NLOHMANN_JSON_INCLUDE_DIR})
@@ -213,7 +214,7 @@ endif()
 # викликає компоненту через IComponentBase (Подключить/Оплата). Термінал —
 # in-process TerminalEmulator. Не залежить від UAPKI — тому ДО гейта нижче.
 # ---------------------------------------------------------------------------
-add_executable(ecr_native_host ecr_native_host.cpp support/TerminalEmulator.cpp)
+add_executable(ecr_native_host ecr_native_host.cpp support/TerminalEmulator.cpp support/TestTcpServer.cpp)
 set_target_properties(ecr_native_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     OUTPUT_NAME "ecr_native_host${_TEST_ARCH_SUFFIX}")
 target_include_directories(ecr_native_host PRIVATE
