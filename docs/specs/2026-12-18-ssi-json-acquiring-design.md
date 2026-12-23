@@ -847,7 +847,8 @@ virtual bool StartRefund(double amount, const OriginalRef& orig);
 Окремо перевірити: значення `error` у відмові банку; E22 на той самий номер з іншою сумою; чи стає термінал у `S06` одразу після операції;
 чи знаходить `GetResultByUid` операцію після Z-звіту;
 коли після `ZReport` змінюється `GetLastReport`, які там `originalTrnName` і `transactionResult`, зокрема за відмови банку;
-E22 на повторі `Refund`; чи змінює порожній Z-звіт відповідь `GetLastReport` (наприклад `batchNumber`).
+E22 на повторі `Refund`; чи змінює порожній Z-звіт відповідь `GetLastReport` (наприклад `batchNumber`);
+чи відмовляє термінал у `GetMerchantListDetailed` під час операції (E06).
 
 ## 6. Security and data integrity
 
