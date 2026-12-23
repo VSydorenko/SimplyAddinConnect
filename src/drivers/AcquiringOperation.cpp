@@ -12,6 +12,12 @@ ResultEnvelope Concurrent() {
     return ResultEnvelope::Fail("CONCURRENT", "Операція вже виконується");
 }
 
+/// Виняток замість відповіді команди; у фінансовій - лише до відправки. Конверт несе його касі, а журнал - єдиний слід для розбору.
+ResultEnvelope ExceptionEnvelope(const std::string& what, const std::string& method = {}) {
+    NEUTRAL_REPORT_ERROR(kLog, "Виняток у команді" + (method.empty() ? std::string{} : " " + method) + ": " + what);
+    return ResultEnvelope::Fail("EXCEPTION", what);
+}
+
 /// ISO 8601 UTC з мілісекундами; порожній рядок - час не задано.
 std::string IsoUtc(std::chrono::system_clock::time_point tp) {
     if (tp == std::chrono::system_clock::time_point{}) return std::string{};
@@ -98,7 +104,7 @@ ResultEnvelope AcquiringOperation::Run(AcquiringIntent intent) {
     try {
         intent.targetKey = port_.TargetKey();
     } catch (const std::exception& e) {
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        return ExceptionEnvelope(e.what(), intent.method);
     }
     Reply reply = Execute(intent);
     MarkDelivered(reply.delivers);
@@ -173,9 +179,9 @@ ResultEnvelope AcquiringOperation::RunPlain(const PlainFn& command, const GateTe
         }
         return command(AcquiringContext(*this));
     } catch (const std::exception& e) {
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        return ExceptionEnvelope(e.what());
     } catch (...) {
-        return ResultEnvelope::Fail("EXCEPTION", "Unknown");
+        return ExceptionEnvelope("Unknown");
     }
 }
 
@@ -285,7 +291,7 @@ AcquiringOperation::Reply AcquiringOperation::Conduct(AcquiringIntent& intent) {
         failure = "Unknown";
     }
     if (!failure.empty()) {
-        if (!ctx.onWire_) return Reply{ ResultEnvelope::Fail("EXCEPTION", failure), 0 };
+        if (!ctx.onWire_) return Reply{ ExceptionEnvelope(failure, intent.method), 0 };
         NEUTRAL_REPORT_ERROR(kLog, "Виняток після відправки команди, доля невідома: " + failure);
         outcome = AcquiringOutcome::Unknown("STOPPED");
     }

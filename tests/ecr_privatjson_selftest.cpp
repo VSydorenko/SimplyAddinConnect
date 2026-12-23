@@ -2226,6 +2226,8 @@ static void TestCommandsDuringAsyncPurchase() {
     ResultEnvelope out;
     CHECK(drv.TryGetOperationResult(out) && out.ok && out.payload.value("invoiceNumber", std::string{}) == "9",
           "DuringAsync: результат саме асинхронної оплати");
+    CHECK(drv.Execute("GetTerminalInfo", nlohmann::json::object(), 3000).ok && drv.OperationState() == JobState::Idle,
+          "DuringAsync: прочитаний результат після звичайної команди не повертається, стан 0");
     drv.Disconnect();
     emu.Stop();
 }
@@ -2295,6 +2297,8 @@ static void TestUnreadResultHoldsGate() {
                   && oc.value("intent", nlohmann::json::object()).value("requestId", std::string{}) == id
                   && st.purchases.load() == before + 1,
                   ("UnreadResult: наступна оплата -> 17 з фактами першої, на дріт не пішла" + how).c_str());
+            if (!async) CHECK(drv.OperationState() == JobState::Idle,
+                              ("UnreadResult: факти віддано з 17, старий результат не повертається" + how).c_str());
             CHECK(drv.Purchase("100.51").ok && st.purchases.load() == before + 2,
                   ("UnreadResult: далі оплата проходить" + how).c_str());
         }
@@ -2941,6 +2945,29 @@ static void RunWireTranscript() {
     RUN(TestWireBusyLimit);
 }
 
+// Термінал віддає LastStatMsgCode числом, а не рядком: виняток у потоці поллера поклав би процес 1С посеред оплати.
+static void TestNumericStatusCode() {
+    TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
+    emu.OnRequest("ServiceMessage", [&st](const nlohmann::json& q) -> std::string {
+        const auto mt = q.contains("params") ? q["params"].value("msgType", std::string{}) : std::string{};
+        if (mt == "identify")
+            return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
+        st.statusPolls.fetch_add(1);
+        return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":6},"error":false})";
+    });
+    emu.OnRequest("Purchase", [&st](const nlohmann::json&) {
+        WaitFor([&]{ return st.statusPolls.load() >= 2; });   // перше опитування вже розібрано
+        return kApproved;
+    });
+    EcrPrivatJsonDriver drv;
+    const bool connected = emu.Start() && drv.Connect(EmuConn(emu));
+    const bool paid = drv.Purchase("100.51").ok;
+    CHECK(connected && paid && st.statusPolls.load() >= 2 && drv.LastStatus() == 6,
+          "NumericStatus: LastStatMsgCode числом - оплата проходить, СтатусТерминала = 6");
+    drv.Disconnect();
+    emu.Stop();
+}
+
 static void RunMoney() {
     RUN(TestCommandsDuringAsyncPurchase);
     RUN(TestGateHoldsUnseenOutcome);
@@ -2949,6 +2976,7 @@ static void RunMoney() {
     RUN(TestRefusedStartBurnsRequestId);
     RUN(TestVerifyUnderPending);
     RUN(TestConnectResumesPending);
+    RUN(TestNumericStatusCode);
 }
 
 int main(int argc, char** argv) {

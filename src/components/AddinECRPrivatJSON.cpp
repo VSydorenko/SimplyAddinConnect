@@ -45,7 +45,10 @@ void AddinECRPrivatJSON::RegisterMethods() {
     // runSync ставить this->result рядком JSON (ResultEnvelope) і повертає env.ok.
     // Хендлери, що кличуть runSync, — «голі» void-лямбди (НЕ через Ret): runSync
     // сам присвоює this->result, тож Ret перезаписав би корисний результат (AGENTS.md).
-    auto runSync = [this](ResultEnvelope env) -> bool {
+    // Виняток зазвичай уже перехопив клас операції й віддав конвертом EXCEPTION, тож про помилку для 1С
+    // (REPORT_ERROR -> AddError) повідомляє runSync - і для нього, і для catch хендлера.
+    auto runSync = [this](const char* name, ResultEnvelope env) -> bool {
+        if (env.code == "EXCEPTION") REPORT_ERROR(std::string("Помилка ") + name + ": " + env.description);
         lastResultJson_ = env.ToJson().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
         this->result = lastResultJson_;
         return env.ok;
@@ -55,34 +58,34 @@ void AddinECRPrivatJSON::RegisterMethods() {
     // вважала їх 1-параметровими й давала "Недостаточно фактических параметров" при виклику без аргументів.
     AddFunction(u"CheckConnection", u"ПроверитьСвязь",
         MethFunction(std::function<void()>([this, runSync]() {
-            try { runSync(driver_.CheckConnection()); }
-            catch (const std::exception& e) { REPORT_ERROR(std::string("Помилка ПроверитьСвязь: ") + e.what()); runSync(ResultEnvelope::Fail("EXCEPTION", e.what())); }
+            try { runSync("ПроверитьСвязь", driver_.CheckConnection()); }
+            catch (const std::exception& e) { runSync("ПроверитьСвязь", ResultEnvelope::Fail("EXCEPTION", e.what())); }
         })));
 
     AddFunction(u"GetTerminalInfo", u"ВерсияПО",
         MethFunction(std::function<void()>([this, runSync]() {
-            try { runSync(driver_.Execute("GetTerminalInfo", nlohmann::json::object(), kInfoTimeoutMs)); }
-            catch (const std::exception& e) { REPORT_ERROR(std::string("Помилка ВерсияПО: ") + e.what()); runSync(ResultEnvelope::Fail("EXCEPTION", e.what())); }
+            try { runSync("ВерсияПО", driver_.Execute("GetTerminalInfo", nlohmann::json::object(), kInfoTimeoutMs)); }
+            catch (const std::exception& e) { runSync("ВерсияПО", ResultEnvelope::Fail("EXCEPTION", e.what())); }
         })));
 
     AddFunction(u"Purchase", u"Оплата",
         [this, runSync](VH amount) {
-            try { runSync(driver_.Purchase(static_cast<std::string>(amount))); }
-            catch (const std::exception& e) { REPORT_ERROR(std::string("Помилка Оплата: ") + e.what()); runSync(ResultEnvelope::Fail("EXCEPTION", e.what())); }
+            try { runSync("Оплата", driver_.Purchase(static_cast<std::string>(amount))); }
+            catch (const std::exception& e) { runSync("Оплата", ResultEnvelope::Fail("EXCEPTION", e.what())); }
         },
         std::vector<ParamSpec>{ ParamSpec{ u"amount", u"Сумма", true, {} } });
 
     AddFunction(u"Refund", u"Возврат",
         [this, runSync](VH amount, VH rrn) {
-            try { runSync(driver_.Refund(static_cast<std::string>(amount), static_cast<std::string>(rrn))); }
-            catch (const std::exception& e) { REPORT_ERROR(std::string("Помилка Возврат: ") + e.what()); runSync(ResultEnvelope::Fail("EXCEPTION", e.what())); }
+            try { runSync("Возврат", driver_.Refund(static_cast<std::string>(amount), static_cast<std::string>(rrn))); }
+            catch (const std::exception& e) { runSync("Возврат", ResultEnvelope::Fail("EXCEPTION", e.what())); }
         },
         std::vector<ParamSpec>{ ParamSpec{ u"amount", u"Сумма", true, {} }, ParamSpec{ u"rrn", u"RRN", true, {} } });
 
     AddFunction(u"GetReceiptInfo", u"ПолучитьЧек",
         [this, runSync](VH invoice) {
-            try { runSync(driver_.GetReceiptInfo(static_cast<std::string>(invoice))); }
-            catch (const std::exception& e) { REPORT_ERROR(std::string("Помилка ПолучитьЧек: ") + e.what()); runSync(ResultEnvelope::Fail("EXCEPTION", e.what())); }
+            try { runSync("ПолучитьЧек", driver_.GetReceiptInfo(static_cast<std::string>(invoice))); }
+            catch (const std::exception& e) { runSync("ПолучитьЧек", ResultEnvelope::Fail("EXCEPTION", e.what())); }
         },
         std::vector<ParamSpec>{ ParamSpec{ u"invoiceNumber", u"НомерЧека", true, {} } });
 
@@ -90,15 +93,15 @@ void AddinECRPrivatJSON::RegisterMethods() {
     // merchantId необов'язковий (дефолт "0" — усі мерчанти за замовчуванням).
     AddFunction(u"Audit", u"ХОтчет",
         [this, runSync](VH merchantId) {
-            try { runSync(driver_.Audit(static_cast<std::string>(merchantId))); }
-            catch (const std::exception& e) { REPORT_ERROR(std::string("Помилка ХОтчет: ") + e.what()); runSync(ResultEnvelope::Fail("EXCEPTION", e.what())); }
+            try { runSync("ХОтчет", driver_.Audit(static_cast<std::string>(merchantId))); }
+            catch (const std::exception& e) { runSync("ХОтчет", ResultEnvelope::Fail("EXCEPTION", e.what())); }
         },
         std::vector<ParamSpec>{ ParamSpec{ u"merchantId", u"ИндексМерчанта", false, DefaultHelper(u"0") } });
 
     AddFunction(u"Verify", u"Сверка",
         [this, runSync](VH merchantId) {
-            try { runSync(driver_.Verify(static_cast<std::string>(merchantId))); }
-            catch (const std::exception& e) { REPORT_ERROR(std::string("Помилка Сверка: ") + e.what()); runSync(ResultEnvelope::Fail("EXCEPTION", e.what())); }
+            try { runSync("Сверка", driver_.Verify(static_cast<std::string>(merchantId))); }
+            catch (const std::exception& e) { runSync("Сверка", ResultEnvelope::Fail("EXCEPTION", e.what())); }
         },
         std::vector<ParamSpec>{ ParamSpec{ u"merchantId", u"ИндексМерчанта", false, DefaultHelper(u"0") } });
 

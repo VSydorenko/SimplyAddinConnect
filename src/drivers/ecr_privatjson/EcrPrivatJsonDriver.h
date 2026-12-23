@@ -323,8 +323,9 @@ private:
     // каса прочитала б як її успіх. Приховування результату в класі «прочитаним» НЕ робить: гейт про
     // незабраний лишається.
     static bool IsLive(JobState s) { return s == JobState::Running || s == JobState::Interrupting; }
-    /// Після синхронної команди. before - стан асинхронної операції ДО неї: під живою не ховаємо нічого.
-    void HideAsyncResultAfter(JobState before, const std::string& code, bool financial);
+    /// Після синхронної команди. Під живою асинхронною операцією слот відбиває команду саме з CONCURRENT, тож
+    /// окремо її стану не питаємо: між питанням і зайняттям слота вона могла б завершитись.
+    void HideAsyncResultAfter(const std::string& code, bool financial);
     mutable std::atomic<bool> asyncRead_{ false };   ///< каса результат прочитала
     std::atomic<bool>         asyncHidden_{ false };
 
