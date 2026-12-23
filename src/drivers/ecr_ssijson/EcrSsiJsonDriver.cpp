@@ -501,16 +501,6 @@ std::string EcrSsiJsonDriver::GateText(const AcquiringIntent& intent, const Acqu
     return SsiGateText(intent, resolution);
 }
 
-/// Стертий успіх лишає слід, за яким оплату знайдуть: повтор з тим самим ідентифікатором або журнал.
-void EcrSsiJsonDriver::OnResultDropped(const ResultEnvelope& envelope) {
-    if (!envelope.ok) return;
-    NEUTRAL_REPORT_WARN(kLog, "Результат схваленої операції не прочитано до нової команди: номер операції "
-                        + envelope.payload.value("transactionUid", std::string{}) + ", сума "
-                        + envelope.payload.value("amount", std::string{}) + ", чек "
-                        + envelope.payload.value("invoiceNumber", std::string{}) + ", RRN "
-                        + envelope.payload.value("rrn", std::string{}));
-}
-
 // ---- звичайні команди ----
 
 ResultEnvelope EcrSsiJsonDriver::Probe() {

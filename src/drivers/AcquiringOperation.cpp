@@ -110,26 +110,21 @@ bool AcquiringOperation::Start(AcquiringIntent intent) {
     SlotLease lease(*this);
     JobState previousState = JobState::Idle;
     Reply previousReply;
-    bool previousUnread = false;
     bool replaced = false;
     try {
         intent.targetKey = port_.TargetKey();
         // Попередній робочий потік звільнив слот, але міг ще не вийти: без Join рушій
         // вважав би його активним і відмовив би.
         job_->Join();
+        PromoteUnread();
         {
             std::lock_guard<std::mutex> lk(m_);
             previousState = asyncState_;
             previousReply = std::exchange(asyncReply_, Reply{});
-            previousUnread = std::exchange(asyncUnread_, false);
             asyncState_ = cancel_.load() ? JobState::Interrupting : JobState::Running;
             replaced = true;
         }
-        // Про стертий результат каже сам робочий потік: доки він не стартував, результат ще можна повернути.
-        std::optional<ResultEnvelope> dropped;
-        if (previousUnread) dropped = previousReply.envelope;
-        const bool started = job_->Start([this, intent, dropped]() mutable {
-            if (dropped) NotifyDropped(*dropped);
+        const bool started = job_->Start([this, intent]() mutable {
             Reply reply;
             JobState state = JobState::Done;
             try {
@@ -143,7 +138,6 @@ bool AcquiringOperation::Start(AcquiringIntent intent) {
             // Результат і слот - одним кроком: хто побачив вільний слот, той уже має результат.
             std::lock_guard<std::mutex> lk(m_);
             asyncReply_ = std::move(reply);
-            asyncUnread_ = true;
             asyncState_ = state;
             busy_ = false;
             slotFree_.notify_all();
@@ -163,7 +157,6 @@ bool AcquiringOperation::Start(AcquiringIntent intent) {
         std::lock_guard<std::mutex> lk(m_);
         asyncState_ = previousState;
         asyncReply_ = std::move(previousReply);
-        asyncUnread_ = previousUnread;
     }
     return false;
 }
@@ -210,13 +203,14 @@ bool AcquiringOperation::TryGetResult(ResultEnvelope& out) const {
         if (asyncState_ != JobState::Done && asyncState_ != JobState::Error) return false;
         out = asyncReply_.envelope;
         delivers = asyncReply_.delivers;
-        asyncUnread_ = false;
+        asyncReply_.facts.reset();
     }
     MarkDelivered(delivers);
     return true;
 }
 
 ResultEnvelope AcquiringOperation::Inquire() {
+    PromoteUnread();
     if (CopySnapshot().fate == Fate::Pending && AcquireSlot()) {
         SlotLease lease(*this);
         try {
@@ -251,6 +245,7 @@ std::optional<AcquiringOperation::Reply> AcquiringOperation::HoldAtGate(const st
                                                                         const GateTextFn& gateText) {
     // Гейт: доля попередньої операції невідома або каса про неї ще не знає. Нова команда в цьому
     // виклику не йде, навіть коли долю щойно з'ясовано: попередню могло бути схвалено.
+    PromoteUnread();
     {
         std::lock_guard<std::mutex> lk(m_);
         if (snapshot_.fate != Fate::Pending && (snapshot_.fate != Fate::Resolved || delivered_)) return std::nullopt;
@@ -285,7 +280,12 @@ AcquiringOperation::Reply AcquiringOperation::Execute(AcquiringIntent& intent) {
         NEUTRAL_REPORT_ERROR(kLog, "Виняток після відправки команди, доля невідома: " + failure);
         outcome = AcquiringOutcome::Unknown("STOPPED");
     }
-    if (outcome.known) return Reply{ std::move(outcome.envelope), 0 };
+    if (outcome.known) {
+        Reply reply{ std::move(outcome.envelope), 0 };
+        if (outcome.resolution)
+            reply.facts = Snapshot{ Fate::Resolved, 0, {}, intent, std::move(*outcome.resolution) };
+        return reply;
+    }
 
     const bool resolvedAtOnce = outcome.resolution.has_value();
     std::uint64_t generation = 0;
@@ -322,17 +322,6 @@ void AcquiringOperation::NotifyPending(std::uint64_t generation, const Acquiring
     }
 }
 
-/// Винятку не пускає: він зірвав би операцію, яку ще не почато.
-void AcquiringOperation::NotifyDropped(const ResultEnvelope& envelope) {
-    try {
-        port_.OnResultDropped(envelope);
-    } catch (const std::exception& e) {
-        NEUTRAL_REPORT_WARN(kLog, std::string("Про стертий непрочитаний результат не повідомлено: ") + e.what());
-    } catch (...) {
-        NEUTRAL_REPORT_WARN(kLog, "Про стертий непрочитаний результат не повідомлено");
-    }
-}
-
 void AcquiringOperation::ResolveOnce(const std::string& currentTarget, std::chrono::milliseconds limit) {
     const Snapshot s = CopySnapshot();
     if (s.fate != Fate::Pending) return;
@@ -361,6 +350,23 @@ bool AcquiringOperation::ApplyResolution(std::uint64_t generation, AcquiringReso
     NEUTRAL_REPORT_INFO(kLog, "Долю операції з'ясовано: покоління " + std::to_string(generation)
                         + ", факти " + code);
     return true;
+}
+
+void AcquiringOperation::PromoteUnread() {
+    Snapshot s;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        if (!asyncReply_.facts) return;
+        // Знімка, про який каса не знає, тут не буває: операція з відомим результатом пройшла гейт.
+        s = *asyncReply_.facts;
+        s.generation = snapshot_.generation + 1;
+        asyncReply_.delivers = s.generation;   // повний результат ще можна прочитати, і це теж віддасть факти
+        snapshot_ = s;
+        delivered_ = false;
+        asyncReply_.facts.reset();
+    }
+    NEUTRAL_REPORT_WARN(kLog, "Каса не прочитала результату операції: " + s.intent.method + ", сума " + s.intent.amount
+                        + ", покоління " + std::to_string(s.generation) + ", факти " + s.resolution.factsCode);
 }
 
 AcquiringOperation::Snapshot AcquiringOperation::CopySnapshot() const {
@@ -396,7 +402,7 @@ AcquiringOperation::Reply AcquiringOperation::DescribeOutcome(const Snapshot& s)
         reply.envelope = ResultEnvelope::Ok();
     } else {
         reply.envelope = ResultEnvelope::Fail("UNKNOWN_OUTCOME", s.Known()
-            ? "Операція завершилась без однозначної відповіді; звірте її факти, перш ніж повторювати"
+            ? "Операція завершилась; звірте її факти, перш ніж повторювати"
             : "Зв'язок із терміналом обірвався під час операції; доля невідома");
         reply.delivers = s.Known() ? s.generation : 0;
     }

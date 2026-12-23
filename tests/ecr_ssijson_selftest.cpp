@@ -481,6 +481,9 @@ static bool HasCategory(const AcquiringIntent& intent, const SsiResponse& r, con
     if (code == "UNKNOWN_OUTCOME")
         return same && !o.known && o.reason.empty() && o.resolution && o.resolution->factsCode == code
             && o.resolution->facts == s.facts && !o.description.empty();
+    // Розв'язка відомого результату - рівно там, де гроші рухались або могли рухатись.
+    const bool matters = o.envelope.ok || o.envelope.payload.contains("protocolViolation");
+    if (o.resolution.has_value() != matters || (matters && o.resolution->facts != s.facts)) return false;
     return same && o.known && o.envelope.code == code && o.envelope.deviceCode == deviceCode
         && o.envelope.ok == (approved || code == "PARTIAL_APPROVED")
         && (o.envelope.ok || NoRequisites(o.envelope.payload));
@@ -1129,13 +1132,20 @@ static void TestUnreadRepeat() {
     };
     // Результат свідомо не читаємо: каса впала між готовністю й читанням.
     const bool unread = start() && WaitFor([&] { return rig.driver.OperationState() == JobState::Done; });
+    const bool held = start();
+    ResultEnvelope env = rig.AwaitResult();
+    const nlohmann::json outcome = OutcomeOf(env);
+    CHECK(unread && held && IsResolved(env, "OK") && outcome["facts"]["approved"] == true
+          && outcome["facts"]["invoiceNumber"] == "000102" && outcome["intent"]["requestId"] == "req-40"
+          && Has(env.description, "СХВАЛЕНО") && rig.emulator.Count("Purchase") == 1,
+          "О40: результат не прочитано - повтор дає 17 з фактами, на дріт нічого");
     const bool repeated = start();
-    const ResultEnvelope env = rig.AwaitResult();
+    env = rig.AwaitResult();
     const int sent = rig.emulator.Count("Purchase");
     const ResultEnvelope next = rig.driver.Purchase(1.0);
-    CHECK(unread && repeated && env.ok && env.payload["invoiceNumber"] == "000102" && env.payload["transactionUid"] == "req-40"
+    CHECK(repeated && env.ok && env.payload["invoiceNumber"] == "000102" && env.payload["transactionUid"] == "req-40"
           && sent == 2 && next.ok && next.payload["invoiceNumber"] == "000103",
-          "О40: результат не прочитано, повтор з тим самим ідентифікатором - той самий чек, операція одна");
+          "О40: другий повтор з тим самим ідентифікатором - той самий чек, операція одна");
 }
 
 static void TestContradictory() {
