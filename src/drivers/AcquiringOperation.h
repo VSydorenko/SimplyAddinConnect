@@ -23,6 +23,7 @@ struct AcquiringIntent {
     std::chrono::system_clock::time_point startedAt{};
     std::string targetKey;                                ///< ціль на старті операції; у JSON не виходить
     nlohmann::json fields = nlohmann::json::object();     ///< поля протоколу; у JSON - поруч зі спільними
+    nlohmann::json portData = nullptr;                    ///< власні дані порту для Perform; у JSON і журнал не виходять
 };
 
 /// З'ясована доля операції. Клас її зберігає й віддає касі, але не тлумачить.
@@ -41,7 +42,7 @@ struct AcquiringOutcome {
     /// Факти. Доля невідома - вони вже є. Результат відомий - гроші рухались або могли рухатись: доки каса
     /// такого асинхронного результату не прочитала, гейт закритий. Однозначна відмова розв'язки не має.
     std::optional<AcquiringResolution> resolution;
-    std::string                        description;   ///< текст для касира; "" - загальний текст класу
+    std::string                        description;   ///< текст для касира; "" - текст порту UnknownOutcomeText, а без нього загальний текст класу
 
     static AcquiringOutcome Known(ResultEnvelope env,
                                   std::optional<AcquiringResolution> resolution = std::nullopt) {
@@ -112,12 +113,26 @@ public:
     virtual void OnPending(std::uint64_t generation, const AcquiringIntent& intent) {
         (void)generation; (void)intent;
     }
+    /// Відповідь команди готова, конверт остаточний. Рівно раз на команду, що дійшла до Perform, у потоці
+    /// операції; на гейті не кличеться. Слот ще зайнято, а каса результату ще не має: State асинхронної
+    /// операції - Running або Interrupting. Тут драйвер шле подію; «віддано касі» вона не означає.
+    /// Знімок звідси читати лише через PeekOutcome: Inquire позначив би факти відданими.
+    virtual void OnAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) {
+        (void)intent; (void)envelope;
+    }
     /// Дані знімка. Мережею не ходити. Може йти ПАРАЛЕЛЬНО з Perform і з дією Close(exclusive):
-    /// Inquire слота не чекає.
+    /// Inquire і PeekOutcome слота не чекають.
     /// resolution == nullptr - доля ще не з'ясована.
     virtual AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) = 0;
     /// Текст гейта для касира про ПОПЕРЕДНЮ операцію; resolution == nullptr - ще невідомо.
     virtual std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) = 0;
+    /// Текст конверта 17; "" - загальний текст класу. Порожній reason - долю з'ясовано одразу або результату
+    /// каса не прочитала. AcquiringOutcome::description і GateText мають перевагу. Може йти паралельно з Perform.
+    virtual std::string UnknownOutcomeText(const AcquiringIntent& intent, const std::string& reason,
+                                           const AcquiringResolution* resolution) {
+        (void)intent; (void)reason; (void)resolution;
+        return {};
+    }
 };
 
 /// Скільки триває одна спроба з'ясування.
@@ -170,6 +185,10 @@ public:
     /// Знімок долі або факти незабраного результату. Слот вільний і доля невідома - ще й одна спроба з'ясування.
     ResultEnvelope Inquire();
 
+    /// Знімок тієї самої форми, що payload.outcome, лише для читання: нічого не з'ясовує, слота не бере,
+    /// незабраного результату не переносить і «віддано касі» не ставить. З будь-якого потоку.
+    nlohmann::json PeekOutcome() const;
+
     /// Факти з фонового з'ясування. false - відкинуто: інше покоління або доля вже відома.
     bool Complete(std::uint64_t generation, AcquiringResolution resolution);
 
@@ -206,6 +225,9 @@ private:
     /// Єдина перевірка гейта. Порожньо - команда проходить; інакше відповідь замість неї.
     std::optional<Reply> HoldAtGate(const std::string& currentTarget, const GateTextFn& gateText);
     Reply Execute(AcquiringIntent& intent);
+    /// Команда після гейта: Perform і остаточна відповідь за його підсумком.
+    Reply Conduct(AcquiringIntent& intent);
+    void NotifyAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope);
     void NotifyPending(std::uint64_t generation, const AcquiringIntent& intent);
     void ResolveOnce(const std::string& currentTarget, std::chrono::milliseconds limit);
     bool ApplyResolution(std::uint64_t generation, AcquiringResolution resolution);
@@ -213,7 +235,9 @@ private:
     /// Кликати перед кожним питанням до знімка й перед стиранням asyncReply_.
     void PromoteUnread();
     Snapshot CopySnapshot() const;
+    nlohmann::json OutcomeJson(const Snapshot& s) const;
     Reply DescribeOutcome(const Snapshot& s);
+    std::string UnknownText(const Snapshot& s);
     std::string SafeGateText(const Snapshot& s, const GateTextFn& gateText);
     void MarkDelivered(std::uint64_t generation) const;
 

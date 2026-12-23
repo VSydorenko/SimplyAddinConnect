@@ -2,6 +2,7 @@
 
 Status: accepted 2026-09-05
 Decided by: architect
+Amended: 2026-12-23, перевірки на вході веде `AcquiringOperation` (#100)
 Spec: docs/architecture/ecrprivatjson.md §5.2, §6.5
 
 ## Context
@@ -36,3 +37,10 @@ Spec: docs/architecture/ecrprivatjson.md §5.2, §6.5
 Касир бачить 18 доти, доки термінал мовчить. Кожен споживач компоненти мусить розрізняти 1 і 18 (контракт для
 розширення — `docs/integration-1c/ecr-privatjson.md` §8, п. 9). Змінювати порядок трьох перевірок не можна:
 `!IsReady()` раніше за `IsConnected()` перекрив би `NOT_CONNECTED` для всіх викликів до `Connect()`.
+
+## Amendment 2026-12-23 (#100)
+Операцію веде `AcquiringOperation` (ADR-0020): `ExecuteInternal` замінив цей клас. Рішення чинне: три коди в тому самому
+порядку. Гейт перевіряє клас, а `NOT_CONNECTED` і `RECONNECTING` — драйвер перед дротом
+(`EcrPrivatJsonDriver::RefuseByLink`).
+- Гейт тримає фінансову операцію не лише при `Pending`, а й тоді, коли долю з'ясовано, але касі ще не віддано.
+- Раніше за всі три перевірки — зайнятий слот (`CONCURRENT`).

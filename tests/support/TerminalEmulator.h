@@ -36,10 +36,20 @@ public:
     /// і зник». Без цього сценарій «Ping-відповідь + негайний обрив» недетермінований.
     void DropAfterNextResponse() { dropAfterResponse_.store(true); }
 
+    /// Спостерігач кадрів клієнта: байти як на дроті (з провідними й кінцевим 0x00) у порядку читання;
+    /// connection - номер прийнятого з'єднання від 1 (межі сесій драйвера). Кличеться з потоку читання ДО responder-а; ставити ДО Start().
+    using FrameObserver = std::function<void(int connection, const std::string& bytes)>;
+    void SetFrameObserver(FrameObserver observer) { observer_ = std::move(observer); }
+
+    /// Назва сценарію для одноразового запису кадрів усіх емуляторів процесу у файл зі змінної
+    /// середовища ECR_WIRE_TRANSCRIPT. Без змінної - нічого не робить.
+    static void SetScenario(const std::string& name);
+
 private:
     void Serve(TestTcpConnection& connection);
     void HandleFrame(TestTcpConnection& connection, const std::string& frame);
     void Log(const std::string& line);
+    static void WriteTranscript(int connection, const std::string& bytes);
 
     std::map<std::string, Responder> handlers_;
     std::mutex serveMutex_;      ///< черга з'єднань: наступне читається, коли попереднє скінчило читати
@@ -47,6 +57,9 @@ private:
 
     Logger log_;                 ///< опційний логер обміну (nullptr → не логуємо)
     std::mutex logMutex_;        ///< серіалізація рядків логу з конкурентних worker-ів
+
+    FrameObserver observer_;
+    int connections_ = 0;        ///< номер прийнятого з'єднання (під serveMutex_)
 
     std::atomic<bool> dropAfterResponse_{ false };
     TestTcpServer server_;       ///< останнім: руйнується першим, доки живі поля обробника

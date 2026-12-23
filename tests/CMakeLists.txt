@@ -84,6 +84,7 @@ add_executable(ecr_privatjson_selftest ecr_privatjson_selftest.cpp
     support/TestTcpServer.cpp
     $<TARGET_OBJECTS:ecr_facade_component>       # 1С-фасад AddinECRPrivatJSON (смоук через CreateObject)
     $<TARGET_OBJECTS:driver_ecr_privatjson_component>
+    $<TARGET_OBJECTS:acquiring_operation_component>   # життєвий цикл операції драйвера
     $<TARGET_OBJECTS:platform_component>
     $<TARGET_OBJECTS:bpo_facade_component>          # BpoFacadeBase
     $<TARGET_OBJECTS:acquiring_facade_component>    # AcquiringFacadeBase (RunVoid під тестом)

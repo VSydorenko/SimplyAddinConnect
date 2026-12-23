@@ -27,6 +27,7 @@ int main() {
 #include <cstdlib>
 #include <cwchar>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -301,6 +302,104 @@ static void TestOriginalRef(GetClassObjectPtr getClass, DestroyObjectPtr destroy
 
     call(L"Disconnect", { id });
     destroy(&bpo);
+}
+
+// ==================== видимість асинхронного результату (#100, #90, #105) ====================
+// Н8, прямий клас і БПО: поки оплата йде, старий результат за її результат не видається; синхронна команда,
+// відбита CONCURRENT, нічого не ховає; прочитаний результат після нової оплати не повертається.
+static void TestAsyncResultVisibility(GetClassObjectPtr getClass, DestroyObjectPtr destroy, TerminalEmulator& emu, bool direct) {
+    const std::string tag = direct ? "L3-async(прямий): " : "L3-async(БПО): ";
+    auto check = [&](bool ok, const std::string& what) { CHECK(ok, (tag + what).c_str()); };
+
+    std::atomic<int> purchases{ 0 };
+    std::atomic<bool> release{ false };
+    emu.OnRequest("Purchase", [&](const json&) {
+        const bool first = purchases.fetch_add(1) == 0;
+        for (int i = 0; first && i < 500 && !release.load(); ++i) Sleep(20);
+        return std::string(R"({"method":"Purchase","params":{"responseCode":"0000","amount":"1.00","invoiceNumber":")")
+             + (first ? "ASYNC" : "SYNC") + R"("},"error":false})";
+    });
+
+    IComponentBase* comp = nullptr;
+    getClass(direct ? L"ECRPrivatJSON" : L"ECRPrivatBPO3004", &comp);
+    if (!comp) { check(false, "компонента створена"); return; }
+    HostConnect conn; HostMemoryManager mem;
+    comp->Init((void*)&conn);
+    comp->setMemManager((void*)&mem);
+
+    std::string text; bool flag = false;
+    auto call = [&](const wchar_t* name, const std::vector<std::string>& args) {
+        bool gs = false;
+        callFunc(comp, comp->FindMethod(name), args, flag, text, gs);
+        return flag;
+    };
+    std::string id;
+    if (direct) {
+        check(call(L"Connect", { "tcp://127.0.0.1:" + std::to_string(emu.Port()) }), "Подключить");
+    } else {
+        call(L"SetParameter", { "EquipmentType", "ЭквайринговыйТерминал" });
+        call(L"SetParameter", { "TransportKind", "tcp" });
+        call(L"SetParameter", { "Host", "127.0.0.1" });
+        call(L"SetParameter", { "Port", std::to_string(emu.Port()) });
+        tVariant p, ret; tVarInit(&p); tVarInit(&ret);
+        comp->CallAsFunc(comp->FindMethod(L"Connect"), &ret, &p, 1);
+        if (p.vt == VTYPE_PWSTR && p.pwstrVal) {
+            id = u16to8(reinterpret_cast<const wchar_t*>(p.pwstrVal), p.wstrLen);
+            free(p.pwstrVal);
+        }
+        check(ret.vt == VTYPE_BOOL && ret.bVal, "Подключить");
+    }
+    // Синхронна оплата: "OK", "CONCURRENT" або інше.
+    auto pay = [&]() -> std::string {
+        if (direct) {
+            call(L"Purchase", { "1.00" });
+            const json j = json::parse(text, nullptr, false);
+            return j.is_object() ? j.value("code", std::string{}) : text;
+        }
+        tVariant p[7];
+        for (auto& v : p) tVarInit(&v);
+        const std::wstring w = u8to16(id);
+        p[0].vt = VTYPE_PWSTR;
+        p[0].pwstrVal = (WCHAR_T*)malloc((w.size() + 1) * sizeof(wchar_t));
+        memcpy(p[0].pwstrVal, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+        p[0].wstrLen = (uint32_t)w.size();
+        p[2].vt = VTYPE_R8; p[2].dblVal = 1.00;
+        tVariant ret; tVarInit(&ret);
+        comp->CallAsFunc(comp->FindMethod(L"PayByPaymentCard"), &ret, p, 7);
+        for (auto& v : p) if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+        if (ret.vt == VTYPE_BOOL && ret.bVal) return "OK";
+        tVariant ep, eret; tVarInit(&ep); tVarInit(&eret);
+        comp->CallAsFunc(comp->FindMethod(L"GetLastError"), &eret, &ep, 1);
+        if (ep.vt == VTYPE_PWSTR && ep.pwstrVal) free(ep.pwstrVal);
+        return eret.vt == VTYPE_I4 && eret.lVal == 8 ? "CONCURRENT" : "інша помилка";
+    };
+    auto state = [&] {
+        tVariant ret; tVarInit(&ret);
+        comp->CallAsFunc(comp->FindMethod(L"OperationState"), &ret, nullptr, 0);
+        return ret.vt == VTYPE_I4 ? (long)ret.lVal : (long)ret.dblVal;
+    };
+    auto result = [&] { call(L"OperationResult", {}); return text; };
+    auto waitFor = [](const std::function<bool()>& ready) {
+        for (int i = 0; i < 500 && !ready(); ++i) Sleep(20);
+        return ready();
+    };
+
+    call(L"StartPurchase", { "1.00" });
+    check(flag && waitFor([&] { return purchases.load() == 1; }) && state() == 1, "стан - НачатьОплату на дроті, операція йде");
+    check(pay() == "CONCURRENT" && purchases.load() == 1, "синхронна оплата під час неї -> CONCURRENT, на дріт не пішла");
+    const std::string during = result();
+    check(state() == 1 && during == "{}", "РезультатОперацииJSON, поки операція йде -> {} (" + during + ")");
+    release.store(true);
+    check(waitFor([&] { return state() == 3; }), "відбита команда стану не ховає: СостояниеОперации = 3");
+    check(result().find("\"ASYNC\"") != std::string::npos, "результат - саме асинхронної оплати");
+    check(pay() == "OK" && purchases.load() == 2, "наступна синхронна оплата проходить");
+    const std::string after = result();
+    check(state() == 0 && (direct ? after.find("\"SYNC\"") != std::string::npos : after == "{}"),
+          direct ? "після неї РезультатОперацииJSON - її результат, стан 0" : "після неї РезультатОперацииJSON -> {}, стан 0");
+
+    if (direct) comp->CallAsProc(comp->FindMethod(L"Disconnect"), nullptr, 0);
+    else call(L"Disconnect", { id });
+    destroy(&comp);
 }
 
 #include "ecr_native_host_ssi.h"
@@ -1080,6 +1179,13 @@ int main() {
                         }
                         return false;
                     };
+                    // Непрочитаний результат зупинив би наступну фінансову команду (#105).
+                    auto asyncReadOk = [&] {
+                        bool rb = false; std::string rs; bool gs = false;
+                        callFunc(bpo, bpo->FindMethod(L"OperationResult"), {}, rb, rs, gs);
+                        const json j = json::parse(rs, nullptr, false);
+                        return j.is_object() && j.value("ok", false);
+                    };
                     // Сім шляхів: Purchase, Refund, «Отмена»->Refund, StartPurchase, StartRefund, Audit, Verify.
                     auto runSevenPaths = [&](const std::string& expected, const char* label) {
                         const std::string tag = std::string("L3-bpo: merchantId ") + label;
@@ -1097,7 +1203,7 @@ int main() {
                           tVariant ret; tVarInit(&ret);
                           bpo->CallAsFunc(bpo->FindMethod(L"StartPurchase"), &ret, &a, 1);
                           const bool started = ret.vt == VTYPE_BOOL && ret.bVal;
-                          const bool done = started && asyncDone();
+                          const bool done = started && asyncDone() && asyncReadOk();
                           CHECK(done && seenOf("Purchase") == expected, (tag + " - НачатьОплату (StartPurchase)").c_str()); }
                         clearSeen();
                         { tVariant a[2]; tVarInit(&a[0]);
@@ -1107,7 +1213,7 @@ int main() {
                           bpo->CallAsFunc(bpo->FindMethod(L"StartRefund"), &ret, a, 2);
                           if (a[1].vt == VTYPE_PWSTR && a[1].pwstrVal) free(a[1].pwstrVal);
                           const bool started = ret.vt == VTYPE_BOOL && ret.bVal;
-                          const bool done = started && asyncDone();
+                          const bool done = started && asyncDone() && asyncReadOk();
                           CHECK(done && seenOf("Refund") == expected, (tag + " - НачатьВозврат (StartRefund)").c_str()); }
                         clearSeen();
                         { bool rb = false; std::string rs; bool gs = false;
@@ -1474,6 +1580,8 @@ int main() {
 
     TestOriginalRef(pGetClassObject, pDestroyObject, emu, 3004);
     TestOriginalRef(pGetClassObject, pDestroyObject, emu, 4000);
+    TestAsyncResultVisibility(pGetClassObject, pDestroyObject, emu, /*direct=*/true);
+    TestAsyncResultVisibility(pGetClassObject, pDestroyObject, emu, /*direct=*/false);
     TestSsiAndDisconnect(pGetClassObject, pDestroyObject);
 
     // 9) Прибирання: знищити об'єкт компоненти й вивантажити DLL.

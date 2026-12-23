@@ -75,7 +75,7 @@ flowchart TD
         B --> C3["TestComponent"]
         B --> C4["AddinECRPrivatJSON<br/>(клас компоненти ECRPrivatJSON)"]
 
-        C4 --> DRV["EcrPrivatJsonDriver<br/>операції/poller/interrupt/async (JobEngine)"]
+        C4 --> DRV["EcrPrivatJsonDriver<br/>операції/poller/interrupt/async (AcquiringOperation)"]
         DRV --> W["device-core (фундамент драйверів)<br/>DeviceSession → IFramer → IFrameClassifier → ITransport"]
         W --> T["ITransport"]
         T --> T1["COM"] & T2["TCP"] & T3["RAW-спулер"]
@@ -106,7 +106,7 @@ flowchart TD
 | Компоненти | `src/components/*` | Фасади, що реєструють методи для 1С. Фасади **БПО** шаровані: `BpoFacadeBase` (контракт «Подключаемое оборудование») → `AcquiringFacadeBase` (семантика еквайрингу поверх `IAcquiringDriver`) → ревізійний шар (`AcquiringBpo3004`/`4000` — розкладка параметрів) → конкретний протокол (`EcrPrivatBpo3004`/`4000`). `AddinLabelPrinter` стоїть прямо на `BpoFacadeBase` — див. [bpo-contract.md §2.6](bpo-contract.md) |
 | Device-core | `src/transport/{IFramer,NullTerminatedFramer,IFrameClassifier,DeviceSession}` | Фундамент драйверів: кадрування → класифікація → сесія запит/відповідь |
 | Платформа-каркас | `src/platform/*` | Спільний каркас драйверів (`ResultEnvelope` — єдиний конверт результату операції) |
-| Драйвери обладнання | `src/drivers/ecr_privatjson/*` | ECRPrivatJSON: кодек JSON, класифікатор кадрів, `Connect`, операції/poller/interrupt/async поверх `JobEngine` |
+| Драйвери обладнання | `src/drivers/ecr_privatjson/*` | ECRPrivatJSON: кодек JSON, класифікатор кадрів, `Connect`, операції/poller/interrupt поверх `AcquiringOperation` |
 | Фасад ECR | `src/components/AddinECRPrivatJSON.*` | Клас компоненти `ECRPrivatJSON`: реєструє методи, делегує драйверу; poll-based стан операції (`OperationState`/`OperationResult`/`LastStatus`), `EnableTrace` — wire-трасування з наступного `Connect` |
 | Хелпери | `src/helpers/*` | Допоміжна логіка (JSON, буфери, обгортки бібліотек) |
 | Транспорт | `src/transport/*` | Канали зв'язку (COM/TCP/RAW-черга спулера) |

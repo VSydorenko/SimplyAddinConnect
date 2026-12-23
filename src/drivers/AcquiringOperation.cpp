@@ -12,6 +12,12 @@ ResultEnvelope Concurrent() {
     return ResultEnvelope::Fail("CONCURRENT", "Операція вже виконується");
 }
 
+/// Виняток замість відповіді команди; у фінансовій - лише до відправки. Конверт несе його касі, а журнал - єдиний слід для розбору.
+ResultEnvelope ExceptionEnvelope(const std::string& what, const std::string& method = {}) {
+    NEUTRAL_REPORT_ERROR(kLog, "Виняток у команді" + (method.empty() ? std::string{} : " " + method) + ": " + what);
+    return ResultEnvelope::Fail("EXCEPTION", what);
+}
+
 /// ISO 8601 UTC з мілісекундами; порожній рядок - час не задано.
 std::string IsoUtc(std::chrono::system_clock::time_point tp) {
     if (tp == std::chrono::system_clock::time_point{}) return std::string{};
@@ -98,7 +104,7 @@ ResultEnvelope AcquiringOperation::Run(AcquiringIntent intent) {
     try {
         intent.targetKey = port_.TargetKey();
     } catch (const std::exception& e) {
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        return ExceptionEnvelope(e.what(), intent.method);
     }
     Reply reply = Execute(intent);
     MarkDelivered(reply.delivers);
@@ -173,9 +179,9 @@ ResultEnvelope AcquiringOperation::RunPlain(const PlainFn& command, const GateTe
         }
         return command(AcquiringContext(*this));
     } catch (const std::exception& e) {
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        return ExceptionEnvelope(e.what());
     } catch (...) {
-        return ResultEnvelope::Fail("EXCEPTION", "Unknown");
+        return ExceptionEnvelope("Unknown");
     }
 }
 
@@ -224,6 +230,8 @@ ResultEnvelope AcquiringOperation::Inquire() {
     return std::move(reply.envelope);
 }
 
+nlohmann::json AcquiringOperation::PeekOutcome() const { return OutcomeJson(CopySnapshot()); }
+
 bool AcquiringOperation::Complete(std::uint64_t generation, AcquiringResolution resolution) {
     return ApplyResolution(generation, std::move(resolution));
 }
@@ -265,6 +273,13 @@ AcquiringOperation::Reply AcquiringOperation::Execute(AcquiringIntent& intent) {
     };
     if (std::optional<Reply> held = HoldAtGate(intent.targetKey, gateText)) return std::move(*held);
 
+    Reply reply = Conduct(intent);
+    // Єдина точка для всіх виходів Conduct, зокрема винятку до відправки. Стан і результат пише вже викликач.
+    NotifyAnswerReady(intent, reply.envelope);
+    return reply;
+}
+
+AcquiringOperation::Reply AcquiringOperation::Conduct(AcquiringIntent& intent) {
     AcquiringContext ctx(*this);
     AcquiringOutcome outcome;
     std::string failure;
@@ -276,7 +291,7 @@ AcquiringOperation::Reply AcquiringOperation::Execute(AcquiringIntent& intent) {
         failure = "Unknown";
     }
     if (!failure.empty()) {
-        if (!ctx.onWire_) return Reply{ ResultEnvelope::Fail("EXCEPTION", failure), 0 };
+        if (!ctx.onWire_) return Reply{ ExceptionEnvelope(failure, intent.method), 0 };
         NEUTRAL_REPORT_ERROR(kLog, "Виняток після відправки команди, доля невідома: " + failure);
         outcome = AcquiringOutcome::Unknown("STOPPED");
     }
@@ -319,6 +334,17 @@ void AcquiringOperation::NotifyPending(std::uint64_t generation, const Acquiring
         NEUTRAL_REPORT_ERROR(kLog, std::string("Фонове з'ясування не запущено: ") + e.what());
     } catch (...) {
         NEUTRAL_REPORT_ERROR(kLog, "Фонове з'ясування не запущено");
+    }
+}
+
+void AcquiringOperation::NotifyAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) {
+    // Виняток звідси зробив би з готової відповіді «збій»: результат операції важливіший за подію.
+    try {
+        port_.OnAnswerReady(intent, envelope);
+    } catch (const std::exception& e) {
+        NEUTRAL_REPORT_ERROR(kLog, std::string("Збій порту в сповіщенні про готову відповідь: ") + e.what());
+    } catch (...) {
+        NEUTRAL_REPORT_ERROR(kLog, "Збій порту в сповіщенні про готову відповідь");
     }
 }
 
@@ -375,7 +401,7 @@ AcquiringOperation::Snapshot AcquiringOperation::CopySnapshot() const {
     return snapshot_;
 }
 
-AcquiringOperation::Reply AcquiringOperation::DescribeOutcome(const Snapshot& s) {
+nlohmann::json AcquiringOperation::OutcomeJson(const Snapshot& s) const {
     AcquiringLinkInfo link;
     try {
         link = port_.Describe(s.intent, s.Known());
@@ -397,19 +423,35 @@ AcquiringOperation::Reply AcquiringOperation::DescribeOutcome(const Snapshot& s)
     outcome["factsCode"]        = s.resolution.factsCode;
     outcome["channelConnected"] = link.channelConnected;
     outcome["linkState"]        = link.linkState;
+    return outcome;
+}
 
+AcquiringOperation::Reply AcquiringOperation::DescribeOutcome(const Snapshot& s) {
+    nlohmann::json outcome = OutcomeJson(s);
     Reply reply;
     if (s.fate == Fate::None) {
         reply.envelope = ResultEnvelope::Ok();
     } else {
-        reply.envelope = ResultEnvelope::Fail("UNKNOWN_OUTCOME",
-              !s.Known()           ? "Зв'язок із терміналом обірвався під час операції; доля невідома"
-            : s.resolution.factsOk ? "Операція завершилась; звірте її факти, перш ніж повторювати"
-                                   : "Операція завершилась без однозначної відповіді; перевірте її, перш ніж повторювати");
+        reply.envelope = ResultEnvelope::Fail("UNKNOWN_OUTCOME", UnknownText(s));
         reply.delivers = s.Known() ? s.generation : 0;
     }
     reply.envelope.payload["outcome"] = std::move(outcome);
     return reply;
+}
+
+std::string AcquiringOperation::UnknownText(const Snapshot& s) {
+    std::string text;
+    try {
+        text = port_.UnknownOutcomeText(s.intent, s.reason, s.Known());
+    } catch (const std::exception& e) {
+        NEUTRAL_REPORT_WARN(kLog, std::string("Текст порту про невідому долю недоступний: ") + e.what());
+    } catch (...) {
+        NEUTRAL_REPORT_WARN(kLog, "Текст порту про невідому долю недоступний");
+    }
+    if (!text.empty()) return text;
+    return !s.Known()             ? "Зв'язок із терміналом обірвався під час операції; доля невідома"
+           : s.resolution.factsOk ? "Операція завершилась; звірте її факти, перш ніж повторювати"
+                                  : "Операція завершилась без однозначної відповіді; перевірте її, перш ніж повторювати";
 }
 
 std::string AcquiringOperation::SafeGateText(const Snapshot& s, const GateTextFn& gateText) {

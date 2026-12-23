@@ -2,6 +2,7 @@
 
 Status: accepted 2026-09-05
 Decided by: architect
+Amended: 2026-12-23, ідентифікатор забирає `AcquiringOperation` (#100)
 Spec: docs/architecture/ecrprivatjson.md §6.7, §7.0
 
 ## Context
@@ -36,3 +37,9 @@ Spec: docs/architecture/ecrprivatjson.md §6.7, §7.0
 Сеттер без наступної команди лишає id до наступного сеттера — це помилка викликача. Це перше використання прямого
 API компоненти з розширення 1С; сеттер і команду треба тримати в одній точці коду, включно з повтором після 17/18
 (`docs/integration-1c/ecr-privatjson.md` §2.5, §8).
+
+## Amendment 2026-12-23 (#100)
+Операцію веде `AcquiringOperation` (ADR-0020): `ExecuteInternal` і `pendingRequestId_` замінив цей клас. Рішення чинне.
+- `EcrPrivatJsonDriver::SetRequestId` передає значення класу, а забирає його вхід фінансової команди в потоці
+  викликача, до всіх відмов, зокрема `CONCURRENT`, гейта й перевірок зв'язку.
+- Гейт тримає не лише невідому долю, а й з'ясовану, але не віддану касі; відбитий ним виклик свій id так само споживає.

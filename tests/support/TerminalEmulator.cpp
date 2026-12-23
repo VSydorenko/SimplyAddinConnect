@@ -1,7 +1,54 @@
 #include "TerminalEmulator.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <thread>
 #include <vector>
+
+namespace {
+// Одноразовий запис кадрів (ECR_WIRE_TRANSCRIPT=<файл>) - спільний на процес.
+struct WireFile {
+    std::mutex mutex;
+    FILE* file = nullptr;
+    std::string scenario, written, lastPoll;
+    WireFile() {
+        if (const char* path = std::getenv("ECR_WIRE_TRANSCRIPT")) fopen_s(&file, path, "wb");
+    }
+    ~WireFile() { if (file) std::fclose(file); }
+};
+WireFile& Wire() { static WireFile wire; return wire; }
+}
+
+void TerminalEmulator::SetScenario(const std::string& name) {
+    WireFile& w = Wire();
+    std::lock_guard<std::mutex> lk(w.mutex);
+    w.scenario = name;
+    w.lastPoll.clear();
+}
+
+// Поспіль однакові getLastStatMsgCode згортаються: їх кількість задає час, а не код.
+void TerminalEmulator::WriteTranscript(int connection, const std::string& bytes) {
+    WireFile& w = Wire();
+    std::lock_guard<std::mutex> lk(w.mutex);
+    if (!w.file) return;
+    std::string line = "c" + std::to_string(connection) + " ";
+    for (const char ch : bytes) {
+        if (ch == 0) line += "\\0";
+        else line += ch;
+    }
+    if (line.find("\"getLastStatMsgCode\"") != std::string::npos) {
+        if (line == w.lastPoll) return;
+        w.lastPoll = line;
+    } else {
+        w.lastPoll.clear();
+    }
+    if (w.written != w.scenario) {
+        w.written = w.scenario;
+        std::fprintf(w.file, "== %s\n", w.scenario.c_str());
+    }
+    std::fprintf(w.file, "%s\n", line.c_str());
+    std::fflush(w.file);
+}
 
 bool TerminalEmulator::Start(int port) {
     return server_.Start(port, [this](TestTcpConnection& connection) { Serve(connection); });
@@ -14,16 +61,22 @@ void TerminalEmulator::Serve(TestTcpConnection& connection) {
     std::vector<std::thread> workers;
     {
         std::lock_guard<std::mutex> turn(serveMutex_);
+        const int connectionNo = ++connections_;
         std::string buffer;
+        std::string leading;                       // 0x00 перед кадром - частина байтів на дроті
         char tmp[4096];
         for (;;) {
             const int n = connection.Read(tmp, static_cast<int>(sizeof(tmp)), 1000);
             if (n < 0) break;                     // клієнт закрив (dc еталонної схеми) або обрив
             for (int i = 0; i < n; ++i) {
                 if (tmp[i] != 0) { buffer.push_back(tmp[i]); continue; }
-                if (!buffer.empty())
-                    workers.emplace_back([this, &connection, frame = buffer] { HandleFrame(connection, frame); });
+                if (buffer.empty()) { leading.push_back('\0'); continue; }
+                const std::string wire = leading + buffer + '\0';
+                WriteTranscript(connectionNo, wire);
+                if (observer_) observer_(connectionNo, wire);
+                workers.emplace_back([this, &connection, frame = buffer] { HandleFrame(connection, frame); });
                 buffer.clear();
+                leading.clear();
             }
         }
         connection.Close();                       // клієнт бачить обрив, не чекаючи на responder-и

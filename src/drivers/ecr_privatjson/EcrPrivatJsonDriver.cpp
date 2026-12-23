@@ -8,6 +8,7 @@
 #include "../../transport/Transport_TCP.h"
 #include "../../transport/Transport_COM.h"
 #include "../../helpers/ServiceTools.h"
+#include <algorithm>
 #include <thread>
 #include <cstdio>
 #include <ctime>
@@ -56,14 +57,6 @@ std::string IsoUtc(std::chrono::system_clock::time_point tp) {
     return std::string(buf);
 }
 
-const char* OutcomeStateName(OutcomeState s) {
-    switch (s) {
-        case OutcomeState::Pending:  return "pending";
-        case OutcomeState::Resolved: return "resolved";
-        default:                     return "none";
-    }
-}
-
 const char* LinkStateName(LinkState s) {
     switch (s) {
         case LinkState::Ready:      return "ready";
@@ -71,9 +64,44 @@ const char* LinkStateName(LinkState s) {
         default:                    return "disconnected";
     }
 }
+
+/// responseCode з params як прийшов. Не рядок (число) - не кидаємо type_error, а беремо серіалізацію.
+std::string ResponseCodeText(const nlohmann::json& params) {
+    if (!params.is_object() || !params.contains("responseCode") || params["responseCode"].is_null()) return {};
+    return params["responseCode"].is_string() ? params["responseCode"].get<std::string>() : params["responseCode"].dump();
 }
 
-EcrPrivatJsonDriver::EcrPrivatJsonDriver() = default;
+/// Нормалізація коду: "05" == "0005", "10" == "0010"; порожній чи нечисловий - -1.
+long long ResponseCodeNumber(const std::string& rc) {
+    if (rc.empty() || !std::all_of(rc.begin(), rc.end(), [](unsigned char c) { return c >= '0' && c <= '9'; })) return -1;
+    return rc.size() > 9 ? 999999999LL : std::stoll(rc);   // задовгі числа обрізаємо (це однаково >= 1000)
+}
+
+/// Значення поля для тексту касиру; порожньо - поля немає.
+std::string FactText(const nlohmann::json& facts, const char* key) {
+    if (!facts.is_object() || !facts.contains(key)) return {};
+    const nlohmann::json& v = facts[key];
+    if (v.is_string()) return v.get<std::string>();
+    return v.is_number() ? v.dump() : std::string{};
+}
+
+std::string StringParam(const nlohmann::json& params, const char* key) {
+    return params.is_object() && params.contains(key) && params[key].is_string() ? params[key].get<std::string>()
+                                                                                 : std::string{};
+}
+
+// Поля протоколу в намірі: виходять у знімок як intent.rrn та intent.merchantIndex.
+constexpr const char* kRrn           = "rrn";
+constexpr const char* kMerchantIndex = "merchantIndex";
+// Дані порту в намірі (AcquiringIntent::portData): живуть одну команду, у знімок і журнал не виходять.
+constexpr const char* kParams         = "params";
+constexpr const char* kTimeoutMs      = "timeoutMs";
+constexpr const char* kStateSent      = "stateSent";        // подію state надіслано - отже буде й result
+constexpr const char* kDesync         = "desync";           // сесія в desync одразу після відправки
+constexpr const char* kPendingForTest = "pendingForTest";   // шов MarkPendingForTest: причина «доля невідома»
+}
+
+EcrPrivatJsonDriver::EcrPrivatJsonDriver() : op_(*this) {}
 EcrPrivatJsonDriver::~EcrPrivatJsonDriver() { Disconnect(); }
 
 bool EcrPrivatJsonDriver::ParseConnString(const std::string& s, EcrConnParams& out) {
@@ -155,13 +183,25 @@ bool EcrPrivatJsonDriver::Connect(const std::string& connString) {
     // Identify (best-effort) Vendor()/Model() не віддавали стару ідентичність.
     vendor_.clear();
     model_.clear();
-    job_.ResetToIdle();   // A-defense: прибрати завислий стан завершеного попереднього завдання
+    // Непрочитаний результат переживає Подключить; у живої операції ознаку «прочитано» вже скинув Start.
+    HideAsyncResultAfter({}, /*financial=*/false);
     if (!ParseConnString(connString, params_)) {
         NEUTRAL_REPORT_ERROR("ECRPrivatJSON", "Невірний рядок підключення: " + connString);
         return false;
     }
-    Disconnect();
+    closing_.store(true);
+    bool opened = false;
+    op_.Close([this, &opened] {
+        CloseSession();
+        // Саме ТУТ, а не після OpenSession: під closing_ хук up=true і EnsureRecoveryRunning виходять одразу,
+        // і доля «очікує» лишилась би без виконавця.
+        closing_.store(false);
+        opened = OpenSession();
+    });
+    return opened;
+}
 
+bool EcrPrivatJsonDriver::OpenSession() {
     // 1) Хендшейк: коротка сесія, Ping із провідним 0x00.
     {
         auto hs = MakeSession(params_);
@@ -213,7 +253,7 @@ bool EcrPrivatJsonDriver::Connect(const std::string& connString) {
     // побачив би Connecting і запустив би зайвий Ping рівно тоді, коли 1С після
     // Подключить одразу кличе Оплату -> CONCURRENT на першій оплаті зміни (ecrprivatjson.md §5.2).
     //
-    // ⚠️ З ЯВНОЮ ЕПОХОЮ. Дефолтна 0 тут не годиться: Connect() починається з Disconnect(),
+    // ⚠️ З ЯВНОЮ ЕПОХОЮ. Дефолтна 0 тут не годиться: Connect() починається з CloseSession(),
     // після якого linkEpoch_ >= 1, і SetLinkState(Ready, "") мовчки відкинувся б - Ready не
     // став би на КОЖНОМУ повторному Connect(). Між LinkEpoch() і записом хук нової сесії
     // спрацювати не може: Start() ще не викликано.
@@ -226,7 +266,7 @@ bool EcrPrivatJsonDriver::Connect(const std::string& connString) {
         // супервізор живими, хук уже стоїть - без Stop() хук міг би виконати EnsureRecoveryRunning()
         // над знищеною сесією (use-after-free у вікні до першої спроби реконекту).
         session_->Stop();
-        // recoveryJob_.Join() ТУТ ЖЕ - для симетрії з Disconnect():
+        // recoveryJob_.Join() ТУТ ЖЕ - для симетрії з CloseSession():
         // Stop() нічого не знає про recoveryJob_ і не приєднує його. Практично вікно перекрите
         // таймінгом супервізора (хук не встигає стартувати джоб до Stop), але це побічний ефект
         // конфігурації, а не гарантія - Join() тут прибирає залежність від таймінгу.
@@ -241,12 +281,20 @@ bool EcrPrivatJsonDriver::Connect(const std::string& connString) {
 }
 
 bool EcrPrivatJsonDriver::StartOperation(const std::string& method, const nlohmann::json& params, int timeoutMs) {
-    if (!IsConnected()) return false;
-    // Скидаємо прапорці скасування ТУТ (у викликача), а НЕ у worker: ExecuteInternal їх не
-    // чіпає, тож cancel одразу після Start (fix E) не губиться під ре-ресетом у worker-потоці.
-    interruptRequested_.store(false);
-    interruptSent_.store(false);
-    return job_.Start([this, method, params, timeoutMs]() { return ExecuteInternal(method, params, timeoutMs); });
+    if (!IsFinancial(method)) {
+        NEUTRAL_REPORT_ERROR("ECRPrivatJSON", "Асинхронно виконуються лише оплата й повернення, метод " + method);
+        op_.SetRequestId({});
+        return false;
+    }
+    if (!IsConnected()) {
+        op_.SetRequestId({});   // відмова споживає ідентифікатор: інакше він прилип би до наступної, чужої команди
+        return false;
+    }
+    // Скасування скидає вхід класу (у викликача), а НЕ worker: cancel одразу після Start не губиться (fix E).
+    if (!op_.Start(MakeIntent(method, params, timeoutMs))) return false;
+    asyncRead_.store(false);
+    asyncHidden_.store(false);
+    return true;
 }
 
 bool EcrPrivatJsonDriver::StartPurchase(const std::string& amount, const nlohmann::json& extra) {
@@ -261,13 +309,34 @@ bool EcrPrivatJsonDriver::StartRefund(const std::string& amount, const std::stri
     return StartOperation("Refund", p, kOperationTimeoutMs);
 }
 
-JobState EcrPrivatJsonDriver::OperationState() const { return job_.State(); }
-bool EcrPrivatJsonDriver::TryGetOperationResult(ResultEnvelope& out) const { return job_.TryGetResult(out); }
-void EcrPrivatJsonDriver::CancelOperation() { RequestInterrupt(); job_.RequestCancel(); }
+JobState EcrPrivatJsonDriver::OperationState() const {
+    const JobState s = op_.State();
+    // Живу операцію видно завжди: ознаку Start скидає вже після старту потоку, а подія state може прийти раніше.
+    return asyncHidden_.load() && !IsLive(s) ? JobState::Idle : s;
+}
+
+bool EcrPrivatJsonDriver::TryGetOperationResult(ResultEnvelope& out) const {
+    // Приховане не читаємо й у класі: прочитане там вважається відданим касі.
+    if (asyncHidden_.load() || !op_.TryGetResult(out)) return false;
+    asyncRead_.store(true);
+    return true;
+}
+
+void EcrPrivatJsonDriver::HideAsyncResultAfter(const std::string& code, bool financial) {
+    if (code == "CONCURRENT") return;
+    // Непрочитаний результат ховає лише фінансова команда: його факти вже у знімку, і вона дістала їх із 17.
+    if (financial || asyncRead_.load()) asyncHidden_.store(true);
+}
+
+void EcrPrivatJsonDriver::CancelOperation() { op_.Cancel(); }
 
 void EcrPrivatJsonDriver::Disconnect() {
-    closing_.store(true);      // хук і CaptureOutcome бачать і виходять
-    job_.Join();               // фінансову операцію НЕ рвемо - як і раніше
+    closing_.store(true);      // ДО Close: хук, CaptureOutcome і WaitOutcomeBounded бачать і виходять
+    op_.Close([this] { CloseSession(); });   // фінансову операцію НЕ рвемо, а чекаємо
+    closing_.store(false);
+}
+
+void EcrPrivatJsonDriver::CloseSession() {
     if (session_) session_->Stop();   // усі pending -> Stopped негайно; dispatcher join-нуто,
                                       // тож нових хуків (і нових стартів джоба) більше не буде
     recoveryJob_.Join();       // швидкий: його запити вже повернули Stopped
@@ -280,7 +349,6 @@ void EcrPrivatJsonDriver::Disconnect() {
         NEUTRAL_REPORT_INFO("ECRPrivatJSON", "Disconnect: сесії немає (вже відключено) — no-op");
     }
     SetLinkState(LinkState::Disconnected, "closed");   // ручний розрив - не аварія
-    closing_.store(false);
 }
 
 bool EcrPrivatJsonDriver::IsConnected() const { return session_ && session_->IsConnected(); }
@@ -343,14 +411,10 @@ ResultEnvelope EcrPrivatJsonDriver::MapResult(const RequestResult& r, const std:
 
     // Правило успіху - docs/architecture/ecrprivatjson.md §6.5. Протокол вимагає error:true при responseCode != 0000,
     // але компонента на прапорець не покладається: рішення приймається за rc, а error лише уточнює.
-    // responseCode не рядок (число) - не кидаємо type_error за межу, а беремо серіалізацію: інваріант «ok лише при rc 0/10/порожньому» лишається.
-    std::string rc;
-    if (pr.params.is_object() && pr.params.contains("responseCode") && !pr.params["responseCode"].is_null())
-        rc = pr.params["responseCode"].is_string() ? pr.params["responseCode"].get<std::string>()
-                                                   : pr.params["responseCode"].dump();
-    const bool rcNumeric = !rc.empty() && std::all_of(rc.begin(), rc.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
-    long long rcNum = 0;   // нормалізація: "05" == "0005", "10" == "0010"; задовгі числа обрізаємо (це однаково >= 1000)
-    if (rcNumeric) rcNum = rc.size() > 9 ? 999999999LL : std::stoll(rc);
+    // Нерядковий responseCode теж не кидає: інваріант «ok лише при rc 0/10/порожньому» лишається.
+    const std::string rc = ResponseCodeText(pr.params);
+    const long long rcNum = ResponseCodeNumber(rc);
+    const bool rcNumeric = rcNum >= 0;
     const std::string rcText = rc.empty() ? std::string{} : " (код " + rc + ")";
 
     ResultEnvelope env;
@@ -410,6 +474,37 @@ ResultEnvelope EcrPrivatJsonDriver::MapResult(const RequestResult& r, const std:
     return env;
 }
 
+std::optional<AcquiringResolution> EcrPrivatJsonDriver::ResolutionOf(const ResultEnvelope& env, FactsOrigin origin,
+                                                                     const std::string& intentAmount,
+                                                                     bool terminalIdle) {
+    const std::string rc = ResponseCodeText(env.payload);
+    const long long rcNum = ResponseCodeNumber(rc);
+    AcquiringResolution res;
+    res.facts = env.payload;
+    res.factsCode = env.code;
+    res.terminalIdle = terminalIdle;
+
+    if (origin == FactsOrigin::Receipt) {
+        // Каса закрила б намір як невдалий за responseCode <> "0000", хоча гроші списано. Чек може бути й чужий:
+        // розбір оператором безпечний в обох випадках.
+        if (rcNum == 10) res.factsCode = "PARTIAL_APPROVED";
+        else             res.factsOk = env.ok;
+        return res;
+    }
+
+    const bool violation = env.payload.is_object() && env.payload.contains("protocolViolation");
+    const bool refused = env.code == "CANCELLED_ON_TERMINAL" || env.code == "DEVICE_BUSY"
+        || env.code == "UNSUPPORTED" || env.code == "CONCURRENT"
+        || (env.code == "BANK_DECLINED" && !violation && rcNum != 10)
+        || (env.code == "TERMINAL_ERROR" && rcNum >= 1000 && rcNum != 1008);   // 1008 - операцію вже проведено
+    if (refused) return std::nullopt;
+
+    // Термінал, що сам друкує чеки, може прислати лише responseCode: без суми каса вирішила б «не наш чек».
+    res.factsOk = env.code == "OK" && rc == "0000" && !intentAmount.empty()
+        && StringParam(env.payload, "amount") == intentAmount;
+    return res;
+}
+
 int EcrPrivatJsonDriver::LastStatus() const { return lastStatus_.load(); }
 
 void EcrPrivatJsonDriver::SetEventHandler(EventHandler h) {
@@ -443,78 +538,63 @@ std::string EcrPrivatJsonDriver::StatusText(int code) {
     }
 }
 
-void EcrPrivatJsonDriver::RequestInterrupt() { interruptRequested_.store(true); }
+void EcrPrivatJsonDriver::RequestInterrupt() { op_.Cancel(); }
 
-void EcrPrivatJsonDriver::PollerLoop(std::atomic<bool>& stop) {
+void EcrPrivatJsonDriver::PollerLoop(std::atomic<bool>& stop, const AcquiringContext& ctx) {
+    bool interruptSent = false;
+    bool failureLogged = false;
+    const auto logFailure = [&failureLogged](const char* what) {
+        if (std::exchange(failureLogged, true)) return;   // раз на операцію: опитування йде двічі на секунду
+        NEUTRAL_REPORT_ERROR("ECRPrivatJSON", std::string("Збій опитування статусу термінала: ") + what);
+    };
     while (!stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
         if (stop.load() || !session_) break;
-        // Скасування: раз надсилаємо interrupt на service-доріжці; фінальну 1001 ловить worker.
-        if (interruptRequested_.load() && !interruptSent_.load()) {
-            auto intr = EcrJsonCodec::BuildRequest("ServiceMessage", 0, {{"msgType", "interrupt"}});
-            GateSend();
-            session_->RequestService(intr, kServiceTimeoutMs);
-            interruptSent_.store(true);
-        }
-        int code = -1;
-        if (PollStatusOnce(code) == RequestStatus::Response && code >= 0) {
-            if (code != lastStatus_.exchange(code))   // статус змінився -> подія в 1С
-                EmitEvent("status", { {"code", code}, {"text", StatusText(code)}, {"state", "Running"} });
+        // Виняток, що вийшов із потоку, - це std::terminate: процес 1С упав би посеред оплати.
+        try {
+            // Скасування: раз надсилаємо interrupt на service-доріжці; фінальну 1001 ловить потік операції.
+            if (!interruptSent && ctx.CancelRequested()) {
+                auto intr = EcrJsonCodec::BuildRequest("ServiceMessage", 0, {{"msgType", "interrupt"}});
+                GateSend();
+                session_->RequestService(intr, kServiceTimeoutMs);
+                interruptSent = true;
+            }
+            int code = -1;
+            if (PollStatusOnce(code) == RequestStatus::Response && code >= 0) {
+                if (code != lastStatus_.exchange(code))   // статус змінився -> подія в 1С
+                    EmitEvent("status", { {"code", code}, {"text", StatusText(code)}, {"state", "Running"} });
+            }
+        } catch (const std::exception& e) {
+            logFailure(e.what());
+        } catch (...) {
+            logFailure("невідомий виняток");
         }
     }
 }
 
 ResultEnvelope EcrPrivatJsonDriver::Execute(const std::string& method,
                                             const nlohmann::json& params, int timeoutMs) {
-    // Публічний sync-шлях: скидаємо прапорці скасування ТУТ (не всередині ExecuteInternal —
-    // fix E: інакше worker ре-ресетив би cancel, виставлений одразу після Start).
-    interruptRequested_.store(false);
-    interruptSent_.store(false);
-    job_.ResetToIdle();   // fix G: прибрати завислий Done/Error попереднього async-завдання
-    return ExecuteInternal(method, params, timeoutMs);
+    const bool financial = IsFinancial(method);
+    ResultEnvelope env = financial
+        ? op_.Run(MakeIntent(method, params, timeoutMs))
+        // Без тексту гейта: Сверка, ХОтчет і Withdrawal під невідомою долею оплати дозволені.
+        : op_.RunPlain([&](const AcquiringContext& ctx) { return RunPlainCommand(method, params, timeoutMs, ctx); });
+    HideAsyncResultAfter(env.code, financial);
+    return env;
 }
 
-ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
-                                                    const nlohmann::json& params, int timeoutMs) {
-    const bool financial = IsFinancial(method);
-    // requestId забирається ОДНОРАЗОВО на самому вході фінансової операції - ДО всіх гейтів
-    // (17 / NOT_CONNECTED / RECONNECTING), під тим самим м'ютексом, що й SetRequestId (ecrprivatjson.md §6.7).
-    // Відбитий виклик до термінала не дійшов - його id помирає разом із ним; інакше він
-    // прилип би до наступної фінансової операції без сеттера (TestRequestIdIsOneShot).
-    std::string requestId;
-    // Ключ цілі береться тут же, на старті: Open адаптера міняє targetKey_, поки StartPurchase старої
-    // цілі ще допрацьовує в Connect->Disconnect->job_.Join(), і навчання під ПОТОЧНИМ ключем записало б
-    // номер старого термінала під новий (відповідність прив'язана до операції, docs/architecture/ecrprivatjson.md §6.9).
-    std::string opTargetKey;
-    {
-        std::lock_guard<std::mutex> lk(outcomeMutex_);
-        opTargetKey = targetKey_;
-        if (financial) requestId = std::exchange(pendingRequestId_, std::string{});
-    }
-    const auto startedAt = std::chrono::system_clock::now();
+AcquiringIntent EcrPrivatJsonDriver::MakeIntent(const std::string& method, const nlohmann::json& params, int timeoutMs) {
+    AcquiringIntent intent;
+    intent.method   = method;
+    intent.amount   = StringParam(params, "amount");
+    intent.fields   = { { kRrn, StringParam(params, "rrn") }, { kMerchantIndex, WireMerchantIndex(params) } };
+    intent.portData = { { kParams, params }, { kTimeoutMs, timeoutMs } };
+    return intent;
+}
 
-    // Гейт нової оплати (ecrprivatjson.md §6.7): поки доля попередньої фінансової операції невідома, нову на дріт не пускаємо.
-    // Саме тут закривається найімовірніший шлях до подвійного списання (касир тисне «Оплата»
-    // ще раз, поки фоновий GetReceiptInfo іде) і конкуренція за єдину primary-доріжку.
-    // ПЕРЕД перевірками стану зв'язку: при незавершеному намірі касир має бачити 17 із
-    // поясненням, а не NOT_CONNECTED/RECONNECTING. requestId цього виклику вже забрано вище -
-    // відбитий виклик його споживає.
-    if (financial) {
-        bool pending = false;
-        { std::lock_guard<std::mutex> lk(outcomeMutex_); pending = lastOutcome_.state == OutcomeState::Pending; }
-        if (pending) {
-            EnsureRecoveryRunning();               // самозцілення (ecrprivatjson.md §6.6)
-            ResultEnvelope env = BuildUnknownOutcome();
-            // Текст - для КАСИРА: штатний код 1С показує саме description (ecrprivatjson.md §6.7).
-            // Імен методів компоненти тут не буває. Обидва варіанти містять «попередньої» (тест гейта нової оплати).
-            env.description = IsConnected()
-                ? "Доля попередньої карткової операції ще з'ясовується; зачекайте кілька секунд і повторіть"
-                : "Зв'язку з терміналом немає; доля попередньої карткової операції з'ясується після підключення";
-            return env;
-        }
-    }
-
-    // Три різні стани - три різні коди, саме в цій послідовності (ecrprivatjson.md §6.5).
+std::optional<ResultEnvelope> EcrPrivatJsonDriver::RefuseByLink() {
+    // Різні стани - різні коди, саме в цій послідовності (ecrprivatjson.md §6.5). Гейт із 17 - раніше за обидва,
+    // його тримає клас: при незавершеному намірі касир має бачити 17 із поясненням.
     // !IsReady() без IsConnected() перед ним перекрив би NOT_CONNECTED для всіх викликів
     // до Connect() і після Отключить - каса чекала б реконекту, якого нікому робити.
     if (!IsConnected()) return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не підключено");
@@ -526,8 +606,12 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         EnsureRecoveryRunning();
         return ResultEnvelope::Fail("RECONNECTING", "Зв'язок з терміналом відновлюється, повторіть за мить");
     }
+    return std::nullopt;
+}
+
+RequestResult EcrPrivatJsonDriver::Exchange(const std::string& method, const nlohmann::json& params, int timeoutMs,
+                                            const AcquiringContext& ctx, const std::function<void()>& onWire) {
     lastStatus_.store(-1);
-    interruptSent_.store(false);   // interruptRequested_ ТУТ НЕ чіпаємо (fix E)
     EmitEvent("state", { {"state", "Running"}, {"method", method} });   // старт операції → у 1С
     auto req = EcrJsonCodec::BuildRequest(method, 0, params.is_null() ? nlohmann::json(nullptr) : params);
 
@@ -536,15 +620,76 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         // RAII-джойнер (fix D): poller зупиняється й join-иться ДО desync-recovery і навіть
         // при винятку з RequestPrimary — service-доріжка вільна, std::terminate не станеться.
         std::atomic<bool> pollerStop{ false };
-        std::thread poller([this, &pollerStop] { PollerLoop(pollerStop); });
+        std::thread poller([this, &pollerStop, &ctx] { PollerLoop(pollerStop, ctx); });
         struct PollerJoin {
             std::atomic<bool>& stop; std::thread& th;
             ~PollerJoin() { stop.store(true); if (th.joinable()) th.join(); }
         } pj{ pollerStop, poller };
 
         GateSend();
+        if (onWire) onWire();
         r = session_->RequestPrimary(req, timeoutMs);
     }   // poller зупинено+join тут
+    return r;
+}
+
+void EcrPrivatJsonDriver::EmitResult(const ResultEnvelope& env) {
+    // Завершення операції → у 1С (фінальний результат: approved/declined/помилка).
+    EmitEvent("result", { {"ok", env.ok}, {"code", env.code}, {"description", env.description},
+                          {"deviceCode", env.deviceCode}, {"source", env.source},
+                          {"state", env.ok ? "Done" : "Error"}, {"payload", env.payload} });
+}
+
+ResultEnvelope EcrPrivatJsonDriver::RunPlainCommand(const std::string& method, const nlohmann::json& params,
+                                                    int timeoutMs, const AcquiringContext& ctx) {
+    if (std::optional<ResultEnvelope> refused = RefuseByLink()) return std::move(*refused);
+    const RequestResult r = Exchange(method, params, timeoutMs, ctx);
+    const bool desync = session_ && session_->IsDesynchronized();
+
+    // Withdrawal поза IsFinancial (docs/architecture/ecrprivatjson.md §6.8), але вікно desync після
+    // нього закривається так само, як у Perform: після Timeout супервізор рве й
+    // перевідкриває сесію, чесний стан - Connecting. EnsureRecoveryRunning ОДРАЗУ: Connecting,
+    // поставлений тут запізно (джоб уже поставив Ready від Ping і вийшов), інакше лишився б без
+    // виконавця. Без pending джоб відновлює лише готовність, з'ясування долі не запускає. Стоїть
+    // тут, а не в обгортці Withdrawal(), щоб Execute("Withdrawal", ...) ішов тим самим шляхом.
+    // ⚠️ Навмисно НЕ покрито тестом, але рядки не мертві: вікно між поверненням DoRequest
+    // (Timeout ставить desync і будить супервізор в DeviceSession::DoRequest) і захопленням m_
+    // супервізором (connected_ = false в DeviceSession::ReconnectLoop) тестом не відтворюється.
+    // Вимір: 30 прогонів мутації (без SetLinkState), 0 червоних - Purchase щоразу отримувала
+    // NOT_CONNECTED (#35). Без цього фіксу Purchase, що влізла у вікно, стала б pending.
+    if (method == "Withdrawal" && (r.status == RequestStatus::Timeout || desync)) {
+        SetLinkState(LinkState::Connecting, "timeout");
+        EnsureRecoveryRunning();
+    }
+    // ⚠️ Гроші: desync без відповіді на Withdrawal - доля скасування НЕВІДОМА, навіть якщо статус
+    // однозначний на вигляд. methodNotImplemented при обох pending (poller getLastStatMsgCode іде
+    // під час будь-якої операції) класифікатор віддає як RejectBoth: primary отримує Unsupported,
+    // хоча кадр міг відхиляти лише poller, а Withdrawal уже був на дроті. UNSUPPORTED тут фасад
+    // прочитав би як «скасування однозначно не пройшло» (23, «X списано»), а чесне - 24
+    // (docs/architecture/bpo-contract.md §4.3). Однозначний RejectPrimary desync не ставить і
+    // лишається UNSUPPORTED.
+    ResultEnvelope env = method == "Withdrawal" && desync && r.status != RequestStatus::Response
+        ? ResultEnvelope::Fail("DESYNC", "Потрібне відновлення зв'язку; доля скасування невідома")
+        : MapResult(r, method);
+    EmitResult(env);
+    return env;
+}
+
+// ---- порт класу операції ----
+
+std::string EcrPrivatJsonDriver::TargetKey() {
+    std::lock_guard<std::mutex> lk(merchantMutex_);
+    return targetKey_;
+}
+
+AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, AcquiringContext& ctx) {
+    if (intent.portData.contains(kPendingForTest))
+        return AcquiringOutcome::Unknown(intent.portData[kPendingForTest].get<std::string>());
+    if (std::optional<ResultEnvelope> refused = RefuseByLink()) return AcquiringOutcome::Known(std::move(*refused));
+
+    intent.portData[kStateSent] = true;
+    const RequestResult r = Exchange(intent.method, intent.portData[kParams], intent.portData[kTimeoutMs].get<int>(),
+                                     ctx, [&ctx] { ctx.OnWire(); });
 
     // Тригер «доля невідома» (ecrprivatjson.md §6.7): чотири статуси АБО desync. Порядок перевірки
     // саме такий - статус має пріоритет над desync. Busy/Unsupported/Concurrent без
@@ -558,78 +703,107 @@ ResultEnvelope EcrPrivatJsonDriver::ExecuteInternal(const std::string& method,
         case RequestStatus::Stopped:      reason = "STOPPED";      break;
         default:                          reason = desync ? "DESYNC" : nullptr; break;
     }
-
-    ResultEnvelope env;
-    if (financial && reason) {
-        OperationIntent intent;
-        intent.method    = method;
-        intent.amount    = params.is_object() ? params.value("amount", std::string{}) : std::string{};
-        intent.rrn       = params.is_object() ? params.value("rrn", std::string{}) : std::string{};
-        intent.requestId = requestId;
-        intent.merchantIndex = WireMerchantIndex(params);
-        // Ключ - з наміру (захоплений на старті операції), не поточний targetKey_. Навмисно без тесту:
-        // гонку Open<->StartPurchase не відтворити. Не "спрощувати".
-        intent.targetKey = opTargetKey;
-        intent.startedAt = startedAt;
+    if (reason) {
         // Після Timeout primary супервізор DeviceSession негайно робить connected_=false і
         // Close->Open (DeviceSession::ReconnectLoop), навіть якщо TCP був живий. Отже «зв'язок є»
         // тут - гонка; чесний стан - Connecting, а знімок зробить джоб після реконекту (крок 0).
+        // ДО повернення: клас записує «очікує» вже після цього, і знімок несе connecting.
         if (r.status == RequestStatus::Timeout || desync)
             SetLinkState(LinkState::Connecting, "timeout");
-        const std::uint64_t gen = MarkPending(intent, reason);
-        EnsureRecoveryRunning();
-        // ПОВНИЙ критерій: «зв'язок є» = сокет живий І сесія не в desync. Друга
-        // умова - не формальність: після Timeout primary супервізор негайно рве й перевідкриває
-        // сесію (DeviceSession::ReconnectLoop), тож IsConnected() у цю мить - гонка. При desync
-        // іде шлях (б): 17 негайно, знімок - після реконекту через хук, крок 0 (Ping), крок 1.
-        // «Зараз» де-факто лишається для SendFailed без закриття транспорту: там з'єднання
-        // справді живе, desync не ставиться, реконекту не буде, і хук ніколи б не спрацював.
-        if (IsConnected() && !desync) WaitOutcomeBounded(gen);
-        env = BuildUnknownOutcome();
-    } else {
-        // Withdrawal поза IsFinancial (docs/architecture/ecrprivatjson.md §6.8), але вікно desync після
-        // нього закривається так само, як у фінансовій гілці вище: після Timeout супервізор рве й
-        // перевідкриває сесію, чесний стан - Connecting. EnsureRecoveryRunning ОДРАЗУ: Connecting,
-        // поставлений тут запізно (джоб уже поставив Ready від Ping і вийшов), інакше лишився б без
-        // виконавця. Без pending джоб відновлює лише готовність, з'ясування долі не запускає. Стоїть
-        // тут, а не в обгортці Withdrawal(), щоб Execute("Withdrawal", ...) ішов тим самим шляхом.
-        // ⚠️ Навмисно НЕ покрито тестом, але рядки не мертві: вікно між поверненням DoRequest
-        // (Timeout ставить desync і будить супервізор в DeviceSession::DoRequest) і захопленням m_
-        // супервізором (connected_ = false в DeviceSession::ReconnectLoop) тестом не відтворюється.
-        // Вимір: 30 прогонів мутації (без SetLinkState), 0 червоних - Purchase щоразу отримувала
-        // NOT_CONNECTED (#35). Без цього фіксу Purchase, що влізла у вікно, стала б pending.
-        if (method == "Withdrawal" && (r.status == RequestStatus::Timeout || desync)) {
-            SetLinkState(LinkState::Connecting, "timeout");
-            EnsureRecoveryRunning();
-        }
-        // ⚠️ Гроші: desync без відповіді на Withdrawal - доля скасування НЕВІДОМА, навіть якщо статус
-        // однозначний на вигляд. methodNotImplemented при обох pending (poller getLastStatMsgCode іде
-        // під час будь-якої операції) класифікатор віддає як RejectBoth: primary отримує Unsupported,
-        // хоча кадр міг відхиляти лише poller, а Withdrawal уже був на дроті. UNSUPPORTED тут фасад
-        // прочитав би як «скасування однозначно не пройшло» (23, «X списано»), а чесне - 24
-        // (docs/architecture/bpo-contract.md §4.3). Однозначний RejectPrimary desync не ставить і
-        // лишається UNSUPPORTED.
-        if (method == "Withdrawal" && desync && r.status != RequestStatus::Response)
-            env = ResultEnvelope::Fail("DESYNC", "Потрібне відновлення зв'язку; доля скасування невідома");
-        else
-            env = MapResult(r, method);
-        // Відповідність мерчанта (docs/architecture/ecrprivatjson.md §6.9): лише успішна
-        // Purchase/StartPurchase. Refund джерелом не є: повернення йде за rrn, і на чужий rrn
-        // протокол не каже, чий номер прийде.
-        if (method == "Purchase" && env.ok && env.payload.is_object() && env.payload.contains("merchant")
-            && env.payload["merchant"].is_string()) {
-            const std::string idx = WireMerchantIndex(params);
-            const std::string name = env.payload["merchant"].get<std::string>();
-            // Ключ - з наміру (захоплений на старті операції), не поточний targetKey_: Open міняє його, поки
-            // StartPurchase старої цілі ще допрацьовує. Навмисно без тесту: гонку не відтворити.
-            if (!idx.empty() && !name.empty()) LearnMerchant(opTargetKey, idx, name);
-        }
+        intent.portData[kDesync] = desync;
+        return AcquiringOutcome::Unknown(reason);
     }
-    // Завершення операції → у 1С (фінальний результат: approved/declined/помилка).
-    EmitEvent("result", { {"ok", env.ok}, {"code", env.code}, {"description", env.description},
-                          {"deviceCode", env.deviceCode}, {"source", env.source},
-                          {"state", env.ok ? "Done" : "Error"}, {"payload", env.payload} });
-    return env;
+
+    ResultEnvelope env = MapResult(r, intent.method);
+    // Відповідність мерчанта (docs/architecture/ecrprivatjson.md §6.9): лише успішна
+    // Purchase/StartPurchase. Refund джерелом не є: повернення йде за rrn, і на чужий rrn
+    // протокол не каже, чий номер прийде.
+    if (intent.method == "Purchase" && env.ok) {
+        const std::string idx  = StringParam(intent.fields, kMerchantIndex);
+        const std::string name = StringParam(env.payload, "merchant");
+        // Ключ - з наміру (захоплений на старті операції), не поточний targetKey_: Open міняє його, поки
+        // StartPurchase старої цілі ще допрацьовує. Навмисно без тесту: гонку не відтворити. Не "спрощувати".
+        if (!idx.empty() && !name.empty()) LearnMerchant(intent.targetKey, idx, name);
+    }
+    // terminalIdle = true: термінал дав остаточну відповідь на команду.
+    std::optional<AcquiringResolution> resolution =
+        ResolutionOf(env, FactsOrigin::Answer, intent.amount, /*terminalIdle=*/true);
+    return AcquiringOutcome::Known(std::move(env), std::move(resolution));
+}
+
+std::optional<AcquiringResolution> EcrPrivatJsonDriver::TryResolve(const AcquiringQuery&, const AcquiringContext&) {
+    EnsureRecoveryRunning();   // самозцілення (ecrprivatjson.md §6.6)
+    return std::nullopt;
+}
+
+void EcrPrivatJsonDriver::OnPending(std::uint64_t generation, const AcquiringIntent& intent) {
+    resolving_.store(generation);   // першим: джоб, що вже йде, прочитає його після готовності
+    // Шов: ні джоба, ні очікування - його кличуть і з потоку recoveryJob_.
+    if (intent.portData.contains(kPendingForTest)) return;
+    EnsureRecoveryRunning();
+    // ПОВНИЙ критерій: «зв'язок є» = сокет живий І сесія не в desync. Друга
+    // умова - не формальність: після Timeout primary супервізор негайно рве й перевідкриває
+    // сесію (DeviceSession::ReconnectLoop), тож IsConnected() у цю мить - гонка. При desync
+    // іде шлях (б): 17 негайно, знімок - після реконекту через хук, крок 0 (Ping), крок 1.
+    // «Зараз» де-факто лишається для SendFailed без закриття транспорту: там з'єднання
+    // справді живе, desync не ставиться, реконекту не буде, і хук ніколи б не спрацював.
+    // Ознака - з Perform, а не зі сесії: EnsureReady знімає desync перед кожним Ping, і тут
+    // уже запущений джоб дав би чекання до 8 с замість негайної відповіді.
+    if (IsConnected() && !intent.portData.value(kDesync, false)) WaitOutcomeBounded(generation);
+}
+
+void EcrPrivatJsonDriver::OnAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) {
+    if (intent.portData.contains(kStateSent)) EmitResult(envelope);
+}
+
+AcquiringLinkInfo EcrPrivatJsonDriver::Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) {
+    AcquiringLinkInfo info;
+    info.channelConnected = IsConnected();
+    // Стан зв'язку рядком (ecrprivatjson.md §6.7). Розрізняє те, чого channelConnected не
+    // розрізняє: "connecting" - сесія жива, супервізор перевідкриває канал, касі ЧЕКАТИ;
+    // "disconnected" - сесії немає (хтось викликав Отключить - конфігурація після команди
+    // або каса вручну), і без Подключить з'ясування не відновиться взагалі. Значення дає
+    // та сама LinkStateName, що й подія "connection", тож два джерела не розійдуться.
+    info.linkState = LinkStateNameNow();
+    // merchantCheck (docs/architecture/ecrprivatjson.md §6.9): чи факти належать нашому мерчанту.
+    // unknown - номера немає (індекс порожній, відповідність ще не поповнена за життя драйвера,
+    // у facts немає merchant).
+    const std::string idx = StringParam(intent.fields, kMerchantIndex);
+    const std::string factsMerchant = resolution ? StringParam(resolution->facts, "merchant") : std::string{};
+    if (!idx.empty() && !factsMerchant.empty()) {
+        std::lock_guard<std::mutex> lk(merchantMutex_);
+        const auto it = merchantNames_.find(std::make_pair(intent.targetKey, idx));
+        if (it != merchantNames_.end()) info.merchantCheck = it->second == factsMerchant ? "match" : "mismatch";
+    }
+    return info;
+}
+
+// Тексти - для КАСИРА: штатний код 1С показує саме description (ecrprivatjson.md §6.7).
+// Імен методів компоненти тут не буває. Усі варіанти містять «попередньої» (тест гейта нової оплати).
+std::string EcrPrivatJsonDriver::GateText(const AcquiringIntent&, const AcquiringResolution* resolution) {
+    if (!resolution)
+        return IsConnected()
+            ? "Доля попередньої карткової операції ще з'ясовується; зачекайте кілька секунд і повторіть"
+            : "Зв'язку з терміналом немає; доля попередньої карткової операції з'ясується після підключення";
+    // Чи ці дані про нашу операцію, компонента не знає: слів «схвалено», «відхилено», «завершено» тут немає.
+    std::string facts;
+    const std::pair<const char*, const char*> fields[] = {
+        { "amount", "сума " }, { "invoiceNumber", "номер чека " }, { "responseCode", "код " } };
+    for (const auto& [key, label] : fields) {
+        const std::string value = FactText(resolution->facts, key);
+        if (!value.empty()) facts += (facts.empty() ? "" : ", ") + std::string(label) + value;
+    }
+    return "Результат попередньої карткової операції касі ще не віддано. "
+         + (facts.empty() ? std::string("Чек не отримано, перевірте операцію на терміналі")
+                          : "Дані термінала: " + facts)
+         + ". Нову команду не виконано; звірте попередню операцію, перш ніж повторювати";
+}
+
+std::string EcrPrivatJsonDriver::UnknownOutcomeText(const AcquiringIntent&, const std::string& reason,
+                                                    const AcquiringResolution*) {
+    // Після обриву текст той самий і тоді, коли факти вже є: це останній чек термінала, можливо чужий.
+    if (!reason.empty()) return "Зв'язок із терміналом обірвався під час операції; доля невідома";
+    return "Результат попередньої карткової операції каса не прочитала; звірте її дані, перш ніж повторювати";
 }
 
 void EcrPrivatJsonDriver::SleepInterruptible(int ms) {
@@ -641,12 +815,7 @@ void EcrPrivatJsonDriver::SleepInterruptible(int ms) {
 void EcrPrivatJsonDriver::EnsureRecoveryRunning() {
     if (closing_.load() || !IsConnected()) return;   // без сокета ні Ping, ні з'ясування
     const bool needReady = !IsReady();
-    bool needOutcome = false;
-    {
-        std::lock_guard<std::mutex> lk(outcomeMutex_);
-        needOutcome = lastOutcome_.state == OutcomeState::Pending;
-    }
-    if (!needReady && !needOutcome) return;
+    if (!needReady && resolving_.load() == 0) return;
     // Покоління джобу НЕ передаємо: див. коментар у RecoveryJob.
     // false = джоб уже йде; це нормальний, найчастіший результат.
     recoveryJob_.Start([this] { return RecoveryJob(); });
@@ -658,20 +827,14 @@ ResultEnvelope EcrPrivatJsonDriver::RecoveryJob() {
     if (!EnsureReady()) return ResultEnvelope::Fail("ABORTED", "Зв'язок не підтверджено");
     // Покоління читаємо ТУТ, а не беремо захоплене на СТАРТІ джоба.
     // Джоб міг стартувати з хука up=true ще ДО того, як потік операції зафіксував
-    // намір (MarkPending): RAII-join поллера забирає до ~3.5 с, і супервізор встигає
+    // намір (OnPending): RAII-join поллера забирає до ~3.5 с, і супервізор встигає
     // реконектитись раніше. Порівняння зі "своїм" поколінням тоді давало "намір не мій",
     // джоб виходив Ok(), а свіжий Pending лишався без виконавця - рівно той клас, під який
     // самозцілення (ecrprivatjson.md §6.6) мало закрити. З'ясовуємо намір, що існує НА МОМЕНТ ГОТОВНОСТІ.
-    std::uint64_t current = 0;
-    bool pending = false;
-    {
-        std::lock_guard<std::mutex> lk(outcomeMutex_);
-        pending  = lastOutcome_.state == OutcomeState::Pending;
-        current  = lastOutcome_.generation;
-    }
-    if (!pending) return ResultEnvelope::Ok();       // готовність відновлено, питання про долю немає
-    // Захист від перезапису чужим поколінням лишається в CaptureOutcome: воно звіряє
-    // generation під outcomeMutex_ і в циклі полінгу, і безпосередньо під локом запису.
+    const std::uint64_t current = resolving_.load();
+    if (current == 0) return ResultEnvelope::Ok();   // готовність відновлено, питання про долю немає
+    // Захист від перезапису чужим поколінням лишається: CaptureOutcome звіряє його в циклі полінгу,
+    // а клас - на записі фактів (Complete).
     return CaptureOutcome(current);
 }
 
@@ -691,7 +854,7 @@ bool EcrPrivatJsonDriver::EnsureReady() {
             // ПЕРЕД КОЖНИМ Ping знімаємо desync (ecrprivatjson.md §5.2): після таймауту
             // primary DoRequest відбиває будь-який primary до дроту (DeviceSession::DoRequest) - Ping
             // теж, а Timeout самого Ping ставить desync знову. Гроші тут не захищає desync, а гейт
-            // нової оплати (§6.7): MarkPending уже стоїть, фінансові виклики отримують 17, нефінансові - 18.
+            // нової оплати (§6.7): «очікує» вже записано, фінансові виклики отримують 17, нефінансові - 18.
             session_->MarkSynchronized();
             // Той самий Ping, що в Connect: провідний 0x00 «закриває» півкадр, що міг лишитись
             // у буфері термінала після обриву посеред передачі (протокол, процедура хендшейку).
@@ -729,11 +892,8 @@ ResultEnvelope EcrPrivatJsonDriver::CaptureOutcome(std::uint64_t generation) {
                           std::chrono::milliseconds(outcomeIdleWaitMs_.load());
     while (std::chrono::steady_clock::now() < deadline) {
         if (closing_.load()) return ResultEnvelope::Fail("ABORTED", "Відключення");
-        {
-            std::lock_guard<std::mutex> lk(outcomeMutex_);
-            if (lastOutcome_.generation != generation)
-                return ResultEnvelope::Fail("ABORTED", "Знімок належить іншому поколінню");
-        }
+        if (resolving_.load() != generation)
+            return ResultEnvelope::Fail("ABORTED", "Знімок належить іншому поколінню");
         int code = -1;
         const RequestStatus st = PollStatusOnce(code);
         if (st == RequestStatus::Disconnected || st == RequestStatus::Stopped)
@@ -748,7 +908,7 @@ ResultEnvelope EcrPrivatJsonDriver::CaptureOutcome(std::uint64_t generation) {
     }
 
     // Канал відкриваємо в ОБОХ випадках: після спокою - штатно; після вичерпання ліміту -
-    // бо лишити desync назавжди нікому було б зняти (гейт після Resolved не діє), а нова
+    // бо лишити desync назавжди нікому було б зняти (гейт після віддання фактів касі не діє), а нова
     // операція чесно отримає deviceBusy/Timeout від самого термінала. Різниця видима
     // у знімку: terminalIdle і factsCode.
     if (session_) session_->MarkSynchronized();
@@ -759,39 +919,37 @@ ResultEnvelope EcrPrivatJsonDriver::CaptureOutcome(std::uint64_t generation) {
     if (idle && (facts.code == "DISCONNECTED" || facts.code == "STOPPED"))
         return ResultEnvelope::Fail("ABORTED", "Зв'язок обірвався під час отримання чека");
 
-    OperationIntent snapIntent; std::string snapReason;     // копії для лоґу - читаються поза локом
-    {
-        std::lock_guard<std::mutex> lk(outcomeMutex_);
-        if (lastOutcome_.generation != generation)
-            return ResultEnvelope::Fail("ABORTED", "Знімок належить іншому поколінню");
-        lastOutcome_.state        = OutcomeState::Resolved;
-        lastOutcome_.terminalIdle = idle;
-        lastOutcome_.facts        = facts;
-        snapIntent = lastOutcome_.intent;
-        snapReason = lastOutcome_.reason;
+    // Обнулити - лише якщо покоління ще те саме: новий намір міг лягти, поки джоб дописує цей.
+    const auto finished = [this](std::uint64_t mine) { resolving_.compare_exchange_strong(mine, 0); };
+    if (!op_.Complete(generation, *ResolutionOf(facts, FactsOrigin::Receipt, {}, idle))) {
+        finished(generation);
+        return ResultEnvelope::Fail("ABORTED", "Знімок належить іншому поколінню");
     }
+    // Читання без «віддано»: подія - не доказ, що каса факти отримала, і гейта вона не відкриває.
+    const nlohmann::json outcome = op_.PeekOutcome();
     // Єдиний слід знімка, якщо каса його не забрала, а наступний Pending затер (ecrprivatjson.md §6.6
     // крок 6). БЕЗ pan і без тексту чека. Конкатенація, без printf-стилю (AGENTS.md). Обидва часи -
     // startedAt і capturedAt - на прохання боку 1С: спільний якір із їхнім реєстром при розборі.
     {
-        const auto fp = [&](const char* key) {
-            return facts.payload.is_object() ? facts.payload.value(key, std::string{}) : std::string{};
-        };
+        const nlohmann::json intent = outcome.value("intent", nlohmann::json::object());
+        const auto fp = [&](const char* key) { return FactText(facts.payload, key); };
         NEUTRAL_REPORT_WARN("ECRPrivatJSON",
             "Доля операції з'ясована: generation=" + std::to_string(generation)
-            + " reason=" + snapReason + " requestId=" + snapIntent.requestId
-            + " intent=" + snapIntent.method + "/" + snapIntent.amount
-            + " startedAt=" + IsoUtc(snapIntent.startedAt)
+            + " reason=" + StringParam(outcome, "reason") + " requestId=" + StringParam(intent, "requestId")
+            + " intent=" + StringParam(intent, "method") + "/" + StringParam(intent, "amount")
+            + " startedAt=" + StringParam(intent, "startedAt")
             + " capturedAt=" + IsoUtc(std::chrono::system_clock::now())
             + " terminalIdle=" + std::string(idle ? "true" : "false")
-            + " factsOk=" + std::string(facts.ok ? "true" : "false") + " factsCode=" + facts.code
+            + " factsOk=" + std::string(outcome.value("factsOk", false) ? "true" : "false")
+            + " factsCode=" + StringParam(outcome, "factsCode")
             + " responseCode=" + fp("responseCode") + " rrn=" + fp("rrn")
             + " invoiceNumber=" + fp("invoiceNumber") + " amount=" + fp("amount")
             + " date=" + fp("date") + " time=" + fp("time"));
     }
     // Подія несе ЛИШЕ об'єкт outcome (конверт є в result і в ИсходПоследнейОперацииJSON).
-    EmitEvent("outcome", OutcomeSnapshotJson());
-    // Значення НЕ читається: факти беруться з lastOutcome_ під outcomeMutex_.
+    EmitEvent("outcome", outcome);
+    finished(generation);   // після події: WaitOutcomeBounded прокинеться, коли outcome вже надіслано раніше за result
+    // Значення НЕ читається: факти вже у знімку класу.
     return ResultEnvelope::Ok();
 }
 
@@ -799,12 +957,8 @@ void EcrPrivatJsonDriver::WaitOutcomeBounded(std::uint64_t generation) {
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(outcomeSyncWaitMs_.load());
     while (std::chrono::steady_clock::now() < deadline) {
-        if (closing_.load()) return;   // Disconnect у процесі - не тримати job_.Join() до кінця syncWait
-        {
-            std::lock_guard<std::mutex> lk(outcomeMutex_);
-            if (lastOutcome_.generation != generation) return;
-            if (lastOutcome_.state == OutcomeState::Resolved) return;
-        }
+        if (closing_.load()) return;   // Disconnect у процесі - не тримати слот до кінця syncWait
+        if (resolving_.load() != generation) return;   // з'ясовано
         const JobState js = recoveryJob_.State();
         if (js != JobState::Running && js != JobState::Interrupting) return;   // працювати нікому
         std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
@@ -822,7 +976,7 @@ ResultEnvelope EcrPrivatJsonDriver::RequestReceiptFacts(const std::string& invoi
 }
 
 // ⚠️ WHITELIST фінансових методів - на нього спираються і гейт нової оплати, і наскрізний requestId,
-// і сам тригер Pending. Метод драйвера, що рухає гроші й не доданий сюди, ТИХО випаде з усіх
+// і сам тригер «доля невідома». Метод драйвера, що рухає гроші й не доданий сюди, ТИХО випаде з усіх
 // трьох: жодної помилки збірки, а дефект - про гроші. Це НЕ гіпотетично: протокол ПриватБанку
 // вже описує фінансові методи, яких драйвер поки не реалізує - Cashback (§5.16),
 // Preauthorization (§5.26), SaleCompletion (§5.27), WithdrawalPartly, ServiceRefund,
@@ -835,7 +989,7 @@ ResultEnvelope EcrPrivatJsonDriver::RequestReceiptFacts(const std::string& invoi
 // знімок питає ОСТАННІЙ чек (RequestReceiptFacts("")), а не чек invoiceNumber. З Withdrawal тут 1С
 // звіряла б факти часткової оплати зі своїм наміром, бачила б 0010 != 0000 і закривала намір як
 // невиконаний, хоча гроші списано. Обрив Withdrawal повертає звичайний TIMEOUT/DISCONNECTED/
-// SEND_FAILED/DESYNC; вікно desync після нього закриває окрема гілка в ExecuteInternal.
+// SEND_FAILED/DESYNC; вікно desync після нього закриває окрема гілка в RunPlainCommand.
 //
 // Скасування (Void) протокол не має: AcquiringFacadeBase::RunVoid відкочується
 // на Refund, тому збіг переліку з командами БПО
@@ -844,13 +998,10 @@ bool EcrPrivatJsonDriver::IsFinancial(const std::string& method) {
     return method == "Purchase" || method == "Refund";
 }
 
-void EcrPrivatJsonDriver::SetRequestId(std::string id) {
-    std::lock_guard<std::mutex> lk(outcomeMutex_);
-    pendingRequestId_ = std::move(id);
-}
+void EcrPrivatJsonDriver::SetRequestId(std::string id) { op_.SetRequestId(std::move(id)); }
 
 void EcrPrivatJsonDriver::SetTargetKey(std::string key) {
-    std::lock_guard<std::mutex> lk(outcomeMutex_);
+    std::lock_guard<std::mutex> lk(merchantMutex_);
     targetKey_ = std::move(key);
 }
 
@@ -859,7 +1010,7 @@ void EcrPrivatJsonDriver::LearnMerchant(const std::string& targetKey, const std:
     bool mismatch = false;
     std::string previous;
     {
-        std::lock_guard<std::mutex> lk(outcomeMutex_);
+        std::lock_guard<std::mutex> lk(merchantMutex_);
         const auto key = std::make_pair(targetKey, merchantIndex);
         auto it = merchantNames_.find(key);
         if (it == merchantNames_.end()) {
@@ -887,13 +1038,9 @@ void EcrPrivatJsonDriver::SetOutcomeTimingForTest(int idleWaitMs, int syncWaitMs
 
 void EcrPrivatJsonDriver::MarkPendingForTest(const std::string& method, const std::string& amount,
                                              const std::string& reason, const std::string& merchantIndex) {
-    OperationIntent intent;
-    intent.method    = method;
-    intent.amount    = amount;
-    intent.merchantIndex = merchantIndex;
-    { std::lock_guard<std::mutex> lk(outcomeMutex_); intent.targetKey = targetKey_; }
-    intent.startedAt = std::chrono::system_clock::now();
-    MarkPending(intent, reason);
+    AcquiringIntent intent = MakeIntent(method, { { "amount", amount }, { "merchantId", merchantIndex } }, 0);
+    intent.portData[kPendingForTest] = reason;
+    op_.Run(std::move(intent));
 }
 
 void EcrPrivatJsonDriver::SetBeforeReadyHookForTest(std::function<void()> hook) {
@@ -906,79 +1053,19 @@ void EcrPrivatJsonDriver::MarkConnectingForTest() { SetLinkState(LinkState::Conn
 
 JobState EcrPrivatJsonDriver::RecoveryJobStateForTest() const { return recoveryJob_.State(); }
 
-std::uint64_t EcrPrivatJsonDriver::MarkPending(const OperationIntent& intent, const std::string& reason) {
-    std::lock_guard<std::mutex> lk(outcomeMutex_);
-    const std::uint64_t gen = lastOutcome_.generation + 1;   // ідентифікатор питання для 1С
-    lastOutcome_ = LastOutcome{};
-    lastOutcome_.state      = OutcomeState::Pending;
-    lastOutcome_.generation = gen;
-    lastOutcome_.intent     = intent;
-    lastOutcome_.reason     = reason;
-    return gen;
-}
-
 const char* EcrPrivatJsonDriver::LinkStateNameNow() const {
     std::lock_guard<std::mutex> lk(linkMutex_);
     return LinkStateName(linkState_);   // вказівник на строковий літерал — час життя необмежений
 }
 
-nlohmann::json EcrPrivatJsonDriver::OutcomeSnapshotJson() {
-    const bool channel = IsConnected();          // ПОЗА локом: чіпає сесію, не lastOutcome_
-    const char* link   = LinkStateNameNow();     // ПОЗА локом: бере linkMutex_ (див. оголошення)
-    std::lock_guard<std::mutex> lk(outcomeMutex_);
-    // merchantCheck (docs/architecture/ecrprivatjson.md §6.9): чи факти належать нашому мерчанту.
-    // unknown - номера немає (індекс порожній, відповідність ще не поповнена за життя драйвера,
-    // у facts немає merchant).
-    const char* merchantCheck = "unknown";
-    if (!lastOutcome_.intent.merchantIndex.empty() && lastOutcome_.state == OutcomeState::Resolved
-        && lastOutcome_.facts.payload.is_object() && lastOutcome_.facts.payload.contains("merchant")
-        && lastOutcome_.facts.payload["merchant"].is_string()) {
-        const std::string factsMerchant = lastOutcome_.facts.payload["merchant"].get<std::string>();
-        auto it = merchantNames_.find(std::make_pair(lastOutcome_.intent.targetKey, lastOutcome_.intent.merchantIndex));
-        if (!factsMerchant.empty() && it != merchantNames_.end())
-            merchantCheck = (it->second == factsMerchant) ? "match" : "mismatch";
-    }
-    return nlohmann::json{
-        {"state",      OutcomeStateName(lastOutcome_.state)},
-        {"merchantCheck", merchantCheck},
-        {"generation", lastOutcome_.generation},
-        {"reason",     lastOutcome_.reason},
-        {"intent", nlohmann::json{
-            {"method",    lastOutcome_.intent.method},
-            {"amount",    lastOutcome_.intent.amount},
-            {"rrn",       lastOutcome_.intent.rrn},
-            {"requestId", lastOutcome_.intent.requestId},
-            {"merchantIndex", lastOutcome_.intent.merchantIndex},
-            {"startedAt", IsoUtc(lastOutcome_.intent.startedAt)}}},
-        {"terminalIdle", lastOutcome_.terminalIdle},
-        // facts - сирі поля §5.30 як є; null, поки доля не з'ясована.
-        {"facts", lastOutcome_.state == OutcomeState::Resolved
-                      ? lastOutcome_.facts.payload : nlohmann::json(nullptr)},
-        {"factsOk",   lastOutcome_.facts.ok},
-        {"factsCode", lastOutcome_.facts.code},
-        {"channelConnected", channel},
-        // Стан зв'язку рядком (ecrprivatjson.md §6.7). Розрізняє те, чого channelConnected не
-        // розрізняє: "connecting" - сесія жива, супервізор перевідкриває канал, касі ЧЕКАТИ;
-        // "disconnected" - сесії немає (хтось викликав Отключить - конфігурація після команди
-        // або каса вручну), і без Подключить з'ясування не відновиться взагалі. Значення дає
-        // та сама LinkStateName, що й подія "connection", тож два джерела не розійдуться.
-        {"linkState", link}};
-}
-
-ResultEnvelope EcrPrivatJsonDriver::BuildUnknownOutcome() {
-    ResultEnvelope env = ResultEnvelope::Fail("UNKNOWN_OUTCOME",
-        "Зв'язок із терміналом обірвався під час операції; доля невідома");
-    env.payload = nlohmann::json{{"outcome", OutcomeSnapshotJson()}};
-    return env;
-}
-
 ResultEnvelope EcrPrivatJsonDriver::InquireLastOutcome() {
-    EnsureRecoveryRunning();   // вікно «Pending без виконавця» закривається тут
-    bool none;
-    { std::lock_guard<std::mutex> lk(outcomeMutex_); none = lastOutcome_.state == OutcomeState::None; }
-    if (!none) return BuildUnknownOutcome();
-    ResultEnvelope env = ResultEnvelope::Ok();
-    env.payload = nlohmann::json{{"outcome", OutcomeSnapshotJson()}};
+    // Також без наміру (тоді лише Ping): вікно «Pending без виконавця» і «Connecting без виконавця» закривається тут.
+    EnsureRecoveryRunning();
+    ResultEnvelope env = op_.Inquire();
+    // Без наміру клас полів протоколу не знає, а форма знімка однакова завжди.
+    nlohmann::json& intent = env.payload["outcome"]["intent"];
+    for (const char* key : { kRrn, kMerchantIndex })
+        if (!intent.contains(key)) intent[key] = "";
     return env;
 }
 
@@ -990,7 +1077,7 @@ RequestStatus EcrPrivatJsonDriver::PollStatusOnce(int& code) {
     if (s.status != RequestStatus::Response) return s.status;
     ParsedResponse pr = EcrJsonCodec::Parse(s.frame);
     if (pr.valid && pr.params.is_object()) {
-        const std::string c = pr.params.value("LastStatMsgCode", std::string{});
+        const std::string c = FactText(pr.params, "LastStatMsgCode");   // рядок або число: value<string> на числі кидає
         if (!c.empty()) { try { code = std::stoi(c); } catch (...) {} }
     }
     return s.status;
@@ -1032,16 +1119,19 @@ ResultEnvelope EcrPrivatJsonDriver::Verify(const std::string& merchantId) {
 }
 
 ResultEnvelope EcrPrivatJsonDriver::GetMaskList() {
-    // Службова доріжка, а не ExecuteInternal: відповідь приходить як ServiceMessage, і класифікатор
-    // корелює її з активним service-запитом за msgType. Доріжку може тримати poller фінансової операції
-    // чи з'ясування долі - тоді DeviceSession сам віддасть Concurrent, а не змішає кадри.
-    // Порядок станів - той самий, що в ExecuteInternal (NOT_CONNECTED раніше за RECONNECTING).
-    if (!IsConnected() || !session_) return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не підключено");
-    if (!IsReady()) return ResultEnvelope::Fail("RECONNECTING", "Зв'язок з терміналом відновлюється, повторіть за мить");
-    auto req = EcrJsonCodec::BuildRequest("ServiceMessage", 0, {{"msgType", "getMaskList"}});
-    GateSend();
-    const RequestResult r = session_->RequestService(req, kServiceTimeoutMs);
-    return MapResult(r);
+    // Службова доріжка, а не Execute: відповідь приходить як ServiceMessage, і класифікатор
+    // корелює її з активним service-запитом за msgType. Під фінансовою операцією відмовляє слот класу; доріжку може
+    // тримати ще й з'ясування долі - тоді DeviceSession сам віддасть Concurrent, а не змішає кадри.
+    // Порядок станів - той самий, що в RefuseByLink (NOT_CONNECTED раніше за RECONNECTING).
+    ResultEnvelope env = op_.RunPlain([this](const AcquiringContext&) {
+        if (!IsConnected() || !session_) return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не підключено");
+        if (!IsReady()) return ResultEnvelope::Fail("RECONNECTING", "Зв'язок з терміналом відновлюється, повторіть за мить");
+        auto req = EcrJsonCodec::BuildRequest("ServiceMessage", 0, {{"msgType", "getMaskList"}});
+        GateSend();
+        return MapResult(session_->RequestService(req, kServiceTimeoutMs));
+    });
+    HideAsyncResultAfter(env.code, /*financial=*/false);
+    return env;
 }
 
 ResultEnvelope EcrPrivatJsonDriver::CheckConnection() {
