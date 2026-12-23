@@ -253,8 +253,11 @@ static void TestFixtures() {
     Json extra = good, other = good;
     extra["params"]["rrn"] = "";
     other["params"]["transactionResult"] = "FAILED";
+    Json receipt = good, blank = good;
+    receipt["params"]["receipt"] = "x";
+    blank["params"]["receipt"] = "";
     CHECK(Difference(good, good).empty() && !Difference(good, extra).empty() && !Difference(good, other).empty()
-              && !Difference(extra, good).empty(), "Негативний контроль звірки");
+              && !Difference(extra, good).empty() && !Difference(receipt, blank).empty(), "Негативний контроль звірки");
 }
 
 static Json Purchase(const std::string& uid, const char* amount = "100") {
@@ -363,9 +366,10 @@ static void TestControls() {
     const bool silent = c.Call("Purchase", Purchase("silent"), 200).is_null();
     CHECK(silent && WaitIdle(t) && found("silent") == "APPROVED_ONLINE", "SilenceNext: без відповіді, з'єднання живе");
 
+    t.SetStepMs(60, 600);
     t.DropWhenStatus("S04");
     c.Call("Purchase", Purchase("bank"));
-    const bool cut = closed();
+    const bool cut = closed() && t.Status() == "S04";
     reopen();
     CHECK(cut && WaitIdle(t) && found("bank") == "APPROVED_ONLINE", "DropWhenStatus: обрив у S04, операція триває");
 
