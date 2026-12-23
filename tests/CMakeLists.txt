@@ -163,6 +163,7 @@ target_compile_definitions(ssi_emulator_selftest PRIVATE
 # concurrency) + transport-e2e проти LabelEmulator + смоук БПО-фасаду AddinLabelPrinter.
 # ---------------------------------------------------------------------------
 add_executable(label_printer_selftest ${CMAKE_SOURCE_DIR}/tests/label_printer_selftest.cpp
+    support/TestTcpServer.cpp
     support/LabelEmulator.cpp                          # TCP-емулятор-захоплювач ZPL (L-p2 e2e)
 )
 target_sources(label_printer_selftest PRIVATE
@@ -234,7 +235,7 @@ endif()
 # інструмент для тестування LabelPrinter з реальної 1С без обладнання).
 # Слухає TCP (default 9100), друкує отриманий ZPL у stdout. Не залежить від UAPKI.
 # ---------------------------------------------------------------------------
-add_executable(label_printer_emulator label_printer_emulator.cpp support/LabelEmulator.cpp)
+add_executable(label_printer_emulator label_printer_emulator.cpp support/LabelEmulator.cpp support/TestTcpServer.cpp)
 set_target_properties(label_printer_emulator PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     OUTPUT_NAME "label_printer_emulator${_TEST_ARCH_SUFFIX}")
 target_include_directories(label_printer_emulator PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
@@ -255,7 +256,7 @@ endif()
 # ZPL-принтер — in-process LabelEmulator. Драйвер/фасад НЕ лінкуються (усе через DLL).
 # Не залежить від UAPKI — тому ДО гейта нижче.
 # ---------------------------------------------------------------------------
-add_executable(label_native_host label_native_host.cpp support/LabelEmulator.cpp)
+add_executable(label_native_host label_native_host.cpp support/LabelEmulator.cpp support/TestTcpServer.cpp)
 set_target_properties(label_native_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     OUTPUT_NAME "label_native_host${_TEST_ARCH_SUFFIX}")
 target_include_directories(label_native_host PRIVATE
