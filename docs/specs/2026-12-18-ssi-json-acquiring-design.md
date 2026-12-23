@@ -560,7 +560,7 @@ virtual bool StartRefund(double amount, const OriginalRef& orig);
 | `Probe` | `PingDevice` + `GetStatus`; текст «на зв'язку, стан Sxx» |
 | `TerminalIdentity` | `GetTerminalInfo`: `serialNumber` — `terminalSerialNumber` або `pos_sn`; `version` — `currentApp.versionName` |
 | `Audit` (X-звіт) | `XReport` з `isDetailReport:true` → `S00` → `GetLastReport` → текст підсумків. Термінал лишається в `S00` (виміряно), тож готовність звіту визначає зміна відповіді `GetLastReport` проти прочитаної до команди, з лімітом 15 с `(unverified)`; ліміт вичерпано — підсумки як є з `WARN` |
-| `DayTotals` (звірка) | `ZReport` → `S00` → `GetLastReport`, `GetLastReportReceipt` — увесь рядок `(unverified)`; текст підсумків, якщо чек звіту порожній. Перевіряється в B9 |
+| `DayTotals` (звірка) | `GetLastReport` → `ZReport` → `S00` → `GetLastReport`, доки відповідь не зміниться, → `GetLastReportReceipt` — увесь рядок `(unverified)`; звіт не змінився за ліміт операції (180 с; 60 с без відповіді) → `TIMEOUT` «результат звірки невідомий», а не успіх: `S00` готовності звіту не доводить (виміряно на `XReport`); текст підсумків, якщо чек звіту порожній. Перевіряється в B9 |
 | `CancelByReceipt(invoice)` | `Void` за номером чека (автоскасування часткового схвалення, bpo-contract.md §4.3); термінал просить картку |
 | `CancelOperation` | прапорець; цикл шле `Interrupt` у `S02`/`S03`/`S08` одним запитом |
 | `LastStatus` | число стану: `S00` → 0 … `S08` → 8; -1 — ще не було |
@@ -804,7 +804,8 @@ virtual bool StartRefund(double amount, const OriginalRef& orig);
 звірку — лише за згодою клієнта, бо вона закриває зміну. Рядки `(unverified)` §5.0.7 перевіряються, якщо є нагода
 (картка з PIN, картка без коштів); їх відсутність приймання не блокує — поведінка на них уже консервативна (§5.3.7).
 Окремо перевірити: значення `error` у відмові банку; E22 на той самий номер з іншою сумою; чи стає термінал у `S06` одразу після операції;
-чи знаходить `GetResultByUid` операцію після Z-звіту.
+чи знаходить `GetResultByUid` операцію після Z-звіту;
+коли після `ZReport` змінюється `GetLastReport`, які там `originalTrnName` і `transactionResult`, зокрема за відмови банку.
 
 ## 6. Security and data integrity
 
