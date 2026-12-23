@@ -1,17 +1,30 @@
 // ecr_ssijson_selftest - кадрувальник, кодек, класифікатор, суми, чек і вердикт SSI JSON на фікстурах
-// tests/data/ssi, без 1С і без термінала. pch тут НЕ підключаємо.
+// tests/data/ssi і зв'язок SsiLink на loopback, без 1С і без термінала. pch тут НЕ підключаємо.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>   // до windows.h
+#include <windows.h>
+#include <tlhelp32.h>
+
 #include "../src/drivers/ecr_ssijson/SsiFramer.h"
 #include "../src/drivers/ecr_ssijson/SsiCodec.h"
 #include "../src/drivers/ecr_ssijson/SsiClassifier.h"
 #include "../src/drivers/ecr_ssijson/SsiMoney.h"
 #include "../src/drivers/ecr_ssijson/SsiReceipt.h"
 #include "../src/drivers/ecr_ssijson/SsiOutcome.h"
+#include "../src/drivers/ecr_ssijson/SsiLink.h"
+#include "support/SsiTerminalEmulator.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int g_failed = 0;
@@ -545,6 +558,208 @@ static void TestInterruptStates() {
     CHECK(ok, "15. Interrupt - лише в S02, S03, S08");
 }
 
+// 30000 рівнів у межах кадру: без обмеження глибини рекурсивна копія params переповнює стек.
+static void TestDeepNesting() {
+    const std::string deep = R"({"method":"GetStatus","error":false,"params":{"a":)"
+        + std::string(30000, '[') + std::string(30000, ']') + "}}";
+    CHECK(deep.size() <= SsiFramer::kMaxDataBytes && !SsiCodec::Parse(FromString(deep)).valid,
+          "16. JSON із 30000 рівнів вкладення - valid=false, процес живий");
+
+    // Дужки всередині рядка (і після екранованої лапки в ньому) - не вкладення.
+    const std::string brackets = R"({"method":"GetStatus","error":false,"params":{"a":"\"[)"
+        + std::string(100, '[') + R"("}})";
+    const SsiResponse r = SsiCodec::Parse(FromString(brackets));
+    CHECK(r.valid && r.params.value("a", "").size() == 102, "16. Дужки всередині рядка JSON - не вкладення");
+}
+
+// ---------------------------------------------------------------------------
+// Зв'язок SsiLink (спека §5.3.1, §5.3.2)
+// ---------------------------------------------------------------------------
+
+// Дефолти SsiLinkTimings, усі вдесятеро менші.
+static const SsiLinkTimings kFast{ 300, 2000, 25, 2000 };
+static const char* const kHost = "127.0.0.1";
+
+template <class F>
+static bool WaitFor(F&& done) {
+    for (int i = 0; i < 300; ++i) {
+        if (done()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return done();
+}
+
+// Власний loopback-слухач, по одному з'єднанню за раз: пам'ятає, чим скінчилось кожне -
+// звичайним закриттям (0) чи помилкою recv (код WSA). Нічого не відповідає.
+class Listener {
+public:
+    explicit Listener(bool closeOnAccept = false) : closeOnAccept_(closeOnAccept) {
+        WSADATA data;
+        WSAStartup(MAKEWORD(2, 2), &data);
+        socket_ = Bind(port_);
+        listen(socket_, SOMAXCONN);
+        thread_ = std::thread([this] { Run(); });
+    }
+    ~Listener() {
+        stop_ = true;
+        thread_.join();
+        closesocket(socket_);
+        WSACleanup();
+    }
+    int Port() const { return port_; }
+    int Accepted() const { return accepted_; }
+
+    /// Чим скінчилось з'єднання номер index (з нуля); -1 - за 3 с не скінчилось.
+    int EndOf(std::size_t index) {
+        int end = -1;
+        WaitFor([&] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (index >= ends_.size()) return false;
+            end = ends_[index];
+            return true;
+        });
+        return end;
+    }
+
+    /// Порт, на якому ніхто не слухає.
+    static int FreePort() {
+        WSADATA data;
+        WSAStartup(MAKEWORD(2, 2), &data);
+        int port = 0;
+        closesocket(Bind(port));
+        WSACleanup();
+        return port;
+    }
+
+private:
+    static SOCKET Bind(int& port) {
+        const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind(s, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+        int size = sizeof(address);
+        getsockname(s, reinterpret_cast<sockaddr*>(&address), &size);
+        port = ntohs(address.sin_port);
+        return s;
+    }
+
+    static bool Readable(SOCKET s) {
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(s, &set);
+        timeval wait{ 0, 10000 };
+        return select(0, &set, nullptr, nullptr, &wait) > 0;
+    }
+
+    void Run() {
+        while (!stop_) {
+            if (!Readable(socket_)) continue;
+            const SOCKET client = accept(socket_, nullptr, nullptr);
+            if (client == INVALID_SOCKET) continue;
+            ++accepted_;
+            while (!closeOnAccept_ && !stop_) {
+                if (!Readable(client)) continue;
+                char buffer[512];
+                const int n = recv(client, buffer, sizeof(buffer), 0);
+                if (n > 0) continue;
+                const int end = n == 0 ? 0 : WSAGetLastError();
+                std::lock_guard<std::mutex> lock(mutex_);
+                ends_.push_back(end);
+                break;
+            }
+            closesocket(client);
+        }
+    }
+
+    const bool closeOnAccept_;
+    SOCKET socket_ = INVALID_SOCKET;
+    int port_ = 0;
+    std::atomic<bool> stop_{ false };
+    std::atomic<int> accepted_{ 0 };
+    std::mutex mutex_;
+    std::vector<int> ends_;
+    std::thread thread_;
+};
+
+static int ProcessThreads() {
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    int count = 0;
+    for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry))
+        if (entry.th32OwnerProcessID == GetCurrentProcessId()) ++count;
+    CloseHandle(snapshot);
+    return count;
+}
+
+static void TestLinkThreads() {
+    Listener server;
+    Listener closing(/*closeOnAccept=*/true);
+    const int dead = Listener::FreePort();
+    SsiLink link(kFast);
+
+    // n перевідкриттів, n невдалих відкриттів і n закриттів з боку слухача.
+    const auto cycle = [&](int n) {
+        bool ok = true;
+        for (int i = 0; i < n; ++i) ok = link.Open(kHost, server.Port()) && ok;
+        for (int i = 0; i < n; ++i) ok = !link.Open(kHost, dead) && ok;
+        link.Open(kHost, closing.Port());
+        for (int i = 0; i < n; ++i) {
+            ok = WaitFor([&] { return !link.IsChannelOpen(); }) && ok;
+            link.EnsureSession();   // нову сесію слухач теж одразу закриває, тож результат не певний
+        }
+        link.Close();
+        return ok;
+    };
+
+    const bool warm = cycle(1);   // перший цикл піднімає службові потоки ОС
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const int before = ProcessThreads();
+    const bool ran = cycle(20);
+    const bool back = WaitFor([&] { return ProcessThreads() <= before; });
+    CHECK(warm && ran && closing.Accepted() >= 22, "17. Цикли відкриттів і закриттів пройшли як задумано");
+    CHECK(back, "17. Потоків стільки ж, скільки до циклів: було " + std::to_string(before) +
+                ", стало " + std::to_string(ProcessThreads()));
+}
+
+static void TestLinkReset() {
+    Listener server;
+    SsiLink link(kFast);
+    const bool opened = link.Open(kHost, server.Port());
+    const SsiAskResult r = link.Ask("GetStatus", nullptr, 300);
+    CHECK(opened && r.status == SsiAskStatus::NoAnswer && !r.response.valid && !link.LastAnswered()
+              && !link.IsChannelOpen(), "18. Мовчання - немає відповіді, канал закрито");
+    CHECK(server.EndOf(0) == WSAECONNRESET, "18. Після запиту без відповіді слухач бачить скидання");
+
+    const bool again = link.Open(kHost, server.Port());
+    link.Close();
+    CHECK(again && server.EndOf(1) == 0, "18. Контроль: звичайне закриття - не скидання");
+}
+
+static void TestLinkReconnect() {
+    SsiTerminalEmulator emulator;
+    SsiLink link(kFast);
+    const bool opened = emulator.Start() && link.Open(kHost, emulator.Port());
+    const auto answered = [&] { return link.Ask("GetStatus").status == SsiAskStatus::Answer; };
+
+    const bool first = answered();
+    const bool second = answered();
+    CHECK(opened && first && second && emulator.Connections() == 1,
+          "19. Без простою запити йдуть тим самим з'єднанням");
+    std::this_thread::sleep_for(std::chrono::milliseconds(kFast.idleMs * 5 / 4));
+    const bool afterIdle = answered();
+    CHECK(afterIdle && emulator.Connections() == 2, "19. Простій понад межу - наступний запит новим з'єднанням");
+
+    emulator.SilenceNext("GetStatus");
+    const SsiAskResult silent = link.Ask("GetStatus", nullptr, 300);
+    CHECK(silent.status == SsiAskStatus::NoAnswer && !link.LastAnswered() && emulator.Connections() == 2,
+          "20. Замовчаний запит - немає відповіді");
+    const bool next = answered();
+    CHECK(next && link.LastAnswered() && emulator.Connections() == 3,
+          "20. Наступний запит - новим з'єднанням і дістає відповідь");
+}
+
 int main() {
     const std::vector<Fixture> fixtures = LoadFixtures();
     TestFixtureFrames(fixtures);
@@ -561,6 +776,10 @@ int main() {
     TestGateText(fixtures);
     TestMaskAndTotals(fixtures);
     TestInterruptStates();
+    TestDeepNesting();
+    TestLinkThreads();
+    TestLinkReset();
+    TestLinkReconnect();
     std::printf("\n%s (FAIL: %d)\n", g_failed ? "FAILED" : "OK", g_failed);
     return g_failed ? 1 : 0;
 }

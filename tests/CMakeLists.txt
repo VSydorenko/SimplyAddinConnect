@@ -111,10 +111,15 @@ endif()
 
 # ---------------------------------------------------------------------------
 # ecr_ssijson_selftest — кадрувальник/кодек/класифікатор/суми/чек SSI JSON на фікстурах
-# tests/data/ssi (без UAPKI, без мережі).
+# tests/data/ssi і зв'язок SsiLink на loopback (власний слухач і емулятор термінала; без UAPKI).
 # ---------------------------------------------------------------------------
 add_executable(ecr_ssijson_selftest ecr_ssijson_selftest.cpp
+    support/SsiTerminalEmulator.cpp
+    support/TestTcpServer.cpp
     $<TARGET_OBJECTS:driver_ecr_ssijson_component>
+    $<TARGET_OBJECTS:platform_component>
+    $<TARGET_OBJECTS:transport_component>
+    $<TARGET_OBJECTS:wire_component>
     $<TARGET_OBJECTS:helpers_component>
     $<TARGET_OBJECTS:base_component>
 )
@@ -131,7 +136,7 @@ target_include_directories(ecr_ssijson_selftest PRIVATE
 )
 target_compile_definitions(ecr_ssijson_selftest PRIVATE _WINDOWS UNICODE _UNICODE
     SSI_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/ssi")
-target_link_libraries(ecr_ssijson_selftest PRIVATE spdlog::spdlog)
+target_link_libraries(ecr_ssijson_selftest PRIVATE spdlog::spdlog ws2_32)
 if(MSVC)
     target_compile_options(ecr_ssijson_selftest PRIVATE /utf-8)
 endif()

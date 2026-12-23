@@ -25,7 +25,7 @@ public:
     static std::vector<uint8_t> Request(const std::string& method,
                                         const nlohmann::ordered_json& params = nullptr);
 
-    /// Не кидає. valid=false: не JSON-об'єкт, немає рядка method чи булевого error,
+    /// Не кидає. valid=false: не JSON-об'єкт, вкладення понад 32 рівні, немає рядка method чи булевого error,
     /// або присутнє поле errorCode/errorDescription/status/params чужого типу.
     static SsiResponse Parse(const std::vector<uint8_t>& frame);
 };
