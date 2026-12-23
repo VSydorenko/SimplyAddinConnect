@@ -62,6 +62,7 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
         Ret([this, fillOut](VH deviceId, VH cardNo, VH amount, VH receiptNo,
                             VH rrn, VH authCode, VH slip) -> bool {
             TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
+            const RequestIdGuard requestId(Driver());
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
             const ResultEnvelope env = RunPurchase(VariantToDouble(amount));
             if (!MapEnvToBool(env)) return false;
@@ -74,6 +75,7 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
         Ret([this, fillOut](VH deviceId, VH cardNo, VH amount, VH receiptNo,
                             VH rrn, VH authCode, VH slip) -> bool {
             const OriginalRef fromSetter = TakeOriginalRef();
+            const RequestIdGuard requestId(Driver());
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
             // Вхідні НомерЧека/СсылочныйНомер/КодАвторизации - реквізити ВИХІДНОЇ операції; на тих
             // самих позиціях повертаються реквізити нової.
@@ -101,6 +103,7 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
         Ret([this, fillOut](VH deviceId, VH cardNo, VH amount, VH receiptNo,
                             VH rrn, VH authCode, VH slip) -> bool {
             const OriginalRef fromSetter = TakeOriginalRef();
+            const RequestIdGuard requestId(Driver());
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
             OriginalRef orig;
             if (!ResolveOriginalRef(fromSetter, OriginalRef{ VariantToString(rrn), VariantToString(authCode),

@@ -176,8 +176,6 @@ bool AcquiringFacadeBase::ResolveOriginalRef(const OriginalRef& fromSetter, Orig
     merge(fromSetter.approvalCode, fromCommand.approvalCode, "КодАвторизации");
     merge(fromSetter.invoiceNumber, fromCommand.invoiceNumber, "НомерЧека");
     if (!conflict.empty()) {
-        // Команда до драйвера не дійде, тож її ИдентификаторЗапроса гасимо тут (ADR-0007).
-        Driver().SetRequestId(std::string());
         SetErrorFromEnv(ResultEnvelope::Fail("BAD_INPUT",
             "Реквізити вихідної операції суперечать: " + conflict + " команди не збігається з переданим касою"));
         return false;
@@ -241,6 +239,8 @@ bool AcquiringFacadeBase::AcceptEquipmentType(const std::string& value) const {
 bool AcquiringFacadeBase::OpenDevice(std::string& deviceIdOut) {
     const ResultEnvelope env = Driver().Open(Params());
     if (!env.ok) {
+        // Відмова могла закрити й попередній канал: тоді ТестУстройства не має питати закритий драйвер.
+        if (!Driver().HasSomethingToClose()) activeTarget_.clear();
         SetErrorFromEnv(env);
         return false;
     }
@@ -250,7 +250,7 @@ bool AcquiringFacadeBase::OpenDevice(std::string& deviceIdOut) {
 }
 
 void AcquiringFacadeBase::CloseDevice() {
-    if (driver_ && driver_->IsConnected()) driver_->Close();
+    if (driver_ && driver_->HasSomethingToClose()) driver_->Close();
 }
 
 ResultEnvelope AcquiringFacadeBase::RunOnTarget(
@@ -276,7 +276,7 @@ ResultEnvelope AcquiringFacadeBase::RunOnTarget(
     // Умова та сама, що на сусідньому фасаді AddinLabelPrinter::ProbeDevice
     // (там ключем цілі служить SameTarget(profile, activeProfile_)).
     const std::string target = Driver().TargetKey(Params());
-    const bool reuseActive = !DeviceId().empty() && target == activeTarget_;
+    const bool reuseActive = !DeviceId().empty() && !activeTarget_.empty() && target == activeTarget_;
 
     // Ціль інша (або підключення ще немає) — перевіряємо ОКРЕМИМ короткоживучим
     // драйвером, активного не чіпаємо взагалі.
@@ -466,10 +466,13 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
         Ret([this](VH amount) -> bool {
             try {
                 TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
+                RequestIdGuard requestId(Driver());
                 if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
                 if (amount.type() == VTYPE_EMPTY) { SetError(CodeToInt("BAD_INPUT"), "Не передано суму операції"); return false; }
                 ClearError();
-                return Driver().StartPurchase(VariantToDouble(amount));
+                const bool started = Driver().StartPurchase(VariantToDouble(amount));
+                if (started) requestId.Release();
+                return started;
             } catch (const std::exception& e) {
                 SetError(-1, e.what());
                 REPORT_ERROR(std::string("Помилка НачатьОплату: ") + e.what());
@@ -484,12 +487,15 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
         Ret([this](VH amount, VH rrn) -> bool {
             try {
                 const OriginalRef fromSetter = TakeOriginalRef();
+                RequestIdGuard requestId(Driver());
                 if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
                 if (amount.type() == VTYPE_EMPTY) { SetError(CodeToInt("BAD_INPUT"), "Не передано суму операції"); return false; }
                 ClearError();
                 OriginalRef orig;
                 if (!ResolveOriginalRef(fromSetter, OriginalRef{ VariantToString(rrn), {}, {} }, orig)) return false;
-                return Driver().StartRefund(VariantToDouble(amount), orig);
+                const bool started = Driver().StartRefund(VariantToDouble(amount), orig);
+                if (started) requestId.Release();
+                return started;
             } catch (const std::exception& e) {
                 SetError(-1, e.what());
                 REPORT_ERROR(std::string("Помилка НачатьВозврат: ") + e.what());
@@ -511,7 +517,7 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
             return std::string("{}");
         }));
 
-    // Онлайн-статус термінала, -1..11. Живий ЛИШЕ під час операції; читання дешеве
+    // Онлайн-статус термінала; числа - за протоколом драйвера, -1 - ще не було. Живий ЛИШЕ під час операції; читання дешеве
     // (атомік), термінала не турбує — тож полінг розширенням безпечний.
     AddFunction(u"LastStatus", u"СтатусТерминала",
         Ret([this]() -> int { return Driver().LastStatus(); }));
@@ -524,7 +530,8 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
             }
         })));
 
-    // Доля перерваної операції. Читається БЕЗ мережі й у будь-якому стані зв'язку - саме
+    // Доля перерваної операції. Читається у будь-якому стані зв'язку (драйвер із з'єднанням на запит
+    // при цьому робить коротку мережеву спробу з'ясування) - саме
     // тому доступна одразу після Ложь від платіжного методу, коли потік 1С уже живий.
     // ІНВАРІАНТ (ecrprivatjson.md §7.0): НЕ чіпає lastError - ні ClearError(), ні SetError(). 1С читає
     // ПолучитьОшибку() і цей знімок у довільному порядку (integration-1c/ecr-privatjson.md §8); ClearError «за симетрією

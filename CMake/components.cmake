@@ -38,11 +38,14 @@ set(HEADER_FILES
     src/components/BpoFacadeBase.h
     src/drivers/IAcquiringDriver.h
     src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.h
+    src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.h
     src/components/AcquiringFacadeBase.h
     src/components/AcquiringBpo3004.h
     src/components/AcquiringBpo4000.h
     src/components/EcrPrivatBpo3004.h
     src/components/EcrPrivatBpo4000.h
+    src/components/EcrSsiBpo3004.h
+    src/components/EcrSsiBpo4000.h
     src/components/SimplyPRRODriverInfo.h
 )
 
@@ -69,11 +72,14 @@ set(SOURCE_FILES
     src/components/AddinLabelPrinter.cpp
     src/components/BpoFacadeBase.cpp
     src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.cpp
+    src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.cpp
     src/components/AcquiringFacadeBase.cpp
     src/components/AcquiringBpo3004.cpp
     src/components/AcquiringBpo4000.cpp
     src/components/EcrPrivatBpo3004.cpp
     src/components/EcrPrivatBpo4000.cpp
+    src/components/EcrSsiBpo3004.cpp
+    src/components/EcrSsiBpo4000.cpp
     src/components/SimplyPRRODriverInfo.cpp
 )
 
@@ -231,7 +237,7 @@ add_dependencies(driver_ecr_privatjson_component base_component spdlog nlohmann_
 
 ## @var acquiring_operation_component
 ## @brief Життєвий цикл фінансової операції (AcquiringOperation), спільний для драйверів еквайрингу.
-## @note Протоколу й транспорту не знає; у фінальну DLL поки не входить (лише selftest).
+## @note Протоколу й транспорту не знає; входить у фінальну DLL.
 add_library(acquiring_operation_component OBJECT
     src/drivers/AcquiringOperation.h
     src/drivers/AcquiringOperation.cpp
@@ -253,7 +259,7 @@ add_dependencies(acquiring_operation_component base_component spdlog nlohmann_js
 
 ## @var driver_ecr_ssijson_component
 ## @brief Драйвер SSI ECR JSON: кадрувальник, кодек, класифікатор, суми, чек, вердикт, зв'язок, хід операції.
-## @note Уся SSI-специфіка; у фінальну DLL поки не входить (лише selftest).
+## @note Уся SSI-специфіка; входить у фінальну DLL. Адаптер IAcquiringDriver - у ecr_ssi_bpo_facade_component.
 add_library(driver_ecr_ssijson_component OBJECT
     src/drivers/ecr_ssijson/SsiFramer.h
     src/drivers/ecr_ssijson/SsiFramer.cpp
@@ -436,6 +442,35 @@ target_compile_definitions(ecr_bpo_facade_component PRIVATE _WINDOWS UNICODE _UN
 add_dependencies(ecr_bpo_facade_component base_component spdlog nlohmann_json helpers_component
     driver_ecr_privatjson_component platform_component bpo_facade_component acquiring_facade_component)
 
+## @var ecr_ssi_bpo_facade_component
+## @brief БПО-фасади еквайрингу за протоколом SSI ECR JSON (ECRSSIBPO3004/4000) і адаптер
+##        EcrSsiJsonAcquiring (IAcquiringDriver над EcrSsiJsonDriver).
+## @details Окремою ціллю від адаптера в driver_ecr_ssijson_component: той лінкує ecr_ssijson_selftest
+##          без фасадної половини.
+add_library(ecr_ssi_bpo_facade_component OBJECT
+    src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.h
+    src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.cpp
+    src/components/EcrSsiBpo3004.h
+    src/components/EcrSsiBpo4000.h
+    src/components/EcrSsiBpo3004.cpp
+    src/components/EcrSsiBpo4000.cpp
+)
+set_target_properties(ecr_ssi_bpo_facade_component PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(ecr_ssi_bpo_facade_component PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src
+    ${SPDLOG_INCLUDE_DIR}
+    ${NLOHMANN_JSON_INCLUDE_DIR}
+)
+target_compile_definitions(ecr_ssi_bpo_facade_component PRIVATE _WINDOWS UNICODE _UNICODE)
+add_dependencies(ecr_ssi_bpo_facade_component base_component spdlog nlohmann_json helpers_component
+    driver_ecr_ssijson_component acquiring_operation_component platform_component bpo_facade_component
+    acquiring_facade_component)
+
 ## @var prro_driver_info_component
 ## @brief Опис драйвера ПРРО simplyConnect для карток драйвера 1С (SimplyPRRODriverInfo, issue #38).
 ##        Обладнання й БПО-фасаду немає — лише паспорт драйвера, тож від bpo_facade_component не залежить.
@@ -552,6 +587,9 @@ add_library(${TARGET} SHARED
     $<TARGET_OBJECTS:bpo_facade_component>
     $<TARGET_OBJECTS:acquiring_facade_component>
     $<TARGET_OBJECTS:ecr_bpo_facade_component>
+    $<TARGET_OBJECTS:acquiring_operation_component>
+    $<TARGET_OBJECTS:driver_ecr_ssijson_component>
+    $<TARGET_OBJECTS:ecr_ssi_bpo_facade_component>
     $<TARGET_OBJECTS:prro_driver_info_component>
     # $<TARGET_OBJECTS:ecrcommx_component>
     # $<TARGET_OBJECTS:posapi_component>
