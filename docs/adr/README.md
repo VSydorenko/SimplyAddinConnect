@@ -19,8 +19,8 @@
 | [0012](0012-one-facade-object-one-device.md) | Один об'єкт фасаду БПО = один пристрій (#33 — not planned) | accepted |
 | [0013](0013-duplicate-payment-guard-in-1c.md) | Захист від повторної оплати після 23/24 — на боці 1С | accepted |
 | [0014](0014-logging-on-spdlog.md) | Логування лишається на spdlog | accepted |
-| [0015](0015-ssi-connection-per-request.md) | Драйвер SSI відкриває з'єднання на запит, без фонового утримання | proposed |
-| [0016](0016-ssi-fate-by-transaction-uid.md) | Доля операції SSI — за номером операції каси; номер — `ИдентификаторЗапроса` | proposed |
-| [0017](0017-original-operation-references.md) | Повернення й скасування отримують усі вихідні реквізити | proposed |
-| [0018](0018-ssi-own-fate-shared-snapshot-shape.md) | Драйвер SSI має власну машину долі; спільна лише форма знімка | proposed |
+| [0015](0015-ssi-connection-per-request.md) | Драйвер SSI відкриває з'єднання на запит, без фонового утримання | accepted |
+| [0016](0016-ssi-fate-by-transaction-uid.md) | Доля операції SSI — за номером операції каси; номер — `ИдентификаторЗапроса` | accepted |
+| [0017](0017-original-operation-references.md) | Повернення й скасування отримують усі вихідні реквізити | accepted |
+| [0018](0018-ssi-own-fate-shared-snapshot-shape.md) | Драйвер SSI має власну машину долі; спільна лише форма знімка | accepted |
 | [0019](0019-ssi-protocol-description-and-field-records.md) | Опис протоколу SSI — власний, у публічному репо; документ SSI і сирі записи — поза ним | accepted |

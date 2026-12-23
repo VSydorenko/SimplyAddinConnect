@@ -1,6 +1,6 @@
 # ADR-0016: Доля операції SSI з'ясовується за номером операції каси; номер — `ИдентификаторЗапроса`
 
-Status: proposed
+Status: accepted 2026-12-23
 Decided by: architect
 Spec: docs/specs/2026-12-18-ssi-json-acquiring-design.md §5.3.3–§5.3.6
 
