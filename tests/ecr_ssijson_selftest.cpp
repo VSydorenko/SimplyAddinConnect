@@ -961,6 +961,19 @@ static void TestPurchase() {
     const ResultEnvelope env = rig.AwaitResult();
     CHECK(started && env.code == "CANCELLED_ON_TERMINAL" && NoRequisites(env.payload)
           && rig.emulator.Count("Interrupt") == 1, "О2: переривання з каси - один Interrupt");
+
+    // Відмова на Interrupt лишає термінал у S02: далі опитування йдуть у стані, де Interrupt дозволено.
+    Rig refused;
+    refused.emulator.SetStepMs(1000, 100);
+    refused.emulator.SetError("Interrupt", "E08");
+    const bool waiting = refused.driver.StartPurchase(1.0) && refused.AwaitStatus("S02");
+    refused.driver.CancelOperation();
+    const bool asked = WaitFor([&] { return refused.emulator.Count("Interrupt") >= 1; });
+    const int polls = refused.emulator.Count("GetStatus");
+    const bool polled = WaitFor([&] { return refused.emulator.Count("GetStatus") >= polls + 5; })
+        && refused.emulator.Status() == "S02";
+    CHECK(waiting && asked && polled && refused.AwaitResult().ok && refused.emulator.Count("Interrupt") == 1,
+          "О2: Interrupt - один на операцію, хоч S02 триває");
 }
 
 static void TestRefusedAndInput() {
@@ -1254,6 +1267,17 @@ static void TestMaturity() {
     const bool early = rig.emulator.Status() == "S00" && rig.Running();
     const ResultEnvelope env = rig.AwaitResult();
     CHECK(started && early && env.ok && rig.emulator.Count("Purchase") == 1, "О29: термінал ще в S00, потім веде операцію - OK");
+
+    // Відповіді на команду немає: сесія закрилась аж через тайм-аут, і дозрілість рахується звідти.
+    Rig silent(10);
+    silent.emulator.SetSilent("Purchase", true);
+    silent.emulator.SetStartDelayMs(silent.timings.link.replyMs + silent.timings.maturityMs / 2);
+    const bool lost = silent.driver.StartPurchase(1.0)
+        && WaitFor([&] { return silent.emulator.Count("GetLastResult") >= 1; });
+    const bool beforeStart = silent.emulator.Status() == "S00" && silent.Running();
+    const ResultEnvelope paid = silent.AwaitResult();
+    CHECK(lost && beforeStart && paid.ok && silent.emulator.Count("Purchase") == 1,
+          "О29: команда без відповіді - дозрілість від закриття її сесії: OK, не NOT_FOUND");
 }
 
 static void TestUnusableAnswers() {
