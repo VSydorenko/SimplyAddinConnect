@@ -60,6 +60,7 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
         Ret([this, fillTail, fillAmount](VH deviceId, VH, VH, VH amount,
                                          VH cardNo, VH receiptNo, VH rrn,
                                          VH authCode, VH slip) -> bool {
+            TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
             // НомерМерчанта і РеквизитыКартыQR приймаємо (розкладка цієї ревізії
             // того вимагає), але драйверу не передаємо: номер мерчанта — налаштування
@@ -78,9 +79,12 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
         Ret([this, fillTail, fillAmount](VH deviceId, VH, VH, VH amount,
                                          VH cardNo, VH receiptNo, VH rrn,
                                          VH authCode, VH slip) -> bool {
+            const OriginalRef fromSetter = TakeOriginalRef();
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
-            const std::string originalRrn = VariantToString(rrn);
-            const ResultEnvelope env = RunRefund(VariantToDouble(amount), originalRrn);
+            OriginalRef orig;
+            if (!ResolveOriginalRef(fromSetter, OriginalRef{ VariantToString(rrn), VariantToString(authCode),
+                                                             VariantToString(receiptNo) }, orig)) return false;
+            const ResultEnvelope env = RunRefund(VariantToDouble(amount), orig);
             if (!MapEnvToBool(env)) return false;
             fillAmount(env, amount);
             fillTail(env, cardNo, receiptNo, rrn, authCode, slip);
@@ -99,6 +103,7 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
         Ret([this, fillTail, fillAmount](VH deviceId, VH, VH, VH amount,
                                          VH originalAmount, VH cardNo, VH receiptNo,
                                          VH rrn, VH authCode, VH slip) -> bool {
+            const OriginalRef fromSetter = TakeOriginalRef();
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
 
             // Часткове скасування дозволено лише коли драйвер його задекларував.
@@ -110,7 +115,10 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
                 return MapEnvToBool(Unsupported("Часткове скасування"));
             }
 
-            const ResultEnvelope env = RunVoid(VariantToDouble(amount), VariantToString(rrn));
+            OriginalRef orig;
+            if (!ResolveOriginalRef(fromSetter, OriginalRef{ VariantToString(rrn), VariantToString(authCode),
+                                                             VariantToString(receiptNo) }, orig)) return false;
+            const ResultEnvelope env = RunVoid(VariantToDouble(amount), orig);
             if (!MapEnvToBool(env)) return false;
             fillAmount(env, amount);
             fillTail(env, cardNo, receiptNo, rrn, authCode, slip);
@@ -133,6 +141,7 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
     // відсіє виклик раніше. Метод усе одно зареєстровано — вимога ІТС §1.3.
     AddFunction(u"PayByPaymentCardWithCashWithdrawal", u"ОплатитьПлатежнойКартойCВыдачейНаличных",
         Ret([this](VH deviceId, VH, VH, VH, VH, VH, VH, VH, VH, VH) -> bool {
+            TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
             return MapEnvToBool(Unsupported("ОплатитьПлатежнойКартойCВыдачейНаличных"));
         }),

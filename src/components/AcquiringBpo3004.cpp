@@ -61,6 +61,7 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
     AddFunction(u"PayByPaymentCard", u"ОплатитьПлатежнойКартой",
         Ret([this, fillOut](VH deviceId, VH cardNo, VH amount, VH receiptNo,
                             VH rrn, VH authCode, VH slip) -> bool {
+            TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
             const ResultEnvelope env = RunPurchase(VariantToDouble(amount));
             if (!MapEnvToBool(env)) return false;
@@ -72,11 +73,14 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
     AddFunction(u"ReturnPaymentByPaymentCard", u"ВернутьПлатежПоПлатежнойКарте",
         Ret([this, fillOut](VH deviceId, VH cardNo, VH amount, VH receiptNo,
                             VH rrn, VH authCode, VH slip) -> bool {
+            const OriginalRef fromSetter = TakeOriginalRef();
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
-            // Повернення робиться за RRN вихідної операції — він приходить у
-            // СсылочныйНомер і на цій позиції ж повертається новим значенням.
-            const std::string originalRrn = VariantToString(rrn);
-            const ResultEnvelope env = RunRefund(VariantToDouble(amount), originalRrn);
+            // Вхідні НомерЧека/СсылочныйНомер/КодАвторизации - реквізити ВИХІДНОЇ операції; на тих
+            // самих позиціях повертаються реквізити нової.
+            OriginalRef orig;
+            if (!ResolveOriginalRef(fromSetter, OriginalRef{ VariantToString(rrn), VariantToString(authCode),
+                                                             VariantToString(receiptNo) }, orig)) return false;
+            const ResultEnvelope env = RunRefund(VariantToDouble(amount), orig);
             if (!MapEnvToBool(env)) return false;
             fillOut(env, cardNo, amount, receiptNo, rrn, authCode, slip);
             return true;
@@ -96,8 +100,12 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
     AddFunction(u"CancelPaymentByPaymentCard", u"ОтменитьПлатежПоПлатежнойКарте",
         Ret([this, fillOut](VH deviceId, VH cardNo, VH amount, VH receiptNo,
                             VH rrn, VH authCode, VH slip) -> bool {
+            const OriginalRef fromSetter = TakeOriginalRef();
             if (!CheckDeviceId(VariantToString(deviceId))) return false;
-            const ResultEnvelope env = RunVoid(VariantToDouble(amount), VariantToString(rrn));
+            OriginalRef orig;
+            if (!ResolveOriginalRef(fromSetter, OriginalRef{ VariantToString(rrn), VariantToString(authCode),
+                                                             VariantToString(receiptNo) }, orig)) return false;
+            const ResultEnvelope env = RunVoid(VariantToDouble(amount), orig);
             if (!MapEnvToBool(env)) return false;
             fillOut(env, cardNo, amount, receiptNo, rrn, authCode, slip);
             return true;

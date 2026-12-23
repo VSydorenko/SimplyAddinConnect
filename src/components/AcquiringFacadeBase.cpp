@@ -2,6 +2,7 @@
 #include "AcquiringFacadeBase.h"
 #include "../helpers/ServiceTools.h"
 #include "../platform/MoneyFormat.h"
+#include <utility>
 
 AcquiringFacadeBase::AcquiringFacadeBase() = default;
 
@@ -106,9 +107,9 @@ ResultEnvelope AcquiringFacadeBase::RunPurchase(double amount) {
     }
 }
 
-ResultEnvelope AcquiringFacadeBase::RunRefund(double amount, const std::string& rrn) {
+ResultEnvelope AcquiringFacadeBase::RunRefund(double amount, const OriginalRef& orig) {
     try {
-        ResultEnvelope env = Driver().Refund(amount, rrn);
+        ResultEnvelope env = Driver().Refund(amount, orig);
         if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
         // Часткове повернення протоколом не описане; скасовувати повернення не можна - 23
         // (docs/architecture/bpo-contract.md §4.3). Сюди ж приходить відкат «Отмена» -> Refund (RunVoid), тож обидва
@@ -131,9 +132,9 @@ ResultEnvelope AcquiringFacadeBase::RunRefund(double amount, const std::string& 
     }
 }
 
-ResultEnvelope AcquiringFacadeBase::RunVoid(double amount, const std::string& rrn) {
+ResultEnvelope AcquiringFacadeBase::RunVoid(double amount, const OriginalRef& orig) {
     // Є власна операція скасування — вона й правильна.
-    ResultEnvelope env = Driver().Void(amount, rrn);
+    ResultEnvelope env = Driver().Void(amount, orig);
     // ⚠️⚠️ ВІДКАТ НА ПОВЕРНЕННЯ — ТІЛЬКИ при UNSUPPORTED. Це про гроші.
     // TIMEOUT/DISCONNECTED/DESYNC/SEND_FAILED означають «НЕВІДОМО, чи виконалось»:
     // термінал МІГ скасувати операцію, а ми просто не отримали відповіді. Відкат на
@@ -144,11 +145,45 @@ ResultEnvelope AcquiringFacadeBase::RunVoid(double amount, const std::string& rr
 
     if (!VoidAsRefundEnabled())
         return Unsupported("ОтменитьПлатежПоПлатежнойКарте");
-    if (rrn.empty())
+    // Скасування посилається на конкретну оплату: без RRN повернення пішло б «ні за чим».
+    if (orig.rrn.empty())
         return ResultEnvelope::Fail("BAD_INPUT",
             "Скасування виконується поверненням за RRN, але СсылочныйНомер порожній");
-    REPORT_INFO("Скасування виконується поверненням за RRN " + rrn + " (VoidAsRefund)");
-    return RunRefund(amount, rrn);
+    REPORT_INFO("Скасування виконується поверненням (VoidAsRefund), RRN " + orig.rrn);
+    return RunRefund(amount, orig);
+}
+
+// ---------------------------- вихідні реквізити ----------------------------
+
+OriginalRef AcquiringFacadeBase::TakeOriginalRef() {
+    return std::exchange(pendingOriginalRef_, OriginalRef{});
+}
+
+bool AcquiringFacadeBase::ResolveOriginalRef(const OriginalRef& fromSetter, OriginalRef fromCommand, OriginalRef& out) {
+    // Порівняння без крайніх пробілів: доповнений пробілами рядок 1С - не суперечність.
+    auto trim = [](const std::string& s) {
+        const auto b = s.find_first_not_of(" \t\r\n");
+        return b == std::string::npos ? std::string() : s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
+    };
+    std::string conflict;
+    auto merge = [&](const std::string& setter, std::string& command, const char* name) {
+        const std::string s = trim(setter), c = trim(command);
+        if (s.empty()) return;
+        if (c.empty()) { command = s; return; }
+        if (s != c && conflict.empty()) conflict = name;
+    };
+    merge(fromSetter.rrn, fromCommand.rrn, "СсылочныйНомер");
+    merge(fromSetter.approvalCode, fromCommand.approvalCode, "КодАвторизации");
+    merge(fromSetter.invoiceNumber, fromCommand.invoiceNumber, "НомерЧека");
+    if (!conflict.empty()) {
+        // Команда до драйвера не дійде, тож її ИдентификаторЗапроса гасимо тут (ADR-0007).
+        Driver().SetRequestId(std::string());
+        SetErrorFromEnv(ResultEnvelope::Fail("BAD_INPUT",
+            "Реквізити вихідної операції суперечать: " + conflict + " команди не збігається з переданим касою"));
+        return false;
+    }
+    out = std::move(fromCommand);
+    return true;
 }
 
 ResultEnvelope AcquiringFacadeBase::RunEmergencyVoid() {
@@ -430,7 +465,9 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
     AddFunction(u"StartPurchase", u"НачатьОплату",
         Ret([this](VH amount) -> bool {
             try {
+                TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
                 if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
+                if (amount.type() == VTYPE_EMPTY) { SetError(CodeToInt("BAD_INPUT"), "Не передано суму операції"); return false; }
                 ClearError();
                 return Driver().StartPurchase(VariantToDouble(amount));
             } catch (const std::exception& e) {
@@ -439,22 +476,28 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
                 return false;
             }
         }),
-        std::vector<ParamSpec>{ ParamSpec{ u"Amount", u"Сумма", true, {} } });
+        // Обов'язковість НЕ на ParamSpec: порожній required-параметр ядро відбиває ще до хендлера
+        // (AddInNative::ValidateParams), і значення сеттера реквізитів дожило б до чужої команди.
+        std::vector<ParamSpec>{ ParamSpec{ u"Amount", u"Сумма", false, {} } });
 
     AddFunction(u"StartRefund", u"НачатьВозврат",
         Ret([this](VH amount, VH rrn) -> bool {
             try {
+                const OriginalRef fromSetter = TakeOriginalRef();
                 if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
+                if (amount.type() == VTYPE_EMPTY) { SetError(CodeToInt("BAD_INPUT"), "Не передано суму операції"); return false; }
                 ClearError();
-                return Driver().StartRefund(VariantToDouble(amount), VariantToString(rrn));
+                OriginalRef orig;
+                if (!ResolveOriginalRef(fromSetter, OriginalRef{ VariantToString(rrn), {}, {} }, orig)) return false;
+                return Driver().StartRefund(VariantToDouble(amount), orig);
             } catch (const std::exception& e) {
                 SetError(-1, e.what());
                 REPORT_ERROR(std::string("Помилка НачатьВозврат: ") + e.what());
                 return false;
             }
         }),
-        std::vector<ParamSpec>{ ParamSpec{ u"Amount", u"Сумма", true, {} },
-                                ParamSpec{ u"RRN", u"СсылочныйНомер", true, {} } });
+        std::vector<ParamSpec>{ ParamSpec{ u"Amount", u"Сумма", false, {} },   // не required - як у НачатьОплату
+                                ParamSpec{ u"RRN", u"СсылочныйНомер", false, {} } });
 
     // 0 Idle, 1 Running, 2 Interrupting, 3 Done, 4 Error
     AddFunction(u"OperationState", u"СостояниеОперации",
@@ -509,4 +552,33 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
             }
         })),
         std::vector<ParamSpec>{ ParamSpec{ u"Id", u"ИдентификаторЗапроса", /*required*/true, {} } });
+
+    // Вихідні реквізити повернення й скасування (ADR-0017). Окремий канал потрібен тому, що штатний БПО
+    // код авторизації у команду повернення не кладе. Ложь - JSON не прийнято, попереднє значення теж
+    // скинуто: краща відмова драйвера, ніж реквізити чужої операції. lastError НЕ чіпає, як і сеттер вище.
+    AddFunction(u"SetOriginalRef", u"УстановитьРеквизитыИсходнойОперации",
+        Ret([this](VH json) -> bool {
+            pendingOriginalRef_ = OriginalRef{};
+            try {
+                const nlohmann::json j = nlohmann::json::parse(VariantToString(json));
+                if (!j.is_object()) throw std::invalid_argument("очікується об'єкт JSON");
+                // Лише рядки: число втратило б провідні нулі.
+                auto field = [&j](const char* key) {
+                    const auto it = j.find(key);
+                    if (it == j.end() || it->is_null()) return std::string();
+                    if (!it->is_string()) throw std::invalid_argument(std::string("поле ") + key + " має бути рядком");
+                    return it->get<std::string>();
+                };
+                OriginalRef ref;
+                ref.rrn = field("rrn");
+                ref.approvalCode = field("approvalCode");
+                ref.invoiceNumber = field("invoiceNumber");
+                pendingOriginalRef_ = std::move(ref);
+                return true;
+            } catch (const std::exception& e) {
+                REPORT_WARN(std::string("УстановитьРеквизитыИсходнойОперации: JSON не прийнято: ") + e.what());
+                return false;
+            }
+        }),
+        std::vector<ParamSpec>{ ParamSpec{ u"JSON", u"РеквизитыJSON", /*required*/false, {} } });   // порожній теж мусить скинути попереднє значення
 }

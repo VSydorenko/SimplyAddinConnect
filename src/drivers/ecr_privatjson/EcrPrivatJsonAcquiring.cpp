@@ -253,8 +253,8 @@ ResultEnvelope EcrPrivatJsonAcquiring::Purchase(double amount) {
     }
 }
 
-ResultEnvelope EcrPrivatJsonAcquiring::Refund(double amount, const std::string& rrn) {
-    try { return drv_.Refund(MoneyToString(amount), rrn, MerchantExtra()); }
+ResultEnvelope EcrPrivatJsonAcquiring::Refund(double amount, const OriginalRef& orig) {
+    try { return drv_.Refund(MoneyToString(amount), orig.rrn, MerchantExtra()); }
     catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка Refund: ") + e.what());
         return ResultEnvelope::Fail("EXCEPTION", e.what());
@@ -289,8 +289,8 @@ ResultEnvelope EcrPrivatJsonAcquiring::Audit() {
 bool EcrPrivatJsonAcquiring::StartPurchase(double amount) {
     return drv_.StartPurchase(MoneyToString(amount), MerchantExtra());
 }
-bool EcrPrivatJsonAcquiring::StartRefund(double amount, const std::string& rrn) {
-    return drv_.StartRefund(MoneyToString(amount), rrn, MerchantExtra());
+bool EcrPrivatJsonAcquiring::StartRefund(double amount, const OriginalRef& orig) {
+    return drv_.StartRefund(MoneyToString(amount), orig.rrn, MerchantExtra());
 }
 int  EcrPrivatJsonAcquiring::OperationState() const { return static_cast<int>(drv_.OperationState()); }
 bool EcrPrivatJsonAcquiring::TryGetOperationResult(ResultEnvelope& out) const {

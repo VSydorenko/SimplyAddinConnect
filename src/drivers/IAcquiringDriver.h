@@ -20,6 +20,15 @@ struct AcquiringCapabilities {
     bool listCardTransactions = false;
 };
 
+/// Реквізити ВИХІДНОЇ операції, на яку посилається повернення чи скасування (ADR-0017).
+/// Рядки - як прийшли від 1С; порожній = не передано. Який із них обов'язковий для
+/// повернення чи скасування, знає протокол, тож перевіряє це драйвер.
+struct OriginalRef {
+    std::string rrn;            ///< СсылочныйНомер
+    std::string approvalCode;   ///< КодАвторизации
+    std::string invoiceNumber;  ///< НомерЧека - номер чека ТЕРМІНАЛА
+};
+
 /// Чесна відмова у формі, якої вимагає ІТС §1.3: в описі помилки має бути прямо
 /// сказано, що функція обладнанням не підтримується.
 inline ResultEnvelope AcquiringUnsupported(const std::string& method) {
@@ -104,12 +113,12 @@ public:
     virtual ResultEnvelope Purchase(double amount) {
         (void)amount; return AcquiringUnsupported("Оплата");
     }
-    virtual ResultEnvelope Refund(double amount, const std::string& rrn) {
-        (void)amount; (void)rrn; return AcquiringUnsupported("Повернення");
+    virtual ResultEnvelope Refund(double amount, const OriginalRef& orig) {
+        (void)amount; (void)orig; return AcquiringUnsupported("Повернення");
     }
     /// Власна операція скасування протоколу. Немає — фасад піде шляхом VoidAsRefund.
-    virtual ResultEnvelope Void(double amount, const std::string& rrn) {
-        (void)amount; (void)rrn; return AcquiringUnsupported("Скасування");
+    virtual ResultEnvelope Void(double amount, const OriginalRef& orig) {
+        (void)amount; (void)orig; return AcquiringUnsupported("Скасування");
     }
     /// Скасування операції за номером чека термінала (invoiceNumber). Потрібне фасаду, щоб
     /// скасувати часткове схвалення: протокол ПриватБанку вимагає для цього саме такий метод.
@@ -122,8 +131,8 @@ public:
 
     // ---- асинхронне розширення (не БПО; його бере розширення 1С із точки РМК) ----
     virtual bool StartPurchase(double amount) { (void)amount; return false; }
-    virtual bool StartRefund(double amount, const std::string& rrn) {
-        (void)amount; (void)rrn; return false;
+    virtual bool StartRefund(double amount, const OriginalRef& orig) {
+        (void)amount; (void)orig; return false;
     }
     /// 0 Idle, 1 Running, 2 Interrupting, 3 Done, 4 Error (значення JobState).
     virtual int  OperationState() const { return 0; }

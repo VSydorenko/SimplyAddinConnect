@@ -33,7 +33,8 @@ public:
     static std::vector<std::string> MasksFromPayload(const nlohmann::json& payload);
 
     ResultEnvelope Purchase(double amount) override;
-    ResultEnvelope Refund(double amount, const std::string& rrn) override;
+    /// На дріт іде лише orig.rrn. Порожній теж: протокол §5.2 його обов'язковим не називає.
+    ResultEnvelope Refund(double amount, const OriginalRef& orig) override;
     ResultEnvelope CancelByReceipt(const std::string& invoiceNumber) override;   ///< -> Withdrawal драйвера
     ResultEnvelope DayTotals() override;
     ResultEnvelope Audit() override;
@@ -41,7 +42,7 @@ public:
     // працює дефолтна чесна відмова (скасування фасад робить поверненням за RRN).
 
     bool StartPurchase(double amount) override;
-    bool StartRefund(double amount, const std::string& rrn) override;
+    bool StartRefund(double amount, const OriginalRef& orig) override;
     int  OperationState() const override;
     bool TryGetOperationResult(ResultEnvelope& out) const override;
     int  LastStatus() const override;
