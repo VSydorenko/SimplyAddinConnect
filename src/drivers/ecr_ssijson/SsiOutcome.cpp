@@ -406,7 +406,9 @@ AcquiringOutcome SsiOutcomeOf(const AcquiringIntent& intent, const SsiResponse& 
         env.payload["approvedAmount"] = env.payload["amount"];
         env.payload["requestedAmount"] = intent.amount;
     }
-    return AcquiringOutcome::Known(std::move(env));
+    // Однозначна відмова грошей не рухала: непрочитана, вона нової команди не зупиняє.
+    if (!v.success && !v.protocolViolation) return AcquiringOutcome::Known(std::move(env));
+    return AcquiringOutcome::Known(std::move(env), MakeResolution(record, v));
 }
 
 AcquiringResolution SsiResolutionOf(const AcquiringIntent& intent, const SsiResponse& record,

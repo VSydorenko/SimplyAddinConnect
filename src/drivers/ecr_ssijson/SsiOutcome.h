@@ -55,6 +55,7 @@ SsiSearchVerdict SsiJudgeSearch(const AcquiringIntent& intent, const SsiAskResul
 bool SsiIsSuccess(const SsiResponse& record);
 
 /// Свій запис -> результат команди: відомий або «доля невідома» з фактами. record мусить бути Own.
+/// Відомий успіх і відмова з protocolViolation теж несуть розв'язку: гроші рухались або могли рухатись.
 /// receiptText - порожній, якщо чек не наш. ack - відповідь на команду: без Accepted часткове схвалення не доведено.
 AcquiringOutcome SsiOutcomeOf(const AcquiringIntent& intent, const SsiResponse& record,
                               SsiAck ack, const std::string& receiptText);
