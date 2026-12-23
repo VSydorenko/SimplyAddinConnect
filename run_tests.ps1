@@ -64,6 +64,7 @@ $NativeHostExe= Join-Path $BinRelease "native_host$ArchSuffix.exe"
 $CoreSelftestExe = Join-Path $BinRelease ("core_selftest" + $ArchSuffix + ".exe")
 $WireSelftestExe = Join-Path $BinRelease ("wire_selftest" + $ArchSuffix + ".exe")
 $EcrSelftestExe  = Join-Path $BinRelease ("ecr_privatjson_selftest" + $ArchSuffix + ".exe")
+$SsiSelftestExe  = Join-Path $BinRelease ("ecr_ssijson_selftest" + $ArchSuffix + ".exe")
 $EcrNativeHostExe= Join-Path $BinRelease ("ecr_native_host" + $ArchSuffix + ".exe")
 $LabelSelftestExe = Join-Path $BinRelease ("label_printer_selftest" + $ArchSuffix + ".exe")
 $LabelNativeHostExe = Join-Path $BinRelease ("label_native_host" + $ArchSuffix + ".exe")
@@ -398,6 +399,33 @@ else {
     else {
         $fails = ($txt -split "`n" | Where-Object { $_ -match '\[FAIL\]' }) -join ' | '
         Add-Result 'L0.7' 'ecr_privatjson_selftest' 'FAIL' "exit=$($p.ExitCode) $fails"
+    }
+    Remove-Item $outF, "$outF.err" -ErrorAction SilentlyContinue
+}
+
+# =====================================================================
+# ЕТАП 0.8 (L0.8): ecr_ssijson_selftest — кадрувальник, кодек, класифікатор, суми
+# й чек SSI JSON на фікстурах tests/data/ssi. Не залежить від UAPKI. Критерій — exit-код 0.
+# =====================================================================
+Section 'ЕТАП 0.8 (L0.8): ecr_ssijson_selftest кодека SSI JSON'
+
+if (-not (Test-Path $SsiSelftestExe)) {
+    Add-Result 'L0.8' 'ecr_ssijson_selftest' 'FAIL' `
+        "немає ecr_ssijson_selftest.exe: $SsiSelftestExe — зберіть з -WithTests (збирається завжди при BUILD_TESTS=ON, без UAPKI)"
+}
+else {
+    $outF = Join-Path ([System.IO.Path]::GetTempPath()) ("ssi_selftest_" + [guid]::NewGuid().ToString('N').Substring(0,6) + '.out')
+    $p = Start-Process -FilePath $SsiSelftestExe `
+            -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outF -RedirectStandardError "$outF.err"
+    $txt = ''
+    if (Test-Path $outF) { $txt = Get-Content -Raw $outF }
+    if ($p.ExitCode -eq 0) {
+        $nPassLines = ([regex]::Matches($txt, '\[PASS\]')).Count
+        Add-Result 'L0.8' 'ecr_ssijson_selftest' 'PASS' "усі CHECK пройшли (PASS: $nPassLines)"
+    }
+    else {
+        $fails = ($txt -split "`n" | Where-Object { $_ -match '\[FAIL\]' }) -join ' | '
+        Add-Result 'L0.8' 'ecr_ssijson_selftest' 'FAIL' "exit=$($p.ExitCode) $fails"
     }
     Remove-Item $outF, "$outF.err" -ErrorAction SilentlyContinue
 }

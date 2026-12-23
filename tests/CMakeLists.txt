@@ -110,6 +110,33 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
+# ecr_ssijson_selftest — кадрувальник/кодек/класифікатор/суми/чек SSI JSON на фікстурах
+# tests/data/ssi (без UAPKI, без мережі).
+# ---------------------------------------------------------------------------
+add_executable(ecr_ssijson_selftest ecr_ssijson_selftest.cpp
+    $<TARGET_OBJECTS:driver_ecr_ssijson_component>
+    $<TARGET_OBJECTS:helpers_component>
+    $<TARGET_OBJECTS:base_component>
+)
+set_target_properties(ecr_ssijson_selftest PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    OUTPUT_NAME "ecr_ssijson_selftest${_TEST_ARCH_SUFFIX}"
+)
+target_include_directories(ecr_ssijson_selftest PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src
+    ${SPDLOG_INCLUDE_DIR}
+    ${NLOHMANN_JSON_INCLUDE_DIR}
+)
+target_compile_definitions(ecr_ssijson_selftest PRIVATE _WINDOWS UNICODE _UNICODE
+    SSI_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/ssi")
+target_link_libraries(ecr_ssijson_selftest PRIVATE spdlog::spdlog)
+if(MSVC)
+    target_compile_options(ecr_ssijson_selftest PRIVATE /utf-8)
+endif()
+
+# ---------------------------------------------------------------------------
 # label_printer_selftest — L-p1-харнес драйвера LabelPrinter (ZPL, без UAPKI).
 # Одиниці/^GF-енкодер/штрихкоди/растр GDI+/генератор/XML-адаптер/драйвер (batch SM,
 # concurrency) + transport-e2e проти LabelEmulator + смоук БПО-фасаду AddinLabelPrinter.
