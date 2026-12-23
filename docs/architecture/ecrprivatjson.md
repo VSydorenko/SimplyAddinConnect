@@ -850,7 +850,8 @@ if (!IsReady()) { EnsureRecoveryRunning(); return Fail("RECONNECTING", …); } /
   йде — `{}`; без асинхронного результату — останній результат синхронної команди (`lastResultJson_`, спершу
   порожній рядок).
 - **Межа 1С:** виняток C++ межу 1С не перетинає. Виняток усередині команди ловить клас і віддає конверт
-  `EXCEPTION` (§6.5) без `AddError`; виняток поза нею ловить метод фасаду — `REPORT_ERROR` (лог + `AddError`).
+  `EXCEPTION` (§6.5) з рядком у журналі; виняток поза нею ловить метод фасаду. Синхронна команда в обох випадках
+  повідомляє 1С: `runSync` на конверт `EXCEPTION` кличе `REPORT_ERROR` (лог + `AddError`).
 - `EnableLogging`/`ИспользоватьЛогирование` — успадкований (реєструвати не треба); у деструкторі —
   `driver_.Disconnect()` + `ServiceTools::DisableComponentLogging(this)`.
 
