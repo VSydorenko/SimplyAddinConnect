@@ -287,11 +287,12 @@ static void TestSsiFacade(GetClassObjectPtr create, DestroyObjectPtr destroy, in
     check(d.Disconnect(), "Отключить");
 }
 
-/// Отключить під час перепідключення мусить закрити драйвер, хоч каналу немає (§5.4.1).
+/// Отключить під час перепідключення мусить закрити драйвер, хоч каналу немає (§5.4.1). Далі - Подключить,
+/// поки термінал ще веде ту саму операцію.
 static void TestSsiDisconnectWhileOffline(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     SsiTerminalEmulator emu;
     CHECK(emu.Start(), "L3-ssi-off: емулятор стартував");
-    emu.SetOutcome(SsiTerminalEmulator::Outcome::StayInBank);
+    emu.SetStepMs(100, 25000);   // банк відповідає вже після повторного Подключить
     const auto device = SsiDevice(create, destroy, 4000, emu.Port());
     CHECK(device->Created() && device->Connect(), "L3-ssi-off: Подключить");
     if (!device->Created()) return;
@@ -309,6 +310,21 @@ static void TestSsiDisconnectWhileOffline(GetClassObjectPtr create, DestroyObjec
     CHECK(closed && took < std::chrono::seconds(15), "L3-ssi-off: Отключить не чекає 60 с");
     CHECK(outcome.value("state", std::string{}) == "pending" && outcome.value("reason", std::string{}) == "STOPPED",
           "L3-ssi-off: доля «очікує», причина STOPPED");
+
+    emu.SetOnline(true);
+    emu.SetError("GetMerchantListDetailed", "E06");
+    std::string text;
+    const bool reopened = device->Connect();
+    const long code = device->Error(&text);
+    CHECK(emu.Status() == "S04" && !reopened && code == 2 && text.find("Термінал зайнятий") != std::string::npos,
+          "L3-ssi-off: Подключить під час операції, E06 -> 2, «Термінал зайнятий»");
+    CHECK(device->Outcome().value("state", std::string{}) == "pending", "L3-ssi-off: після відмови доля далі «очікує»");
+    emu.SetError("GetMerchantListDetailed", "");
+    CHECK(WaitFor(40000, [&] { return emu.Status() == "S00"; }), "L3-ssi-off: операція на терміналі скінчилась");
+    CHECK(device->Connect(), "L3-ssi-off: наступний Подключить");
+    CHECK(WaitFor(15000, [&] { return device->Outcome().value("state", std::string{}) == "resolved"; })
+              && device->Outcome().value("factsCode", std::string{}) == "OK" && emu.Count("Purchase") == 1,
+          "L3-ssi-off: долю з'ясовано, OK; оплата на дроті одна");
 }
 
 /// Термінал зник назавжди -> 17 після 60 с. Час справжній, тож сценарій один на обидва класи.
