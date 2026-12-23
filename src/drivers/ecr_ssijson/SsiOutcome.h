@@ -33,7 +33,7 @@ enum class SsiLookup {
 };
 struct SsiLookupVerdict {
     SsiLookup   kind = SsiLookup::NoAnswer;
-    std::string code;   ///< лише для Unusable: код термінала або BAD_RESPONSE
+    std::string code;   ///< лише для Unusable: код термінала (E і дві цифри) або BAD_RESPONSE
 };
 SsiLookupVerdict SsiClassifyLookup(const AcquiringIntent& intent, const SsiAskResult& reply);
 

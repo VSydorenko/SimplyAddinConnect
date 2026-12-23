@@ -5,7 +5,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -43,6 +42,10 @@ public:
     /// Чекає активну операцію; перепідключення, з'ясування й очікування звіту перериває (§5.3.10 п. 8).
     void Close();
     bool IsReady() const;   ///< останній запит дістав відповідь
+    /// Канал відкрито або слот зайнятий: під час перепідключення каналу немає, а Close потрібен (§5.4.1).
+    bool HasSomethingToClose() const;
+    /// Ключ цілі, за яким Open відрізняє інший термінал.
+    static std::string TargetKeyOf(const std::string& host, int port);
 
     /// Мерчант наступних команд; з ним же знімок звіряє merchantCheck.
     void SetMerchant(const std::string& merchantId);
@@ -91,12 +94,13 @@ private:
         const AcquiringContext& ctx;
         Clock::time_point deadline;
         Clock::time_point silentUntil;   ///< рухає кожна відповідь
-        bool single = false;             ///< одна спроба: після запиту без відповіді далі не йти, зупинка перериває завжди
+        bool breakable = false;          ///< зупинка перериває й на живому зв'язку: з'ясування і очікування звіту
+        bool single = false;             ///< одна спроба: після запиту без відповіді далі не йти
         Clock::time_point reopenUntil{}; ///< лише single: пізніше сесії не перевідкривати - з'єднання вийшло б за межу гейта
         bool answered = true;            ///< останній запит дістав відповідь, хоч би й непридатну
         int LeftMs() const;
-        /// Операцію, що отримує відповіді, зупинка не перериває.
-        bool Stopped() const { return ctx.StopRequested() && (single || !answered); }
+        /// Фінансову операцію, що отримує відповіді, зупинка не перериває.
+        bool Stopped() const { return ctx.StopRequested() && (breakable || !answered); }
     };
 
     /// Підсумок одного пошуку запису.
@@ -115,6 +119,7 @@ private:
     std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query, const AcquiringContext& ctx) override;
     AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
     std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
+    void OnResultDropped(const ResultEnvelope& envelope) override;
 
     AcquiringIntent MakeIntent(const char* method, double amount, const OriginalRef& orig = {}) const;
     std::string Merchant() const;
@@ -134,34 +139,34 @@ private:
 
     // Звичайні команди
     /// Запит наявною чи новою сесією. nullopt - з'єднання немає, нічого не надіслано.
-    std::optional<SsiAskResult> SendPlain(const std::string& method, const nlohmann::ordered_json& params = nullptr,
-                                          int limitMs = SsiLink::kNoLimit);
+    std::optional<SsiAskResult> SendPlain(const std::string& method, const nlohmann::ordered_json& params = nullptr);
     /// Запит, що сам є командою. nullopt - у response відповідь без помилки, інакше конверт невдачі.
     std::optional<ResultEnvelope> AskPlain(const std::string& method, SsiResponse& response);
     /// Стан перед командою звіту. nullopt - можна слати.
-    std::optional<ResultEnvelope> RefuseReport(bool zReport);
+    std::optional<ResultEnvelope> RefuseReport();
     nlohmann::ordered_json ReportParams() const;
-    /// Чекати після команди звіту, доки в S00 не спрацює done. false - ліміт вичерпано, термінал не відповідає
-    /// довше за offlineMs або пристрій закривають.
-    bool PollIdle(int limitMs, const std::function<bool(int leftMs)>& done);
-    /// Підсумок команди звіту: failure - команди не прийнято, не надіслано або на неї не відповіли.
+    /// Підсумок команди звіту: failure - команди не прийнято, не надіслано, на неї не відповіли або новий звіт
+    /// прийшов з помилкою.
     struct ReportRun {
         std::optional<ResultEnvelope> failure;
         bool maybeSent = false;   ///< лише за failure: команда могла дійти
-        std::optional<nlohmann::ordered_json> report;   ///< остання прочитана відповідь GetLastReport
+        /// Остання відповідь GetLastReport; порожньо, якщо вона з помилкою або це звіт іншого типу.
+        std::optional<nlohmann::ordered_json> report;
         bool changed = false;     ///< report - новий, а не той, що був до команди
     };
-    ReportRun RunReport(const char* method, int limitMs);
-    ResultEnvelope RunAudit();
-    ResultEnvelope RunZReport();
+    ReportRun RunReport(const AcquiringContext& ctx, const char* method, int limitMs);
+    /// Чекати нового звіту: не довше limitMs, не довше offlineMs без відповіді й доки пристрій не закривають.
+    void AwaitReport(const AcquiringContext& ctx, const char* method, int limitMs, const SsiResponse& before,
+                     ReportRun& run);
+    ResultEnvelope RunAudit(const AcquiringContext& ctx);
+    ResultEnvelope RunZReport(const AcquiringContext& ctx);
 
     const EcrSsiTimings timings_;
     SsiLink link_;
-    std::atomic<int> lastStatus_{ -1 };
+    std::atomic<int> lastStatus_{ -1 };   ///< стан термінала target_: інша ціль його скидає
     mutable std::mutex merchantMutex_;
     std::string merchant_;
     std::string target_;   ///< пише дія Open; доступ - лише у власника слота
     Trail trail_;
-    std::atomic<int> stops_{ 0 };   ///< скільки Close чи Open зараз чекають: очікування звіту припиняється
     AcquiringOperation op_;   ///< останнім: зупиняється раніше за все, чим користується порт
 };

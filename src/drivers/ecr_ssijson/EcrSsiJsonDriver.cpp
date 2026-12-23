@@ -76,18 +76,6 @@ ResultEnvelope NotConnected() {
     return ResultEnvelope::Fail("NOT_CONNECTED", "Немає зв'язку з терміналом. Команду не надіслано");
 }
 
-/// Піднятий, доки Close чи Open чекають слот: виняток не лишає його піднятим.
-class StopRaised {
-public:
-    explicit StopRaised(std::atomic<int>& stops) : stops_(stops) { ++stops_; }
-    ~StopRaised() { --stops_; }
-    StopRaised(const StopRaised&) = delete;
-    StopRaised& operator=(const StopRaised&) = delete;
-
-private:
-    std::atomic<int>& stops_;
-};
-
 bool Succeeded(const SsiAskResult& reply) {
     return reply.status == SsiAskStatus::Answer && !reply.response.error;
 }
@@ -117,10 +105,28 @@ std::string Text(const nlohmann::ordered_json& object, const char* key) {
     return it != object.end() && it->is_string() ? it->get<std::string>() : std::string{};
 }
 
-/// Команда звірки закриває зміну: після її відправки без повтору, лише «невідомо».
-ResultEnvelope ZReportUnknown(const std::string& code) {
-    return ResultEnvelope::Fail(code, "Результат звірки невідомий, перевірте на терміналі");
+/// Команда звірки закриває зміну: після її відправки без повтору, лише «невідомо». Від причини лишаються коди.
+ResultEnvelope ZReportUnknown(ResultEnvelope cause) {
+    cause.description = "Результат звірки невідомий, перевірте на терміналі";
+    return cause;
 }
+
+/// Новий звіт з помилкою: команду прийнято, а звіту немає.
+ResultEnvelope ReportFailed(const SsiResponse& report) {
+    ResultEnvelope failed = ResultEnvelope::Fail("TERMINAL_ERROR", report.errorDescription.empty()
+        ? std::string("Термінал не сформував звіт") : report.errorDescription);
+    failed.source = "terminal";
+    failed.deviceCode = report.errorCode.empty() ? Text(report.params, "responseCode") : report.errorCode;
+    return failed;
+}
+
+bool SameReport(const SsiResponse& a, const SsiResponse& b) {
+    return a.error == b.error && a.errorCode == b.errorCode && a.params == b.params;
+}
+
+/// Стан, у якому термінал приймає звіт і віддає готовий. S06 «потрібен Z-звіт»: звірка його знімає, а X-звітом
+/// касир звіряє невідому долю, доки звірка її чекає. Чи приймає термінал звіти в S06 - (unverified).
+bool ReadyForReport(const std::string& status) { return status == kIdle || status == "S06"; }
 } // namespace
 
 EcrSsiJsonDriver::EcrSsiJsonDriver(EcrSsiTimings timings)
@@ -131,16 +137,23 @@ EcrSsiJsonDriver::~EcrSsiJsonDriver() { Close(); }
 
 // ---- зв'язок ----
 
-ResultEnvelope EcrSsiJsonDriver::Open(const std::string& host, int port) {
+std::string EcrSsiJsonDriver::TargetKeyOf(const std::string& host, int port) {
     std::string target = "tcp://" + host + ":" + std::to_string(port);
     std::transform(target.begin(), target.end(), target.begin(),
                    [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
+    return target;
+}
+
+ResultEnvelope EcrSsiJsonDriver::Open(const std::string& host, int port) {
+    const std::string target = TargetKeyOf(host, port);
     bool answered = false;
-    const StopRaised stop(stops_);
     op_.Close([&] {
         CloseLink();
-        // Непридатні відповіді рахуємо на одному терміналі: інший свого відліку ще не почав.
-        if (target != target_) trail_.unusableSince.reset();
+        if (target != target_) {
+            // Непридатні відповіді й стан - одного термінала: інший свого відліку ще не почав.
+            trail_.unusableSince.reset();
+            lastStatus_ = -1;
+        }
         target_ = target;
         answered = link_.Open(host, port) && link_.Ask("PingDevice").status == SsiAskStatus::Answer;
     });
@@ -148,10 +161,9 @@ ResultEnvelope EcrSsiJsonDriver::Open(const std::string& host, int port) {
     return ResultEnvelope::Ok();
 }
 
-void EcrSsiJsonDriver::Close() {
-    const StopRaised stop(stops_);
-    op_.Close([this] { CloseLink(); });
-}
+void EcrSsiJsonDriver::Close() { op_.Close([this] { CloseLink(); }); }
+
+bool EcrSsiJsonDriver::HasSomethingToClose() const { return link_.IsChannelOpen() || op_.Busy(); }
 
 void EcrSsiJsonDriver::CloseLink() {
     link_.Close();
@@ -352,7 +364,7 @@ std::optional<AcquiringResolution> EcrSsiJsonDriver::TryResolve(const AcquiringQ
     if (!link_.EnsureSession()) return std::nullopt;
     // Ліміт - на запити; гейт обмежує ще й усе разом зі з'єднанням, для Inquire ця межа недосяжна.
     const Clock::time_point deadline = (std::min)(Clock::now() + query.limit, started + Ms(timings_.gateMs));
-    Watch watch{ ctx, deadline, deadline, /*single=*/true,
+    Watch watch{ ctx, deadline, deadline, /*breakable=*/true, /*single=*/true,
                  started + Ms(timings_.gateMs - timings_.link.connectMs) };
 
     const std::string status = AskStatus(watch);
@@ -489,10 +501,20 @@ std::string EcrSsiJsonDriver::GateText(const AcquiringIntent& intent, const Acqu
     return SsiGateText(intent, resolution);
 }
 
+/// Стертий успіх лишає слід, за яким оплату знайдуть: повтор з тим самим ідентифікатором або журнал.
+void EcrSsiJsonDriver::OnResultDropped(const ResultEnvelope& envelope) {
+    if (!envelope.ok) return;
+    NEUTRAL_REPORT_WARN(kLog, "Результат схваленої операції не прочитано до нової команди: номер операції "
+                        + envelope.payload.value("transactionUid", std::string{}) + ", сума "
+                        + envelope.payload.value("amount", std::string{}) + ", чек "
+                        + envelope.payload.value("invoiceNumber", std::string{}) + ", RRN "
+                        + envelope.payload.value("rrn", std::string{}));
+}
+
 // ---- звичайні команди ----
 
 ResultEnvelope EcrSsiJsonDriver::Probe() {
-    return op_.RunPlain([this]() -> ResultEnvelope {
+    return op_.RunPlain([this](const AcquiringContext&) -> ResultEnvelope {
         SsiResponse response;
         if (auto failure = AskPlain("PingDevice", response)) return *failure;
         if (auto failure = AskPlain("GetStatus", response)) return *failure;
@@ -505,7 +527,7 @@ ResultEnvelope EcrSsiJsonDriver::Probe() {
 }
 
 ResultEnvelope EcrSsiJsonDriver::TerminalIdentity() {
-    return op_.RunPlain([this]() -> ResultEnvelope {
+    return op_.RunPlain([this](const AcquiringContext&) -> ResultEnvelope {
         SsiResponse info;
         if (auto failure = AskPlain("GetTerminalInfo", info)) return *failure;
         std::string serial = Text(info.params, "terminalSerialNumber");   // Android, виміряно
@@ -517,7 +539,7 @@ ResultEnvelope EcrSsiJsonDriver::TerminalIdentity() {
 }
 
 ResultEnvelope EcrSsiJsonDriver::MerchantList() {
-    return op_.RunPlain([this]() -> ResultEnvelope {
+    return op_.RunPlain([this](const AcquiringContext&) -> ResultEnvelope {
         SsiResponse response;
         if (auto failure = AskPlain("GetMerchantListDetailed", response)) return *failure;
         const auto list = response.params.find("merchantList");
@@ -534,22 +556,22 @@ ResultEnvelope EcrSsiJsonDriver::MerchantList() {
 }
 
 ResultEnvelope EcrSsiJsonDriver::Audit() {
-    return op_.RunPlain([this] { return RunAudit(); });
+    return op_.RunPlain([this](const AcquiringContext& ctx) { return RunAudit(ctx); });
 }
 
 /// Гейт: чи знаходить термінал операцію за номером після Z-звіту - (unverified), тож звірка під невідомою
 /// долею могла б знищити доказ списаної оплати (§5.3.9).
 ResultEnvelope EcrSsiJsonDriver::DayTotals() {
-    return op_.RunPlain([this] { return RunZReport(); },
+    return op_.RunPlain([this](const AcquiringContext& ctx) { return RunZReport(ctx); },
                         [this](const AcquiringIntent& intent, const AcquiringResolution* resolution) {
                             return SsiReportGateText(intent, resolution, lastStatus_);
                         });
 }
 
-ResultEnvelope EcrSsiJsonDriver::RunAudit() {
-    const ReportRun run = RunReport("XReport", timings_.reportMs);
+ResultEnvelope EcrSsiJsonDriver::RunAudit(const AcquiringContext& ctx) {
+    const ReportRun run = RunReport(ctx, "XReport", timings_.reportMs);
     if (run.failure) return *run.failure;
-    if (!run.changed && stops_ > 0)
+    if (!run.changed && ctx.StopRequested())
         return ResultEnvelope::Fail("TIMEOUT", "Очікування X-звіту перервано закриттям пристрою");
     if (!run.report) return ResultEnvelope::Fail("TIMEOUT", "X-звіт надіслано, але підсумки не отримано");
     const std::string text = SsiReportTotalsText(*run.report);
@@ -561,36 +583,41 @@ ResultEnvelope EcrSsiJsonDriver::RunAudit() {
 
 // (unverified) увесь шлях звірки: ZReport у польовому записі не викликався; перевіряється на живому
 // терміналі (§5.3.9, B9).
-ResultEnvelope EcrSsiJsonDriver::RunZReport() {
+ResultEnvelope EcrSsiJsonDriver::RunZReport(const AcquiringContext& ctx) {
     // Звірка йде в банк, тож звіту чекаємо стільки, скільки фінансову команду.
-    const ReportRun run = RunReport("ZReport", timings_.operationMs);
-    if (run.failure) return run.maybeSent ? ZReportUnknown(run.failure->code) : *run.failure;
-    if (!run.changed) return ZReportUnknown("TIMEOUT");   // старий звіт - не доказ звірки
+    const ReportRun run = RunReport(ctx, "ZReport", timings_.operationMs);
+    if (run.failure) return run.maybeSent ? ZReportUnknown(*run.failure) : *run.failure;
+    if (!run.changed) return ZReportUnknown(ResultEnvelope::Fail("TIMEOUT", ""));   // старий звіт - не доказ звірки
 
     std::string text;
     const std::optional<SsiAskResult> slip = SendPlain("GetLastReportReceipt");
     if (slip && Succeeded(*slip)) text = SsiReceiptToText(Text(slip->response.params, "receipt"));
     if (text.empty()) text = SsiReportTotalsText(*run.report);
-    if (text.empty()) return ZReportUnknown("BAD_RESPONSE");
+    if (text.empty()) return ZReportUnknown(BadReply());
     return ResultEnvelope::Ok({ { "receipt", text } });
 }
 
-EcrSsiJsonDriver::ReportRun EcrSsiJsonDriver::RunReport(const char* method, int limitMs) {
+EcrSsiJsonDriver::ReportRun EcrSsiJsonDriver::RunReport(const AcquiringContext& ctx, const char* method, int limitMs) {
     ReportRun run;
-    run.failure = RefuseReport(/*zReport=*/std::string("ZReport") == method);
+    run.failure = RefuseReport();
     if (run.failure) return run;
+    // Попередній звіт може бути й помилкою: новий має від нього лише відрізнятись. Інакше стала помилка
+    // закрила б звіти назавжди.
     const std::optional<SsiAskResult> before = SendPlain("GetLastReport");
-    // E20 - звіту ще не було. Після іншої помилки старий звіт здався б новим.
-    if (!before || before->status != SsiAskStatus::Answer
-        || (before->response.error && before->response.errorCode != "E20")) {
+    if (!before || before->status == SsiAskStatus::NoAnswer) {
         run.failure = NotConnected();
+        return run;
+    }
+    if (before->status != SsiAskStatus::Answer) {   // порівнювати нового звіту не буде з чим
+        run.failure = PlainFailure(*before);
         return run;
     }
 
     NoteCommandSession();
     const bool connected = link_.EnsureSession();
     // Пристрій закривають: команду, яку можна не починати, не шлемо.
-    const std::optional<SsiAskResult> sent = connected && stops_ == 0 ? SendPlain(method, ReportParams()) : std::nullopt;
+    const std::optional<SsiAskResult> sent =
+        connected && !ctx.StopRequested() ? SendPlain(method, ReportParams()) : std::nullopt;
     if (!sent) {
         run.failure = NotConnected();
         return run;
@@ -600,26 +627,46 @@ EcrSsiJsonDriver::ReportRun EcrSsiJsonDriver::RunReport(const char* method, int 
         run.maybeSent = sent->status == SsiAskStatus::NoAnswer || sent->status == SsiAskStatus::BadResponse;
         return run;
     }
-
-    // Термінал лишається в S00 (виміряно на XReport), тож готовність звіту - лише зміна відповіді GetLastReport.
-    run.changed = PollIdle(limitMs, [&](int left) {
-        const std::optional<SsiAskResult> reply = SendPlain("GetLastReport", nullptr, left);
-        if (!reply || !Succeeded(*reply)) return false;
-        run.report = reply->response.params;
-        return *run.report != before->response.params;
-    });
+    AwaitReport(ctx, method, limitMs, before->response, run);
     return run;
 }
 
-std::optional<ResultEnvelope> EcrSsiJsonDriver::RefuseReport(bool zReport) {
+/// Термінал лишається в S00 (виміряно на XReport), тож готовність звіту - лише зміна відповіді GetLastReport.
+void EcrSsiJsonDriver::AwaitReport(const AcquiringContext& ctx, const char* method, int limitMs,
+                                   const SsiResponse& before, ReportRun& run) {
+    const Clock::time_point started = Clock::now();
+    Watch watch{ ctx, started + Ms(limitMs), started + Ms(timings_.offlineMs), /*breakable=*/true };
+    for (int pause = timings_.firstPollMs;; pause = timings_.pollMs) {
+        Pause(watch, pause);
+        if (watch.Stopped() || watch.LeftMs() <= 0) return;
+        if (!ReadyForReport(AskStatus(watch))) continue;
+        const SsiAskResult reply = Request(watch, "GetLastReport");
+        // E06 - термінал знову зайнятий і звіту не показав: це ще не новий звіт.
+        if (reply.status != SsiAskStatus::Answer || reply.response.errorCode == "E06") continue;
+
+        // Звіт іншого типу зробила інша каса чи сам термінал. Типу немає - досить зміни (unverified).
+        const std::string type = Text(reply.response.params, "originalTrnName");
+        const bool otherType = !type.empty() && type != method;
+        run.report.reset();
+        if (!otherType && !reply.response.error) run.report = reply.response.params;
+        if (otherType || SameReport(reply.response, before)) continue;
+        run.changed = true;
+        if (reply.response.error) {
+            run.failure = ReportFailed(reply.response);
+            run.maybeSent = true;
+        }
+        return;
+    }
+}
+
+std::optional<ResultEnvelope> EcrSsiJsonDriver::RefuseReport() {
     const std::optional<SsiAskResult> reply = SendPlain("GetStatus");
     if (!reply || reply->status != SsiAskStatus::Answer) return NotConnected();
     if (reply->response.error) return PlainFailure(*reply);
     const std::string& status = reply->response.status;
     if (status.empty()) return NotConnected();
     NoteStatus(status);
-    // S06 «потрібен Z-звіт»: саме звірка його й знімає.
-    if (status == kIdle || (zReport && status == "S06")) return std::nullopt;
+    if (ReadyForReport(status)) return std::nullopt;
     ResultEnvelope busy = ResultEnvelope::Fail("DEVICE_BUSY", "Термінал зайнятий іншою операцією (стан " + status + ")");
     busy.source = "terminal";
     return busy;
@@ -629,34 +676,11 @@ nlohmann::ordered_json EcrSsiJsonDriver::ReportParams() const {
     return { { "merchantId", Merchant() }, { "isDetailReport", true } };
 }
 
-bool EcrSsiJsonDriver::PollIdle(int limitMs, const std::function<bool(int leftMs)>& done) {
-    const Clock::time_point deadline = Clock::now() + Ms(limitMs);
-    Clock::time_point silentUntil = Clock::now() + Ms(timings_.offlineMs);   // рухає кожна відповідь
-    const auto left = [&] {
-        return static_cast<int>(std::chrono::duration_cast<Ms>((std::min)(deadline, silentUntil) - Clock::now()).count());
-    };
-    int pause = timings_.firstPollMs;
-    for (;;) {
-        const Clock::time_point until = (std::min)(deadline, Clock::now() + Ms(pause));
-        while (stops_ == 0 && Clock::now() < until)
-            std::this_thread::sleep_for((std::min)(std::chrono::duration_cast<std::chrono::microseconds>(until - Clock::now()),
-                                                   std::chrono::microseconds(50000)));
-        pause = timings_.pollMs;
-        if (stops_ > 0 || left() <= 0) return false;
-        const std::optional<SsiAskResult> status = SendPlain("GetStatus", nullptr, left());
-        if (status && status->status != SsiAskStatus::NoAnswer) silentUntil = Clock::now() + Ms(timings_.offlineMs);
-        if (!status || !Succeeded(*status)) continue;
-        NoteStatus(status->response.status);
-        if (status->response.status == kIdle && stops_ == 0 && left() > 0 && done(left())) return true;
-    }
-}
-
-std::optional<SsiAskResult> EcrSsiJsonDriver::SendPlain(const std::string& method, const nlohmann::ordered_json& params,
-                                                        int limitMs) {
+std::optional<SsiAskResult> EcrSsiJsonDriver::SendPlain(const std::string& method, const nlohmann::ordered_json& params) {
     // Сесію, якою пішла ще не з'ясована фінансова команда, звичайна може замінити: її закриття не пропускаємо.
     NoteCommandSession();
     if (!link_.EnsureSession()) return std::nullopt;
-    SsiAskResult reply = link_.Send(method, params, limitMs);
+    SsiAskResult reply = link_.Send(method, params);
     NoteCommandSession();
     return reply;
 }

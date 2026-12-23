@@ -33,7 +33,7 @@
 #include <thread>
 #include <vector>
 
-static int g_failed = 0;
+static std::atomic<int> g_failed{ 0 };   // CHECK іде й з потоків повільних сценаріїв
 #define CHECK(c,n) do{ if(c){std::printf("[PASS] %s\n",std::string(n).c_str());} else {std::printf("[FAIL] %s\n",std::string(n).c_str());++g_failed;} }while(0)
 
 using Bytes = std::vector<uint8_t>;
@@ -259,6 +259,8 @@ static void TestReceipt(const std::vector<Fixture>& fixtures) {
     const std::string xml = "<slip><line>1.00</line></slip>";
     CHECK(SsiReceiptToText(xml) == xml, "5. Не JSON - як є");
     CHECK(SsiReceiptToText("").empty(), "5. Порожній - порожній");
+    CHECK(SsiReceiptToText(R"([{"type":"TextItem","text":"1.00","x":)" + std::string(30000, '[') + std::string(30000, ']') + "}]").empty(),
+          "5. 30000 рівнів вкладення - порожній");
 }
 
 static void TestClassifier() {
@@ -387,6 +389,13 @@ static void TestLookup(const std::vector<Fixture>& fixtures) {
     CHECK(unusable(kBadResponse, "BAD_RESPONSE")
           && unusable(Answer(Response(StepJson(fixtures, "purchase_ok", 6))), "BAD_RESPONSE"),
           "9. Не розібрано; ні запису, ні коду - BAD_RESPONSE");
+    bool ownForm = true;
+    for (const char* code : { "OK", "BANK_DECLINED", "E5", "E055", "e05", "E0x" }) {
+        Json odd = error;
+        odd["errorCode"] = code;
+        ownForm = ownForm && unusable(Answer(Response(odd)), "BAD_RESPONSE");
+    }
+    CHECK(ownForm, "9. Код чужої форми - BAD_RESPONSE, а не наша категорія");
     CHECK(unusable(Answer(Changed(StepJson(fixtures, "purchase_ok", 18), { { "originalTrnName", nullptr } })), "BAD_RESPONSE")
           && unusable(Answer(Changed(error, { { "transactionUid", "uid-000000000012" } })), "E05"),
           "9. Наш номер без методу - не «немає»");
@@ -624,6 +633,8 @@ static void TestMaskAndTotals(const std::vector<Fixture>& fixtures) {
                         R"("CARDHOLDER":"IVAN","Receipt":"4000"})") ==
           R"({"PAN":"4000000000000001","maskedPan":"4000000000000001","Track1":"A00=AAAA","track3Data":"00",)"
           R"("CARDHOLDER":"AAAA","Receipt":"<4 байтів>"})", "13. Маскування: регістр і варіанти назв");
+    CHECK(SsiMaskForLog(R"({"expiryDate":"12/28","EXPIRYDATE":2812})") == R"({"expiryDate":"00/00","EXPIRYDATE":"0000"})",
+          "13. Строк дії картки - лише нулі");
 
     CHECK(SsiReportTotalsText(report["params"]) ==
           "Оплати: 7, 7.00 грн\nПовернення: 1, 1.00 грн\nСкасування: 6, 6.00 грн\n"
@@ -870,6 +881,7 @@ struct Rig {
     SsiTerminalEmulator emulator;
     EcrSsiJsonDriver driver;
     int port = 0;   ///< куди з'єднується драйвер: емулятор або посередник перед ним
+    Clock::time_point brokenAt{};   ///< мить перед обривом у BreakAndClose
 
     explicit Rig(int k = 20) : timings(Scaled(k)), driver(timings) {
         emulator.SetStepMs(100, 120);
@@ -880,7 +892,9 @@ struct Rig {
     }
     bool Reopen() { return driver.Open(kHost, port).ok; }
     bool AwaitStatus(const char* status) {
-        return WaitFor([&] { return emulator.Status() == status; });
+        const bool reached = WaitFor([&] { return emulator.Status() == status; });
+        CHECK(reached, std::string("Стенд: термінал у стані ") + status);
+        return reached;
     }
     bool Running() const { return driver.OperationState() == JobState::Running; }
     ResultEnvelope AwaitResult() {
@@ -896,15 +910,22 @@ struct Rig {
             if (request.value("method", "") == method) params = request.value("params", Json::object());
         return params;
     }
-    /// Обрив у стані at, потім Close під час перепідключення. Після повернення термінал знову на зв'язку, драйвер закрито.
-    ResultEnvelope BreakAndClose(const char* method, const char* at, const std::function<ResultEnvelope()>& command) {
+    /// Обрив у стані at (ще через holdMs), потім Close під час перепідключення. Після повернення термінал знову на
+    /// зв'язку, драйвер закрито.
+    ResultEnvelope BreakAndClose(const char* method, const char* at, const std::function<ResultEnvelope()>& command,
+                                 int holdMs = 0) {
         const int before = emulator.Count(method);
         ResultEnvelope env;
         std::thread runner([&] { env = command(); });
         // Стан мусить побачити й драйвер: інакше неуспіх дозріває лише за часом.
-        WaitFor([&] { return emulator.Count(method) > before && emulator.Status() == at && driver.LastStatus() == at[2] - '0'; });
+        const bool reached = WaitFor([&] {
+            return emulator.Count(method) > before && emulator.Status() == at && driver.LastStatus() == at[2] - '0';
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(holdMs));
+        brokenAt = Clock::now();
         emulator.SetOnline(false);
-        WaitFor([&] { return !driver.IsReady(); });
+        const bool noticed = WaitFor([&] { return !driver.IsReady(); });
+        CHECK(reached && noticed, std::string("Стенд: ") + method + " обірвано в стані " + at + ", драйвер обрив бачить");
         driver.Close();
         runner.join();
         emulator.SetOnline(true);
@@ -1100,6 +1121,23 @@ static void TestDuplicate() {
           "О11: E22 на скасуванні, за номером - оплата: BAD_INPUT");
 }
 
+static void TestUnreadRepeat() {
+    Rig rig;
+    const auto start = [&] {
+        rig.driver.SetRequestId("req-40");
+        return rig.driver.StartPurchase(1.0);
+    };
+    // Результат свідомо не читаємо: каса впала між готовністю й читанням.
+    const bool unread = start() && WaitFor([&] { return rig.driver.OperationState() == JobState::Done; });
+    const bool repeated = start();
+    const ResultEnvelope env = rig.AwaitResult();
+    const int sent = rig.emulator.Count("Purchase");
+    const ResultEnvelope next = rig.driver.Purchase(1.0);
+    CHECK(unread && repeated && env.ok && env.payload["invoiceNumber"] == "000102" && env.payload["transactionUid"] == "req-40"
+          && sent == 2 && next.ok && next.payload["invoiceNumber"] == "000103",
+          "О40: результат не прочитано, повтор з тим самим ідентифікатором - той самий чек, операція одна");
+}
+
 static void TestContradictory() {
     for (const Outcome outcome : { Outcome::ErrorButApproved, Outcome::ApprovedNonZeroCode }) {
         Rig rig;
@@ -1168,10 +1206,13 @@ static void TestGateOnWire() {
     const ResultEnvelope lost = rig.BreakAndClose("Purchase", "S04", [&] { return rig.driver.Purchase(1.0); });
     CHECK(IsPending(lost, "STOPPED") && MsSince(started) < rig.timings.offlineMs / 2 && !rig.driver.IsReady()
           && OutcomeOf(lost)["linkState"] != "ready", "О23: Close під час перепідключення не чекає ліміту");
-    CHECK(IsPending(rig.driver.Purchase(1.0), "STOPPED") && rig.emulator.Count("Purchase") == 1,
-          "О17: доля невідома - нова оплата не йде на дріт");
 
     const bool ready = rig.AwaitStatus("S00") && rig.Reopen();
+    // Зв'язок живий, термінал у S00: оплату тримає лише гейт, бо пошук за номером цього разу мовчить.
+    rig.emulator.SilenceNext("GetResultByUid");
+    CHECK(ready && rig.driver.IsReady() && IsPending(rig.driver.Purchase(1.0), "STOPPED")
+          && rig.emulator.Count("GetResultByUid") == 1 && rig.emulator.Count("Purchase") == 1,
+          "О17: доля невідома, зв'язок живий - нова оплата не йде на дріт");
     // О8: у з'ясуванні мовчить лише GetResultByUid; ліміт коротший за тайм-аут відповіді.
     const int searches = rig.emulator.Count("GetResultByUid");
     rig.emulator.SilenceNext("GetResultByUid");
@@ -1300,6 +1341,23 @@ static void TestMaturity() {
     const ResultEnvelope paid = silent.AwaitResult();
     CHECK(lost && beforeStart && paid.ok && silent.emulator.Count("Purchase") == 1,
           "О29: команда без відповіді - дозрілість від закриття її сесії: OK, не NOT_FOUND");
+
+    // Команду підтверджено, сесія впала пізніше: операція могла дійти аж із її закриттям, тож відлік - від нього.
+    Rig late(10);
+    const int maturity = late.timings.maturityMs;
+    late.emulator.SetStartDelayMs(maturity * 3);
+    const ResultEnvelope torn = late.BreakAndClose("Purchase", "S00", [&] { return late.driver.Purchase(1.0); }, maturity / 2);
+    const bool reopened = late.Reopen();
+    // Відправка - раніше за обрив на maturity / 2, тож від неї вже минуло понад maturityMs, а від обриву - ще ні.
+    std::this_thread::sleep_until(late.brokenAt + std::chrono::milliseconds(maturity * 5 / 8));
+    const ResultEnvelope waiting = late.driver.InquireLastOutcome();
+    const int sinceBreak = MsSince(late.brokenAt);
+    CHECK(reopened && IsPending(torn, "STOPPED") && late.emulator.Status() == "S00" && late.emulator.Count("GetLastResult") >= 1
+          && sinceBreak < maturity && IsPending(waiting, "STOPPED"),
+          "О25: після обриву дозрілість від закриття сесії - ще «очікує» (" + std::to_string(sinceBreak) + " мс від обриву)");
+    // До старту операції не питаємо: дозріле «не знайдено» було б правильною відповіддю.
+    const bool ran = late.AwaitStatus("S04") && late.AwaitStatus("S00");
+    CHECK(ran && IsResolved(late.driver.InquireLastOutcome(), "OK"), "О25: операція почалась пізніше - її факти");
 }
 
 static void TestUnusableAnswers() {
@@ -1376,6 +1434,11 @@ public:
         foreign_ = std::move(foreign);
     }
     int Garbled() const { return garbled_; }
+    /// Правити справжні відповіді термінала на GetLastReport.
+    void EditReports(std::function<void(Json&)> edit) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        editReport_ = std::move(edit);
+    }
 
 private:
     void Serve(TestTcpConnection& client, int emulatorPort) {
@@ -1397,6 +1460,14 @@ private:
                 }
                 if (!reply.empty()) ++garbled_;
                 else reply = terminal.Ask(method, message.value("params", Json(nullptr))).response.raw;
+                if (method == "GetLastReport" && !reply.empty()) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    Json report = Json::parse(reply, nullptr, false);
+                    if (editReport_ && report.is_object()) {
+                        editReport_(report);
+                        reply = report.dump();
+                    }
+                }
                 if (reply.empty()) return;   // термінал мовчить чи недосяжний - рвемо й тут
                 const Bytes frame = framer.Wrap(FromString(reply));
                 client.Send({ frame.begin(), frame.end() });
@@ -1406,6 +1477,7 @@ private:
 
     std::mutex mutex_;
     std::set<std::string> broken_, foreign_;
+    std::function<void(Json&)> editReport_;
     std::atomic<int> garbled_{ 0 };
     TestTcpServer server_;
 };
@@ -1468,9 +1540,13 @@ static void TestReports() {
     const ResultEnvelope done = rig.driver.DayTotals();
     CHECK(done.ok && rig.emulator.Count("ZReport") == 1 && Has(done.payload.value("receipt", ""), "Оплати: 1, 1.00 грн"),
           "О39: факти віддано - наступна звірка шле рівно один ZReport");
+
+    rig.emulator.RejectNext("GetLastReport", "E05");
+    const ResultEnvelope after = rig.driver.Audit();
+    CHECK(after.ok && rig.emulator.Count("XReport") == 1, "Звіт: попередній - помилка, команда йде, новий - успіх");
 }
 
-/// О5, О6, О26 і незмінний звіт звірки чекають повних лімітів, тож ідуть паралельно з рештою; CHECK - лише в головному потоці.
+/// О5, О6, О26 і звірка без нового звіту чекають повних лімітів, тож ідуть паралельно з рештою.
 struct SlowResult {
     ResultEnvelope env, later;
     int took = 0;
@@ -1483,7 +1559,17 @@ static SlowResult RunSlow(int number) {
     if (number == 6) rig.emulator.SetOutcome(Outcome::StayInBank);
     if (number == 26) rig.emulator.SetSilent("GetLastResult", true);
     const auto started = Clock::now();
-    if (number == 40) {   // порожня зміна: GetLastReport після ZReport той самий, що й до нього
+    if (number == 40 || number == 41) {
+        // 40 - порожня зміна: GetLastReport після ZReport той самий, що й до нього. 41 - звіт новий, але це X-звіт.
+        GarblingProxy proxy(rig.emulator.Port());
+        if (number == 41) {
+            proxy.EditReports([](Json& report) {
+                Json& params = report["params"];
+                if (params.value("originalTrnName", "") == "ZReport") params["originalTrnName"] = "XReport";
+            });
+            rig.port = proxy.Port();
+            if (!rig.driver.Purchase(1.0).ok || !rig.Reopen()) return r;
+        }
         r.env = rig.driver.DayTotals();
         r.took = MsSince(started);
         r.status = rig.emulator.Status();
@@ -1505,7 +1591,7 @@ static SlowResult RunSlow(int number) {
 }
 
 static void CheckSlow(std::future<SlowResult> offline, std::future<SlowResult> stuck, std::future<SlowResult> silent,
-                      std::future<SlowResult> sameReport) {
+                      std::future<SlowResult> sameReport, std::future<SlowResult> otherReport) {
     const EcrSsiTimings t = Scaled(20);
     const SlowResult five = offline.get();
     CHECK(IsPending(five.env, "DISCONNECTED") && five.took >= t.offlineMs && five.took < t.operationMs
@@ -1521,6 +1607,9 @@ static void CheckSlow(std::future<SlowResult> offline, std::future<SlowResult> s
     CHECK(!report.env.ok && report.env.code == "TIMEOUT" && Has(report.env.description, "Результат звірки невідомий")
           && report.receipts == 1 && report.status == "S00" && report.took >= t.operationMs,
           "Звірка: GetLastReport після ZReport не змінився - невідомо, не успіх");
+    const SlowResult other = otherReport.get();
+    CHECK(!other.env.ok && other.env.code == "TIMEOUT" && Has(other.env.description, "Результат звірки невідомий")
+          && other.receipts == 1, "Звірка: новий звіт - чужий XReport - невідомо, не успіх");
 }
 
 int main() {
@@ -1548,11 +1637,13 @@ int main() {
     auto stuck = std::async(std::launch::async, RunSlow, 6);
     auto silent = std::async(std::launch::async, RunSlow, 26);
     auto sameReport = std::async(std::launch::async, RunSlow, 40);
+    auto otherReport = std::async(std::launch::async, RunSlow, 41);
     TestPurchase();
     TestRefusedAndInput();
     TestLostReply();
     TestNotFound();
     TestDuplicate();
+    TestUnreadRepeat();
     TestContradictory();
     TestPartial();
     TestGateOnWire();
@@ -1562,7 +1653,7 @@ int main() {
     TestUnusableAnswers();
     TestGarbledAnswers();
     TestReports();
-    CheckSlow(std::move(offline), std::move(stuck), std::move(silent), std::move(sameReport));
-    std::printf("\n%s (FAIL: %d)\n", g_failed ? "FAILED" : "OK", g_failed);
+    CheckSlow(std::move(offline), std::move(stuck), std::move(silent), std::move(sameReport), std::move(otherReport));
+    std::printf("\n%s (FAIL: %d)\n", g_failed ? "FAILED" : "OK", g_failed.load());
     return g_failed ? 1 : 0;
 }

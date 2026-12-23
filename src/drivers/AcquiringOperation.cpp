@@ -110,6 +110,7 @@ bool AcquiringOperation::Start(AcquiringIntent intent) {
     SlotLease lease(*this);
     JobState previousState = JobState::Idle;
     Reply previousReply;
+    bool previousUnread = false;
     bool replaced = false;
     try {
         intent.targetKey = port_.TargetKey();
@@ -120,10 +121,15 @@ bool AcquiringOperation::Start(AcquiringIntent intent) {
             std::lock_guard<std::mutex> lk(m_);
             previousState = asyncState_;
             previousReply = std::exchange(asyncReply_, Reply{});
+            previousUnread = std::exchange(asyncUnread_, false);
             asyncState_ = cancel_.load() ? JobState::Interrupting : JobState::Running;
             replaced = true;
         }
-        const bool started = job_->Start([this, intent]() mutable {
+        // Про стертий результат каже сам робочий потік: доки він не стартував, результат ще можна повернути.
+        std::optional<ResultEnvelope> dropped;
+        if (previousUnread) dropped = previousReply.envelope;
+        const bool started = job_->Start([this, intent, dropped]() mutable {
+            if (dropped) NotifyDropped(*dropped);
             Reply reply;
             JobState state = JobState::Done;
             try {
@@ -137,6 +143,7 @@ bool AcquiringOperation::Start(AcquiringIntent intent) {
             // Результат і слот - одним кроком: хто побачив вільний слот, той уже має результат.
             std::lock_guard<std::mutex> lk(m_);
             asyncReply_ = std::move(reply);
+            asyncUnread_ = true;
             asyncState_ = state;
             busy_ = false;
             slotFree_.notify_all();
@@ -156,12 +163,12 @@ bool AcquiringOperation::Start(AcquiringIntent intent) {
         std::lock_guard<std::mutex> lk(m_);
         asyncState_ = previousState;
         asyncReply_ = std::move(previousReply);
+        asyncUnread_ = previousUnread;
     }
     return false;
 }
 
-ResultEnvelope AcquiringOperation::RunPlain(const std::function<ResultEnvelope()>& command,
-                                            const GateTextFn& gateText) {
+ResultEnvelope AcquiringOperation::RunPlain(const PlainFn& command, const GateTextFn& gateText) {
     if (!AcquireSlot()) return Concurrent();
     SlotLease lease(*this);
     try {
@@ -171,7 +178,7 @@ ResultEnvelope AcquiringOperation::RunPlain(const std::function<ResultEnvelope()
                 return std::move(held->envelope);
             }
         }
-        return command();
+        return command(AcquiringContext(*this));
     } catch (const std::exception& e) {
         return ResultEnvelope::Fail("EXCEPTION", e.what());
     } catch (...) {
@@ -203,6 +210,7 @@ bool AcquiringOperation::TryGetResult(ResultEnvelope& out) const {
         if (asyncState_ != JobState::Done && asyncState_ != JobState::Error) return false;
         out = asyncReply_.envelope;
         delivers = asyncReply_.delivers;
+        asyncUnread_ = false;
     }
     MarkDelivered(delivers);
     return true;
@@ -311,6 +319,17 @@ void AcquiringOperation::NotifyPending(std::uint64_t generation, const Acquiring
         NEUTRAL_REPORT_ERROR(kLog, std::string("Фонове з'ясування не запущено: ") + e.what());
     } catch (...) {
         NEUTRAL_REPORT_ERROR(kLog, "Фонове з'ясування не запущено");
+    }
+}
+
+/// Винятку не пускає: він зірвав би операцію, яку ще не почато.
+void AcquiringOperation::NotifyDropped(const ResultEnvelope& envelope) {
+    try {
+        port_.OnResultDropped(envelope);
+    } catch (const std::exception& e) {
+        NEUTRAL_REPORT_WARN(kLog, std::string("Про стертий непрочитаний результат не повідомлено: ") + e.what());
+    } catch (...) {
+        NEUTRAL_REPORT_WARN(kLog, "Про стертий непрочитаний результат не повідомлено");
     }
 }
 

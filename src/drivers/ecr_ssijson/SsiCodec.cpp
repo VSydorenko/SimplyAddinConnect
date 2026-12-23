@@ -8,8 +8,6 @@
  */
 
 namespace {
-constexpr std::size_t kMaxDepth = 32;   ///< глибшого в протоколі немає
-
 // Відсутнє поле - порожній рядок; присутнє не рядком - відмова.
 bool TakeString(const nlohmann::ordered_json& j, const char* key, std::string& out) {
     const auto it = j.find(key);
@@ -34,7 +32,7 @@ SsiResponse SsiCodec::Parse(const std::vector<uint8_t>& frame) {
     SsiResponse bad;
     bad.raw.assign(frame.begin(), frame.end());
 
-    if (!JsonDepthWithin(bad.raw, kMaxDepth)) return bad;   // до побудови дерева
+    if (!JsonDepthWithin(bad.raw, kSsiMaxJsonDepth)) return bad;   // до побудови дерева
     const auto j = nlohmann::ordered_json::parse(frame.begin(), frame.end(), nullptr,
                                                  /*allow_exceptions=*/false);
     if (j.is_discarded() || !j.is_object()) return bad;

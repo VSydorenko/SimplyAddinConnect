@@ -34,6 +34,12 @@ bool IsZeroCode(const std::string& rc) {
     return !rc.empty() && rc.find_first_not_of('0') == std::string::npos;
 }
 
+/// Форма коду помилки протоколу: E і дві цифри.
+bool IsTerminalCode(const std::string& code) {
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    return code.size() == 3 && code[0] == 'E' && digit(code[1]) && digit(code[2]);
+}
+
 /// transactionResult: дефіс і підкреслення рівнозначні.
 std::string TransactionResult(const SsiResponse& r) {
     std::string s = Str(r.params, "transactionResult");
@@ -143,7 +149,7 @@ AcquiringResolution MakeResolution(const SsiResponse& r, const Verdict& v) {
     if (v.protocolViolation) res.facts["protocolViolation"] = true;
     res.factsOk = true;
     res.factsCode = v.code;
-    res.terminalIdle = true;   // запис шукають лише в S00
+    res.terminalIdle = true;   // запис шукають у S00; після E22 - без GetStatus, S00 бачили перед відправкою
     return res;
 }
 
@@ -203,9 +209,7 @@ std::string UnclearText(const AcquiringIntent& intent, const SsiResponse& r, con
 
 // ---- маскування ----
 
-constexpr std::size_t kMaxLogDepth = 32;   ///< глибшого в протоколі немає
-
-enum class Mask { None, Pan, Track, Name };
+enum class Mask { None, Pan, Track, Name, Expiry };
 
 std::string Lower(std::string s) {
     for (char& c : s)
@@ -219,6 +223,7 @@ Mask MaskOf(const std::string& lowKey) {
     if (lowKey.size() >= 3 && lowKey.compare(lowKey.size() - 3, 3, "pan") == 0) return Mask::Pan;
     if (has("track")) return Mask::Track;
     if (has("cardholder") || lowKey == "firstname" || lowKey == "familyname") return Mask::Name;
+    if (has("expiry")) return Mask::Expiry;
     return Mask::None;
 }
 
@@ -231,6 +236,8 @@ std::string MaskText(const std::string& s, Mask mask) {
         if (mask == Mask::Pan) {
             const bool edge = s.size() > 10 && (i < 6 || i + 4 >= s.size());
             out += edge ? s[i] : '0';
+        } else if (mask == Mask::Expiry) {
+            out += digit ? '0' : s[i];
         } else if (c < 0x80) {   // Track: цифри й літери, бо track1 несе ім'я власника картки
             out += latin ? 'A' : digit && mask == Mask::Track ? '0' : s[i];
         } else if (c >= 0xC0) {
@@ -330,7 +337,8 @@ SsiLookupVerdict SsiClassifyLookup(const AcquiringIntent& intent, const SsiAskRe
         if (response.error && (response.errorCode == "E20" || response.errorCode == "E21"))
             return { SsiLookup::None, {} };
     }
-    return { SsiLookup::Unusable, response.errorCode.empty() ? std::string("BAD_RESPONSE") : response.errorCode };
+    // Код чужої форми («OK», «BANK_DECLINED») у factsCode став би нашою категорією і змінив би текст гейта.
+    return { SsiLookup::Unusable, IsTerminalCode(response.errorCode) ? response.errorCode : std::string("BAD_RESPONSE") };
 }
 
 SsiSearchVerdict SsiJudgeSearch(const AcquiringIntent& intent, const SsiAskResult& byUid,
@@ -472,7 +480,7 @@ bool SsiCanInterrupt(const std::string& status) {
 }
 
 std::string SsiMaskForLog(const std::string& message) {
-    auto j = JsonDepthWithin(message, kMaxLogDepth)   // до побудови дерева: рекурсія переповнила б стек
+    auto j = JsonDepthWithin(message, kSsiMaxJsonDepth)   // до побудови дерева: рекурсія переповнила б стек
         ? nlohmann::ordered_json::parse(message, nullptr, /*allow_exceptions=*/false)
         : nlohmann::ordered_json(nlohmann::ordered_json::value_t::discarded);
     if (j.is_discarded() || !j.is_structured()) return "не розібрано " + LengthOnly(message.size());

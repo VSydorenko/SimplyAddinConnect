@@ -73,7 +73,7 @@ struct AcquiringLinkInfo {
     std::string merchantCheck = "unknown";     ///< match | mismatch | unknown
 };
 
-/// Зв'язок порту з операцією, що саме йде. Живе лише до повернення з виклику порту.
+/// Зв'язок порту чи звичайної команди з класом. Живе лише до повернення з виклику.
 class AcquiringContext {
 public:
     /// Кликати безпосередньо ПЕРЕД відправкою фінансової команди, у потоці Perform.
@@ -108,6 +108,9 @@ public:
     virtual void OnPending(std::uint64_t generation, const AcquiringIntent& intent) {
         (void)generation; (void)intent;
     }
+    /// Нова асинхронна операція стерла результат попередньої, якого каса не прочитала. Рівно раз на результат,
+    /// у потоці нової операції, до її гейта; слот зайнято. Гейта це не змінює: тут драйвер лише лишає слід.
+    virtual void OnResultDropped(const ResultEnvelope& envelope) { (void)envelope; }
     /// Дані знімка. Мережею не ходити. Може йти ПАРАЛЕЛЬНО з Perform і з дією Close(exclusive):
     /// Inquire слота не чекає.
     /// resolution == nullptr - доля ще не з'ясована.
@@ -141,13 +144,15 @@ public:
     /// Фінансова команда, синхронно.
     ResultEnvelope Run(AcquiringIntent intent);
     /// Фінансова команда в робочому потоці. false - слот зайнятий або потік не стартував;
-    /// ідентифікатор запиту спожито в обох випадках.
+    /// ідентифікатор запиту спожито в обох випадках. Стирає попередній результат (див. OnResultDropped).
     bool Start(AcquiringIntent intent);
     /// Текст гейта про попередню операцію; resolution == nullptr - ще невідомо.
     using GateTextFn = std::function<std::string(const AcquiringIntent&, const AcquiringResolution*)>;
+    /// Дія звичайної команди. Довга дія питає ctx.StopRequested(): Close чекає її завершення.
+    using PlainFn = std::function<ResultEnvelope(const AcquiringContext& ctx)>;
     /// Звичайна команда: займає слот, знімка не пише. Із gateText - команда з гейтом, як фінансова: доки доля
     /// невідома чи не віддана касі, відповідь - 17 зі знімком і цим текстом, а command не кличеться.
-    ResultEnvelope RunPlain(const std::function<ResultEnvelope()>& command, const GateTextFn& gateText = {});
+    ResultEnvelope RunPlain(const PlainFn& command, const GateTextFn& gateText = {});
 
     /// Просить перервати активну фінансову операцію. Без неї - нічого не робить.
     void Cancel();
@@ -200,6 +205,7 @@ private:
     std::optional<Reply> HoldAtGate(const std::string& currentTarget, const GateTextFn& gateText);
     Reply Execute(AcquiringIntent& intent);
     void NotifyPending(std::uint64_t generation, const AcquiringIntent& intent);
+    void NotifyDropped(const ResultEnvelope& envelope);
     void ResolveOnce(const std::string& currentTarget, std::chrono::milliseconds limit);
     bool ApplyResolution(std::uint64_t generation, AcquiringResolution resolution);
     Snapshot CopySnapshot() const;
@@ -223,6 +229,7 @@ private:
     mutable bool            delivered_ = false;
     JobState                asyncState_ = JobState::Idle;
     Reply                   asyncReply_;
+    mutable bool            asyncUnread_ = false;   ///< asyncReply_ готовий, а TryGetResult його ще не віддав
 
     /// Лише робочий потік: стан і результат - вище, бо їх треба міняти разом зі слотом.
     /// Доступ - лише для власника слота.
