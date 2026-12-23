@@ -8,6 +8,7 @@ x64) реєструє кілька **класів компоненти**; кож
 | **AddinUAPKIConnect** | ЕЦП/криптографія за українськими стандартами (ДСТУ 4145, ДСТУ 7564 «Купина») через [UAPKI](https://github.com/specinfo-ua/UAPKI); підпис документів ПРРО | [uapki.md](docs/integration-1c/uapki.md) |
 | **ECRPrivatJSON** | драйвер платіжного термінала ПриватБанк (JSON поверх TCP/COM), прямий API | [ecr-privatjson.md](docs/integration-1c/ecr-privatjson.md) |
 | **ECRPrivatBPO3004** / **ECRPrivatBPO4000** | той самий термінал через штатну підсистему «Подключаемое оборудование» (БПО), ревізії інтерфейсу 3004 і 4000 | [ecr-privatjson.md](docs/integration-1c/ecr-privatjson.md) |
+| **ECRSSIBPO3004** / **ECRSSIBPO4000** | термінали на застосунку SSI (monobank та інші) через БПО | [ecr-ssi.md](docs/integration-1c/ecr-ssi.md) |
 | **LabelPrinter** | принтер етикеток (ZPL) через БПО: растр, штрихкоди, XML-макети | [label_printer.md](docs/integration-1c/label_printer.md) |
 | **SimplyPRRODriverInfo** | паспорт драйвера ПРРО simplyConnect (версія, опис) для картки «Драйверы оборудования»; без обладнання | [prro-driver-info.md](docs/integration-1c/prro-driver-info.md) |
 | **SimplyAddinConnect** | демо/приклад реєстрації (також `AddInNative`, `SimplyConnect`) | — |
