@@ -448,7 +448,7 @@ Poller зберігає останній код у `lastStatus_` (атомік, 
   `TERMINAL_ERROR`, і `deviceCode = rc` лише коли `rc` ≥ 1000 (помилка самого методу). Код 1…999
   означає код старої транзакції, тож у `BANK_DECLINED` не перетворюється.
 - **Знімок долі** (§6.7) не змінюється: `facts` — сирий `payload` цього методу, а `factsCode` —
-  категорія результату запиту чека.
+  категорія результату запиту чека. Виняток — чек із кодом 10: `factsCode = PARTIAL_APPROVED`, `factsOk = false`.
 - **Подія `result`** несе `deviceCode` і `source` поруч із категорією.
 
 Два коди в цю таблицю не входять, бо їх ставить не `MapResult`: `UNKNOWN_OUTCOME` (доля фінансової операції
@@ -711,7 +711,7 @@ if (!IsReady()) { EnsureRecoveryRunning(); return Fail("RECONNECTING", …); } /
 ≠ `0000` і закривала намір як невиконаний, хоча X списано. Тому невдачу `Withdrawal` віддає фасад
 (`23`/`24`), а обрив дає звичайний `TIMEOUT`/`DISCONNECTED`/`SEND_FAILED`/`DESYNC`.
 
-`Withdrawal` — звичайна команда класу: займає слот, гейта не проходить і знімка не пише.
+`Withdrawal` — звичайна команда класу: займає слот; гейт її не перевіряє, знімка вона не пише.
 
 **Desync без відповіді на `Withdrawal` — завжди `DESYNC`, не `UNSUPPORTED`.** Poller `getLastStatMsgCode`
 іде під час будь-якої операції, тож `methodNotImplemented` при обох pending класифікатор віддає як
