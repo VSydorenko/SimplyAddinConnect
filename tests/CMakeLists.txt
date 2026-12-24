@@ -64,6 +64,7 @@ target_include_directories(journal_selftest PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
     ${SPDLOG_INCLUDE_DIR}
+    ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(journal_selftest PRIVATE _WINDOWS UNICODE _UNICODE)
 # mpr — тимчасовий мережевий диск, advapi32 — тека без прав; самому журналу вони не потрібні.

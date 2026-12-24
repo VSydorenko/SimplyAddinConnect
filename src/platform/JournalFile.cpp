@@ -48,16 +48,6 @@ bool IsOldLine(const std::string& line) {
         && std::find(std::begin(kOldNames), std::end(kOldNames), match[1].str()) != std::end(kOldNames);
 }
 
-/// Повний шлях на локальному диску або порожньо. Мережі не торкається.
-std::wstring LocalPath(std::wstring path) {
-    if (path.compare(0, 4, L"\\\\?\\") == 0 && path.size() > 5 && path[5] == L':') path.erase(0, 4);
-    std::wstring full(GetFullPathNameW(path.c_str(), 0, nullptr, nullptr), L'\0');
-    full.resize(GetFullPathNameW(path.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr));
-    if (full.size() < 4 || full[1] != L':') return {};   // \\сервер, \\?\UNC\, \\.\пристрій
-    if (GetDriveTypeW(full.substr(0, 3).c_str()) == DRIVE_REMOTE) return {};
-    return full;
-}
-
 /// Справжній шлях відкритого файла, "\\?\X:\..." або "\\?\UNC\..."; невідомий - порожньо.
 std::wstring RealPath(HANDLE file) {
     std::wstring path(GetFinalPathNameByHandleW(file, nullptr, 0, VOLUME_NAME_DOS), L'\0');
@@ -117,13 +107,22 @@ bool DeleteOurs(const std::wstring& path, bool oldOnly) {
 
 void JournalHandleCloser::operator()(void* handle) const { CloseHandle(handle); }
 
+std::wstring JournalLocalPath(std::wstring path) {
+    if (path.compare(0, 4, L"\\\\?\\") == 0 && path.size() > 5 && path[5] == L':') path.erase(0, 4);
+    std::wstring full(GetFullPathNameW(path.c_str(), 0, nullptr, nullptr), L'\0');
+    full.resize(GetFullPathNameW(path.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr));
+    if (full.size() < 4 || full[1] != L':') return {};   // \\сервер, \\?\UNC\, \\.\пристрій
+    if (GetDriveTypeW(full.substr(0, 3).c_str()) == DRIVE_REMOTE) return {};
+    return full;
+}
+
 JournalFile::JournalFile(FirstLines firstLines, JournalFileParams params)
     : firstLines_(std::move(firstLines)), params_(std::move(params)) {}
 
 bool JournalFile::Open(const std::wstring& path) {
     Close();
     return Guarded([&] {
-        base_ = LocalPath(path);
+        base_ = JournalLocalPath(path);
         if (base_.empty()) {
             reason_ = "потрібен шлях на локальному диску: " + std::filesystem::path(path).u8string();
             return false;

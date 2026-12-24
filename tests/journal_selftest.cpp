@@ -1,15 +1,18 @@
 // journal_selftest — L0.11-харнес журналу компоненти без 1С і без UAPKI.
-// Другий процес — цей самий exe: --open <шлях> | --probe <шлях>.
+// Другий процес — цей самий exe: --open <шлях> | --probe <шлях> | --kill <шлях>.
 // УВАГА: pch.h тут НЕ підключається (правило tests/).
-#include "../src/platform/JournalFile.h"
+#include "../src/platform/Journal.h"
 #include <windows.h>
 #include <aclapi.h>
 #include <winnetwk.h>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -309,9 +312,245 @@ static void TestForeignFileKept() {
     CHECK(ReadAll(path.wstring() + L".3") == kOtherAppText, "чужий на .3 під час зсуву: файл той самий побайтово");
 }
 
+// ---- Journal: спільне ----
+using Journal::Level;
+using Clock = std::chrono::steady_clock;
+
+constexpr DWORD kKilled = 77;   // код виходу --kill: MAXDWORD і 0 мають інші причини
+
+/// Об'єкт компоненти: номер, реєстрація, знищення.
+struct TestObject {
+    const unsigned id = Journal::NewObject();
+    explicit TestObject(const char* cls = "TestClass", const char* protocol = "") {
+        Journal::ObjectCreated(id, cls, protocol);
+    }
+    ~TestObject() { Journal::ObjectDone(id); }
+};
+
+static void Say(const std::string& text, unsigned object = 0, Level level = Level::Info) {
+    Journal::Write({ level, "msg", object, { { "text", text } } });
+}
+
+/// Рядки файла; рядок, що не розбирається, - discarded.
+static std::vector<nlohmann::json> Lines(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::vector<nlohmann::json> lines;
+    for (std::string line; std::getline(in, line);) lines.push_back(nlohmann::json::parse(line, nullptr, false));
+    return lines;
+}
+
+static int Count(const fs::path& path, const char* key, const nlohmann::json& value) {
+    int count = 0;
+    for (const auto& line : Lines(path)) count += line.is_object() && line.contains(key) && line[key] == value;
+    return count;
+}
+
+/// Журнал пише саме сюди: і за його станом, і за дескриптором, який бачить інший процес.
+static bool WritesTo(const fs::path& path) {
+    const Journal::Status state = Journal::State();
+    return state.open && state.path == path.wstring() && ProbeWrite(path) == ERROR_SHARING_VIOLATION;
+}
+
+static bool Closed(const fs::path& path) {
+    return !Journal::State().open && !Journal::Enabled(Level::Error) && ProbeWrite(path) == 0;
+}
+
+// ---- Живі об'єкти (п. 1) ----
+static void TestLastObjectCloses() {
+    TempDir dir;
+    const fs::path path = dir.path / L"j.log";
+    {
+        TestObject second("Second", "ssi");
+        {
+            TestObject first("First");
+            CHECK(Journal::Enable(first.id, Level::Info, path) && Journal::Enable(second.id, Level::Info, path)
+                      && WritesTo(path), "два об'єкти: обидва ввімкнули журнал");
+        }
+        Say("after first", second.id);
+        CHECK(WritesTo(path) && Count(path, "text", "after first") == 1, "два об'єкти: один знищено, другий пише");
+    }
+    CHECK(Closed(path), "два об'єкти: знищено останній, файл закрито");
+    const auto lines = Lines(path);
+    CHECK(lines.back()["state"] == "done" && lines.back()["cls"] == "Second" && lines.back()["protocol"] == "ssi",
+          "два об'єкти: останній рядок - object done останнього");
+}
+
+// ---- Правила ввімкнення (п. 2) ----
+static void TestEnableRules() {
+    TempDir dir;
+    const fs::path path = dir.path / L"j.log";
+    const fs::path other = dir.path / L"other.log";
+    TestObject owner, stranger;
+    CHECK(!Journal::Enable(owner.id, Level::Info, L"") && !Journal::State().open, "порожній шлях, журналу немає: Ложь");
+
+    // Той самий файл.
+    CHECK(Journal::Enable(owner.id, Level::Info, path) && WritesTo(path), "ввімкнення: журнал відкрито");
+    std::wstring upper = path.wstring();
+    CharUpperW(upper.data());
+    bool same = true;
+    for (const std::wstring& alias : { path.wstring(), upper, (dir.path / L"x" / L".." / L"j.log").wstring(),
+                                       L"\\\\?\\" + path.wstring() })
+        same = same && Journal::Enable(owner.id, Level::Debug, alias) && WritesTo(path);
+    CHECK(same && !fs::exists(path.wstring() + L".s2") && Count(path, "ev", "meta") == 1,
+          "той самий файл, записаний інакше: файл не міняється");
+    CHECK(Journal::Enabled(Level::Debug) && !Journal::Enabled(Level::Trace), "той самий файл: рівень новий");
+
+    // Порожній шлях.
+    CHECK(Journal::Enable(stranger.id, Level::Warn, L"") && WritesTo(path) && Journal::Enabled(Level::Warn)
+              && !Journal::Enabled(Level::Info), "порожній шлях у ввімкненні: рівень новий, шлях той самий");
+
+    // Інший шлях.
+    WriteAll(other, kOtherAppText);
+    CHECK(!Journal::Enable(owner.id, Level::Info, other) && WritesTo(path) && !Journal::Enabled(Level::Info),
+          "інший шлях не відкрився: Ложь, старий журнал і рівень чинні");
+    fs::remove(other);
+    CHECK(Journal::Enable(owner.id, Level::Info, other) && WritesTo(other) && ProbeWrite(path) == 0,
+          "інший шлях: новий файл відкрито, старий закрито");
+    const auto last = Lines(path).back();
+    CHECK(last["ev"] == "msg" && Contains(last["text"], "other.log"), "інший шлях: останнє в старому - msg про перемикання");
+
+    // Вимкнення: Disable - порожній LogPath, Level::Off - рівень off.
+    Journal::Disable(stranger.id);
+    Journal::Enable(stranger.id, Level::Off, other);
+    CHECK(WritesTo(other), "порожній LogPath і off від об'єкта без ознаки: нічого");
+    Journal::Disable(owner.id);
+    CHECK(Closed(other), "порожній LogPath від об'єкта з ознакою: журнал закрито");
+    CHECK(Journal::Enable(stranger.id, Level::Info, other) && WritesTo(other), "після вимкнення: журнал відкрито знову");
+    Journal::Disable(owner.id);
+    CHECK(WritesTo(other), "порожній LogPath удруге: ознаку вже знято, нічого");
+    Journal::Enable(stranger.id, Level::Off, L"");
+    CHECK(Closed(other), "off від об'єкта з ознакою: журнал закрито");
+
+    // Помилка запису: чужий файл на місці частини.
+    Journal::Params params;
+    params.file.partSize = 2000;
+    Journal::SetParams(params);
+    CHECK(Journal::Enable(owner.id, Level::Info, path) && WritesTo(path), "помилка запису: журнал відкрито");
+    WriteAll(path.wstring() + L".1", kOtherAppText);
+    for (int i = 0; i < 40; ++i) Say(std::string(100, 'x'));
+    CHECK(Closed(path), "помилка запису: журнал закрито");
+    fs::remove(path.wstring() + L".1");
+    CHECK(Journal::Enable(stranger.id, Level::Info, path) && WritesTo(path), "помилка запису: нове ввімкнення відкриває");
+    Journal::SetParams({});
+}
+
+// ---- Частини під записом із кількох потоків (п. 4) ----
+static void TestPartsUnderThreads() {
+    static constexpr int kThreads = 4, kEvents = 400;   // близько 190 КБ: поточний файл і дві частини по 64 КБ
+    TempDir dir;
+    const fs::path path = dir.path / L"j.log";
+    Journal::Params params;
+    params.file.partSize = 64 * 1024;
+    Journal::SetParams(params);
+    TestObject first("First"), second("Second", "privat");
+    CHECK(Journal::Enable(first.id, Level::Info, path) && WritesTo(path), "частини: журнал відкрито");
+
+    const auto writeAll = [&] {
+        std::vector<std::thread> threads;
+        for (int thread = 0; thread < kThreads; ++thread)
+            threads.emplace_back([thread] {
+                for (int n = 0; n < kEvents; ++n)
+                    Journal::Write({ Level::Info, "msg", 0, { { "thread", thread }, { "n", n }, { "text", std::string(25, 'x') } } });
+            });
+        for (auto& thread : threads) thread.join();
+    };
+    writeAll();
+
+    const fs::path files[] = { path.wstring() + L".3", path.wstring() + L".2", path.wstring() + L".1", path };
+    CHECK(!fs::exists(files[0]) && fs::exists(files[1]) && fs::exists(files[2]),
+          "частини: файл змінювався двічі, жодної частини не видалено");
+    std::vector<std::vector<int>> seen(kThreads, std::vector<int>(kEvents));
+    bool whole = true, heads = true;
+    for (const auto& file : files) {
+        if (!fs::exists(file)) continue;
+        const auto lines = Lines(file);
+        for (const auto& line : lines) {
+            whole = whole && line.is_object();
+            if (line.is_object() && line.contains("n")) ++seen[line["thread"].get<int>()][line["n"].get<int>()];
+        }
+        heads = heads && lines.size() > 3 && lines[0].value("ev", "") == "meta"
+            && lines[1].value("cls", "") == "First" && lines[1].value("state", "") == "live"
+            && lines[2].value("cls", "") == "Second" && lines[2].value("state", "") == "live";
+    }
+    CHECK(whole, "частини: кожен рядок розбирається як JSON");
+    CHECK(seen == std::vector<std::vector<int>>(kThreads, std::vector<int>(kEvents, 1)),
+          "частини: кожна подія кожного потоку є рівно раз");
+    CHECK(heads, "частини: кожна починається з meta і живих об'єктів");
+
+    writeAll();
+    int count = 0;
+    for (const auto& entry : fs::directory_iterator(dir.path)) count += entry.path() != path;
+    CHECK(count == 3 && fs::exists(files[0]) && WritesTo(path), "частини: після наступних змін їх рівно три");
+    Journal::SetParams({});
+}
+
+// ---- Аварійне завершення (п. 6) ----
+static int ChildKill(const wchar_t* path) {
+    TestObject object;
+    if (!Journal::Enable(object.id, Level::Info, path)) return 1;
+    Say("before kill", object.id);
+    TerminateProcess(GetCurrentProcess(), kKilled);
+    return 1;
+}
+
+static void TestKilledProcess() {
+    TempDir dir;
+    const fs::path path = dir.path / L"j.log";
+    CHECK(RunSelf(L"--kill", path) == kKilled, "процес убито одразу після події");
+    CHECK(Count(path, "text", "before kill") == 1, "процес убито: подія у файлі");
+    TestObject object;
+    CHECK(Journal::Enable(object.id, Level::Info, path) && WritesTo(path), "наступний запуск: журнал відкрито");
+    Say("next run", object.id);
+    const auto lines = Lines(path);
+    CHECK(Count(path, "text", "before kill") == 1 && Count(path, "part", 1) == 2 && lines.back()["text"] == "next run",
+          "наступний запуск: дописує після власної meta");
+}
+
+// ---- Повільний запис (п. 8) ----
+static void TestSlowWrite() {
+    TempDir dir;
+    const fs::path path = dir.path / L"j.log";
+    std::atomic<bool> slow{ false }, inside{ false };
+    Journal::Params params;
+    params.limit = std::chrono::milliseconds(200);
+    params.file.beforeWrite = [&] {
+        if (!slow.exchange(false)) return;
+        inside = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        inside = false;
+    };
+    Journal::SetParams(params);
+    TestObject object;
+
+    CHECK(Journal::Enable(object.id, Level::Info, path) && WritesTo(path), "повільний запис: журнал відкрито");
+    slow = true;
+    Say("slow alone");
+    CHECK(Closed(path), "повільний запис: журнал закрито, хоч на замок ніхто не чекав");
+    CHECK(Journal::Enable(object.id, Level::Info, path) && WritesTo(path), "повільний запис: нове ввімкнення відкриває");
+
+    slow = true;
+    std::thread author([] { Say("slow"); });
+    for (int i = 0; i < 200 && !inside; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(inside && Journal::Enabled(Level::Info), "повільний запис: автор у записі, журнал ще ввімкнено");
+    const auto start = Clock::now();
+    Say("waiter");
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    const bool authorStillWrites = inside;
+    const bool marked = !Journal::Enabled(Level::Error);
+    author.join();
+    std::printf("       інший потік чекав %lld мс\n", static_cast<long long>(waited));
+    // Зміряно: 201 мс із межею 200 мс, 995 мс без межі (lock замість try_lock_for).
+    CHECK(waited < 500 && authorStillWrites, "повільний запис: інший потік не чекав понад межу");
+    CHECK(marked && Closed(path), "повільний запис: журнал позначено закритим, файл закрив автор");
+    CHECK(Count(path, "text", "slow") == 1 && Count(path, "text", "waiter") == 0,
+          "повільний запис: подію автора записано, подію того, хто не дочекався, пропущено");
+    Journal::SetParams({});
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wstring(argv[1]) == L"--probe") return ChildProbe(argv[2]);
     if (argc == 3 && std::wstring(argv[1]) == L"--open") return ChildOpen(argv[2]);
+    if (argc == 3 && std::wstring(argv[1]) == L"--kill") return ChildKill(argv[2]);
 
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("=== journal_selftest ===\n");
@@ -323,6 +562,11 @@ int wmain(int argc, wchar_t** argv) {
         TestSecondProcess();
         TestOldJournalRemoved();
         TestForeignFileKept();
+        TestLastObjectCloses();
+        TestEnableRules();
+        TestPartsUnderThreads();
+        TestKilledProcess();
+        TestSlowWrite();
     } catch (const std::exception& e) {
         std::printf("[FAIL] виняток у тесті: %s\n", e.what());
         ++g_failed;

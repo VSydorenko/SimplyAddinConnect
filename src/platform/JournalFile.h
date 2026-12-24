@@ -11,6 +11,9 @@ struct JournalFileParams {
     std::function<void()> beforeWrite;     ///< кличеться перед кожним записом у файл
 };
 
+/// Повний шлях на локальному диску або порожньо. Мережі не торкається.
+std::wstring JournalLocalPath(std::wstring path);
+
 struct JournalHandleCloser { void operator()(void* handle) const; };
 
 /// Файл журналу на диску: вибір місця (<шлях>, .s2 ... .s8), частини (.1 ... .3), розпізнавання свого, старого й
