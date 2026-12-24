@@ -328,6 +328,11 @@ static void TestJournalFacades(GetClassObjectPtr create, DestroyObjectPtr destro
 
     second->Set("LogPath", "");
     check(second->Connect() && passport(*second, false, ""), "порожній LogPath і Подключить вимикають журнал");
+
+    const auto bare = PrivatDevice(create, destroy, 3004, privat.emu.Port());   // як принтер: LogPath не передано
+    bare->Call(L"ИспользоватьЛогирование", { "info", path });
+    check(bare->Connect() && passport(*bare, true, path), "LogPath не передано: Подключить журналу не чіпає");
+    bare->Call(L"ИспользоватьЛогирование", { "off", "" });
 }
 
 /// Сума не числом - 12 до дроту, а не нуль на термінал; СуммаОригинальнойОперации рядком не обходить відмови (§5.2.4).
