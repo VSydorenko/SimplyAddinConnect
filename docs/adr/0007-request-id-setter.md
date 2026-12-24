@@ -25,7 +25,7 @@ Spec: docs/architecture/ecrprivatjson.md §6.7, §7.0
   `TestRequestIdIsOneShot` у `tests/ecr_privatjson_selftest.cpp`.
 - `requestId` відповідає на питання «про який намір знімок», але не на «чи `facts` — саме ця операція»: `facts` —
   останній чек пакета термінала, тож цю другу відповідь дає збіг суми, типу й часу
-  (`docs/integration-1c/ecr-privatjson.md` §8, п. 6).
+  (`docs/integration-1c/ecr-privatjson.md` §3.6; у редакції до ADR-0027 — §8, п. 6).
 
 ## Rejected
 - Передавати id у сигнатурі БПО-команди — там немає для нього місця.
