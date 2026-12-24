@@ -63,24 +63,26 @@ std::string RecordAmount(const SsiResponse& r) {
     return TrySsiAmountFromWire(Str(r.params, "transAmount"), out) ? out : std::string{};
 }
 
-/// Чи назвав термінал суму. Поле чужого типу - названо, хоч його й не розібрати.
-bool NamesAmount(const SsiResponse& r) {
+/// Сума словами термінала, коли її не розібрано (зокрема нуль і поле чужого типу); порожньо - розібрано або не названо.
+std::string UnparsedAmount(const SsiResponse& r) {
     const auto it = r.params.find("transAmount");
-    return it != r.params.end() && !(it->is_string() && it->get_ref<const std::string&>().empty());
+    long long kopecks = 0;
+    if (it == r.params.end() || it->is_null() || TryKopecks(RecordAmount(r), kopecks)) return {};
+    if (it->is_string()) return AcquiringTrim(it->get<std::string>()).empty() ? std::string{} : it->get<std::string>();
+    return it->dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
 }
 
-enum class Match { Equal, OtherAmount, NotNamed, Other };
+/// Чи назвав термінал суму. Нерозібрана - теж названа.
+bool NamesAmount(const SsiResponse& r) { return !RecordAmount(r).empty() || !UnparsedAmount(r).empty(); }
 
-/// Сума запису проти запитаної, для скасування - RRN проти вихідного.
-Match MatchIntent(const AcquiringIntent& intent, const SsiResponse& r) {
+/// Сума запису рівна запитаній, для скасування - RRN вихідному. Не названа й не розібрана сума - незбіг.
+bool MatchesIntent(const AcquiringIntent& intent, const SsiResponse& r) {
     if (intent.method == kVoid) {
         const std::string rrn = Str(intent.fields, "rrn");
-        return rrn.empty() || rrn == Str(r.params, "rrn") ? Match::Equal : Match::Other;
+        return rrn.empty() || rrn == Str(r.params, "rrn");
     }
-    if (!NamesAmount(r)) return Match::NotNamed;
     long long approved = 0, requested = 0;
-    if (!TryKopecks(RecordAmount(r), approved) || !TryKopecks(intent.amount, requested)) return Match::Other;
-    return approved == requested ? Match::Equal : Match::OtherAmount;
+    return TryKopecks(RecordAmount(r), approved) && TryKopecks(intent.amount, requested) && approved == requested;
 }
 
 struct Verdict {
@@ -102,13 +104,11 @@ Verdict Judge(const AcquiringIntent& intent, const SsiResponse& r, SsiAck ack) {
 
     if (v.success) {
         v.deviceCode = rc;
-        const Match match = MatchIntent(intent, r);
-        // Без підтвердження номер міг належати вже проведеній операції на іншу суму, а не названа сума цього не покаже.
-        v.matched = match == Match::Equal || (match == Match::NotNamed && ack == SsiAck::Accepted);
+        v.matched = MatchesIntent(intent, r);
         if (v.matched) {
             v.code = "OK";
             v.source = "bank";
-        } else if (match == Match::OtherAmount && ack == SsiAck::Accepted) {
+        } else if (intent.method != kVoid && ack == SsiAck::Accepted) {
             // Вмикає автоскасування у фасаді. Без підтвердження команди E22 не виключено, а тоді
             // номер належить уже проведеній операції, і скасували б її.
             v.code = "PARTIAL_APPROVED";
@@ -173,7 +173,7 @@ AcquiringResolution MakeResolution(const SsiResponse& r, const Verdict& v) {
     res.factsCode = v.code;
     res.terminalIdle = true;   // запис шукають у S00; після E22 - без GetStatus, S00 бачили перед відправкою
     // Те, чого facts не несуть, а вердикт потребує: форма facts - контракт із 1С.
-    res.portData = { { "terminalId", Str(r.params, "terminalId") }, { "amountNamed", NamesAmount(r) },
+    res.portData = { { "terminalId", Str(r.params, "terminalId") }, { "amountText", UnparsedAmount(r) },
                      { "deviceCode", v.deviceCode },
                      { "refusal", v.success ? std::string{} : TerminalText(r, FallbackText(v.code)) } };
     return res;
@@ -315,7 +315,7 @@ void FillResult(AcquiringJudgement& j, const AcquiringEvidence& evidence) {
     const nlohmann::json& port = evidence.resolution->portData;
     long long kopecks = 0;
     if (TryKopecks(Str(facts, "amount"), kopecks)) j.amount = kopecks;
-    else if (!port.value("amountNamed", true)) j.amount = j.requested;
+    else j.amountText = AcquiringPrintable(Str(port, "amountText"));
     j.rrn = AcquiringRrn(Str(facts, "rrn"));
     j.invoiceNumber = AcquiringInvoiceNumber(Str(facts, "invoiceNumber"));
     j.approvalCode = Str(facts, "approvalCode");
@@ -331,16 +331,16 @@ void FillResult(AcquiringJudgement& j, const AcquiringEvidence& evidence) {
 }
 
 /// Що сталось, коли вирішує оператор; далі йде порада.
-std::string ReviewText(const AcquiringEvidence& evidence, const std::string& code, const std::string& deviceCode,
-                       bool amountUnparsed) {
+std::string ReviewText(const AcquiringEvidence& evidence, const std::string& code, const std::string& deviceCode) {
     const nlohmann::json none;
     const nlohmann::json& facts = evidence.resolution ? evidence.resolution->facts : none;
     if (facts.is_object() && facts.value("partial", false)) {   // правило успіху виконано, та операція не та
         if (evidence.intent.method == kVoid) return "Термінал скасував операцію з іншим RRN";
-        if (!evidence.resolution->portData.value("amountNamed", true))
+        const std::string unparsed = AcquiringPrintable(Str(evidence.resolution->portData, "amountText"));
+        if (!unparsed.empty())
+            return "Термінал схвалив операцію, але її суму не розпізнано («" + unparsed + "»); запитано " + evidence.intent.amount + " грн";
+        if (Str(facts, "amount").empty())
             return "Операцію з цим номером схвалено, але суму термінал не назвав; запитано " + evidence.intent.amount + " грн";
-        if (amountUnparsed)
-            return "Термінал схвалив операцію, але її суму не розпізнано; запитано " + evidence.intent.amount + " грн";
         return "Операцію з цим номером термінал провів на " + Str(facts, "amount") + " грн замість "
             + evidence.intent.amount + " грн";
     }
@@ -475,7 +475,8 @@ AcquiringOutcome SsiOutcomeOf(const AcquiringIntent& intent, const SsiResponse& 
     if (v.protocolViolation) env.payload["protocolViolation"] = true;
     if (code == "PARTIAL_APPROVED") {
         env.payload["partial"] = true;
-        env.payload["approvedAmount"] = env.payload["amount"];
+        const std::string unparsed = UnparsedAmount(record);
+        env.payload["approvedAmount"] = unparsed.empty() ? env.payload["amount"] : nlohmann::json(unparsed);
         env.payload["requestedAmount"] = intent.amount;
     }
     // Однозначна відмова грошей не рухала: непрочитана, вона нової команди не зупиняє.
@@ -532,12 +533,9 @@ AcquiringJudgement SsiJudgementOf(const AcquiringEvidence& evidence) {
     if (hasRecord && code == "PARTIAL_APPROVED") {
         FillResult(j, evidence);
         j.otherAmountConfirmed = answer != nullptr;
-    } else if (hasRecord && intent.method != kVoid && resolution->facts.value("partial", false)) {
-        j.amountUnparsed = resolution->portData.value("amountNamed", true)
-            && !TryKopecks(Str(resolution->facts, "amount"), kopecks);
     }
     // Операція - на попередньому терміналі; на підключеному зараз її не знайдуть і повторять.
-    j.description = ReviewText(evidence, code, deviceCode, j.amountUnparsed) + "; "
+    j.description = ReviewText(evidence, code, deviceCode) + "; "
         + (code == "TARGET_CHANGED" ? AdviceFor(intent.method, "ПОПЕРЕДНЬОМУ терміналі") : AdviceFor(intent.method));
     return j;
 }

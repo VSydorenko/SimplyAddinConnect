@@ -1,6 +1,7 @@
 #pragma once
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -49,7 +50,9 @@ public:
     void SetSilent(const std::string& method, bool on);   // не відповідати на method, доки не скасовано (команду виконано)
     /// Щоразу відповідати на method цим errorCode, команду не виконувати; порожній - скасувати.
     void SetError(const std::string& method, const std::string& errorCode);
-    // Reset скидає ці три.
+    /// (spec) transAmount у записах оплати й повернення - цей рядок замість запитаної суми; nullopt - скасувати.
+    void SetRecordAmount(std::optional<std::string> transAmount);
+    // Reset скидає ці чотири.
 
     /// Журнал обміну й станів (консольний емулятор). Викликається під замком емулятора:
     /// з логера методи емулятора не кликати. Ставити до Start.

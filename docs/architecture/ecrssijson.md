@@ -248,17 +248,17 @@ E06, не E22.
 
 | Умова | `code` | `source` |
 |---|---|---|
-| правило успіху; сума (`Purchase`, `Refund`) збіглась або її не названо, а команду підтверджено без E22; чи RRN (`Void`) збігся | `OK` | bank |
-| правило успіху; `Purchase`/`Refund`, сума інша (менша чи більша), команду підтверджено без E22 | `PARTIAL_APPROVED` | bank |
-| правило успіху; суму не розібрано; інша або не названа сума після E22 чи втраченої відповіді; інший RRN | `UNKNOWN_OUTCOME` з фактами | component |
+| правило успіху; сума (`Purchase`, `Refund`) чи RRN (`Void`) збігся | `OK` | bank |
+| правило успіху; `Purchase`/`Refund`, сума інша, не розібрана чи не названа, команду підтверджено без E22 | `PARTIAL_APPROVED` | bank |
+| правило успіху; інша, не розібрана чи не названа сума після E22 чи втраченої відповіді; інший RRN | `UNKNOWN_OUTCOME` з фактами | component |
 | APPROVED* чи `responseCode` 0, а правило успіху не виконане | `UNKNOWN_OUTCOME` з фактами | component |
 | `transactionResult` `CANCELLED`, `CANCELLED_BEFORE_START` | `CANCELLED_ON_TERMINAL` | terminal |
 | `responseCode` непорожній і не 0 | `BANK_DECLINED` `(unverified)`; при `error:false` ще `protocolViolation` | bank |
 | `error:true`, решта | `TERMINAL_ERROR` | terminal |
 | `error:false`, решта | `UNKNOWN_OUTCOME` з фактами | component |
 
-`PARTIAL_APPROVED` вмикає автоскасування у фасаді, тож віддається лише коли доведено, що на іншу суму проведено саме цю
-команду. Після E22 інша сума означає, що номер належить уже проведеній операції. Неуспішний результат не несе
+`PARTIAL_APPROVED` вмикає автоскасування у фасаді, тож віддається лише коли доведено, що термінал провів саме цю команду, а суми
+рівною запитаній не підтвердив. Після E22 інша сума означає, що номер належить уже проведеній операції. Неуспішний результат не несе
 `invoiceNumber`, `rrn`, `approvalCode`: у ньому `invoiceNum` — номер попереднього чека.
 
 `protocolViolation` має те саме значення, що в ПриватБанку ([ecrprivatjson.md](ecrprivatjson.md) §6.5).

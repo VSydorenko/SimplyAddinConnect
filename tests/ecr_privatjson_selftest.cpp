@@ -1775,10 +1775,12 @@ static void TestPaymentEntryVerdicts() {
     using Command = VoidProbeFacade::PaymentCommand;
     const auto thrown = []() -> AcquiringReply { throw std::runtime_error("збій"); };
     const auto caught = []() -> AcquiringReply { return ResultEnvelope::Fail("EXCEPTION", "збій"); };
-    const struct { const char* what; Command::Kind kind; std::function<AcquiringReply()> command; } rows[] = {
-        { "виняток оплати",            Command::Kind::Sale, thrown },
-        { "виняток скасування",        Command::Kind::Void, thrown },
-        { "EXCEPTION адаптера",        Command::Kind::Sale, caught },
+    const auto unjudged = []() -> AcquiringReply { return ResultEnvelope::Ok(); };
+    const struct { const char* what; Command::Kind kind; std::function<AcquiringReply()> command; int number; } rows[] = {
+        { "виняток оплати",            Command::Kind::Sale, thrown, 11 },
+        { "виняток скасування",        Command::Kind::Void, thrown, 11 },
+        { "EXCEPTION адаптера",        Command::Kind::Sale, caught, 11 },
+        { "успіх без вердикту",        Command::Kind::Sale, unjudged, 23 },
     };
     for (const auto& row : rows) {
         FakeAcquiringState st;
@@ -1788,8 +1790,8 @@ static void TestPaymentEntryVerdicts() {
         f.SetId("id-1");
         const bool ok = f.RunPayment({ row.kind, f.DeviceId(), 100.50 }, [](const AcquiringReply&) {});
         const nlohmann::json s = f.Summary("id-1");
-        CHECK(!ok && f.LastErrorCode() == 11 && s.value("verdict", "") == "review" && !s.value("cashierMayConfirm", true),
-              (std::string("вхід: ") + row.what + " -> Ложь, 11, review, а не rejected").c_str());
+        CHECK(!ok && f.LastErrorCode() == row.number && s.value("verdict", "") == "review" && !s.value("cashierMayConfirm", true),
+              (std::string("вхід: ") + row.what + " -> Ложь, " + std::to_string(row.number) + ", review, а не rejected").c_str());
     }
 
     FakeAcquiringState st;
@@ -2564,7 +2566,10 @@ static nlohmann::json ReceiptParams(const nlohmann::json& changes) {
     nlohmann::json p = { { "responseCode", "0000" }, { "amount", "100.50" }, { "rrn", "555000111" }, { "invoiceNumber", "77" },
         { "approvalCode", "A12345" }, { "pan", "4731001234569838" }, { "date", "24.12.2026" }, { "time", "12:00:30" },
         { "terminalId", "TSTSALE2" }, { "merchant", "TSTTTTTT" }, { "receipt", "текст чека" }, { "txnType", "1" } };
-    for (const auto& [key, value] : changes.items()) p[key] = value;
+    for (const auto& [key, value] : changes.items()) {
+        if (value.is_discarded()) p.erase(key);
+        else p[key] = value;
+    }
     return p;
 }
 
@@ -2598,35 +2603,42 @@ static void TestJudgeAnswer() {
     constexpr auto Rejected = AcquiringVerdict::Rejected;
     constexpr auto Review = AcquiringVerdict::Review;
 
-    enum Sum { Same, Other, Garbage };
+    const nlohmann::json missing(nlohmann::json::value_t::discarded);
+    enum Sum { Same, Other, Garbage, Unnamed };   // усе, крім Same, - автоскасування
     const struct { const char* name; nlohmann::json amount; const char* requested; Sum sum; long long kopecks; } sums[] = {
         { "100.50", "100.50", "100.50", Same, 10050 },
         { "кома", "100,50", "100.50", Same, 10050 },
         { "пробіли", " 1 000.50 ", "1000.50", Same, 100050 },
         { "нерозривний пробіл", "1\xC2\xA0" "000.50", "1000.50", Same, 100050 },
-        { "копійки без роздільника", "10050", "100.50", Same, 10050 },
+        { "вузький нерозривний пробіл", "1\xE2\x80\xAF" "000.50", "1000.50", Same, 100050 },
         { "один знак дробу", "1000.0", "1000.00", Same, 100000 },
         { "ціле у гривнях", "350", "350.00", Same, 35000 },
         { "число JSON", 100.5, "100.50", Same, 10050 },
-        { "порожньо", "", "100.50", Same, 10050 },
-        { "null", nullptr, "100.50", Same, 10050 },
+        { "поля немає", missing, "100.50", Unnamed, 0 },
+        { "порожньо", "", "100.50", Unnamed, 0 },
+        { "самі пробіли", " \xC2\xA0 ", "100.50", Unnamed, 0 },
+        { "null", nullptr, "100.50", Unnamed, 0 },
         { "менша", "50.00", "100.50", Other, 5000 },
         { "більша", "200,00", "100.50", Other, 20000 },
-        { "інше ціле", "5000", "100.50", Garbage, 0 },
+        { "інше ціле", "5000", "100.50", Other, 500000 },
+        { "копійки без роздільника", "10050", "100.50", Other, 1005000 },
+        { "копійки з роздільником", "10050.00", "100.50", Other, 1005000 },
+        { "копійки числом JSON", 10050.0, "100.50", Other, 1005000 },
         { "нуль", "0", "100.50", Garbage, 0 },
         { "три знаки дробу", "100.505", "100.50", Garbage, 0 },
         { "крапка між тисячами", "1.000", "1000.00", Garbage, 0 },
-        { "копійки з роздільником", "10050.00", "100.50", Garbage, 0 },
-        { "копійки числом JSON", 10050.0, "100.50", Garbage, 0 },
+        { "від'ємна", "-100.50", "100.50", Garbage, 0 },
         { "сміття", "100.50 грн", "100.50", Garbage, 0 },
-        { "не рядок і не число", true, "100.50", Garbage, 0 },
+        { "true", true, "100.50", Garbage, 0 },
+        { "об'єкт", nlohmann::json::object(), "100.50", Garbage, 0 },
+        { "масив", nlohmann::json::array({ "100.50" }), "100.50", Garbage, 0 },
     };
     for (const auto& s : sums) {
         const AcquiringJudgement j = JudgeAnswerOf(JudgedIntent("Purchase", s.requested),
             AnswerEnvelope("Purchase", ReceiptParams({ { "amount", s.amount } }), false));
         CHECK(j.verdict == (s.sum == Same ? Approved : Review) && !j.cashierMayConfirm
               && j.amount.value_or(0) == s.kopecks && HasResultFields(j, true)
-              && j.otherAmountConfirmed == (s.sum == Other) && j.amountUnparsed == (s.sum == Garbage),
+              && j.otherAmountConfirmed == (s.sum != Same) && j.amountText.empty() == (s.sum != Garbage),
               (std::string("Вердикт, сума: ") + s.name + ": " + j.description).c_str());
     }
 
@@ -2655,7 +2667,7 @@ static void TestJudgeAnswer() {
         const AcquiringJudgement j = JudgeAnswerOf(JudgedIntent(r.method, "100.50"), r.env);
         CHECK(j.verdict == r.verdict && !j.cashierMayConfirm && j.requested == 10050 && j.amount.value_or(0) == r.kopecks
               && (r.kopecks ? HasResultFields(j, std::string(r.method) == "Purchase") : NoResultFields(j))
-              && j.otherAmountConfirmed == r.confirmed && !j.amountUnparsed && j.description.find(r.text) != std::string::npos,
+              && j.otherAmountConfirmed == r.confirmed && j.amountText.empty() && j.description.find(r.text) != std::string::npos,
               (std::string("Вердикт, відповідь: ") + r.name + ": " + j.description).c_str());
     }
 }
@@ -2681,7 +2693,8 @@ static void TestJudgeReceipt() {
         { "1: код", receipt({ { "responseCode", "0005" } }), none, Cashier, { "код чека 0005" } },
         { "1: сума", receipt({ { "amount", "50.00" } }), none, Cashier, { "50.00 грн замість 100.50" } },
         { "1: суму не названо", receipt({ { "amount", "" } }), none, Cashier, { "суму чека не названо" } },
-        { "1: суму не розібрано", receipt({ { "amount", "5000" } }), none, Cashier, { "не розпізнано: \"5000\"" } },
+        { "1: сума копійками", receipt({ { "amount", "10050" } }), none, Cashier, { "10050.00 грн замість 100.50" } },
+        { "1: суму не розібрано", receipt({ { "amount", "1.000" } }), none, Cashier, { "не розпізнано: \"1.000\"" } },
         { "2: тип", receipt({ { "txnType", "3" } }), none, Cashier, { "тип чека 3" } },
         { "2: тип повернення N950 для оплати", receipt({ { "txnType", "5" } }), none, Cashier, { "тип чека 5" } },
         { "2: типу немає", receipt({ { "txnType", nullptr } }), none, Cashier, { "тип чека не названо" } },
@@ -2717,7 +2730,7 @@ static void TestJudgeReceipt() {
         const bool texts = std::all_of(r.texts.begin(), r.texts.end(),
             [&](const std::string& t) { return j.description.find(t) != std::string::npos; });
         CHECK(j.verdict == AcquiringVerdict::Review && j.cashierMayConfirm == (r.who != Operator) && fields && texts
-              && !j.otherAmountConfirmed && !j.amountUnparsed,
+              && !j.otherAmountConfirmed && j.amountText.empty(),
               (std::string("Вердикт, чек після обриву: ") + r.name + ": " + j.description).c_str());
     }
 

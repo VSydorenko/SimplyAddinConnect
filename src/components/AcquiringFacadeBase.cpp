@@ -27,7 +27,7 @@ const char* VerdictName(AcquiringVerdict verdict) {
     }
 }
 
-/// Термінал підтвердив саме цю команду, але провів її на іншу суму. Відповідь гейта несе вердикт ПОПЕРЕДНЬОЇ операції:
+/// Термінал підтвердив саме цю команду, але не суму, рівну запитаній. Відповідь гейта несе вердикт ПОПЕРЕДНЬОЇ операції:
 /// за ним скасували б чужу оплату.
 bool ChargedOtherAmount(const AcquiringReply& answer) {
     return !answer.marks.heldByGate && answer.judgement.otherAmountConfirmed;
@@ -113,11 +113,13 @@ ResultEnvelope AcquiringFacadeBase::PartialEnvelope(const char* category, const 
     return env;
 }
 
-/// approvedAmount - слова банку при частковому схваленні; за інших успіхів сума - з вердикту, а не розібрана - як є.
+/// approvedAmount - слова термінала в PARTIAL_APPROVED; за інших успіхів сума - з вердикту, а не розібрана - як є.
 std::string AcquiringFacadeBase::ActualAmount(const AcquiringReply& answer) {
     const std::string approved = PayloadStr(answer, "approvedAmount");
     if (!approved.empty()) return approved;
-    return answer.judgement.amount ? MoneyToString(Hryvnias(*answer.judgement.amount)) : PayloadStr(answer, "amount");
+    if (answer.judgement.amount) return MoneyToString(Hryvnias(*answer.judgement.amount));
+    const std::string raw = PayloadStr(answer, "amount");
+    return raw.empty() ? answer.judgement.amountText : raw;   // об'єкт, масив чи true рядком не прочитати
 }
 
 /// Відповідь складеної команди: конверт новий, а вердикт і поля - самої оплати чи повернення (review).
@@ -130,8 +132,7 @@ static AcquiringReply Composed(const AcquiringReply& payment, ResultEnvelope env
 
 AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& payment, double amount) {
     const std::string invoice = PayloadStr(payment, "invoiceNumber");
-    const std::string what = "Банк провів оплату на "
-        + AcquiringAmountsText(payment.judgement, AcquiringPrintable(ActualAmount(payment)));
+    const std::string what = "Банк провів оплату на " + AcquiringAmountsText(payment.judgement);
 
     // Одна спроба скасування за команду: повторного CancelByReceipt тут немає за побудовою.
     // Порожній номер чека - скасувати нема за чим, на дріт не йдемо (рядок 23 таксономії).
@@ -170,8 +171,12 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
         || cancel.code == "BAD_INPUT" || cancel.code == "UNSUPPORTED";
     if (notReversed) {
         const std::string why = cancel.deviceCode.empty() ? cancel.code : cancel.deviceCode;
-        const std::string text = what + ", скасувати не вдалося (чек " + invoice + ", код " + why
-            + "). Розберіть операцію вручну, НЕ повторюйте оплату карткою";
+        const bool silent = invoice.empty() && !payment.judgement.amount && payment.judgement.amountText.empty();
+        const std::string text = silent
+            ? std::string("Термінал не підтвердив суми й номера чека. Перевірте операцію на терміналі, НЕ повторюйте оплату "
+                          "карткою. Термінал має надсилати касі повні дані, це налаштовує банк")
+            : what + ", скасувати не вдалося (чек " + invoice + ", код " + why
+                + "). Розберіть операцію вручну, НЕ повторюйте оплату карткою";
         REPORT_ERROR(text);
         AcquiringReply reply = Composed(payment, PartialEnvelope("PARTIAL_NOT_REVERSED", text, payment, amount, cancel.code));
         note(reply);
@@ -220,9 +225,9 @@ AcquiringReply AcquiringFacadeBase::RunRefund(double amount, const OriginalRef& 
         // приходить відкат «Отмена» -> Refund (RunVoid), тож обидва шляхи покриті однією гілкою, а лямбди
         // ревізійних фасадів не чіпаються.
         if (ChargedOtherAmount(env)) {
-            const std::string text = "Повернено "
-                + AcquiringAmountsText(env.judgement, AcquiringPrintable(ActualAmount(env)))
-                + " (чек " + PayloadStr(env, "invoiceNumber") + "), розберіть вручну, НЕ повторюйте повернення";
+            const std::string invoice = PayloadStr(env, "invoiceNumber");
+            const std::string text = "Повернено " + AcquiringAmountsText(env.judgement)
+                + (invoice.empty() ? std::string{} : " (чек " + invoice + ")") + ", розберіть вручну, НЕ повторюйте повернення";
             REPORT_ERROR(text);
             return Composed(env, PartialEnvelope("PARTIAL_NOT_REVERSED", text, env, amount, std::string()));
         }

@@ -60,8 +60,8 @@ private:
     Ptr unresolved_;
 };
 
-/// «X замість Y» для тексту касиру. named - сума словами термінала, коли числа немає.
-std::string AcquiringAmountsText(const AcquiringJudgement& judgement, const std::string& named = {});
+/// «X замість Y» для тексту касиру.
+std::string AcquiringAmountsText(const AcquiringJudgement& judgement);
 /// Вердикт оплати, проведеної на іншу суму, за вердиктом її автоскасування (§5.2.4). Незавершене скасування тексту
 /// не міняє, завершене пише власний.
 void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal);

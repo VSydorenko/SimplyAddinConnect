@@ -206,13 +206,10 @@ static void TestPrivatOneEntry(GetClassObjectPtr create, DestroyObjectPtr destro
 
     t.SetPurchase(PrivatTerminal::Answer("0000", "5000", "555000444", "80"));
     std::string text;
-    check(!PayAs(d, "odd") && d.Error(&text) == 23
-              && text == "Оплату схвалено, але суму термінала не розпізнано («5000»). Звірте чек 80, НЕ повторюйте оплату карткою",
-          "схвалено, але сума не розібрана -> Ложь, 23: " + text);
+    check(!PayAs(d, "odd") && d.Error(&text) == 22 && text.find("на 5000.00 замість 100.50") != std::string::npos,
+          "ціле без роздільника - гривні, інша сума -> Ложь, 22: " + text);
     json s = Summary(d, "odd");
-    check(Str(s, "verdict") == "review" && !s.value("cashierMayConfirm", true) && s["amount"].is_null()
-              && Str(s, "rrn") == "555000444" && t.withdrawals == 0,
-          "її підсумок - review, вирішує оператор: " + s.dump());
+    check(Str(s, "verdict") == "rejected" && Empty(s) && t.withdrawals == 1, "її підсумок - rejected, скасовано раз: " + s.dump());
 
     t.SetPurchase(PrivatTerminal::Answer("0010", "30.00", "555000555", "91"));
     check(!PayAs(d, "part") && d.Error() == 22, "часткове схвалення скасовано -> 22");
@@ -260,11 +257,29 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
     const struct {
         const char* what; BpoDevice::Kind kind; const char* code; const char* amount; const char* withdrawal;
         long number; const char* verdict; const char* operation; const char* text; const char* cancelCode;
+        const char* named = nullptr;    // approvedAmount, коли не дорівнює amount
+        bool nullAmount = false;        // amount підсумку - null
+        const char* invoice = "94";
     } rows[] = {
         { "менша сума", BpoDevice::Pay, "0000", "60.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale", "на 60.00 замість 100.50", "OK" },
         { "більша сума", BpoDevice::Pay, "0000", "200.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale", "на 200.00 замість 100.50", "OK" },
-        { "0010, суму не розібрано", BpoDevice::Pay, "0010", "3000", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
-          "на нерозпізнану суму («3000») замість 100.50", "OK" },
+        { "0010, суму не розібрано", BpoDevice::Pay, "0010", "1.000", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
+          "на нерозпізнану суму («1.000») замість 100.50", "OK" },
+        { "копійки без роздільника", BpoDevice::Pay, "0000", "10050", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
+          "на 10050.00 замість 100.50", "OK", "10050.00" },
+        { "суму не розібрано", BpoDevice::Pay, "0000", "сміття", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
+          "на нерозпізнану суму («сміття») замість 100.50", "OK" },
+        { "суму не розібрано, скасування відхилено", BpoDevice::Pay, "0000", "сміття", declined, 23, "review", "sale",
+          "на нерозпізнану суму («сміття») замість 100.50", "BANK_DECLINED", nullptr, true },
+        { "суму не названо", BpoDevice::Pay, "0000", "", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
+          "на не названу терміналом суму замість 100.50", "OK" },
+        { "не названо ні суми, ні номера чека", BpoDevice::Pay, "0000", "", PrivatTerminal::kWithdrawn, 23, "review", "sale",
+          "Термінал не підтвердив суми й номера чека. Перевірте операцію на терміналі, НЕ повторюйте оплату карткою. "
+          "Термінал має надсилати касі повні дані, це налаштовує банк", "BAD_INPUT", nullptr, true, "" },
+        { "повернення, суму не розібрано", BpoDevice::Refund, "0000", "сміття", declined, 23, "review", "refund",
+          "Повернено нерозпізнану суму («сміття») замість 100.50 (чек 94), розберіть вручну, НЕ повторюйте повернення", nullptr, nullptr, true },
+        { "повернення, суму не названо", BpoDevice::Refund, "0000", "", declined, 23, "review", "refund",
+          "Повернено не названу терміналом суму замість 100.50 (чек 94), розберіть вручну, НЕ повторюйте повернення", nullptr, nullptr, true },
         { "скасування відхилено", BpoDevice::Pay, "0000", "60.00", declined, 23, "review", "sale", "на 60.00 замість 100.50", "BANK_DECLINED" },
         { "повернення на іншу суму", BpoDevice::Refund, "0000", "200.00", declined, 23, "review", "refund", "Повернено 200.00 замість 100.50 (чек 94), розберіть вручну, НЕ повторюйте повернення", nullptr },
         { "скасування поверненням на іншу суму", BpoDevice::Void, "0000", "60.00", declined, 23, "review", "void", "Повернено 60.00 замість 100.50 (чек 94), розберіть вручну, НЕ повторюйте повернення", nullptr },
@@ -276,7 +291,7 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         const bool sale = row.kind == BpoDevice::Pay;
         {
             std::lock_guard<std::mutex> lk(t.m);
-            (sale ? t.purchase : t.refund) = PrivatTerminal::Answer(row.code, row.amount, "555000888", "94", sale ? "Purchase" : "Refund");
+            (sale ? t.purchase : t.refund) = PrivatTerminal::Answer(row.code, row.amount, "555000888", row.invoice, sale ? "Purchase" : "Refund");
             t.withdrawal = row.withdrawal;
             t.cancelledInvoice.clear();
         }
@@ -292,16 +307,53 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         const json s = Summary(d, id);
         check(ok == (row.number == 0) && number == row.number && Str(s, "verdict") == row.verdict
                   && Str(s, "operation") == row.operation && !s.value("cashierMayConfirm", true)
-                  && (row.number == 22 ? Empty(s) : s["amount"] == std::stod(row.amount) && Str(s, "rrn") == (sale ? "555000888" : slots.rrn)),
+                  && (row.number == 22 ? Empty(s)
+                      : (row.nullAmount ? s["amount"].is_null() : s["amount"] == std::stod(row.amount)) && Str(s, "rrn") == (sale ? "555000888" : slots.rrn)),
               std::string(row.what) + " -> " + std::to_string(row.number) + ": " + s.dump());
-        check(t.withdrawals == before + (sale ? 1 : 0) && t.cancelledInvoice == (sale ? "94" : ""),
-              std::string(row.what) + ": Withdrawal " + (sale ? "рівно один, за чеком оплати" : "немає"));
+        const bool cancels = sale && *row.invoice;
+        check(t.withdrawals == before + (cancels ? 1 : 0) && t.cancelledInvoice == (cancels ? row.invoice : ""),
+              std::string(row.what) + ": Withdrawal " + (cancels ? "рівно один, за чеком оплати" : "немає"));
         if (row.number != 0)
             check(text.find(row.text) != std::string::npos && text.find("лише") == std::string::npos
-                      && Str(error, "approvedAmount") == row.amount && Str(error, "requestedAmount") == "100.50"
+                      && Str(error, "approvedAmount") == (row.named ? row.named : row.amount) && Str(error, "requestedAmount") == "100.50"
                       && Str(error, "deviceCode") == row.code
                       && Str(s["diagnostic"], "cancelCode") == (row.cancelCode ? row.cancelCode : "<немає>"),
                   std::string(row.what) + ": обидві суми в тексті й машинних полях: " + text);
+    }
+}
+
+/// SSI: суму, якої термінал не підтвердив рівною запитаній, скасовано раз; повернення - без зворотної команди (§5.2.4).
+static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-ssi-amount: " + what).c_str()); };
+    using D = BpoDevice;
+    SsiTerminalEmulator emu;
+    check(emu.Start(), "емулятор стартував");
+    const auto device = SsiDevice(create, destroy, 3004, emu.Port());
+    check(device->Created() && device->Connect(), "Подключить");
+    if (!device->Created()) return;
+    D& d = *device;
+    D::Slots sale;
+    check(d.Command(D::Pay, 9.00, sale), "звичайна оплата проходить");
+    const struct { const char* what; D::Kind kind; const char* amount; long number; const char* verdict; const char* text; } rows[] = {
+        { "суму не розібрано", D::Pay, "4,50", 22, "rejected", "на нерозпізнану суму («4,50») замість 9.00" },
+        { "суму не названо", D::Pay, "", 22, "rejected", "на не названу терміналом суму замість 9.00" },
+        { "повернення, суму не розібрано", D::Refund, "4,50", 23, "review", "Повернено нерозпізнану суму («4,50») замість 9.00" },
+    };
+    for (const auto& row : rows) {
+        emu.SetRecordAmount(row.amount);
+        const int before = emu.Count("Void");
+        D::Slots slots;
+        if (row.kind == D::Refund) { slots.rrn = sale.rrn; slots.auth = sale.auth; }
+        d.SetRequestId(row.what);
+        const bool ok = d.Command(row.kind, 9.00, slots);
+        std::string text, machine;
+        const long number = d.Error(&text);
+        d.Call(L"ПоследняяОшибкаJSON", {}, nullptr, &machine);
+        const json s = Summary(d, row.what);
+        check(!ok && number == row.number && Str(s, "verdict") == row.verdict && s["amount"].is_null()
+                  && text.find(row.text) != std::string::npos && Str(json::parse(machine, nullptr, false), "approvedAmount") == row.amount
+                  && emu.Count("Void") == before + (row.kind == D::Pay ? 1 : 0),
+              std::string(row.what) + " -> " + std::to_string(row.number) + ": " + text + " " + s.dump());
     }
 }
 
@@ -366,11 +418,11 @@ static void TestPrivatSummary(GetClassObjectPtr create, DestroyObjectPtr destroy
     const auto device = PrivatDevice(create, destroy, rev, t.emu.Port());
     CHECK(device->Created() && device->Connect(), (tag + "Подключить").c_str());
     if (!device->Created()) return;
-    // Термінал назвав суму в копійках: 1С дістає її з вердикту.
-    t.SetPurchase(PrivatTerminal::Answer("0000", "10050", "555000110", "76"));
+    // Той самий запис суми з комою: 1С дістає її з вердикту.
+    t.SetPurchase(PrivatTerminal::Answer("0000", "100,50", "555000110", "76"));
     BpoDevice::Slots slots;
     CHECK(device->Command(BpoDevice::Pay, 100.50, slots) && slots.amount == 100.50,
-          (tag + "\"10050\" -> СуммаОперации 100.50").c_str());
+          (tag + "\"100,50\" -> СуммаОперации 100.50").c_str());
     t.SetPurchase(PrivatTerminal::Answer("0000", "100.50", "555000111", "77"));
     TestSummaryCommon(*device, rev, tag);
 }
@@ -801,6 +853,7 @@ static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     all.emplace_back([=] { TestPrivatRepeatAtGate(create, destroy); });
     all.emplace_back([=] { TestPrivatOneEntry(create, destroy); });
     all.emplace_back([=] { TestPrivatOtherAmount(create, destroy); });
+    all.emplace_back([=] { TestSsiOtherAmount(create, destroy); });
     all.emplace_back([=] { TestSsiHeldByApproved(create, destroy); });
     using Outcome = SsiTerminalEmulator::Outcome;
     for (const Outcome reversal : { Outcome::Approve, Outcome::Decline, Outcome::WrongRrn })

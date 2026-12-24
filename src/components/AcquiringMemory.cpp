@@ -13,9 +13,10 @@ std::string OutcomeText(const AcquiringReply& reply, const nlohmann::json::json_
 std::string Money(long long kopecks) { return MoneyToString(static_cast<double>(kopecks) / 100.0); }
 }
 
-std::string AcquiringAmountsText(const AcquiringJudgement& judgement, const std::string& named) {
-    return (judgement.amount ? Money(*judgement.amount) : named.empty() ? std::string("не названу терміналом суму")
-                                                             : "нерозпізнану суму («" + named + "»)")
+std::string AcquiringAmountsText(const AcquiringJudgement& judgement) {
+    return (judgement.amount ? Money(*judgement.amount)
+            : judgement.amountText.empty() ? std::string("не названу терміналом суму")
+                                           : "нерозпізнану суму («" + judgement.amountText + "»)")
         + " замість " + (judgement.requested ? Money(*judgement.requested) : std::string("запитаної"));
 }
 
