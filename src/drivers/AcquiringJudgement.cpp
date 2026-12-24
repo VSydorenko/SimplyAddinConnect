@@ -38,13 +38,13 @@ ResultEnvelope AcquiringOutwardEnvelope(const AcquiringReply& reply) {
     if (!AcquiringChargedOtherAmount(reply)) return out;
 
     const AcquiringJudgement& j = reply.judgement;
-    const bool refund = j.operation == "refund";
+    const bool refund = j.operation == "refund", cancel = j.operation == "void";
     const std::string invoice = AcquiringTrim(j.invoiceNumber);
     out.ok = false;
     out.code = "PARTIAL_APPROVED";
-    out.description = (refund ? "Повернено " : "Банк провів оплату на ") + AcquiringAmountsText(j)
+    out.description = (refund ? "Повернено " : cancel ? "Скасовано " : "Банк провів оплату на ") + AcquiringAmountsText(j)
         + (invoice.empty() ? std::string{} : " (чек " + invoice + ")") + ". Розберіть операцію вручну, "
-        + (refund ? "НЕ повторюйте повернення" : "НЕ повторюйте оплату карткою");
+        + (refund ? "НЕ повторюйте повернення" : cancel ? "НЕ повторюйте скасування" : "НЕ повторюйте оплату карткою");
     if (!out.payload.is_object()) out.payload = nlohmann::json::object();
     out.payload["approvedAmount"] = NamedAmount(reply);
     if (!out.payload.contains("requestedAmount"))

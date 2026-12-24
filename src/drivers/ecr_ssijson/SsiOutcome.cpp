@@ -77,13 +77,17 @@ std::string UnparsedAmount(const SsiResponse& r) {
 /// Чи назвав термінал суму. Нерозібрана - теж названа.
 bool NamesAmount(const SsiResponse& r) { return !RecordAmount(r).empty() || !UnparsedAmount(r).empty(); }
 
-/// Сума запису рівна запитаній, для скасування - RRN вихідному. Не названа й не розібрана сума - незбіг: у записі живого
+/// Скасовано не ту оплату: RRN запису не дорівнює вихідному. Без вихідного RRN буває лише автоскасування.
+bool VoidedOther(const AcquiringIntent& intent, const std::string& recordRrn) {
+    const std::string rrn = Str(intent.fields, "rrn");
+    return intent.method == kVoid && !rrn.empty() && rrn != recordRrn;
+}
+
+/// Сума запису рівна запитаній, для скасування ще й RRN вихідному. Не названа й не розібрана сума - незбіг: у записі живого
 /// термінала порожня transAmount є лише в Echo.
 bool MatchesIntent(const AcquiringIntent& intent, const SsiResponse& r) {
-    if (intent.method == kVoid) {
-        const std::string rrn = Str(intent.fields, "rrn");
-        return rrn.empty() || rrn == Str(r.params, "rrn");
-    }
+    if (VoidedOther(intent, Str(r.params, "rrn"))) return false;
+    if (intent.method == kVoid && intent.amount.empty()) return true;   // автоскасування суми не називає (CancelByReceipt)
     long long approved = 0, requested = 0;
     return TryKopecks(RecordAmount(r), approved) && TryKopecks(intent.amount, requested) && approved == requested;
 }
@@ -111,8 +115,8 @@ Verdict Judge(const AcquiringIntent& intent, const SsiResponse& r, SsiAck ack) {
         if (v.matched) {
             v.code = "OK";
             v.source = "bank";
-        } else if (intent.method != kVoid && ack == SsiAck::Accepted) {
-            // Вмикає автоскасування у фасаді. Без підтвердження команди E22 не виключено, а тоді
+        } else if (!VoidedOther(intent, Str(r.params, "rrn")) && ack == SsiAck::Accepted) {
+            // Вмикає у фасаді автоскасування оплати, для решти - число 23. Без підтвердження команди E22 не виключено, а тоді
             // номер належить уже проведеній операції, і скасували б її.
             v.code = "PARTIAL_APPROVED";
             v.source = "bank";
@@ -210,7 +214,7 @@ MethodWords WordsOf(const std::string& method) {
 
 /// Текст команди, чий свій запис не дав однозначного результату.
 std::string UnclearText(const AcquiringIntent& intent, const SsiResponse& r, const Verdict& v) {
-    if (v.success && intent.method == kVoid)
+    if (v.success && VoidedOther(intent, Str(r.params, "rrn")))
         return "Скасовано операцію з іншим RRN - звірте з терміналом";
     if (v.success && !NamesAmount(r))
         return "Операцію з цим номером схвалено, але суму термінал не назвав; запитано " + intent.amount
@@ -338,7 +342,7 @@ std::string ReviewText(const AcquiringEvidence& evidence, const std::string& cod
     const nlohmann::json none;
     const nlohmann::json& facts = evidence.resolution ? evidence.resolution->facts : none;
     if (facts.is_object() && facts.value("partial", false)) {   // правило успіху виконано, та операція не та
-        if (evidence.intent.method == kVoid) return "Термінал скасував операцію з іншим RRN";
+        if (VoidedOther(evidence.intent, Str(facts, "rrn"))) return "Термінал скасував операцію з іншим RRN";
         const std::string unparsed = AcquiringPrintable(Str(evidence.resolution->portData, "amountText"));
         if (!unparsed.empty())
             return "Термінал схвалив операцію, але її суму не розпізнано («" + unparsed + "»); запитано " + evidence.intent.amount + " грн";

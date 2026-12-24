@@ -46,10 +46,13 @@ std::string WireAmount(const AcquiringIntent& intent) {
     return TryMoneyFromString(intent.amount, value) && TrySsiAmountToWire(value, wire) ? wire : std::string{};
 }
 
-std::optional<ResultEnvelope> RefuseInput(const AcquiringIntent& intent) {
+/// reversal - автоскасування (CancelByReceipt): RRN оплати термінал міг не назвати.
+std::optional<ResultEnvelope> RefuseInput(const AcquiringIntent& intent, bool reversal) {
     if (intent.method == "Void") {
         if (Field(intent, "invoiceNumber").empty())
             return ResultEnvelope::Fail("BAD_INPUT", "Для скасування потрібен номер чека оплати");
+        if (!reversal && Field(intent, "rrn").empty())
+            return ResultEnvelope::Fail("BAD_INPUT", "Немає RRN вихідної оплати, звірити скасування нічим. Оформіть повернення");
         return std::nullopt;
     }
     if (WireAmount(intent).empty()) return ResultEnvelope::Fail("BAD_INPUT", "Некоректна сума операції");
@@ -210,7 +213,10 @@ AcquiringReply EcrSsiJsonDriver::Refund(double amount, const OriginalRef& orig) 
 AcquiringReply EcrSsiJsonDriver::Void(double amount, const OriginalRef& orig) {
     // До входу в клас: ідентифікатор мусить дістатись відкатному Refund.
     if (orig.invoiceNumber.empty()) return AcquiringUnsupported("Скасування без номера чека");
-    return op_.Run(MakeIntent("Void", amount, orig));
+    AcquiringIntent intent = MakeIntent("Void", amount, orig);
+    // Порожня сума - ознака автоскасування, і її не звіряють: суму поза межами протоколу назвати однаково треба.
+    if (intent.amount.empty()) intent.amount = MoneyToString(amount);
+    return op_.Run(std::move(intent));
 }
 
 AcquiringReply EcrSsiJsonDriver::CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) {
@@ -244,7 +250,7 @@ AcquiringOutcome EcrSsiJsonDriver::Perform(AcquiringIntent& intent, AcquiringCon
     trail_ = Trail{};
     const bool ownUid = !Field(intent, "transactionUid").empty();
     if (ownUid) intent.requestId.clear();
-    if (auto refusal = RefuseInput(intent)) return AcquiringOutcome::Known(std::move(*refusal));
+    if (auto refusal = RefuseInput(intent, ownUid)) return AcquiringOutcome::Known(std::move(*refusal));
 
     const Clock::time_point started = Clock::now();
     Watch watch{ ctx, started + Ms(timings_.operationMs), started + Ms(timings_.offlineMs) };

@@ -29,6 +29,7 @@ public:
     void SetStepMs(int cardMs, int bankMs);           // тривалість S02 і S04; дефолт для тестів - десятки мс
     void SetMerchants(std::vector<std::string> ids);
     void SetTerminalNamed(bool on);                   // (spec) false: перелік мерчантів без terminalId
+    void SetRrnNamed(bool on);                        // (spec) false: запис результату без RRN
     void RejectNext(const std::string& method, const std::string& errorCode);   // відмова при прийнятті
     void DropAfter(const std::string& method, bool beforeReply);  // раз: закрити з'єднання, отримавши method; команду ВИКОНАТИ
     void LoseNext(const std::string& method);         // раз: закрити з'єднання, команду НЕ виконати

@@ -144,6 +144,8 @@ private:
     /// одна спроба CancelByReceipt, результат - конверт 22/23/24 з машинними полями й вердикт ОПЛАТИ. generation
     /// відповіді, коли він є, - знімка скасування.
     AcquiringReply CancelPartialApproval(const AcquiringReply& payment, double amount);
+    /// Повернення чи власне скасування, проведене на іншу суму: 23 без зворотної команди (docs/architecture/bpo-contract.md §4.3).
+    AcquiringReply NotReversible(const AcquiringReply& answer, double amount);
     static ResultEnvelope PartialEnvelope(const char* category, const std::string& text, const AcquiringReply& answer,
                                           double amount, const std::string& cancelCode);
     static std::string ActualAmount(const AcquiringReply& answer);

@@ -193,6 +193,16 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
     return reply;
 }
 
+AcquiringReply AcquiringFacadeBase::NotReversible(const AcquiringReply& answer, double amount) {
+    const bool cancel = answer.judgement.operation == "void";   // що пішло на дріт: скасування поверненням тут - refund
+    const std::string invoice = AcquiringTrim(PayloadStr(answer, "invoiceNumber"));
+    const std::string text = (cancel ? "Скасовано " : "Повернено ") + AcquiringAmountsText(answer.judgement)
+        + (invoice.empty() ? std::string{} : " (чек " + invoice + ")") + ", розберіть вручну, НЕ повторюйте "
+        + (cancel ? "скасування" : "повернення");
+    REPORT_ERROR(text);
+    return Composed(answer, PartialEnvelope("PARTIAL_NOT_REVERSED", text, answer, amount, std::string()));
+}
+
 AcquiringReply AcquiringFacadeBase::RunPurchase(double amount) {
     try {
         AcquiringReply env = Driver().Purchase(amount);
@@ -220,13 +230,7 @@ AcquiringReply AcquiringFacadeBase::RunRefund(double amount, const OriginalRef& 
         // Повернення на іншу суму скасовувати не можна - 23 (docs/architecture/bpo-contract.md §4.3). Сюди ж
         // приходить відкат «Отмена» -> Refund (RunVoid), тож обидва шляхи покриті однією гілкою, а лямбди
         // ревізійних фасадів не чіпаються.
-        if (AcquiringChargedOtherAmount(env)) {
-            const std::string invoice = AcquiringTrim(PayloadStr(env, "invoiceNumber"));
-            const std::string text = "Повернено " + AcquiringAmountsText(env.judgement)
-                + (invoice.empty() ? std::string{} : " (чек " + invoice + ")") + ", розберіть вручну, НЕ повторюйте повернення";
-            REPORT_ERROR(text);
-            return Composed(env, PartialEnvelope("PARTIAL_NOT_REVERSED", text, env, amount, std::string()));
-        }
+        if (AcquiringChargedOtherAmount(env)) return NotReversible(env, amount);
         return env;
     }
     catch (const std::exception& e) {
@@ -244,7 +248,7 @@ AcquiringReply AcquiringFacadeBase::RunVoid(double amount, const OriginalRef& or
     // Refund після такого зрушив би гроші ДВІЧІ. UNSUPPORTED — єдина відповідь, що
     // гарантує: команда термінала не досягла й нічого не сталося.
     // Під тестом: TestVoidFallbackOnlyOnUnsupported у ecr_privatjson_selftest.
-    if (env.code != "UNSUPPORTED") return env;
+    if (env.code != "UNSUPPORTED") return AcquiringChargedOtherAmount(env) ? NotReversible(env, amount) : env;
 
     if (!VoidAsRefundEnabled())
         return Refused(Unsupported("ОтменитьПлатежПоПлатежнойКарте"));
@@ -303,6 +307,9 @@ AcquiringReply AcquiringFacadeBase::ConductPayment(const PaymentCommand& command
     if (*command.originalAmount > 0.0 && !Capabilities().partialCancellation)
         return Refused(Unsupported("Часткове скасування"));
     if (!AcceptAmount(command.amount)) return RefusedByLastError();
+    // Одна перевірка для власного скасування й відкату на повернення; решту сум судить драйвер.
+    if (command.kind == Kind::Void && std::llround(*command.amount * 100.0) <= 0)
+        return Refused(ResultEnvelope::Fail("BAD_INPUT", "Некоректна сума операції"));
     OriginalRef orig;
     if (command.kind != Kind::Sale && !ResolveOriginalRef(command.kind, fromSetter, command.original, orig))
         return RefusedByLastError();
@@ -712,8 +719,8 @@ void AcquiringFacadeBase::RegisterAcquiringMethods() {
     AddFunction(u"PrintSlipOnTerminal", u"ПечатьКвитанцийНаТерминале",
         Ret([this]() -> bool { ClearError(); return Capabilities().printSlipOnTerminal; }));
 
-    // Метод вмикає стандарт на касі: без нього розширення фінансових команд не шле. Число піднімати лише за
-    // §5.3.5 спеки стандарту. Підключення не потребує, lastError не чіпає.
+    // Метод вмикає стандарт на касі: без нього розширення фінансових команд не шле. Коли піднімати число -
+    // docs/integration-1c/acquiring-contract.md §2. Підключення не потребує, lastError не чіпає.
     AddFunction(u"AcquiringContractVersion", u"ВерсияКонтрактаЭквайринга",
         Ret([]() -> int { return 1; }));
 

@@ -174,6 +174,7 @@ struct SsiTerminalEmulator::Impl {
     int idleMs = 0;
     std::vector<std::string> merchants{ "MERCHANT0000001" };
     bool terminalNamed = true;
+    bool rrnNamed = true;
     Faults faults;
 
     std::string status = "S00";
@@ -314,6 +315,7 @@ struct SsiTerminalEmulator::Impl {
             authCode.clear();
             if (original && op.outcome != Outcome::WrongRrn) rrn = Field(*original, "rrn");
         }
+        if (!rrnNamed) rrn.clear();
         if (op.outcome == Outcome::Partial)
             amount = std::to_string(std::max<long long>(1, std::atoll(amount.c_str()) / 2));
         if (recordAmount && op.method != "Void") amount = *recordAmount;
@@ -656,6 +658,7 @@ void SsiTerminalEmulator::SetOutcome(Outcome o) { SSI_LOCK; impl_->outcome = o; 
 void SsiTerminalEmulator::SetStepMs(int cardMs, int bankMs) { SSI_LOCK; impl_->cardMs = cardMs; impl_->bankMs = bankMs; }
 void SsiTerminalEmulator::SetMerchants(std::vector<std::string> ids) { SSI_LOCK; impl_->merchants = std::move(ids); }
 void SsiTerminalEmulator::SetTerminalNamed(bool on) { SSI_LOCK; impl_->terminalNamed = on; }
+void SsiTerminalEmulator::SetRrnNamed(bool on) { SSI_LOCK; impl_->rrnNamed = on; }
 void SsiTerminalEmulator::RejectNext(const std::string& method, const std::string& errorCode) {
     SSI_LOCK; impl_->faults.reject[method] = errorCode;
 }

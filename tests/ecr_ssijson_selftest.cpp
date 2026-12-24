@@ -1216,6 +1216,7 @@ static void TestRefusedAndInput() {
     Rig rig;
     OriginalRef orig;
     orig.invoiceNumber = "000999";
+    orig.rrn = "900000000099";
     const ResultEnvelope env = rig.driver.Void(1.0, orig);
     CHECK(env.code == "TERMINAL_ERROR" && env.deviceCode == "E21" && rig.emulator.Count("Void") == 1,
           "О3: E21 на скасування - одна команда на дроті");

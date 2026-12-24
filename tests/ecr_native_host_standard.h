@@ -460,7 +460,8 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
     }
 }
 
-/// SSI: суму, якої термінал не підтвердив рівною запитаній, скасовано раз; повернення - без зворотної команди (§5.2.4).
+/// SSI: суму, якої термінал не підтвердив рівною запитаній, скасовано раз; повернення й скасування - без зворотної команди
+/// (§5.2.4). Запис скасування несе суму вихідної оплати, 9.00.
 static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-ssi-amount: " + what).c_str()); };
     using D = BpoDevice;
@@ -472,31 +473,45 @@ static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destro
     D& d = *device;
     D::Slots sale;
     check(d.Command(D::Pay, 9.00, sale), "звичайна оплата проходить");
-    const struct { const char* what; D::Kind kind; const char* amount; long number; const char* verdict; const char* text; } rows[] = {
+    const struct { const char* what; D::Kind kind; const char* amount; long number; const char* verdict; const char* text;
+                   double sum = 9.00; bool rrn = true; } rows[] = {
         { "суму не розібрано", D::Pay, "4,50", 22, "rejected", "на нерозпізнану суму («4,50») замість 9.00" },
         { "суму не названо", D::Pay, "", 22, "rejected", "на не названу терміналом суму замість 9.00" },
         { "повернення, суму не розібрано", D::Refund, "4,50", 23, "review", "Повернено нерозпізнану суму («4,50») замість 9.00" },
         { "повернення, суму не названо", D::Refund, "", 23, "review", "Повернено не названу терміналом суму замість 9.00" },
         { "суму не названо, скасування відхилено", D::Pay, "", 23, "review", "на не названу терміналом суму замість 9.00" },
+        { "оплата без RRN", D::Pay, "4,50", 22, "rejected", "на нерозпізнану суму («4,50») замість 9.00", 9.00, false },
+        { "скасування на меншу суму", D::Void, "9.00", 23, "review", "Скасовано 9.00 замість 4.00 (чек ", 4.00 },
+        { "скасування в точну суму", D::Void, "9.00", 0, "approved", "" },
+        { "скасування без RRN оплати", D::Void, "", 12, "rejected", "Оформіть повернення", 9.00, false },
     };
     for (const auto& row : rows) {
-        emu.SetRecordAmount(row.amount);
-        const int before = emu.Count("Void");
         D::Slots slots;
+        if (row.kind == D::Void) {
+            emu.SetRecordAmount(std::nullopt);
+            emu.SetRrnNamed(true);
+            check(d.Command(D::Pay, 9.00, slots), std::string(row.what) + ": вихідна оплата");
+            if (!row.rrn) slots.rrn = "   ";
+        }
+        emu.SetRecordAmount(row.amount);
+        emu.SetRrnNamed(row.rrn);
+        const int before = emu.Count("Void");
         if (row.kind == D::Refund) { slots.rrn = sale.rrn; slots.auth = sale.auth; }
         if (row.kind == D::Pay && row.number == 23) emu.RejectNext("Void", "E07");
         d.SetRequestId(row.what);
         d.TakeReported();
-        const bool ok = d.Command(row.kind, 9.00, slots);
+        const bool ok = d.Command(row.kind, row.sum, slots);
         const std::string reported = d.TakeReported();
         if (row.number == 23) check(LogNamesCause(reported, !*row.amount), std::string(row.what) + ", журнал: " + reported);
         std::string text, machine;
         const long number = d.Error(&text);
         d.Call(L"ПоследняяОшибкаJSON", {}, nullptr, &machine);
         const json s = Summary(d, row.what);
-        check(!ok && number == row.number && Str(s, "verdict") == row.verdict && s["amount"].is_null()
-                  && text.find(row.text) != std::string::npos && Str(json::parse(machine, nullptr, false), "approvedAmount") == row.amount
-                  && emu.Count("Void") == before + (row.kind == D::Pay ? 1 : 0),
+        const bool sent = row.number != 12, voided = row.kind == D::Void && sent;
+        check(ok == (row.number == 0) && number == row.number && Str(s, "verdict") == row.verdict
+                  && (voided ? s["amount"] == 9.00 : s["amount"].is_null()) && text.find(row.text) != std::string::npos
+                  && (row.number < 22 || Str(json::parse(machine, nullptr, false), "approvedAmount") == row.amount)
+                  && emu.Count("Void") == before + (row.kind != D::Refund && sent ? 1 : 0),
               std::string(row.what) + " -> " + std::to_string(row.number) + ": " + text + " " + s.dump());
     }
 }
@@ -665,33 +680,40 @@ static void TestSummaryCommon(BpoDevice& d, int rev, const std::string& tag, con
         }
     }
 
-    struct Refusal { const char* what; const char* operation; std::function<bool()> command; };
+    struct Refusal { const char* what; const char* operation; long number; std::function<bool()> command; };
     std::vector<Refusal> refusals = {
-        { "чужий ИДУстройства", "sale", [&] { D::Slots s; return d.Command(D::Pay, 100.50, s, "НЕ-ТОЙ"); } },
-        { "суперечливі реквізити", "refund", [&] {
+        { "чужий ИДУстройства", "sale", 1, [&] { D::Slots s; return d.Command(D::Pay, 100.50, s, "НЕ-ТОЙ"); } },
+        { "суперечливі реквізити", "refund", 12, [&] {
             d.Call(L"SetOriginalRef", { R"({"rrn":"X"})" });
             D::Slots s; s.rrn = "R1";
             return d.Command(D::Refund, 100.50, s);
         } },
-        { "скасування без реквізитів", "void", [&] { return d.Command(D::Void, 100.50); } },
+        { "скасування без реквізитів", "void", 12, [&] { return d.Command(D::Void, 100.50); } },
+        { "скасування на нуль", "void", 12, [&] {
+            D::Slots s; s.rrn = "R1"; s.auth = "A1"; s.invoice = "000001";
+            return d.Command(D::Void, 0.00, s);
+        } },
     };
     if (rev == 4000) {
-        refusals.push_back({ "часткове скасування", "void", [&] {
+        refusals.push_back({ "часткове скасування", "void", 3, [&] {
             D::Slots s; s.rrn = "R1"; s.invoice = "000001";
             return d.Command(D::Void, 100.50, s, {}, 200.00);
         } });
-        refusals.push_back({ "видача готівки", "sale", [&] {
+        refusals.push_back({ "видача готівки", "sale", 3, [&] {
             return d.Call(L"PayByPaymentCardWithCashWithdrawal", { d.Id(), "", "", "", "", "", "", "", "", "" });
         } });
     }
     for (std::size_t i = 0; i < refusals.size(); ++i) {
         const std::string id = "refused-" + std::to_string(i);
+        const int before = commands();
         d.SetRequestId(id);
         const bool ok = refusals[i].command();
+        const long number = d.Error();
         const json s = Summary(d, id);
-        check(!ok && Str(s, "status") == "found" && Str(s, "verdict") == "rejected" && Empty(s)
+        check(!ok && number == refusals[i].number && commands() == before && Str(s, "status") == "found"
+                  && Str(s, "verdict") == "rejected" && Empty(s)
                   && Str(s, "operation") == refusals[i].operation && !Str(s, "description").empty(),
-              std::string("відмова до драйвера, ") + refusals[i].what + " -> rejected: " + s.dump());
+              std::string("відмова до драйвера, ") + refusals[i].what + " -> " + std::to_string(number) + ", rejected, на дроті нічого: " + s.dump());
     }
 
     check(PayAs(d, "paid"), "оплата проходить");
