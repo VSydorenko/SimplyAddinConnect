@@ -321,6 +321,10 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
             }
             break;
         case FrameClass::RejectPrimary:
+            // ⚠️ Гроші: Unsupported не називає відхилений метод. У карантині це може бути пізня відмова
+            // на таймаутнутий service, а не на primary, тож ковтаємо: primary дістане свою відповідь або
+            // Timeout (доля невідома). Busy стосується лише primary - карантин його не чіпає.
+            if (cls.reason == RejectReason::Unsupported && quarantineSwallowsService()) break;
             // Явний reject primary → завершити НЕГАЙНО (без таймауту) з мапінгом reason.
             if (primaryLive) {
                 pendingPrimary_.result = { MapReject(cls.reason), {} };
