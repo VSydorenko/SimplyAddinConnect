@@ -5,12 +5,6 @@
 
 BpoFacadeBase::BpoFacadeBase() = default;
 
-BpoFacadeBase::~BpoFacadeBase() {
-    // Пристрій закриває НАЩАДОК у своєму деструкторі: CloseDevice() віртуальний,
-    // а на момент роботи базового деструктора нащадка вже немає.
-    ServiceTools::DisableComponentLogging(this);
-}
-
 // ============================ помилки ============================
 
 void BpoFacadeBase::SetError(int code, const std::string& description,
@@ -148,22 +142,6 @@ std::string BpoFacadeBase::LastErrorJson() const {
 
 // ============================ хелпери ============================
 
-std::string BpoFacadeBase::XmlEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        switch (c) {
-        case '&':  out += "&amp;";  break;
-        case '<':  out += "&lt;";   break;
-        case '>':  out += "&gt;";   break;
-        case '"':  out += "&quot;"; break;
-        case '\'': out += "&apos;"; break;
-        default:   out += c;
-        }
-    }
-    return out;
-}
-
 std::string BpoFacadeBase::ToUpperAscii(std::string s) {
     for (char& c : s) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
     return s;
@@ -271,9 +249,9 @@ void BpoFacadeBase::RegisterSystemMethods() {
                 out = std::string(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
                     "<DriverDescription "
-                    "Name=\"" + XmlEscape(info.name) + "\" "
-                    "Description=\"" + XmlEscape(info.description) + "\" "
-                    "EquipmentType=\"" + XmlEscape(info.equipmentType) + "\" "
+                    "Name=\"" + ServiceTools::XmlEscape(info.name) + "\" "
+                    "Description=\"" + ServiceTools::XmlEscape(info.description) + "\" "
+                    "EquipmentType=\"" + ServiceTools::XmlEscape(info.equipmentType) + "\" "
                     "IntegrationComponent=\"false\" "
                     "MainDriverInstalled=\"true\" "
                     "DriverVersion=\"" + ver + "\" "
@@ -283,8 +261,7 @@ void BpoFacadeBase::RegisterSystemMethods() {
                     "IntegrationComponentVersion=\"\" "
                     "IsEmulator=\"false\" "
                     "LocalizationSupported=\"false\" "
-                    "LogIsEnabled=\"" + (info.logEnabled ? "true" : "false") + "\" "
-                    "LogPath=\"" + XmlEscape(Param("LogPath")) + "\"/>");
+                    + ServiceTools::LogAttributesXml() + "/>");
                 ClearError();
                 return true;
             } catch (const std::exception& e) {
@@ -335,11 +312,11 @@ void BpoFacadeBase::RegisterSystemMethods() {
     AddFunction(u"Connect", u"Подключить",
         Ret([this](VH deviceIdOut) -> bool {
             try {
-                // Журнал вмикаємо ДО OpenDevice — щоб діагностика самого підключення
-                // потрапила у файл. Рівень і шлях — з параметрів підключення.
+                // Журнал вмикаємо ДО OpenDevice — щоб діагностика самого підключення потрапила у файл.
+                // Порожній LogPath — рівень off: закриває журнал, який вмикав цей об'єкт. Результат не
+                // перевіряється: Подключить і lastError від журналу не залежать.
                 const std::string logPath = Param("LogPath");
-                if (!logPath.empty())
-                    ServiceTools::EnableComponentLogging(this, Param("LogLevel", "Info"), logPath);
+                ServiceTools::EnableComponentLogging(this, logPath.empty() ? "off" : Param("LogLevel", "Info"), logPath);
 
                 std::string id;
                 if (!OpenDevice(id)) return false;   // OpenDevice сам поставив lastError

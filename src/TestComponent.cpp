@@ -101,8 +101,6 @@ TestComponent::~TestComponent()
 		REPORT_INFO("Закрытие COM-порта при завершении работы компонента");
 		comTransport->Close();
 	}
-	
-	ServiceTools::DisableComponentLogging(this);
 }
 
 std::u16string TestComponent::getTestString()

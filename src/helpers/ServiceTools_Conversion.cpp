@@ -124,4 +124,20 @@ std::wstring U16StringToWString(const std::u16string& str) {
 //       return result;
 // }
 
+std::string XmlEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+        case '&':  out += "&amp;";  break;
+        case '<':  out += "&lt;";   break;
+        case '>':  out += "&gt;";   break;
+        case '"':  out += "&quot;"; break;
+        case '\'': out += "&apos;"; break;
+        default:   out += c;
+        }
+    }
+    return out;
+}
+
 } // namespace ServiceTools

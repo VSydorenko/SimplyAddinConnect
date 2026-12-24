@@ -510,6 +510,8 @@ int main(int argc, char** argv) {
     CHECK(pGetClassObject != nullptr && pDestroyObject != nullptr, "L3: експорти GetClassObject/DestroyObject знайдено");
     if (!pGetClassObject || !pDestroyObject) { std::printf("\nFAILED\n"); return 1; }
 
+    TestJournalFacades(pGetClassObject, pDestroyObject);   // до всього іншого: журнал один на процес
+
     if (argc > 1 && std::string(argv[1]) == "--standard") {   // лише стандарт стику
         TestStandard(pGetClassObject, pDestroyObject);
         std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed.load());

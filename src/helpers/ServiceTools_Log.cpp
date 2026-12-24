@@ -111,4 +111,11 @@ bool EnableComponentLogging(AddInNative* component, const std::string& logLevel,
     }
 }
 
+std::string LogAttributesXml() {
+    const Journal::Status status = Journal::State();
+    const std::u16string path(status.path.begin(), status.path.end());
+    return std::string("LogIsEnabled=\"") + (status.open ? "true" : "false") + "\" LogPath=\""
+        + XmlEscape(SafeWCHAR2MB(path)) + "\"";
+}
+
 } // namespace ServiceTools

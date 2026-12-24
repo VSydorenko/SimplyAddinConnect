@@ -544,9 +544,7 @@ AcquiringReply AcquiringFacadeBase::RunDayTotals() {
 
 BpoFacadeBase::DriverInfo AcquiringFacadeBase::BuildDriverInfo() const {
     // Name/Description бере драйвер: «…ПриватБанк» і «…BPOS1» — різні рядки.
-    // Лог для POSTerminal вмикається за замовчуванням — вимога ІТС для цього типу.
-    return DriverInfo{ Driver().DriverName(), Driver().DriverDescription(),
-                       "POSTerminal", /*logEnabled*/ true };
+    return DriverInfo{ Driver().DriverName(), Driver().DriverDescription(), "POSTerminal" };
 }
 
 std::string AcquiringFacadeBase::BuildSettingsXml() const { return Driver().SettingsXml(); }
@@ -696,7 +694,7 @@ void AcquiringFacadeBase::RegisterAcquiringMethods() {
                 out = std::string(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
                     "<TerminalParameters "
-                    "TerminalID=\"" + XmlEscape(c.terminalId) + "\" "
+                    "TerminalID=\"" + ServiceTools::XmlEscape(c.terminalId) + "\" "
                     "PrintSlipOnTerminal=\"" + b(c.printSlipOnTerminal) + "\" "
                     "ShortSlip=\"" + b(c.shortSlip) + "\" "
                     "CashWithdrawal=\"" + b(c.cashWithdrawal) + "\" "

@@ -19,7 +19,6 @@ AddinUAPKIConnect::AddinUAPKIConnect() {
 AddinUAPKIConnect::~AddinUAPKIConnect() {
     // Логируем завершение работы компонента
     REPORT_INFO("Завершение работы компонента AddinUAPKIConnect");
-    ServiceTools::DisableComponentLogging(this);
 }
 
 // Регистрация методов компонента

@@ -38,9 +38,15 @@ namespace ServiceTools {
  */
 bool EnableComponentLogging(AddInNative* component, const std::string& logLevel, const std::string& logFilePath);
 
-/// Пустая заглушка: файл закрывает деструктор AddInNative вместе с последним объектом. Уйдёт вместе с вызовами
-/// в деструкторах компонентов.
-inline void DisableComponentLogging(AddInNative*) {}
+//=================================================================================================
+// Паспорт драйвера
+//=================================================================================================
+
+/// Экранирование значения XML-атрибута.
+std::string XmlEscape(const std::string& s);
+
+/// Атрибуты LogIsEnabled и LogPath паспорта драйвера - по настоящему состоянию журнала процесса.
+std::string LogAttributesXml();
 
 //=================================================================================================
 // Error
