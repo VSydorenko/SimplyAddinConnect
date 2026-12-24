@@ -193,6 +193,8 @@ ResultEnvelope EcrSsiJsonAcquiring::Audit() {
     return Guarded("Audit", [&] { return drv_.Audit(); });
 }
 
+std::string EcrSsiJsonAcquiring::ReferenceProtocol() const { return "ssi"; }
+
 bool EcrSsiJsonAcquiring::StartPurchase(double amount) { return drv_.StartPurchase(amount); }
 bool EcrSsiJsonAcquiring::StartRefund(double amount, const OriginalRef& orig) {
     return drv_.StartRefund(amount, Trim(orig));

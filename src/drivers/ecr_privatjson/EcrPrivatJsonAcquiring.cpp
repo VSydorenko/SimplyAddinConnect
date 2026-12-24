@@ -286,6 +286,8 @@ ResultEnvelope EcrPrivatJsonAcquiring::Audit() {
     }
 }
 
+std::string EcrPrivatJsonAcquiring::ReferenceProtocol() const { return "privat"; }
+
 bool EcrPrivatJsonAcquiring::StartPurchase(double amount) {
     return drv_.StartPurchase(MoneyToString(amount), MerchantExtra());
 }

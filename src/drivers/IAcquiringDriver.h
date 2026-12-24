@@ -137,6 +137,10 @@ public:
     virtual ResultEnvelope Audit()         { return AcquiringUnsupported("X-звіт"); }
     virtual ResultEnvelope EmergencyVoid() { return AcquiringUnsupported("Аварійне скасування"); }
 
+    /// Ознака протоколу в посиланні на оплату (AcquiringReference.h): малі латинські літери й цифри. Лежить у базах 1С
+    /// роками, тож НЕ міняється ніколи. Без типової реалізації: дві однакові ознаки пустили б чужу оплату на дріт.
+    virtual std::string ReferenceProtocol() const = 0;
+
     // ---- асинхронне розширення (не БПО; його бере розширення 1С із точки РМК) ----
     virtual bool StartPurchase(double amount) { (void)amount; return false; }
     virtual bool StartRefund(double amount, const OriginalRef& orig) {

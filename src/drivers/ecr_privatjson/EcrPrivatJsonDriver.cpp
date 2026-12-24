@@ -254,8 +254,9 @@ void FillResult(AcquiringJudgement& j, const AcquiringIntent& intent, const nloh
     j.merchantId = FactText(facts, "merchant");
     j.receiptText = FactText(facts, "receiptText");
     if (j.receiptText.empty()) j.receiptText = FactText(facts, "receipt");
-    if (intent.method == "Purchase" && !j.rrn.empty())
-        j.reference = { j.rrn, j.approvalCode, j.invoiceNumber, j.terminalId };
+    // Повернення й скасування (воно теж повернення) беруть лише RRN; terminalId відповіді - номер на хості, звірити його
+    // нема з чим.
+    if (intent.method == "Purchase" && !AcquiringTrim(j.rrn).empty()) j.reference.rrn = j.rrn;
 }
 
 void JudgeAnswer(AcquiringJudgement& j, const AcquiringIntent& intent, const ResultEnvelope& answer) {

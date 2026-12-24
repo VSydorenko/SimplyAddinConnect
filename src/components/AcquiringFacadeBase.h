@@ -80,14 +80,21 @@ protected:
     };
 
     // ---- значення сеттерів для однієї команди (ADR-0007, ADR-0017) ----
+    /// Що каса передала УстановитьРеквизитыИсходнойОперации.
+    struct SetterRef {
+        OriginalRef fields;      ///< окремі ключі - для оплат, проведених до стандарту
+        std::string reference;   ///< непрозоре посилання (ADR-0022), як прийшло; придатність судить команда
+    };
     /// Забрати реквізити УстановитьРеквизитыИсходнойОперации й ИдентификаторЗапроса. Кличе КОЖЕН фінансовий
     /// метод ПЕРШИМИ рядками, до CheckDeviceId: відбита команда теж спалює значення. Інакше вони дожили б до
     /// чужої команди й скасували б не ту операцію.
-    OriginalRef TakeOriginalRef();
+    SetterRef TakeOriginalRef();
     std::string TakeRequestId();
-    /// Звести сеттер із вхідними параметрами команди: порожнє поле береться з іншого джерела. Обидва
-    /// непорожні й різні - false і BAD_INPUT у lastError: каса не знає, на яку операцію посилається.
-    bool ResolveOriginalRef(const OriginalRef& fromSetter, OriginalRef fromCommand, OriginalRef& out);
+    /// ЄДИНА точка, де повернення й скасування, синхронні й асинхронні, дізнаються вихідну операцію. Зводить посилання,
+    /// ключі сеттера й параметри команди: порожнє поле береться з іншого джерела, рядок із самих пробілів - порожній.
+    /// false і BAD_INPUT у lastError: непорожні різні (каса не знає, на яку операцію посилається) або посилання
+    /// непридатне (спека стандарту §5.3.3).
+    bool ResolveOriginalRef(PaymentCommand::Kind kind, const SetterRef& fromSetter, OriginalRef fromCommand, OriginalRef& out);
     ResultEnvelope RunEmergencyVoid();
     AcquiringReply RunDayTotals();
     /// Відмова «операція не підтримується обладнанням» у формі, якої вимагає ІТС §1.3.
@@ -106,8 +113,10 @@ protected:
 private:
     void RegisterAsyncExtensions();
     /// Відмови до драйвера й сама команда. Запису в пам'яті не чіпає.
-    AcquiringReply ConductPayment(const PaymentCommand& command, const OriginalRef& fromSetter,
+    AcquiringReply ConductPayment(const PaymentCommand& command, const SetterRef& fromSetter,
                                   const std::string& requestId, bool repeated);
+    /// Реквізити з посилання; порожнє посилання - порожні. Непорожній рядок - текст відмови касиру, без вмісту посилання.
+    std::string ReadReference(PaymentCommand::Kind kind, const std::string& reference, OriginalRef& out) const;
     /// lastError і запис за відповіддю команди; record == nullptr - повтор ідентифікатора, запис належить першій
     /// операції. ЄДИНЕ місце, де відповідь стає Истина чи Ложь.
     bool ConcludePayment(const PaymentCommand& command, const AcquiringReply& reply,
@@ -141,7 +150,7 @@ private:
     /// RunOnTarget розрізняє «перевіряю живий канал» і «параметри вже вказують на інше
     /// обладнання». Порожній = підключення не було.
     std::string activeTarget_;
-    OriginalRef pendingOriginalRef_;   ///< від сеттера до входу наступного фінансового методу
+    SetterRef pendingOriginalRef_;     ///< від сеттера до входу наступного фінансового методу
     std::string pendingRequestId_;     ///< так само ИдентификаторЗапроса
     AcquiringMemory memory_;           ///< переживає Отключить, Подключить і зміну налаштувань
 };

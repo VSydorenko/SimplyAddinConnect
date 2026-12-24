@@ -244,6 +244,8 @@ add_library(acquiring_operation_component OBJECT
     src/drivers/AcquiringJudgement.h
     src/drivers/AcquiringOperation.h
     src/drivers/AcquiringOperation.cpp
+    src/drivers/AcquiringReference.h
+    src/drivers/AcquiringReference.cpp
 )
 set_target_properties(acquiring_operation_component PROPERTIES
     POSITION_INDEPENDENT_CODE ON

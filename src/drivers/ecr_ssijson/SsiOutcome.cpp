@@ -325,8 +325,8 @@ void FillResult(AcquiringJudgement& j, const AcquiringEvidence& evidence) {
     j.merchantId = Str(facts, "merchant");
     // Після обриву чека не дочитуємо: вердикт мережею не ходить.
     if (evidence.envelope) j.receiptText = Str(evidence.envelope->payload, "receiptText");
-    if (evidence.intent.method == "Purchase" && !j.approvalCode.empty() && !j.invoiceNumber.empty()
-        && !j.terminalId.empty())
+    if (evidence.intent.method == "Purchase" && !AcquiringTrim(j.approvalCode).empty()
+        && !AcquiringTrim(j.invoiceNumber).empty() && !AcquiringTrim(j.terminalId).empty())
         j.reference = { j.rrn, j.approvalCode, j.invoiceNumber, j.terminalId };
 }
 

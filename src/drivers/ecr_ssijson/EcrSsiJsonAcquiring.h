@@ -27,6 +27,7 @@ public:
     AcquiringReply CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) override;
     AcquiringReply DayTotals() override;
     ResultEnvelope Audit() override;
+    std::string ReferenceProtocol() const override;
 
     bool StartPurchase(double amount) override;
     bool StartRefund(double amount, const OriginalRef& orig) override;

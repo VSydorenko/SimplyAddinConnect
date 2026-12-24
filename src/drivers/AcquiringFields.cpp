@@ -70,6 +70,11 @@ std::string AcquiringDateTime(const std::string& date, const std::string& time) 
 std::string AcquiringRrn(std::string rrn) { return Fit(std::move(rrn), 100, "rrn"); }
 std::string AcquiringInvoiceNumber(std::string number) { return Fit(std::move(number), 10, "invoiceNumber"); }
 
+std::string AcquiringTrim(const std::string& s) {
+    const auto begin = s.find_first_not_of(" \t\r\n");
+    return begin == std::string::npos ? std::string() : s.substr(begin, s.find_last_not_of(" \t\r\n") - begin + 1);
+}
+
 std::string AcquiringPrintable(const std::string& s) {
     constexpr int kLimit = 32;
     std::string out;

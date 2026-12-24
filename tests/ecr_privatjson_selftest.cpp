@@ -11,6 +11,7 @@
 #include "../src/transport/NullTerminatedFramer.h"
 #include "../src/drivers/ecr_privatjson/EcrPrivatJsonDriver.h"
 #include "../src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.h"
+#include "../src/drivers/AcquiringReference.h"
 #include "../src/platform/JobEngine.h"
 #include "../src/core/AddInNative.h"   // 1С-фасад: інстанціювання компоненти через CreateObject
 #include "../src/components/AcquiringFacadeBase.h"
@@ -1660,6 +1661,7 @@ public:
     std::string DriverDescription() const override { return "Лише для тесту"; }
     std::string SettingsXml() const override { return "<Settings/>"; }
     AcquiringCapabilities Capabilities() const override { return {}; }
+    std::string ReferenceProtocol() const override { return "fake"; }
     std::string TargetKey(const std::map<std::string, std::string>&) const override {
         return "fake://void-probe";   // ціль фіксована: тест перевіряє RunVoid, не ProbeDevice
     }
@@ -1852,12 +1854,72 @@ static void TestResolveOriginalRef() {
     FakeAcquiringState st;
     VoidProbeFacade f(&st);
     OriginalRef out;
-    CHECK(f.ResolveOriginalRef({ "", "A1", "77" }, { "R1", "", "77 " }, out)
+    using Command = VoidProbeFacade::PaymentCommand;
+    CHECK(f.ResolveOriginalRef(Command::Kind::Refund, { { "", "A1", "77" } }, { "R1", "", "77 " }, out)
               && out.rrn == "R1" && out.approvalCode == "A1" && out.invoiceNumber == "77 ",
           "реквізити: порожні поля доповнено, крайні пробіли - не суперечність");
     out = OriginalRef{};
-    CHECK(!f.ResolveOriginalRef({ "R2", "", "" }, { "R1", "", "" }, out) && out.rrn.empty(),
+    CHECK(!f.ResolveOriginalRef(Command::Kind::Refund, { { "R2", "", "" } }, { "R1", "", "" }, out) && out.rrn.empty(),
           "реквізити: різні непорожні значення - відмова");
+}
+
+// Посилання на оплату, формат 1 (AcquiringReference.h). Контрольні суми рядків пораховано zlib, а не цим кодеком.
+static void TestReferenceCodec() {
+    using R = AcquiringJudgement::Reference;
+    using Status = AcquiringDecodedReference::Status;
+    const auto same = [](const R& a, const R& b) {
+        return a.rrn == b.rrn && a.approvalCode == b.approvalCode && a.invoiceNumber == b.invoiceNumber && a.terminalId == b.terminalId;
+    };
+
+    // ⚠️ Перші два рядки - еталони: такі лежать у базах 1С. Розійшлись - зламано формат, а не тест.
+    const std::string privat = "SA1.privat.r=555000111.185D539D";
+    const std::string ssi = "SA1.ssi.r=900000000001.a=A00001.i=000101.t=TERM0001.EC01EB17";
+    const struct { const char* what; const char* protocol; R requisites; std::string text; } valid[] = {
+        { "еталон ПриватБанку", "privat", { "555000111", "", "", "" }, privat },
+        { "еталон SSI", "ssi", { "900000000001", "A00001", "000101", "TERM0001" }, ssi },
+        { "крапка, пробіл, кирилиця, коса риска", "ssi", { "a.b ї", "", "x/y", "" }, "SA1.ssi.r=a%2Eb%20%D1%97.i=x%2Fy.04AC7994" },
+    };
+    for (const auto& v : valid) {
+        const auto back = AcquiringDecodeReference("  " + v.text + " \r\n");
+        CHECK(AcquiringEncodeReference(v.protocol, v.requisites) == v.text && back.status == Status::Usable
+                  && back.protocol == v.protocol && same(back.requisites, v.requisites),
+              (std::string("посилання, запис і читання: ") + v.what).c_str());
+    }
+
+    std::string changed = ssi;
+    changed[changed.find("000101") + 5] = '2';
+    const struct { const char* what; std::string text; Status status; } rows[] = {
+        { "порожнє", "", Status::Empty },
+        { "самі пробіли", " \t ", Status::Empty },
+        { "обрізане", ssi.substr(0, ssi.size() - 1), Status::Damaged },
+        { "обрізане до пари", ssi.substr(0, ssi.rfind(".t=")), Status::Damaged },
+        { "змінений символ", changed, Status::Damaged },
+        { "сторонній текст", "555000111", Status::Damaged },
+        { "версія 2", "SA2.ssi.r=900000000001.F0C3B220", Status::NewerVersion },
+        { "версія 2 іншої будови", "SA2.ssi:anything.A9784200", Status::NewerVersion },
+        { "версія 2, сума хибна", "SA2.ssi.r=900000000002.F0C3B220", Status::Damaged },
+        { "версія 01", "SA01.ssi.r=1.72092223", Status::Damaged },
+        { "невідомий ключ", "SA1.ssi.x=1.CB38CB26", Status::Damaged },
+        { "повторений ключ", "SA1.ssi.r=1.r=2.3319D3DF", Status::Damaged },
+        { "порожнє значення", "SA1.ssi.r=.ACFD322D", Status::Damaged },
+        { "немає реквізитів", "SA1.ssi.F1329966", Status::Damaged },
+        { "%X наприкінці", "SA1.ssi.r=%4.6063913F", Status::Damaged },
+        { "%XX не цифри", "SA1.ssi.r=%4g.B7D255DA", Status::Damaged },
+        { "не ASCII", "SA1.ssi.r=ї.5F6C47D4", Status::Damaged },
+    };
+    for (const auto& r : rows) {
+        const auto d = AcquiringDecodeReference(r.text);
+        CHECK(d.status == r.status && d.protocol.empty() && same(d.requisites, {}),
+              (std::string("посилання, читання: ") + r.what).c_str());
+    }
+
+    const std::size_t frame = std::string("SA1.privat.r=").size() + std::string(".185D539D").size();
+    const auto longest = AcquiringEncodeReference("privat", { std::string(255 - frame, '1'), "", "", "" });
+    CHECK(longest.size() == 255 && AcquiringDecodeReference(longest).status == Status::Usable
+              && AcquiringEncodeReference("privat", { std::string(256 - frame, '1'), "", "", "" }).empty(),
+          "посилання: 255 символів вміщується, 256 - порожнє, а не обрізане");
+    CHECK(AcquiringEncodeReference("privat", {}).empty() && AcquiringEncodeReference("ssi", { " ", "", "", "" }).empty(),
+          "посилання: реквізитів немає або самі пробіли - порожнє");
 }
 
 // Під Pending друга оплата не йде на дріт; після Resolved гейт знято.
@@ -2490,14 +2552,12 @@ static bool NoResultFields(const AcquiringJudgement& j) {
     return !j.amount;
 }
 
-// Усі поля - зі зразка ReceiptParams; посилання - лише в оплати. Суму звіряє рядок таблиці.
+// Усі поля - зі зразка ReceiptParams; посилання - лише в оплати й лише RRN (§5.3.2). Суму звіряє рядок таблиці.
 static bool HasResultFields(const AcquiringJudgement& j, bool sale) {
     return j.rrn == "555000111" && j.invoiceNumber == "77" && j.approvalCode == "A12345" && j.pan == "473100******9838"
         && j.dateTime == "2026-12-24T12:00:30" && j.terminalId == "TSTSALE2" && j.merchantId == "TSTTTTTT"
         && j.receiptText == "текст чека" && j.reference.rrn == (sale ? j.rrn : "")
-        && j.reference.approvalCode == (sale ? j.approvalCode : "")
-        && j.reference.invoiceNumber == (sale ? j.invoiceNumber : "")
-        && j.reference.terminalId == (sale ? j.terminalId : "");
+        && j.reference.approvalCode.empty() && j.reference.invoiceNumber.empty() && j.reference.terminalId.empty();
 }
 
 static nlohmann::json ReceiptParams(const nlohmann::json& changes) {
@@ -3423,6 +3483,7 @@ int main(int argc, char** argv) {
     RUN(TestFacadeSmoke);
     RUN(TestVoidFallbackOnlyOnUnsupported);
     RUN(TestResolveOriginalRef);
+    RUN(TestReferenceCodec);
     RUN(TestPaymentEntryVerdicts);
     RUN(TestGateBlocksSecondPurchase);
     RUN(TestGateBeforeReconnecting);
