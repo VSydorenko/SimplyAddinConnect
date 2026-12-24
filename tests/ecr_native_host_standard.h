@@ -67,7 +67,7 @@ struct PrivatTerminal {
     static constexpr const char* kRefundType = "5";
     static constexpr const char* kWithdrawn =
         R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"91"},"error":false})";
-    static std::string Answer(const char* code, const char* amount, const char* rrn, const char* invoice,
+    static std::string Answer(const char* code, const json& amount, const char* rrn, const char* invoice,
                               const char* method = "Purchase") {
         return json{ { "method", method }, { "error", false },
                      { "params", { { "responseCode", code }, { "amount", amount }, { "rrn", rrn }, { "invoiceNumber", invoice },
@@ -165,6 +165,16 @@ static void TestPrivatLostPayment(GetClassObjectPtr create, DestroyObjectPtr des
     check(Str(s, "verdict") == "review" && s.value("cashierMayConfirm", false) && s.value("amount", json()) == 100.50
               && Str(s, "rrn") == "555000111" && Str(s, "invoiceNumber") == "1234567890" && Str(s, "operation") == "refund",
           "чек повернення з RRN оплати - свій: review, вирішує касир, поля заповнено: " + s.dump());
+
+    // Оплату 77 повернуто (чек 78, RRN той самий), нова до термінала не дійшла: чек 77 - не її.
+    check(PayAs(d, "resold") && d.Command(BpoDevice::Refund, 100.50, original), "оплата 77 і її повернення проходять");
+    t.SetReceipt("555000111", "77");
+    t.dropPurchase = true;
+    check(!PayAs(d, "after-back") && d.Error() == 17, "оплата після повернення обірвалась -> 17");
+    check(WaitFor(20000, [&] { s = Summary(d, "after-back"); return Str(s, "verdict") != "pending"; }), "її долю з'ясовано");
+    check(Str(s, "verdict") == "review" && s.value("cashierMayConfirm", false) && Empty(s)
+              && Str(s, "description").find("не схожий на цю операцію: це чек попередньої оплати") != std::string::npos,
+          "чек поверненої оплати новій не зараховано: " + s.dump());
 }
 
 /// Повтор під гейтом не замінює запису операції, що з'ясовується (інваріант 1); previous живий (§5.2.3).
@@ -260,6 +270,7 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         const char* named = nullptr;    // approvedAmount, коли не дорівнює amount
         bool nullAmount = false;        // amount підсумку - null
         const char* invoice = "94";
+        bool asNumber = false;          // сума - числом JSON
     } rows[] = {
         { "менша сума", BpoDevice::Pay, "0000", "60.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale", "на 60.00 замість 100.50", "OK" },
         { "більша сума", BpoDevice::Pay, "0000", "200.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale", "на 200.00 замість 100.50", "OK" },
@@ -276,6 +287,12 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         { "не названо ні суми, ні номера чека", BpoDevice::Pay, "0000", "", PrivatTerminal::kWithdrawn, 23, "review", "sale",
           "Термінал не підтвердив суми й номера чека. Перевірте операцію на терміналі, НЕ повторюйте оплату карткою. "
           "Термінал має надсилати касі повні дані, це налаштовує банк", "BAD_INPUT", nullptr, true, "" },
+        { "номер чека із самих пробілів", BpoDevice::Pay, "0000", "60.00", PrivatTerminal::kWithdrawn, 23, "review", "sale",
+          "на 60.00 замість 100.50", "BAD_INPUT", nullptr, false, "   " },
+        { "число з часткою копійки", BpoDevice::Pay, "0000", "100.504", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
+          "на нерозпізнану суму («100.504») замість 100.50", "OK", nullptr, true, "94", true },
+        { "0010, число з часткою копійки", BpoDevice::Pay, "0010", "100.504", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
+          "на нерозпізнану суму («100.504») замість 100.50", "OK", nullptr, true, "94", true },
         { "повернення, суму не розібрано", BpoDevice::Refund, "0000", "сміття", declined, 23, "review", "refund",
           "Повернено нерозпізнану суму («сміття») замість 100.50 (чек 94), розберіть вручну, НЕ повторюйте повернення", nullptr, nullptr, true },
         { "повернення, суму не названо", BpoDevice::Refund, "0000", "", declined, 23, "review", "refund",
@@ -291,7 +308,8 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         const bool sale = row.kind == BpoDevice::Pay;
         {
             std::lock_guard<std::mutex> lk(t.m);
-            (sale ? t.purchase : t.refund) = PrivatTerminal::Answer(row.code, row.amount, "555000888", row.invoice, sale ? "Purchase" : "Refund");
+            const json amount = row.asNumber ? json::parse(row.amount) : json(row.amount);
+            (sale ? t.purchase : t.refund) = PrivatTerminal::Answer(row.code, amount, "555000888", row.invoice, sale ? "Purchase" : "Refund");
             t.withdrawal = row.withdrawal;
             t.cancelledInvoice.clear();
         }
@@ -310,7 +328,7 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
                   && (row.number == 22 ? Empty(s)
                       : (row.nullAmount ? s["amount"].is_null() : s["amount"] == std::stod(row.amount)) && Str(s, "rrn") == (sale ? "555000888" : slots.rrn)),
               std::string(row.what) + " -> " + std::to_string(row.number) + ": " + s.dump());
-        const bool cancels = sale && *row.invoice;
+        const bool cancels = sale && *row.invoice && *row.invoice != ' ';
         check(t.withdrawals == before + (cancels ? 1 : 0) && t.cancelledInvoice == (cancels ? row.invoice : ""),
               std::string(row.what) + ": Withdrawal " + (cancels ? "рівно один, за чеком оплати" : "немає"));
         if (row.number != 0)
@@ -358,9 +376,34 @@ static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destro
 }
 
 /// Сценарії 6, 7, 8 однакові для обох банків і ревізій.
-static void TestSummaryCommon(BpoDevice& d, int rev, const std::string& tag) {
+/// commands - скільки запитів термінал узагалі отримав.
+static void TestSummaryCommon(BpoDevice& d, int rev, const std::string& tag, const std::function<int()>& commands) {
     using D = BpoDevice;
     const auto check = [&](bool ok, const std::string& what) { CHECK(ok, (tag + what).c_str()); };
+
+    // Сума з часткою копійки: запитане мусить дорівнювати переданому, тож округлити її не можна (§5.2.4).
+    for (const double amount : { 100.504, 100.505 }) {
+        const auto pay = [&](D::Kind kind) {
+            D::Slots s; s.rrn = "R1"; s.auth = "A1"; s.invoice = "000001";
+            return d.Command(kind, amount, s);
+        };
+        const struct { const char* what; bool summary; std::function<bool()> command; } all[] = {
+            { "оплата", true, [&] { return pay(D::Pay); } }, { "повернення", true, [&] { return pay(D::Refund); } },
+            { "скасування", true, [&] { return pay(D::Void); } }, { "НачатьОплату", false, [&] { return d.StartPurchase(amount); } },
+            { "НачатьВозврат", false, [&] { return d.StartRefund(amount, "R1"); } },
+        };
+        for (const auto& c : all) {
+            const std::string id = std::string(c.what) + std::to_string(amount);
+            const int before = commands();
+            d.SetRequestId(id);
+            const bool ok = c.command();
+            std::string text;
+            const long number = d.Error(&text);
+            check(!ok && number == 12 && text.find("не більше двох знаків після коми") != std::string::npos && commands() == before
+                      && (!c.summary || Str(Summary(d, id), "verdict") == "rejected"),
+                  id + " -> 12, на дроті нічого: " + text);
+        }
+    }
 
     struct Refusal { const char* what; const char* operation; std::function<bool()> command; };
     std::vector<Refusal> refusals = {
@@ -424,7 +467,7 @@ static void TestPrivatSummary(GetClassObjectPtr create, DestroyObjectPtr destroy
     CHECK(device->Command(BpoDevice::Pay, 100.50, slots) && slots.amount == 100.50,
           (tag + "\"100,50\" -> СуммаОперации 100.50").c_str());
     t.SetPurchase(PrivatTerminal::Answer("0000", "100.50", "555000111", "77"));
-    TestSummaryCommon(*device, rev, tag);
+    TestSummaryCommon(*device, rev, tag, [&] { return t.purchases + t.refunds + t.withdrawals; });
 }
 
 static void TestSsiSummary(GetClassObjectPtr create, DestroyObjectPtr destroy, int rev) {
@@ -433,7 +476,9 @@ static void TestSsiSummary(GetClassObjectPtr create, DestroyObjectPtr destroy, i
     CHECK(emu.Start(), (tag + "емулятор стартував").c_str());
     const auto device = SsiDevice(create, destroy, rev, emu.Port());
     CHECK(device->Created() && device->Connect(), (tag + "Подключить").c_str());
-    if (device->Created()) TestSummaryCommon(*device, rev, tag);
+    if (!device->Created()) return;
+    CHECK(device->Command(BpoDevice::Pay, 0.1 + 0.2), (tag + "0.1 + 0.2 - це 0.30, оплата проходить").c_str());
+    TestSummaryCommon(*device, rev, tag, [&] { return static_cast<int>(emu.Received().size()); });
 }
 
 /// Сценарій 1. Синхронна оплата SSI лишає долю невідомою, лише коли термінал мовчить хвилину: час справжній.

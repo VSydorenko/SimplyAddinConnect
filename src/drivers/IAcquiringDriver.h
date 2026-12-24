@@ -3,6 +3,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include "../platform/MoneyFormat.h"
 #include "../platform/ResultEnvelope.h"
 #include "AcquiringJudgement.h"
 
@@ -37,6 +38,13 @@ struct OriginalRef {
 inline ResultEnvelope AcquiringUnsupported(const std::string& method) {
     return ResultEnvelope::Fail("UNSUPPORTED",
         "Операція \"" + method + "\" не підтримується обладнанням");
+}
+
+/// Запитана сума мусить дорівнювати переданій (спека стандарту §5.2.4): частку копійки відхиляємо, а не округлюємо.
+/// Питати до дроту й до MoneyToString: далі частки вже не видно. Порожньо - сума придатна або її судить інше правило.
+inline std::optional<ResultEnvelope> AcquiringRefuseFraction(double amount) {
+    if (IsWholeKopecks(amount)) return std::nullopt;
+    return ResultEnvelope::Fail("BAD_INPUT", "Сума має мати не більше двох знаків після коми");
 }
 
 /// Межа, за якою ховається протокол еквайрингу. Фасад працює ВИКЛЮЧНО через неї.

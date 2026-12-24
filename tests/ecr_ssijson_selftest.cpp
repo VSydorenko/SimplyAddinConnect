@@ -220,6 +220,12 @@ static void TestMoney() {
     CHECK(ToWire(99999999.99, "9999999999") && !TrySsiAmountToWire(100000000.0, out),
           "4. Межа 99 999 999,99");
     CHECK(TrySsiAmountFromWire("100", out) && out == "1.00", "4. Зворотно 100 -> 1.00");
+
+    const struct { double amount; bool whole; } sums[] = {
+        { 0.29, true }, { 1.15, true }, { 100.50, true }, { 999999.99, true }, { 0.1 + 0.2, true }, { 1.005 * 100, true },
+        { 99999999.99, true }, { 100.504, false }, { 100.505, false } };
+    for (const auto& s : sums)
+        CHECK(IsWholeKopecks(s.amount) == s.whole, "4. Ціле число копійок: " + std::to_string(s.amount));
 }
 
 static void TestReceipt(const std::vector<Fixture>& fixtures) {
@@ -531,7 +537,8 @@ static void TestResultCategories(const std::vector<Fixture>& fixtures) {
         { "сума менша, команду не підтверджено", { { "transAmount", "50" } }, "UNKNOWN_OUTCOME", "", SsiAck::Unknown },
         { "повна сума, команду не підтверджено", Json::object(), "OK", "00", SsiAck::Unknown },
         { "сума більша", { { "transAmount", "200" } }, "PARTIAL_APPROVED", "00" },
-        { "сума числом", { { "transAmount", 100 } }, "PARTIAL_APPROVED", "00" },
+        { "сума цілим числом", { { "transAmount", 100 } }, "OK", "00" },
+        { "сума дробовим числом", { { "transAmount", 100.0 } }, "PARTIAL_APPROVED", "00" },
         { "error:true з APPROVED", { { "error", true } }, "UNKNOWN_OUTCOME", "" },
         { "APPROVED з кодом 10", { { "responseCode", "10" } }, "UNKNOWN_OUTCOME", "" },
         { "APPROVED з кодом null", { { "responseCode", nullptr } }, "UNKNOWN_OUTCOME", "" },
@@ -653,7 +660,10 @@ static void TestJudgement(const std::vector<Fixture>& fixtures) {
         { "сума менша після E22", sale, Answer, e22, less, Review, 0, "0.50 грн замість 1.00" },
         { "сума більша після E22", sale, Answer, e22, more, Review, 0, "2.00 грн замість 1.00" },
         { "сума більша, команду не підтверджено", sale, Answer, lost, more, Review, 0, "2.00 грн замість 1.00" },
-        { "сума числом", sale, Answer, ok, { { "transAmount", 100 } }, Review, kNoAmount, "не розпізнано («100»)", true, "100" },
+        { "сума цілим числом", sale, Answer, ok, { { "transAmount", 100 } }, Approved, 100, "Оплату схвалено" },
+        { "інша сума цілим числом", sale, Answer, ok, { { "transAmount", 900 } }, Review, 900, "9.00 грн замість 1.00", true },
+        { "сума дробовим числом", sale, Answer, ok, { { "transAmount", 100.5 } }, Review, kNoAmount, "не розпізнано («100.5»)", true, "100.5" },
+        { "сума від'ємним числом", sale, Answer, ok, { { "transAmount", -100 } }, Review, kNoAmount, "не розпізнано («-100»)", true, "-100" },
         { "сума нуль", sale, Answer, ok, { { "transAmount", "0" } }, Review, kNoAmount, "не розпізнано («0»)", true, "0" },
         { "сума сміттям після E22", sale, Answer, e22, { { "transAmount", "1,00" } }, Review, 0, "не розпізнано («1,00»)" },
         { "сума сміттям, команду не підтверджено", sale, Answer, lost, { { "transAmount", "1,00" } }, Review, 0, "не розпізнано («1,00»)" },

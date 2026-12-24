@@ -43,7 +43,7 @@ protected:
         double      originalAmount = 0.0;   ///< скасування 4000: СуммаОригинальнойОперации; > 0 - часткове
     };
     /// Заповнення OUT-параметрів; кличеться лише за Истина. Суму брати з judgement.amount, а не з payload:
-    /// "10050" термінала - це 100.50 (спека стандарту §5.2.4).
+    /// термінал пише ту саму суму по-різному, "100,50" чи "1 000.50" (спека стандарту §5.2.4).
     using FillOut = std::function<void(const AcquiringReply&)>;
     /// ЄДИНИЙ вхід платіжних методів 1С обох ревізій: пам'ять операцій (спека стандарту §5.2), відмови до драйвера,
     /// команда, lastError. Повертає Истина лише за вердикту approved.
@@ -116,6 +116,8 @@ private:
     /// Відмови до драйвера й сама команда. Запису в пам'яті не чіпає.
     AcquiringReply ConductPayment(const PaymentCommand& command, const SetterRef& fromSetter,
                                   const std::string& requestId, bool repeated);
+    /// Сума без частки копійки; інакше false і BAD_INPUT у lastError. ЄДИНА перевірка для синхронних і асинхронних команд.
+    bool AcceptAmount(double amount);
     /// Реквізити з посилання; порожнє посилання - порожні. Непорожній рядок - текст відмови касиру, без вмісту посилання.
     std::string ReadReference(PaymentCommand::Kind kind, const SetterRef& fromSetter, OriginalRef& out) const;
     /// lastError і запис за відповіддю команди; record == nullptr - повтор ідентифікатора, запис належить першій

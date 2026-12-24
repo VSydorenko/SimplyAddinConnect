@@ -25,8 +25,8 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
         ParamSpec{ u"SlipText",      u"ТекстСлипЧека",  false, {} },
     };
 
-    // Заповнення OUT-частини після успішної операції. Сума - з вердикту, а не з payload: сирий рядок термінала може
-    // бути й у копійках (спека стандарту §5.2.4).
+    // Заповнення OUT-частини після успішної операції. Сума - з вердикту, а не з payload: термінал пише ту саму
+    // суму по-різному, "100,50" чи "1 000.50" (спека стандарту §5.2.4).
     auto fillOut = [](const AcquiringReply& env,
                       VH cardNo, VH amount, VH receiptNo, VH rrn, VH authCode, VH slip) {
         // Протокол ПриватБанк називає це поле "pan" (§5.1 успішна відповідь Purchase,

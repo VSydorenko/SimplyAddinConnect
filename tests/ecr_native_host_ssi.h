@@ -58,6 +58,14 @@ public:
         comp_->CallAsFunc(comp_->FindMethod(L"StartPurchase"), &ret, &p, 1);
         return ret.vt == VTYPE_BOOL && ret.bVal;
     }
+    bool StartRefund(double amount, const std::string& rrn) {
+        tVariant p[2], ret; tVarInit(&p[0]); tVarInit(&p[1]); tVarInit(&ret);
+        p[0].vt = VTYPE_R8; p[0].dblVal = amount;
+        Put(p[1], rrn);
+        comp_->CallAsFunc(comp_->FindMethod(L"StartRefund"), &ret, p, 2);
+        Take(p[1]);
+        return ret.vt == VTYPE_BOOL && ret.bVal;
+    }
     void SetRequestId(const std::string& id) {
         tVariant p; tVarInit(&p); Put(p, id);
         comp_->CallAsProc(comp_->FindMethod(L"SetRequestId"), &p, 1);

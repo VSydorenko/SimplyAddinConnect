@@ -1,6 +1,7 @@
 #include "../../core/pch.h"
 #include "EcrPrivatJsonAcquiring.h"
 #include "../../platform/MoneyFormat.h"
+#include "../AcquiringFields.h"
 #include "../../helpers/ServiceTools.h"
 #include <algorithm>
 #include <sstream>
@@ -262,7 +263,7 @@ AcquiringReply EcrPrivatJsonAcquiring::Refund(double amount, const OriginalRef& 
 }
 
 AcquiringReply EcrPrivatJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber, const std::string&) {
-    try { return drv_.Withdrawal(invoiceNumber); }
+    try { return drv_.Withdrawal(AcquiringTrim(invoiceNumber)); }
     catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка CancelByReceipt: ") + e.what());
         return ResultEnvelope::Fail("EXCEPTION", e.what());

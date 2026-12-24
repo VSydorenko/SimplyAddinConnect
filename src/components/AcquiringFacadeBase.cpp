@@ -105,7 +105,7 @@ ResultEnvelope AcquiringFacadeBase::PartialEnvelope(const char* category, const 
     env.source = "bank";
     env.deviceCode = answer.deviceCode;
     env.payload = nlohmann::json{
-        {"invoiceNumber",   PayloadStr(answer, "invoiceNumber")},
+        {"invoiceNumber",   AcquiringTrim(PayloadStr(answer, "invoiceNumber"))},
         {"rrn",             PayloadStr(answer, "rrn")},
         {"approvedAmount",  ActualAmount(answer)},
         {"requestedAmount", requested},
@@ -113,13 +113,14 @@ ResultEnvelope AcquiringFacadeBase::PartialEnvelope(const char* category, const 
     return env;
 }
 
-/// approvedAmount - слова термінала в PARTIAL_APPROVED; за інших успіхів сума - з вердикту, а не розібрана - як є.
+/// Нерозібрана сума - словами термінала, і раніше за payload: число JSON PayloadStr округлив би (100.504 -> "100.50").
+/// approvedAmount - сума в PARTIAL_APPROVED; за інших успіхів вона з вердикту.
 std::string AcquiringFacadeBase::ActualAmount(const AcquiringReply& answer) {
+    if (!answer.judgement.amountText.empty()) return answer.judgement.amountText;
     const std::string approved = PayloadStr(answer, "approvedAmount");
     if (!approved.empty()) return approved;
     if (answer.judgement.amount) return MoneyToString(Hryvnias(*answer.judgement.amount));
-    const std::string raw = PayloadStr(answer, "amount");
-    return raw.empty() ? answer.judgement.amountText : raw;   // об'єкт, масив чи true рядком не прочитати
+    return PayloadStr(answer, "amount");
 }
 
 /// Відповідь складеної команди: конверт новий, а вердикт і поля - самої оплати чи повернення (review).
@@ -131,7 +132,7 @@ static AcquiringReply Composed(const AcquiringReply& payment, ResultEnvelope env
 }
 
 AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& payment, double amount) {
-    const std::string invoice = PayloadStr(payment, "invoiceNumber");
+    const std::string invoice = AcquiringTrim(PayloadStr(payment, "invoiceNumber"));
     const std::string what = "Банк провів оплату на " + AcquiringAmountsText(payment.judgement);
 
     // Одна спроба скасування за команду: повторного CancelByReceipt тут немає за побудовою.
@@ -225,7 +226,7 @@ AcquiringReply AcquiringFacadeBase::RunRefund(double amount, const OriginalRef& 
         // приходить відкат «Отмена» -> Refund (RunVoid), тож обидва шляхи покриті однією гілкою, а лямбди
         // ревізійних фасадів не чіпаються.
         if (ChargedOtherAmount(env)) {
-            const std::string invoice = PayloadStr(env, "invoiceNumber");
+            const std::string invoice = AcquiringTrim(PayloadStr(env, "invoiceNumber"));
             const std::string text = "Повернено " + AcquiringAmountsText(env.judgement)
                 + (invoice.empty() ? std::string{} : " (чек " + invoice + ")") + ", розберіть вручну, НЕ повторюйте повернення";
             REPORT_ERROR(text);
@@ -305,6 +306,7 @@ AcquiringReply AcquiringFacadeBase::ConductPayment(const PaymentCommand& command
     // виклик усе-таки дійшов (інша гілка, інша збірка) - відмовляємо явно, а не скасовуємо на іншу суму.
     if (command.originalAmount > 0.0 && !Capabilities().partialCancellation)
         return Refused(Unsupported("Часткове скасування"));
+    if (!AcceptAmount(command.amount)) return RefusedByLastError();
     OriginalRef orig;
     if (command.kind != Kind::Sale && !ResolveOriginalRef(command.kind, fromSetter, command.original, orig))
         return RefusedByLastError();
@@ -375,6 +377,12 @@ void AcquiringFacadeBase::ExplainHeldReversal(AcquiringReply& reply, const char*
         text += ", скасування не підтверджено (чек " + payment->reversalInvoice + "). " + notDone
             + ". Розберіть попередню операцію вручну, НЕ повторюйте оплату карткою";
     reply.description = std::move(text);
+}
+
+bool AcquiringFacadeBase::AcceptAmount(double amount) {
+    const std::optional<ResultEnvelope> refused = AcquiringRefuseFraction(amount);
+    if (refused) SetErrorFromEnv(*refused);
+    return !refused;
 }
 
 AcquiringReply AcquiringFacadeBase::RefusedByLastError() const {
@@ -785,6 +793,7 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
                 const std::string requestId = TakeRequestId();
                 if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
                 if (amount.type() == VTYPE_EMPTY) { SetError(CodeToInt("BAD_INPUT"), "Не передано суму операції"); return false; }
+                if (!AcceptAmount(VariantToDouble(amount))) return false;
                 ClearError();
                 RequestIdGuard guard(Driver(), requestId, /*repeated*/false);
                 const bool started = Driver().StartPurchase(VariantToDouble(amount));
@@ -807,6 +816,7 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
                 const std::string requestId = TakeRequestId();
                 if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
                 if (amount.type() == VTYPE_EMPTY) { SetError(CodeToInt("BAD_INPUT"), "Не передано суму операції"); return false; }
+                if (!AcceptAmount(VariantToDouble(amount))) return false;
                 ClearError();
                 OriginalRef orig;
                 if (!ResolveOriginalRef(PaymentCommand::Kind::Refund, fromSetter,

@@ -48,8 +48,8 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
         slip = PayloadStr(env, "receiptText");
     };
 
-    // СуммаОперации читається назад у всіх чотирьох (Параметры[3]). Вона - з вердикту, а не з payload: сирий рядок
-    // термінала може бути й у копійках (спека стандарту §5.2.4).
+    // СуммаОперации читається назад у всіх чотирьох (Параметры[3]). Вона - з вердикту, а не з payload: термінал пише
+    // ту саму суму по-різному, "100,50" чи "1 000.50" (спека стандарту §5.2.4).
     auto fillAmount = [](const AcquiringReply& env, VH amount) {
         if (env.judgement.amount) amount = static_cast<double>(*env.judgement.amount) / 100.0;
     };

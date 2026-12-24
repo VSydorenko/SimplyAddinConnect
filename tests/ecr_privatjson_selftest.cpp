@@ -2614,6 +2614,9 @@ static void TestJudgeAnswer() {
         { "один знак дробу", "1000.0", "1000.00", Same, 100000 },
         { "ціле у гривнях", "350", "350.00", Same, 35000 },
         { "число JSON", 100.5, "100.50", Same, 10050 },
+        { "без цілої частини", ".50", "0.50", Same, 50 },
+        { "без дробової частини", "100.", "100.00", Same, 10000 },
+        { "сам роздільник", ".", "100.50", Garbage, 0 },
         { "поля немає", missing, "100.50", Unnamed, 0 },
         { "порожньо", "", "100.50", Unnamed, 0 },
         { "самі пробіли", " \xC2\xA0 ", "100.50", Unnamed, 0 },
@@ -2701,7 +2704,8 @@ static void TestJudgeReceipt() {
         { "2: тип повернення N950", receipt({ { "txnType", "5" } }), none, Similar, { "схожий" }, "Refund" },
         { "2: тип оплати для повернення", receipt({}), none, Cashier, { "тип чека 1" }, "Refund" },
         { "3: ті самі RRN і номер", receipt({}), known("555000111", "77"), Cashier, { "це чек попередньої оплати" } },
-        { "3: той самий RRN, номер інший", receipt({}), known("555000111", "76"), Similar, { "схожий" } },
+        { "3: той самий RRN, номер інший", receipt({}), known("555000111", "76"), Cashier, { "це чек попередньої оплати" } },
+        { "3: той самий RRN, номера немає", receipt({}), known("555000111", ""), Cashier, { "це чек попередньої оплати" } },
         { "3: той самий номер, RRN різні", receipt({}), known("555000110", "77"), Similar, { "схожий" } },
         { "3: той самий номер, RRN немає", receipt({}), known("", "77"), Cashier, { "це чек попередньої оплати" } },
         { "3: порівняти нічого", receipt({ { "invoiceNumber", "" } }), known("", "76"), Cashier, { "попередню операцію теж не з'ясовано" } },
@@ -2804,6 +2808,39 @@ static void TestShownReceiptNotReused() {
           ("ShownReceipt: чек, показаний до зміни термінала, - поля порожні: " + back.description).c_str());
     drv.Disconnect();
     other.Stop();
+    emu.Stop();
+}
+
+/// Сума з часткою копійки прямого класу: BAD_INPUT, на дроті нічого (спека стандарту §5.2.4).
+static void TestFractionalAmount() {
+    TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
+    std::atomic<int> commands{ 0 };
+    for (const char* method : { "Purchase", "Refund" })
+        emu.OnRequest(method, [&commands, method](const nlohmann::json&) {
+            commands.fetch_add(1);
+            return nlohmann::json{ { "method", method }, { "error", false },
+                { "params", { { "responseCode", "0000" }, { "amount", "100.50" }, { "rrn", "1" }, { "invoiceNumber", "1" } } } }.dump();
+        });
+    CHECK(emu.Start(), "Fractional: емулятор стартував");
+    EcrPrivatJsonDriver drv;
+    CHECK(drv.Connect(EmuConn(emu)), "Fractional: Connect");
+    const auto async = [&](bool started) {
+        AcquiringReply reply;
+        CHECK(started && WaitDone(drv) && drv.TryGetOperationResult(reply), "Fractional: асинхронна команда завершилась");
+        return reply;
+    };
+    for (const std::string amount : { "100.504", "100,505" }) {
+        const struct { const char* what; AcquiringReply reply; } rows[] = {
+            { "оплата", drv.Purchase(amount) }, { "повернення", drv.Refund(amount, "123456") },
+            { "НачатьОплату", async(drv.StartPurchase(amount)) }, { "НачатьВозврат", async(drv.StartRefund(amount, "123456")) } };
+        for (const auto& r : rows)
+            CHECK(!r.reply.ok && r.reply.code == "BAD_INPUT" && r.reply.judgement.verdict == AcquiringVerdict::Rejected
+                  && r.reply.description.find("не більше двох знаків після коми") != std::string::npos,
+                  ("Fractional: " + amount + ", " + r.what + " -> BAD_INPUT: " + r.reply.ToJson().dump()).c_str());
+    }
+    CHECK(commands.load() == 0, "Fractional: на дроті нічого");
+    CHECK(drv.Purchase("100,50").ok && commands.load() == 1, "Fractional: «100,50» проходить");
+    drv.Disconnect();
     emu.Stop();
 }
 
@@ -3506,6 +3543,7 @@ int main(int argc, char** argv) {
     RUN(TestGateConsumesRequestId);
     RunMoney();
     RunWireTranscript();
+    RUN(TestFractionalAmount);
     std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed);
     return g_failed ? 1 : 0;
 }

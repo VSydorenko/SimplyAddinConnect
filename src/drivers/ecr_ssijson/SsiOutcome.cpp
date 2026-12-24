@@ -57,10 +57,12 @@ bool TryKopecks(const std::string& money, long long& out) {
     return true;
 }
 
-/// Сума запису у вигляді "1.00"; порожньо - не розібрано.
+/// Сума запису у вигляді "1.00"; порожньо - не розібрано. Невід'ємне ціле число JSON - ті самі копійки, що рядок цифр.
 std::string RecordAmount(const SsiResponse& r) {
+    const auto it = r.params.find("transAmount");
+    const bool whole = it != r.params.end() && it->is_number_integer();   // знак відхиляє TrySsiAmountFromWire
     std::string out;
-    return TrySsiAmountFromWire(Str(r.params, "transAmount"), out) ? out : std::string{};
+    return TrySsiAmountFromWire(whole ? it->dump() : Str(r.params, "transAmount"), out) ? out : std::string{};
 }
 
 /// Сума словами термінала, коли її не розібрано (зокрема нуль і поле чужого типу); порожньо - розібрано або не названо.

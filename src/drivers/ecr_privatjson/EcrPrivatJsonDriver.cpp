@@ -8,6 +8,7 @@
 #include "../../transport/Transport_TCP.h"
 #include "../../transport/Transport_COM.h"
 #include "../AcquiringFields.h"
+#include "../IAcquiringDriver.h"
 #include "../../helpers/ServiceTools.h"
 #include <algorithm>
 #include <thread>
@@ -144,22 +145,32 @@ std::string WithoutSpaces(std::string s) {
     return s;
 }
 
-/// Гривні "100.50", "100,5", "350" -> копійки; nullopt - нуль або не сума.
+/// Гривні "100.50", "100,5", "350", ".50", "100." -> копійки; nullopt - нуль або не сума.
 std::optional<long long> ParseKopecks(const std::string& s) {
     constexpr std::size_t kMaxDigits = 13;   // далі копійки могли б не вміститись
     const auto digits = [](const std::string& part) {
-        return !part.empty() && std::all_of(part.begin(), part.end(), [](char c) { return c >= '0' && c <= '9'; });
+        return std::all_of(part.begin(), part.end(), [](char c) { return c >= '0' && c <= '9'; });
     };
     const std::size_t separator = s.find_first_of(".,");
     std::string whole = s.substr(0, separator);
     std::string fraction = separator != std::string::npos ? s.substr(separator + 1) : std::string("0");
     if (!digits(whole) || !digits(fraction)) return std::nullopt;   // зокрема другий роздільник
+    if (separator != std::string::npos && whole.empty() && fraction.empty()) return std::nullopt;
     if (fraction.size() > 2) return std::nullopt;   // "1.000" - це може бути й тисяча
+    if (whole.empty()) whole = "0";
     whole.erase(0, (std::min)(whole.find_first_not_of('0'), whole.size() - 1));
     if (whole.size() > kMaxDigits) return std::nullopt;
     fraction.resize(2, '0');
     const long long kopecks = std::stoll(whole) * 100 + std::stoll(fraction);
     return kopecks != 0 ? std::optional<long long>(kopecks) : std::nullopt;
+}
+
+/// Частка копійки в рядку каси (прямий клас ECRPrivatJSON). Нечисловий рядок судить термінал.
+std::optional<ResultEnvelope> RefuseFraction(const std::string& amount) {
+    std::string text = WithoutSpaces(amount);
+    std::replace(text.begin(), text.end(), ',', '.');
+    double value = 0.0;
+    return TryMoneyFromString(text, value) ? AcquiringRefuseFraction(value) : std::nullopt;
 }
 
 /// Збіг - лише той самий запис запитаної суми в гривнях. Здогадів немає, зокрема про копійки: сума мусить дорівнювати
@@ -286,13 +297,15 @@ std::vector<std::string> Mismatches(const AcquiringIntent& intent, const nlohman
 
     if (before.state != LastReceipt::State::None) {
         const LastReceipt now = ReceiptOf(facts);
-        // Попередній - той, у якого збіглось усе, що є в обох. Самого RRN мало: повернення на N950 має RRN своєї оплати.
-        // Самого номера теж: нумерація після звірки може початись заново.
+        // Нова оплата чужого RRN мати не може: рівний RRN - чек попередньої, хоч між ними й було її повернення з іншим
+        // номером. Повернення на N950 має RRN своєї оплати, тож його чек попередній, лише коли збіглось усе, що є в обох.
+        // Самого номера замало, доки є RRN: нумерація після звірки може початись заново.
         const bool rrns = !before.rrn.empty() && !now.rrn.empty();
         const bool numbers = !before.invoiceNumber.empty() && !now.invoiceNumber.empty();
+        const bool sameNumber = !numbers || before.invoiceNumber == now.invoiceNumber;
         if (before.state == LastReceipt::State::Unknown || (!rrns && !numbers))
             found.push_back("попередню операцію теж не з'ясовано, тож чек може бути її");
-        else if ((!rrns || before.rrn == now.rrn) && (!numbers || before.invoiceNumber == now.invoiceNumber))
+        else if (rrns ? before.rrn == now.rrn && (!refund || sameNumber) : sameNumber)
             found.push_back(refund ? "це чек попередньої операції" : "це чек попередньої оплати");
     }
 
@@ -991,6 +1004,7 @@ AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, Acquiring
     }
     if (intent.portData.contains(kPendingForTest))
         return AcquiringOutcome::Unknown(intent.portData[kPendingForTest].get<std::string>());
+    if (std::optional<ResultEnvelope> refused = RefuseFraction(intent.amount)) return AcquiringOutcome::Known(std::move(*refused));
     if (std::optional<ResultEnvelope> refused = RefuseByLink()) return AcquiringOutcome::Known(std::move(*refused));
 
     intent.portData[kStateSent] = true;
