@@ -762,8 +762,10 @@ static void TestRecoveryJobTakesCurrentIntent() {
     CHECK(WaitFor([&]{ return st.receipts.load() >= receiptsBefore + 1; }, 20000),
           "FreshIntent: джоб з'ясував долю свіжого наміру (чек запитано)");
     drv.SetBeforeReadyHookForTest(nullptr);
+    // Лічильник росте ДО відправки чека, тож драйвер міг його ще не дістати. Чек один: самозцілення з Inquire не спрацювало.
+    CHECK(WaitFor([&]{ return OutcomeOf(drv).value("state", std::string{}) == "resolved"; })
+              && st.receipts.load() == receiptsBefore + 1, "FreshIntent: знімок готовий (resolved)");
     const auto oc = OutcomeOf(drv);
-    CHECK(oc.value("state", std::string{}) == "resolved", "FreshIntent: знімок готовий (resolved)");
     CHECK(oc["facts"].is_object() && oc["facts"].value("rrn", std::string{}) == "555000111",
           "FreshIntent: у знімку факти чека");
 
