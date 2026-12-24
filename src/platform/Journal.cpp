@@ -252,7 +252,7 @@ unsigned NewObject() noexcept {
 }
 
 // Перелік міняється під тим самим fileMutex, що й запис new і done: інакше нова частина між ними показала б
-// об'єкт двічі або не показала б зовсім.
+// об'єкт двічі або не показала б зовсім. Замка не дочекались - перелік міняється все одно, а рядка у файлі немає.
 void ObjectCreated(unsigned object, const std::string& cls, const std::string& protocol) noexcept {
     try {
         Object created{ cls, protocol };
