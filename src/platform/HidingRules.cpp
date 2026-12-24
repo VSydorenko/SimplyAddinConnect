@@ -3,6 +3,7 @@
 #include "JsonDepth.h"
 #include <bcrypt.h>
 #include <pugixml.hpp>
+#include <charconv>
 #include <cmath>
 #include <optional>
 
@@ -13,12 +14,13 @@ namespace Hiding {
 namespace {
 
 constexpr const char* kMark = "~";
-constexpr const char* kUnknownVariant = "/~";
 constexpr const char* kHiddenPart = "[приховано]";
 constexpr size_t kMaxDepth = 32;           // вкладення JSON і XML, та сама межа, що в кадрі термінала
 constexpr size_t kMaxItems = 64;           // елементів масиву; далі - {"~":"more","n":N}
+constexpr size_t kMaxFields = 256;         // полів об'єкта: дерево шукає назву перебором, тож зайві в нього не йдуть
 constexpr size_t kMaxPatternText = 200;    // std::regex рекурсивний: довгий рядок переповнив би стек
-constexpr size_t kMaxIntegerDigits = 12;   // найкоротший номер картки має 13
+constexpr size_t kMaxNumberDigits = 12;    // усіх цифр числа, з дробом разом: найкоротший номер картки має 13
+constexpr size_t kMaxFraction = 6;
 constexpr size_t kMinHashed = 1024;        // коротше можна перебрати за гешем
 constexpr size_t kMinCard = 13, kMaxCard = 19;
 
@@ -139,13 +141,22 @@ struct DigitRun {
     bool session;      // номер сесії термінала: PAXSESSION<серійний>-<цифри>
 };
 
+/// Цифри будь-якої абетки (повноширинні, арабські) - цифрами ASCII; довжина не змінюється.
+std::wstring FoldDigits(const std::wstring& text) {
+    std::wstring out(text.size(), L'\0');
+    const int length = static_cast<int>(text.size());
+    if (length && FoldStringW(MAP_FOLDDIGITS, text.data(), length, out.data(), length) != length) return text;
+    return out;
+}
+
 /// Де починаються цифри номера сесії. Шаблон той самий, що в scripts/live_run/rules_privat.py.
 std::vector<size_t> SessionNumbers(const std::wstring& text) {
     static const std::wstring kHead = L"PAXSESSION";
     std::vector<size_t> starts;
-    for (size_t at = text.find(kHead); at != std::wstring::npos; at = text.find(kHead, at + 1)) {
+    size_t end = 0;
+    for (size_t at = text.find(kHead); at != std::wstring::npos; at = text.find(kHead, end)) {
         const size_t serial = at + kHead.size();
-        size_t end = serial;
+        end = serial;
         while (end < text.size() && ((text[end] >= L'A' && text[end] <= L'Z') || (text[end] >= L'0' && text[end] <= L'9'))) ++end;
         if (end > serial && end < text.size() && text[end] == L'-') starts.push_back(end + 1);
     }
@@ -164,7 +175,7 @@ std::vector<DigitRun> DigitRuns(const std::wstring& text) {
             ++i;
             continue;
         }
-        DigitRun run{ {}, linked, std::find(sessions.begin(), sessions.end(), i) != sessions.end() };
+        DigitRun run{ {}, linked, std::binary_search(sessions.begin(), sessions.end(), i) };
         for (; i < text.size() && text[i] >= L'0' && text[i] <= L'9'; ++i) run.digits += static_cast<char>(text[i]);
         runs.push_back(std::move(run));
         linked = true;
@@ -200,11 +211,12 @@ bool HasLongNumber(const std::vector<DigitRun>& runs) {
 }
 
 /// "%B" і цифра або цифри=цифри. Кінця доріжки не чекаємо: текст міг обірватись.
-bool HasTrack(std::string_view text) {
+bool HasTrack(const std::wstring& text) {
+    const auto isDigit = [](wchar_t c) { return c >= L'0' && c <= L'9'; };
     for (size_t i = 1; i + 1 < text.size(); ++i) {
-        if (!IsDigit(text[i + 1])) continue;
-        if (text[i - 1] == '%' && (text[i] == 'B' || text[i] == 'b')) return true;
-        if (IsDigit(text[i - 1]) && text[i] == '=') return true;
+        if (!isDigit(text[i + 1])) continue;
+        if (text[i - 1] == L'%' && (text[i] == L'B' || text[i] == L'b')) return true;
+        if (isDigit(text[i - 1]) && text[i] == L'=') return true;
     }
     return false;
 }
@@ -220,27 +232,72 @@ bool IsMaskedPan(const std::string& text) {
     return true;
 }
 
+/// Канонічний UUID: 8-4-4-4-12 шістнадцяткових.
+bool IsUuid(std::string_view text) {
+    if (text.size() != 36) return false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? text[i] != '-' : !std::isxdigit(static_cast<unsigned char>(text[i]))) return false;
+    }
+    return true;
+}
+
+/// Забирає з початку число від min до max без зайвих нулів.
+bool TakeNumber(std::string_view& text, unsigned min, unsigned max) {
+    unsigned number = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+    const size_t length = end - text.data();
+    if (error != std::errc() || number < min || number > max || (length > 1 && text[0] == '0')) return false;
+    text.remove_prefix(length);
+    return true;
+}
+
+/// IPv4 з необов'язковим портом.
+bool IsAddress(std::string_view text) {
+    for (int i = 0; i < 4; ++i) {
+        if (i && !StartsWith(text, ".")) return false;
+        if (i) text.remove_prefix(1);
+        if (!TakeNumber(text, 0, 255)) return false;
+    }
+    if (text.empty()) return true;
+    if (text[0] != ':') return false;
+    text.remove_prefix(1);
+    return TakeNumber(text, 1, 65535) && text.empty();
+}
+
+/// UUID і адреса - до перевірки картки: їхні цифри випадково проходять Луна, а бачити їх треба завжди.
 bool IsWorkNumber(const std::string& text, size_t maxLength) {
     if (text.size() > maxLength) return false;
+    if (IsUuid(text) || IsAddress(text)) return true;
     for (const char c : text)
         if (!IsLetter(c) && !IsDigit(c) && std::string_view("-_.:/").find(c) == std::string_view::npos) return false;
     return !HasCard(DigitRuns(Wide(text)));
 }
 
-/// Необов'язковий мінус, до maxDigits цифр і, якщо дозволено, до 6 цифр після крапки чи коми.
+/// Необов'язковий мінус і до maxDigits цифр; якщо дозволено дріб, до 6 з них - після крапки чи коми.
 bool IsPlainNumber(std::string_view text, size_t maxDigits, bool fraction) {
     if (StartsWith(text, "-")) text.remove_prefix(1);
     const size_t point = fraction ? text.find_first_of(".,") : std::string_view::npos;
+    const bool hasPoint = point != std::string_view::npos;
     const std::string_view whole = text.substr(0, point);
-    const std::string_view rest = point == std::string_view::npos ? "0" : text.substr(point + 1);
-    return !whole.empty() && whole.size() <= maxDigits && std::all_of(whole.begin(), whole.end(), IsDigit)
-        && !rest.empty() && rest.size() <= 6 && std::all_of(rest.begin(), rest.end(), IsDigit);
+    const std::string_view rest = hasPoint ? text.substr(point + 1) : std::string_view();
+    return !whole.empty() && rest.empty() != hasPoint && whole.size() + rest.size() <= maxDigits && rest.size() <= kMaxFraction
+        && std::all_of(whole.begin(), whole.end(), IsDigit) && std::all_of(rest.begin(), rest.end(), IsDigit);
 }
 
-/// Число з 1С приходить дійсним, навіть коли воно ціле.
-bool IsSmallNumber(const Json& value, bool fraction) {
-    const double number = value.get<double>();
-    return std::fabs(number) < 1e12 && (fraction || number == std::floor(number));
+/// Дійсне число, яке можна написати: без двійкового шуму (0.30000000000000004 -> 0.3) і лише коли в ньому не більше
+/// ніж kMaxNumberDigits цифр. Число з 1С приходить дійсним, навіть коли воно ціле.
+std::optional<double> PlainDouble(double number, bool fraction) {
+    if (!(std::fabs(number) < 1e12)) return std::nullopt;
+    char text[40];
+    char* end = std::to_chars(text, text + sizeof(text), number, std::chars_format::fixed, static_cast<int>(kMaxFraction)).ptr;
+    while (end[-1] == '0') --end;
+    if (end[-1] == '.') --end;
+    double plain = 0;
+    std::from_chars(text, end, plain);
+    if (std::fabs(plain - number) > 1e-9 + std::fabs(number) * 1e-15) return std::nullopt;
+    if (!IsPlainNumber({ text, static_cast<size_t>(end - text) }, kMaxNumberDigits, fraction)) return std::nullopt;
+    return plain;
 }
 
 bool IsCode(std::string_view text) {
@@ -258,21 +315,75 @@ bool LooksLikeName(std::string_view name) {
 
 // ---- Розбір рядка з полями ----
 
+/// Поле, яке ще можна додати до об'єкта. Зайве не додається, але одне понад межу лишається: за ним обхід бачить,
+/// що об'єкт надто великий, і пише замість нього одну позначку.
+Json* FieldSlot(Json& object, const std::string& name) {
+    const auto known = object.find(name);
+    if (known != object.end()) return &*known;
+    return object.size() > kMaxFields ? nullptr : &object[name];
+}
+
+/// Будує дерево, обмежуючи кількість полів ще під час розбору: Json::parse на великому об'єкті квадратичний.
+class JsonBuilder {
+public:
+    using number_integer_t = Json::number_integer_t;
+    using number_unsigned_t = Json::number_unsigned_t;
+    using number_float_t = Json::number_float_t;
+    using string_t = Json::string_t;
+    using binary_t = Json::binary_t;
+
+    Json root;
+
+    bool null() { return Add(nullptr); }
+    bool boolean(bool value) { return Add(value); }
+    bool number_integer(number_integer_t value) { return Add(value); }
+    bool number_unsigned(number_unsigned_t value) { return Add(value); }
+    bool number_float(number_float_t value, const string_t&) { return Add(value); }
+    bool string(string_t& value) { return Add(std::move(value)); }
+    bool binary(binary_t&) { return false; }
+    bool start_object(size_t) { return Open(Json::object()); }
+    bool start_array(size_t) { return Open(Json::array()); }
+    bool end_object() { open.pop_back(); return true; }
+    bool end_array() { open.pop_back(); return true; }
+    bool key(string_t& name) { slot = open.back() ? FieldSlot(*open.back(), name) : nullptr; return true; }
+    template <typename Error> bool parse_error(size_t, const std::string&, const Error&) { return false; }
+
+private:
+    /// Куди лягло значення; nullptr - пропущено разом з усім вкладеним.
+    Json* Put(Json&& value) {
+        if (open.empty()) { root = std::move(value); return &root; }
+        if (!open.back()) return nullptr;
+        if (open.back()->is_array()) { open.back()->push_back(std::move(value)); return &open.back()->back(); }
+        if (slot) *slot = std::move(value);
+        return slot;
+    }
+    bool Add(Json&& value) { Put(std::move(value)); return true; }
+    bool Open(Json&& value) { open.push_back(Put(std::move(value))); return true; }
+
+    std::vector<Json*> open;       // відкриті об'єкти й масиви; доки вкладений відкритий, батьківський не росте
+    Json* slot = nullptr;          // місце значення останнього ключа
+};
+
 std::optional<Json> ParseJson(const std::string& text) {
     if (!JsonDepthWithin(text, kMaxDepth)) return std::nullopt;
-    Json parsed = Json::parse(text, nullptr, false);
-    return parsed.is_structured() ? std::optional<Json>(std::move(parsed)) : std::nullopt;
+    JsonBuilder builder;
+    if (!Json::sax_parse(text, &builder) || !builder.root.is_structured()) return std::nullopt;
+    return std::move(builder.root);
 }
 
 /// Вузол -> {"@Атрибут": ..., "#text": ..., "Вузол": {...} або [{...}, ...]}. false - глибше за межу.
 bool XmlFields(const pugi::xml_node& node, size_t depth, Json& out) {
     if (depth > kMaxDepth) return false;
     out = Json::object();
-    for (const pugi::xml_attribute& attribute : node.attributes()) out[std::string("@") + attribute.name()] = attribute.value();
+    for (const pugi::xml_attribute& attribute : node.attributes()) {
+        if (out.size() > kMaxFields) return true;
+        out[std::string("@") + attribute.name()] = attribute.value();
+    }
     std::string text;
     for (const pugi::xml_node& child : node.children()) {
         if (child.type() == pugi::node_pcdata || child.type() == pugi::node_cdata) text += child.value();
         if (child.type() != pugi::node_element) continue;
+        if (out.size() > kMaxFields) return true;
         Json fields;
         if (!XmlFields(child, depth + 1, fields)) return false;
         const auto same = out.find(child.name());
@@ -295,7 +406,8 @@ std::optional<Json> ParsePairsText(const std::string& text) {
     std::vector<std::pair<std::string, std::string>> pairs;
     if (!ParsePairs(text, pairs)) return std::nullopt;
     Json fields = Json::object();
-    for (auto& [key, value] : pairs) fields[key] = std::move(value);
+    for (auto& [key, value] : pairs)
+        if (Json* slot = FieldSlot(fields, key)) *slot = std::move(value);
     return fields;
 }
 
@@ -373,14 +485,18 @@ void AddZplCommand(Json& out, std::string_view command) {
 
 // ---- Метод ----
 
-bool EndsWithUnknown(const std::string& key) {
-    const std::string tail = kUnknownVariant;
-    return key.size() >= tail.size() && key.compare(key.size() - tail.size(), tail.size(), tail) == 0;
-}
-
 const MethodByArgument* FindByArgument(const Table& table, const std::string& method) {
     for (const MethodByArgument& one : table.byArgument) if (one.method == method) return &one;
     return nullptr;
+}
+
+/// Метод визначає аргумент, а відомого варіанта в ключі немає: правил для такого виклику немає теж.
+bool IsClosed(const Table& table, const std::string& key) {
+    for (const MethodByArgument& one : table.byArgument) {
+        if (key == one.method) return true;
+        if (StartsWith(key, one.method + "/")) return !Contains(one.values, key.substr(one.method.size() + 1));
+    }
+    return false;
 }
 
 } // namespace
@@ -391,14 +507,17 @@ class Walker {
 public:
     Walker(const Table& table, std::string method, Place place)
         : table(table), method(std::move(method)), place(place),
-          closed(EndsWithUnknown(this->method) || FindByArgument(table, this->method)) {}
+          closed(IsClosed(table, this->method)) {}
 
     Json Parameters(const Json& values) const {
         if (!values.is_object()) return Refuse(values);
-        const MethodByArgument* known = ByKnownArgument();
+        const MethodByArgument* known = nullptr;
+        if (!closed && place == Place::Args) known = FindByArgument(table, method.substr(0, method.find('/')));
         Json out = Json::object();
-        for (const auto& [name, value] : values.items())
-            out[name] = known && place == Place::Args && known->argument == name ? value : Scalar(name, value, &values);
+        for (const auto& [name, value] : values.items()) {
+            if (!known || known->argument != name) out[name] = Scalar(name, value, &values);
+            else out[name] = value.is_string() && method == known->method + "/" + value.get<std::string>() ? value : Refuse(value);
+        }
         return out;
     }
 
@@ -411,11 +530,6 @@ public:
     Json Refuse(const Json& value) const { return Mark(value, place != Place::Args); }
 
 private:
-    /// Запис варіанта, якщо метод уже має вигляд "Метод/варіант".
-    const MethodByArgument* ByKnownArgument() const {
-        return closed ? nullptr : FindByArgument(table, method.substr(0, method.find('/')));
-    }
-
     bool Covers(const Entry& entry) const {
         if (closed || entry.place != place) return false;
         const std::string_view rule = entry.method;
@@ -471,14 +585,15 @@ private:
         return out;
     }
 
-    /// Крапка в назві вдала б із себе вкладений шлях, тож така назва завжди незнайома.
+    /// Крапка в назві вдала б із себе вкладений шлях, а порожня назва - корінь, тож такі назви завжди незнайомі.
     Json Object(const std::string& path, const Json& fields) const {
+        if (fields.size() > kMaxFields) return Refuse(fields);
         Json out = Json::object();
         size_t number = 0;
         for (const auto& [name, value] : fields.items()) {
             ++number;
             const std::string full = path.empty() ? name : path + "." + name;
-            const bool known = name.find('.') == std::string::npos && IsKnown(full);
+            const bool known = !name.empty() && name.find('.') == std::string::npos && IsKnown(full);
             if (known) { out[name] = Field(full, value, &fields); continue; }
             const bool shown = place != Place::Args && LooksLikeName(name);
             out[shown ? name : "~key" + std::to_string(number)] = IsEmpty(value) ? value : Refuse(value);
@@ -517,8 +632,11 @@ private:
             break;
         case Kind::Integer: case Kind::Decimal: {
             const bool fraction = rule.kind == Kind::Decimal;
-            allowed = value.is_number() ? IsSmallNumber(value, fraction)
-                                        : value.is_string() && IsPlainNumber(text, kMaxIntegerDigits, fraction);
+            if (value.is_number_float()) {
+                const std::optional<double> plain = PlainDouble(value.get<double>(), fraction);
+                return plain ? Json(*plain) : Mark(value, true);
+            }
+            allowed = !value.is_boolean() && IsPlainNumber(text, kMaxNumberDigits, fraction);
             break;
         }
         case Kind::Number:  allowed = !value.is_boolean() && IsWorkNumber(text, rule.limit); break;
@@ -586,7 +704,7 @@ std::string MethodKey(const Table& table, const std::string& method, const Json&
     if (!one) return method;
     const auto argument = args.is_object() ? args.find(one->argument) : args.end();
     if (argument == args.end() || !argument->is_string() || !Contains(one->values, argument->get<std::string>()))
-        return method + kUnknownVariant;
+        return method + "/";
     return method + "/" + argument->get<std::string>();
 }
 
@@ -618,8 +736,9 @@ Json HidePath(const std::string& path) {
 }
 
 std::string CleanDeviceText(std::string_view text, size_t maxChars) {
-    const std::vector<DigitRun> runs = DigitRuns(Wide(text));
-    if (HasCard(runs) || HasLongNumber(runs) || HasTrack(text)) return {};
+    const std::wstring wide = FoldDigits(Wide(text));
+    const std::vector<DigitRun> runs = DigitRuns(wide);
+    if (HasCard(runs) || HasLongNumber(runs) || HasTrack(wide)) return {};
     return FirstChars(text, maxChars);
 }
 

@@ -17,7 +17,10 @@ CASES = ROOT / "tests/data/journal/hiding-cases.json"
 PROTOCOLS = {"privat": rules_privat.PROTOCOL, "ssi": rules_ssi.PROTOCOL}      # лише в них є правила git
 TABLES = {"test", "empty", "text", "zpl"} | set(PROTOCOLS)
 PLACES = {"args", "result", "out", "frame", "text"}
-CARDS = {"4111111111111111", "5555555555554444"}      # загальновідомі тестові номери; інших у прикладах бути не сміє
+# Загальновідомі тестові номери, зокрема найкоротший і найдовший; інших у прикладах бути не сміє.
+CARDS = {"4111111111111111", "5555555555554444", "4222222222222", "6799990100000000019"}
+# Те, що рушій приймає за виглядом до перевірки картки: UUID і IPv4 з портом.
+NOT_CARDS = re.compile(r"(?<![\w.-])(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\d{1,3}(?:\.\d{1,3}){3}:\d{1,5})(?![\w.-])")
 
 
 def is_mark(v):
@@ -36,12 +39,27 @@ def git_view(proto, text):
     return a.clean(parsed, "")
 
 
+def exposed(journal, git, source, whole, path):
+    """Журнал сховав source цілком: усе, що git лишив у ньому відкритим. Рядок із JSON обходиться по полях."""
+    inner = core._json(source) if isinstance(source, str) else None
+    if isinstance(inner, (dict, list)) and git != source:
+        yield from exposed(journal, git.get("json", git) if isinstance(git, dict) else git, inner, None, path)
+    elif isinstance(source, dict):
+        if isinstance(git, dict) and not is_mark(git):
+            for (gk, gv), (_, sv) in zip(git.items(), source.items()): yield from exposed(journal, gv, sv, None, "%s.%s" % (path, gk))
+    elif isinstance(source, list):
+        if isinstance(git, list):
+            for n, (g, s) in enumerate(zip(git, source)): yield from exposed(journal, g, s, None, "%s[%d]" % (path, n))
+    elif source not in (None, ""):
+        shown = whole if whole is not None else git if isinstance(git, str) else ""
+        # Саме приховане поле шукаємо в усьому виході; коротке трапиться там і випадково.
+        if type(git) is type(source) and git == source or len(str(source)) > 3 and str(source) in shown: yield path or "весь кадр"
+
+
 def opened(journal, git, source, whole, path=""):
     """Шляхи, які журнал сховав, а git показав. whole - увесь вихід git рядком."""
     if is_mark(journal):
-        if journal[core.MARK] == "more" or source in (None, ""): return
-        scalar = isinstance(source, (str, int, float)) and len(str(source)) > 3      # коротке трапиться й випадково
-        if git == source or (scalar and str(source) in whole): yield path or "весь кадр"
+        if journal[core.MARK] != "more": yield from exposed(journal, git, source, whole, path)
         return
     if is_mark(git): return
     if isinstance(journal, dict) and journal.get(core.MARK) == "json" and isinstance(source, str):
@@ -55,12 +73,25 @@ def opened(journal, git, source, whole, path=""):
         for n, (j, g, s) in enumerate(zip(journal, git, source)): yield from opened(j, g, s, whole, "%s[%d]" % (path, n))
 
 
+# Пошук відкритого мусить уміти впасти: доки прикладів із git мало, це єдиний його доказ.
+SELF_CHECK = (      # назва, журнал, git, вхід, скільки відкритого
+    ("об'єкт відкрито частково", {"app": {core.MARK: "obj"}}, {"app": {"name": "com.example", "new": {core.MARK: "str", "len": 6}}},
+     {"app": {"name": "com.example", "new": "secret"}}, 1),
+    ("кадр сховано цілком", {core.MARK: "str", "len": 34}, {"method": "Purchase", "params": [1, {core.MARK: "int", "len": 1}]},
+     {"method": "Purchase", "params": [1, 2]}, 2),
+    ("рядок із JSON", {"adv": {core.MARK: "str", "len": 18}}, {"adv": {core.MARK: "json", "json": {"text": "Знижка"}}},
+     {"adv": '{"text": "Знижка"}'}, 1),
+    ("усе сховано", {"app": {core.MARK: "obj"}}, {"app": {"name": {core.MARK: "str", "len": 11}}}, {"app": {"name": "com.example"}}, 0),
+)
+
+
 def luhn(digits):
     return sum(sum(divmod(int(c) * (1 + n % 2), 10)) for n, c in enumerate(reversed(digits))) % 10 == 0
 
 
 def strangers(text):
     """Номери карток, цілі чи масковані, яких немає серед тестових. Групи - те саме правило, що в CleanDeviceText."""
+    text = re.sub(r"\d", lambda m: str(int(m[0])), NOT_CARDS.sub("?", text))      # цифри будь-якої абетки
     for chain in re.findall(r"[0-9]+(?:[\W_]+[0-9]+)*", text):
         groups = re.findall(r"[0-9]+", chain)
         for i in range(len(groups)):
@@ -115,6 +146,10 @@ def main():
         print("FAIL прикладів немає: %s" % path)
         return 1
     failed = done = git = 0
+    for name, journal, out, source, count in SELF_CHECK:
+        good = len(list(opened(journal, out, source, core.dump(out)))) == count
+        failed += not good
+        print("%s самоперевірка: %s" % ("PASS" if good else "FAIL", name))
     for n, case in enumerate(cases, 1):
         name = case.get("name", "№%d" % n) if isinstance(case, dict) else "№%d" % n
         reason = malformed(case)
