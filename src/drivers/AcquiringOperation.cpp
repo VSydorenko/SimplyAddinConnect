@@ -1,6 +1,7 @@
 #include "../core/pch.h"
 #include "AcquiringOperation.h"
 #include "../helpers/ServiceTools.h"
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <exception>
@@ -241,7 +242,16 @@ AcquiringReply AcquiringOperation::Inquire() {
 std::optional<AcquiringReply> AcquiringOperation::InquireOf(std::uint64_t generation) {
     // PromoteUnread тут не кличемо: він поставив би на місце названої операції чужий незабраний результат.
     const auto isOurs = [generation](const Snapshot& s) { return s.fate != Fate::None && s.generation == generation; };
-    if (!isOurs(CopySnapshot())) return std::nullopt;
+    if (!isOurs(CopySnapshot())) {
+        std::optional<Snapshot> abandoned;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            const auto it = std::find_if(abandoned_.begin(), abandoned_.end(), isOurs);
+            if (it != abandoned_.end()) abandoned = *it;
+        }
+        if (!abandoned) return std::nullopt;
+        return std::move(DescribeOutcome(*abandoned).envelope);   // віддано ще в Abandon
+    }
     ResolveIfFree();
     const Snapshot s = CopySnapshot();   // доки з'ясовували, знімок могла замінити команда з іншого потоку
     if (!isOurs(s)) return std::nullopt;
@@ -277,6 +287,18 @@ void AcquiringOperation::Close(const std::function<void()>& exclusive) {
     SlotLease lease(*this, /*closing=*/true);
     job_->Join();   // слот вільний, але потік міг ще не вийти, а він тримає this
     if (exclusive) exclusive();
+}
+
+void AcquiringOperation::Abandon(AcquiringResolution resolution) {
+    const Snapshot s = CopySnapshot();
+    if (!ApplyResolution(s.generation, std::move(resolution), /*sameTarget=*/false, /*delivered=*/true)) return;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        if (abandoned_.size() == kAbandonedKept) abandoned_.erase(abandoned_.begin());
+        abandoned_.push_back(snapshot_);
+    }
+    NEUTRAL_REPORT_WARN(kLog, "Ціль змінено до з'ясування долі: " + s.intent.method + ", сума " + s.intent.amount
+                        + ", ідентифікатор запиту " + s.intent.requestId + ", покоління " + std::to_string(s.generation));
 }
 
 std::optional<AcquiringOperation::Reply> AcquiringOperation::HoldAtGate(const std::string& currentTarget,
@@ -418,10 +440,10 @@ void AcquiringOperation::NotifyPending(std::uint64_t generation, const Acquiring
     }
 }
 
-void AcquiringOperation::NotifyAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) {
+void AcquiringOperation::NotifyAnswerReady(const AcquiringIntent& intent, const AcquiringReply& reply) {
     // Виняток звідси зробив би з готової відповіді «збій»: результат операції важливіший за подію.
     try {
-        port_.OnAnswerReady(intent, envelope);
+        port_.OnAnswerReady(intent, reply);
     } catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kLog, std::string("Збій порту в сповіщенні про готову відповідь: ") + e.what());
     } catch (...) {
@@ -446,7 +468,8 @@ void AcquiringOperation::ResolveOnce(const std::string& currentTarget, std::chro
     if (resolution) ApplyResolution(s.generation, std::move(*resolution), sameTarget);
 }
 
-bool AcquiringOperation::ApplyResolution(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget) {
+bool AcquiringOperation::ApplyResolution(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget,
+                                         bool delivered) {
     const std::string code = resolution.factsCode;
     const Snapshot s = CopySnapshot();
     if (s.fate != Fate::Pending || s.generation != generation) return false;
@@ -459,7 +482,7 @@ bool AcquiringOperation::ApplyResolution(std::uint64_t generation, AcquiringReso
         snapshot_.fate = Fate::Resolved;
         snapshot_.resolution = std::move(resolution);
         snapshot_.judgement = std::move(judgement);
-        delivered_ = false;
+        delivered_ = delivered;
     }
     NEUTRAL_REPORT_INFO(kLog, "Долю операції з'ясовано: покоління " + std::to_string(generation)
                         + ", факти " + code);

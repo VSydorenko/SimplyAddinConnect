@@ -48,8 +48,8 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
         slip = PayloadStr(env, "receiptText");
     };
 
-    // СуммаОперации читається назад у всіх чотирьох (Параметры[3]). Вона - з вердикту, а не з payload: сирий рядок
-    // термінала може бути й у копійках (спека стандарту §5.2.4).
+    // СуммаОперации читається назад у всіх чотирьох (Параметры[3]). Вона - з вердикту, а не з payload: термінал пише
+    // ту саму суму по-різному, "100,50" чи "1 000.50" (спека стандарту §5.2.4).
     auto fillAmount = [](const AcquiringReply& env, VH amount) {
         if (env.judgement.amount) amount = static_cast<double>(*env.judgement.amount) / 100.0;
     };
@@ -59,9 +59,9 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
     // НомерМерчанта і РеквизитыКартыQR приймаємо (розкладка цієї ревізії того вимагає), але драйверу не передаємо:
     // номер мерчанта — налаштування самого термінала, а не параметр виклику; QR доступний лише коли драйвер
     // задекларував ConsumerPresentedQR (знятий прапорець означає, що 1С його й не надішле).
-    auto run = [this, fillTail, fillAmount](Kind kind, VH deviceId, VH amount, double originalAmount, VH cardNo,
+    auto run = [this, fillTail, fillAmount](Kind kind, VH deviceId, VH amount, std::optional<double> originalAmount, VH cardNo,
                                             VH receiptNo, VH rrn, VH authCode, VH slip) -> bool {
-        PaymentCommand command{ kind, VariantToString(deviceId), VariantToDouble(amount) };
+        PaymentCommand command{ kind, VariantToString(deviceId), VariantToNumber(amount) };
         if (kind != Kind::Sale)
             command.original = { VariantToString(rrn), VariantToString(authCode), VariantToString(receiptNo) };
         command.originalAmount = originalAmount;
@@ -93,7 +93,8 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
     AddFunction(u"CancelPaymentByPaymentCard", u"ОтменитьПлатежПоПлатежнойКарте",
         Ret([run](VH deviceId, VH, VH, VH amount, VH originalAmount, VH cardNo, VH receiptNo,
                   VH rrn, VH authCode, VH slip) -> bool {
-            return run(Kind::Void, deviceId, amount, VariantToDouble(originalAmount), cardNo, receiptNo, rrn, authCode, slip);
+            const std::optional<double> original = originalAmount.type() == VTYPE_EMPTY ? 0.0 : VariantToNumber(originalAmount);
+            return run(Kind::Void, deviceId, amount, original, cardNo, receiptNo, rrn, authCode, slip);
         }),
         std::vector<ParamSpec>{
             ParamSpec{ u"DeviceID",       u"ИДУстройства",              false, {} },
@@ -112,7 +113,7 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
     // відсіє виклик раніше. Метод усе одно зареєстровано — вимога ІТС §1.3.
     AddFunction(u"PayByPaymentCardWithCashWithdrawal", u"ОплатитьПлатежнойКартойCВыдачейНаличных",
         Ret([this](VH deviceId, VH, VH, VH amount, VH, VH, VH, VH, VH, VH) -> bool {
-            return RunPayment({ Kind::SaleWithCash, VariantToString(deviceId), VariantToDouble(amount) },
+            return RunPayment({ Kind::SaleWithCash, VariantToString(deviceId), VariantToNumber(amount) },
                               [](const AcquiringReply&) {});
         }),
         std::vector<ParamSpec>{

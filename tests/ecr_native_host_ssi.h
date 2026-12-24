@@ -13,8 +13,10 @@
 class BpoDevice {
 public:
     enum Kind { Pay, Refund, Void };
+    /// Яким типом 1С передала суму: Number (R8) і I2..R4 - числа, решта - помилка каси.
+    enum class As { Number, I2, I4, UI1, R4, Text, Bool, Date, Empty };
     /// Реквізити на позиціях НомерКарты..ТекстСлипЧека.
-    struct Slots { std::string pan, invoice, rrn, auth, slip; double amount = 0.0; };
+    struct Slots { std::string pan, invoice, rrn, auth, slip; double amount = 0.0; As amountAs = As::Number, originalAs = As::Empty; };
 
     BpoDevice(GetClassObjectPtr create, DestroyObjectPtr destroy, const wchar_t* cls, int rev)
         : destroy_(destroy), rev_(rev) {
@@ -52,10 +54,19 @@ public:
         comp_->CallAsFunc(comp_->FindMethod(L"SetParameter"), &ret, p, 2);
         Take(p[0]);
     }
-    bool StartPurchase(double amount) {
+    bool StartPurchase(double amount, As as = As::Number) {
         tVariant p, ret; tVarInit(&p); tVarInit(&ret);
-        p.vt = VTYPE_R8; p.dblVal = amount;
+        PutAmount(p, amount, as);
         comp_->CallAsFunc(comp_->FindMethod(L"StartPurchase"), &ret, &p, 1);
+        Take(p);
+        return ret.vt == VTYPE_BOOL && ret.bVal;
+    }
+    bool StartRefund(double amount, const std::string& rrn, As as = As::Number) {
+        tVariant p[2], ret; tVarInit(&p[0]); tVarInit(&p[1]); tVarInit(&ret);
+        PutAmount(p[0], amount, as);
+        Put(p[1], rrn);
+        comp_->CallAsFunc(comp_->FindMethod(L"StartRefund"), &ret, p, 2);
+        Take(p[0]); Take(p[1]);
         return ret.vt == VTYPE_BOOL && ret.bVal;
     }
     void SetRequestId(const std::string& id) {
@@ -74,7 +85,8 @@ public:
     bool Disconnect() { return Call(L"Disconnect", { id_ }); }
 
     /// Платіжний метод за розкладкою ревізії. s - вхідні реквізити, після виклику - OUT.
-    /// device - чужий ИДУстройства; original - СуммаОригинальнойОперации скасування на 4000.
+    /// device - чужий ИДУстройства; original - СуммаОригинальнойОперации скасування на 4000, тип - s.originalAs (Empty і
+    /// original > 0 - R8).
     bool Command(Kind k, double amount, Slots& s, const std::string& device = {}, double original = 0.0) {
         const wchar_t* name = k == Pay ? L"PayByPaymentCard"
             : k == Refund ? L"ReturnPaymentByPaymentCard" : L"CancelPaymentByPaymentCard";
@@ -85,13 +97,15 @@ public:
         tVariant p[10], ret; tVarInit(&ret);
         for (auto& v : p) tVarInit(&v);
         Put(p[0], device.empty() ? id_ : device); Put(p[invoice], s.invoice); Put(p[invoice + 1], s.rrn); Put(p[invoice + 2], s.auth);
-        p[sum].vt = VTYPE_R8; p[sum].dblVal = amount;
-        if (original > 0.0) { p[4].vt = VTYPE_R8; p[4].dblVal = original; }
+        PutAmount(p[sum], amount, s.amountAs);
+        const bool given = rev_ == 4000 && k == Void && (original > 0.0 || s.originalAs != As::Empty);
+        if (given) PutAmount(p[4], original, s.originalAs == As::Empty ? As::Number : s.originalAs);
         comp_->CallAsFunc(comp_->FindMethod(name), &ret, p, count);
         s.amount = p[sum].vt == VTYPE_R8 ? p[sum].dblVal : 0.0;
         s.pan = Take(p[pan]); s.invoice = Take(p[invoice]); s.rrn = Take(p[invoice + 1]);
         s.auth = Take(p[invoice + 2]); s.slip = Take(p[invoice + 3]);
-        Take(p[0]);
+        Take(p[0]); Take(p[sum]);
+        if (given) Take(p[4]);
         return ret.vt == VTYPE_BOOL && ret.bVal;
     }
     bool Command(Kind k, double amount) { Slots s; return Command(k, amount, s); }
@@ -112,9 +126,37 @@ public:
         const json outcome = j["payload"].value("outcome", json::object());
         return outcome.is_object() ? outcome : json::object();
     }
+    bool EnableEvents() {   // прямий клас
+        tVariant p, ret; tVarInit(&p); tVarInit(&ret);
+        p.vt = VTYPE_BOOL; p.bVal = true;
+        comp_->CallAsFunc(comp_->FindMethod(L"EnableEvents"), &ret, &p, 1);
+        return ret.vt == VTYPE_BOOL && ret.bVal;
+    }
+    /// Події result від попереднього питання.
+    std::vector<std::string> TakeResultEvents() {
+        std::lock_guard<std::mutex> lk(conn_.eventMutex);
+        return std::exchange(conn_.resultEvents, {});
+    }
+    /// REPORT_ERROR від попереднього питання; порожньо - не було.
+    std::string TakeReported() { return std::exchange(conn_.lastReported, {}); }
     long Number(const wchar_t* name) { long n = 0; Call(name, {}, nullptr, nullptr, &n); return n; }
 
 private:
+    static void PutAmount(tVariant& v, double amount, As as) {
+        if (as == As::Number) { v.vt = VTYPE_R8; v.dblVal = amount; }
+        else if (as == As::R4) { v.vt = VTYPE_R4; v.fltVal = static_cast<float>(amount); }
+        else if (as == As::I2 || as == As::I4 || as == As::UI1) {
+            v.vt = as == As::I2 ? VTYPE_I2 : as == As::I4 ? VTYPE_I4 : VTYPE_UI1;
+            v.lVal = static_cast<int32_t>(amount);
+        }
+        else if (as == As::Bool) { v.vt = VTYPE_BOOL; v.bVal = true; }
+        else if (as == As::Date) { v.vt = VTYPE_DATE; v.date = 45000.0; }
+        else if (as == As::Text) {
+            char text[32];
+            snprintf(text, sizeof(text), "%.2f", amount);
+            Put(v, text);
+        }
+    }
     static void Put(tVariant& v, const std::string& s) {
         if (s.empty()) return;   // незаповнений параметр 1С - VTYPE_EMPTY
         const std::wstring w = u8to16(s);
@@ -253,6 +295,8 @@ static void TestSsiFacade(GetClassObjectPtr create, DestroyObjectPtr destroy, in
     });
     refused("НачатьОплату без суми", 12, [&] { return d.Call(L"StartPurchase", { "" }); });
     refused("НачатьВозврат без суми", 12, [&] { return d.Call(L"StartRefund", { "", "" }); });
+    refused("оплата, сума рядком", 12, [&] { D::Slots s; s.amountAs = D::As::Text; return d.Command(D::Pay, 1.00, s); });
+    refused("НачатьОплату, сума рядком", 12, [&] { return d.StartPurchase(1.00, D::As::Text); });
     d.Set("VoidAsRefund", "false");
     refused("скасування зі знятим VoidAsRefund", 3, [&] { D::Slots s; s.rrn = sale.rrn; return d.Command(D::Void, 5.00, s); });
     d.Set("VoidAsRefund", "true");

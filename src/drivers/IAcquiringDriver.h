@@ -3,6 +3,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include "../platform/MoneyFormat.h"
 #include "../platform/ResultEnvelope.h"
 #include "AcquiringJudgement.h"
 
@@ -37,6 +38,13 @@ struct OriginalRef {
 inline ResultEnvelope AcquiringUnsupported(const std::string& method) {
     return ResultEnvelope::Fail("UNSUPPORTED",
         "Операція \"" + method + "\" не підтримується обладнанням");
+}
+
+/// Запитана сума мусить дорівнювати переданій (спека стандарту §5.2.4): частку копійки відхиляємо, а не округлюємо.
+/// Питати до дроту й до MoneyToString: далі частки вже не видно. Порожньо - сума придатна або її судить інше правило.
+inline std::optional<ResultEnvelope> AcquiringRefuseFraction(double amount) {
+    if (IsWholeKopecks(amount)) return std::nullopt;
+    return ResultEnvelope::Fail("BAD_INPUT", "Сума має мати не більше двох знаків після коми");
 }
 
 /// Межа, за якою ховається протокол еквайрингу. Фасад працює ВИКЛЮЧНО через неї.
@@ -106,6 +114,10 @@ public:
     /// однаковий ключ для різних терміналів, і ТестУстройства мовчки перевіряло б не ту
     /// адресу — рівно той дефект, проти якого цей метод і заведено.
     virtual std::string TargetKey(const std::map<std::string, std::string>& params) const = 0;
+    /// ИДУстройства для 1С; питати лише після вдалого Open. Однакові налаштування дають те саме значення в кожному сеансі.
+    /// Типове - стале: один об'єкт - один пристрій (ADR-0012). Драйвер, чий об'єкт почергово обслуговує кілька
+    /// терміналів, мусить розрізняти їх тут: за цим значенням фасад відбиває команду для попереднього (ADR-0023).
+    virtual std::string DeviceIdentity() const { return "ECR-1"; }
     /// Коротка перевірка зв'язку для ТестУстройства. Фінансових наслідків не має.
     virtual ResultEnvelope Probe() = 0;
     /// Серійний номер ФІЗИЧНОГО термінала від самого термінала (не TID мерчанта на хості).
@@ -136,6 +148,10 @@ public:
     virtual AcquiringReply DayTotals()     { return AcquiringUnsupported("Підсумки дня по картах"); }
     virtual ResultEnvelope Audit()         { return AcquiringUnsupported("X-звіт"); }
     virtual ResultEnvelope EmergencyVoid() { return AcquiringUnsupported("Аварійне скасування"); }
+
+    /// Ознака протоколу в посиланні на оплату (AcquiringReference.h): малі латинські літери й цифри. Лежить у базах 1С
+    /// роками, тож НЕ міняється ніколи. Без типової реалізації: дві однакові ознаки пустили б чужу оплату на дріт.
+    virtual std::string ReferenceProtocol() const = 0;
 
     // ---- асинхронне розширення (не БПО; його бере розширення 1С із точки РМК) ----
     virtual bool StartPurchase(double amount) { (void)amount; return false; }

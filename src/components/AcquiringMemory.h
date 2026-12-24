@@ -11,7 +11,7 @@
 struct AcquiringRecord {
     std::string              requestId;    ///< порожній - каса його не задала: такої операції за номером не знайти
     std::string              operation;    ///< sale | refund | void - що просила 1С, а не що пішло на дріт
-    std::optional<long long> requested;    ///< запитана сума, копійки
+    std::optional<long long> requested;    ///< запитана сума, копійки; порожньо - 1С передала не число
     AcquiringJudgement       judgement;
     std::uint64_t            generation = 0;   ///< знімок драйвера про цю операцію; 0 - знімка немає
 
@@ -44,7 +44,7 @@ public:
     /// Порожній ідентифікатор не знаходить нічого.
     Ptr Find(const std::string& requestId) const;
     /// Новий запис стає останнім. Попередній запис із тим самим ідентифікатором забувається: він сховав би новий.
-    Ptr Open(std::string requestId, std::string operation, long long requested);
+    Ptr Open(std::string requestId, std::string operation, std::optional<long long> requested);
     /// Команда завершилась, вердикт у записі остаточний для неї.
     void Close(const Ptr& record);
     /// Факти зі знімка драйвера: змінюють лише запис цього покоління, що досі pending. Знімок автоскасування вердикту
@@ -60,11 +60,9 @@ private:
     Ptr unresolved_;
 };
 
-/// «X замість Y» для тексту касиру. named - сума словами термінала, коли числа немає.
-std::string AcquiringAmountsText(const AcquiringJudgement& judgement, const std::string& named = {});
 /// Вердикт оплати, проведеної на іншу суму, за вердиктом її автоскасування (§5.2.4). Незавершене скасування тексту
-/// не міняє, завершене пише власний.
-void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal);
+/// не міняє, завершене пише власний. factsCode - код розв'язки скасування, якщо його завершено зі знімка.
+void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal, const std::string& factsCode = {});
 
 /// Чому доля невідома - зі знімка у відповіді; порожньо - знімка немає.
 std::string AcquiringOutcomeReason(const AcquiringReply& reply);

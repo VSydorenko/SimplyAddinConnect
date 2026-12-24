@@ -13,5 +13,8 @@ std::string AcquiringDateTime(const std::string& date, const std::string& time);
 std::string AcquiringRrn(std::string rrn);
 std::string AcquiringInvoiceNumber(std::string number);
 
+/// Без крайніх пробілів: форми 1С і термінали подекуди дають " " замість порожнього.
+std::string AcquiringTrim(const std::string& s);
+
 /// Рядок термінала для журналу й тексту касиру: до 32 символів UTF-8, без керівних.
 std::string AcquiringPrintable(const std::string& s);

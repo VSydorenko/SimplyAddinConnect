@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 #include <nlohmann/json.hpp>
 #include "../platform/JobEngine.h"
 #include "../platform/ResultEnvelope.h"
@@ -149,12 +150,12 @@ public:
     virtual void OnPending(std::uint64_t generation, const AcquiringIntent& intent) {
         (void)generation; (void)intent;
     }
-    /// Відповідь команди готова, конверт остаточний. Рівно раз на команду, що дійшла до Perform, у потоці
+    /// Відповідь команди готова, конверт і вердикт остаточні. Рівно раз на команду, що дійшла до Perform, у потоці
     /// операції; на гейті не кличеться. Слот ще зайнято, а каса результату ще не має: State асинхронної
     /// операції - Running або Interrupting. Тут драйвер шле подію; «віддано касі» вона не означає.
     /// Знімок звідси читати лише через PeekOutcome: Inquire позначив би факти відданими.
-    virtual void OnAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) {
-        (void)intent; (void)envelope;
+    virtual void OnAnswerReady(const AcquiringIntent& intent, const AcquiringReply& reply) {
+        (void)intent; (void)reply;
     }
     /// Вердикт операції. Мережею не ходити, стану не змінювати. Кличеться раз на кожен доказ, з будь-якого потоку,
     /// зокрема ПАРАЛЕЛЬНО з Perform. Типової реалізації немає: драйвер, що забув про вердикт, не збереться.
@@ -225,8 +226,9 @@ public:
 
     /// Знімок долі або факти незабраного результату. Слот вільний і доля невідома - ще й одна спроба з'ясування.
     AcquiringReply Inquire();
-    /// Те саме, але лише про операцію покоління generation. nullopt - знімок уже не її: нічого не змінено, чужого
-    /// незабраного результату не перенесено й відданим не позначено, тож наступну команду зупинить гейт.
+    /// Те саме, але лише про операцію покоління generation; завершену через Abandon читають і тоді, коли знімок уже
+    /// замінено. nullopt - знімок уже не її: нічого не змінено, чужого незабраного результату не перенесено й відданим
+    /// не позначено, тож наступну команду зупинить гейт.
     std::optional<AcquiringReply> InquireOf(std::uint64_t generation);
 
     /// Знімок тієї самої форми, що payload.outcome, лише для читання: нічого не з'ясовує, слота не бере,
@@ -243,6 +245,12 @@ public:
     /// між цими кроками не вклиниться. Далі клас знову приймає команди. З самої exclusive кликати
     /// Close не можна: він чекав би слота, який тримає сам.
     void Close(const std::function<void()>& exclusive = {});
+
+    /// Ціль міняють, і долі «очікує» вже не з'ясувати: resolution стає її розв'язкою, одразу відданою, тож гейт за нею
+    /// не тримає. Покоління те саме: підсумок операції каса далі читає за ним. Решти не чіпає: з'ясоване, але не
+    /// віддане, і незабраний асинхронний результат каса ще мусить побачити.
+    /// Кликати ЛИШЕ з дії Close(exclusive): без слота цю долю могли б саме з'ясовувати.
+    void Abandon(AcquiringResolution resolution);
 
 private:
     friend class AcquiringContext;
@@ -281,12 +289,13 @@ private:
     AcquiringJudgement SafeJudge(const AcquiringEvidence& evidence);
     /// Відповідь команди, що до Perform не дійшла або скінчилась у ньому до відправки.
     AcquiringReply Untouched(const AcquiringIntent& intent, ResultEnvelope envelope);
-    void NotifyAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope);
+    void NotifyAnswerReady(const AcquiringIntent& intent, const AcquiringReply& reply);
     void NotifyPending(std::uint64_t generation, const AcquiringIntent& intent);
     void ResolveOnce(const std::string& currentTarget, std::chrono::milliseconds limit);
     /// Спроба з'ясування для Inquire: лише коли доля невідома й слот вільний.
     void ResolveIfFree();
-    bool ApplyResolution(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget);
+    /// delivered - фактів каса не чекає: гейт за цією операцією не тримає.
+    bool ApplyResolution(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget, bool delivered = false);
     /// Факти асинхронного результату, якого каса не прочитала, стають знімком «з'ясовано, не віддано».
     /// Кликати перед кожним питанням до знімка й перед стиранням asyncReply_.
     void PromoteUnread();
@@ -312,6 +321,10 @@ private:
     /// Чи дістала каса розв'язку snapshot_. Доки ні, гейт закритий: інакше фонове Complete
     /// зняло б його мовчки, і каса провела б другу оплату, не дізнавшись про першу.
     mutable bool            delivered_ = false;
+    /// Завершені через Abandon. Знімок замінить операція іншої цілі, а підсумок мусить і далі слати на попередній термінал.
+    /// Скільки операцій пам'ятає фасад; старішої може бракувати лише через асинхронні, і вона дістане загальний текст.
+    static constexpr std::size_t kAbandonedKept = 2;
+    std::vector<Snapshot>   abandoned_;
     JobState                asyncState_ = JobState::Idle;
     /// Його facts є, лише доки результат не прочитано й не перенесено у знімок.
     mutable Reply           asyncReply_;

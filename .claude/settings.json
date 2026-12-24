@@ -43,9 +43,7 @@
     ],
     "ask": [
       "Bash(git push:*)",
-      "PowerShell(git push:*)",
-      "Bash(gh release:*)",
-      "PowerShell(gh release:*)"
+      "PowerShell(git push:*)"
     ],
     "deny": [
       "Bash(gitsync:*)",
