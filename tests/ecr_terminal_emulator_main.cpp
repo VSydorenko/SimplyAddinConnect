@@ -347,7 +347,8 @@ int main(int argc, char** argv) {
         }
         return FinancialFrame(st, "Purchase", st.Snapshot());
     });
-    // Refund фіксує чек так само, як Purchase, але як N950 (журнал 29.08.2026): RRN оплати із запиту, txnType "5"
+    // Refund фіксує чек так само, як Purchase, але як N950 (tests/data/ecr_privat/live-n950-20260829/run.jsonl):
+    // RRN оплати із запиту, txnType "5"
     // (у протоколі §5.2 - "2"), номер чека свій. Без власного чека після
     // обриву на поверненні GetReceiptInfo віддав би чек ПОПЕРЕДНЬОЇ оплати, і каса вирішила б
     // «чек не наш» там, де гроші реально пішли.

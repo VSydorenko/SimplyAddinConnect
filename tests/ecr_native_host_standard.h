@@ -41,7 +41,7 @@ struct PrivatTerminal {
             std::lock_guard<std::mutex> lk(m);
             return purchase;
         });
-        // Як N950 (журнал 29.08.2026): повернення має RRN оплати із запиту й txnType 5.
+        // Як N950 (tests/data/ecr_privat/live-n950-20260829/run.jsonl): повернення має RRN оплати із запиту й txnType 5.
         emu.OnRequest("Refund", [this](const json& q) -> std::string {
             ++refunds;
             std::lock_guard<std::mutex> lk(m);

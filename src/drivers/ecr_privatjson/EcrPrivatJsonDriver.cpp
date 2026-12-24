@@ -278,8 +278,8 @@ std::vector<std::string> Mismatches(const AcquiringIntent& intent, const nlohman
     const std::string type = FactText(facts, "txnType");
     const bool refund = intent.method == "Refund";
     const int typeNumber = ResponseCodeNumber(type);
-    // Повернення: 2 - за протоколом; 5 - N950 у відповіді на Refund (журнал 29.08.2026), хоча в переліку BPOS
-    // (docs/ECRCommXBPOS1_Protokol.md) це IdentifyCard.
+    // Повернення: 2 - за протоколом; 5 - N950 у відповіді на Refund (tests/data/ecr_privat/live-n950-20260829/run.jsonl),
+    // хоча в переліку BPOS (docs/ECRCommXBPOS1_Protokol.md) це IdentifyCard.
     if (refund ? typeNumber != 2 && typeNumber != 5 : typeNumber != 1)
         found.push_back(type.empty() ? std::string("тип чека не названо")
                                      : "тип чека " + AcquiringPrintable(type) + (refund ? " - це не повернення" : " - це не оплата"));
