@@ -55,7 +55,7 @@ public:
     AcquiringReply Refund(double amount, const OriginalRef& orig);   ///< обов'язковий approvalCode
     /// Без invoiceNumber - UNSUPPORTED, і ідентифікатор запиту лишається відкатному Refund (§5.3.3).
     AcquiringReply Void(double amount, const OriginalRef& orig);
-    /// Скасувати часткове схвалення: номер операції завжди новий, ідентифікатор каси не вживається.
+    /// Скасувати оплату, проведену на іншу суму: номер операції завжди новий, ідентифікатор каси не вживається.
     AcquiringReply CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn);
 
     bool StartPurchase(double amount);

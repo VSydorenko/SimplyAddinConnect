@@ -1111,8 +1111,7 @@ void EcrPrivatJsonDriver::ForgetReceipt() { SetReceipt({ LastReceipt::State::Unk
 
 void EcrPrivatJsonDriver::RememberAnswer(const ResultEnvelope& env, const LastReceipt& before) {
     if (env.code == "OK" || env.code == "PARTIAL_APPROVED") SetReceipt(ReceiptOf(env.payload));
-    // UNSUPPORTED грошей не виключає - див. AnswerOutcome.
-    else if (env.code != "UNSUPPORTED" && !ResolutionOf(env, FactsOrigin::Answer, {}, true)) SetReceipt(before);
+    else if (AnswerOutcome(env, {}).refused) SetReceipt(before);   // нового чека не було
 }
 
 AcquiringLinkInfo EcrPrivatJsonDriver::Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) {

@@ -26,7 +26,7 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
     };
 
     // Заповнення OUT-частини після успішної операції. Сума - з вердикту, а не з payload: сирий рядок термінала може
-    // бути й у копійках (Р-118-10).
+    // бути й у копійках (спека стандарту §5.2.4).
     auto fillOut = [](const AcquiringReply& env,
                       VH cardNo, VH amount, VH receiptNo, VH rrn, VH authCode, VH slip) {
         // Протокол ПриватБанк називає це поле "pan" (§5.1 успішна відповідь Purchase,

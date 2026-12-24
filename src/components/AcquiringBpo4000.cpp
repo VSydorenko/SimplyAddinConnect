@@ -49,7 +49,7 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
     };
 
     // СуммаОперации читається назад у всіх чотирьох (Параметры[3]). Вона - з вердикту, а не з payload: сирий рядок
-    // термінала може бути й у копійках (Р-118-10).
+    // термінала може бути й у копійках (спека стандарту §5.2.4).
     auto fillAmount = [](const AcquiringReply& env, VH amount) {
         if (env.judgement.amount) amount = static_cast<double>(*env.judgement.amount) / 100.0;
     };

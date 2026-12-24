@@ -213,7 +213,8 @@ Issue: #118 · Рівень: ризиковий (гроші, контракт і
 
 **B5: документи.** Вага: standard. Після 9.
 - Нове: `docs/integration-1c/acquiring-contract.md`. Правки: `ecr-ssi.md`, `ecr-privatjson.md` (нова редакція §8 після #117),
-  `ecrprivatjson.md` §6.7, `acquiring-operation.md`, `bpo-contract.md` і `tech-debt.md` (`ECR-1`), глосарій (зняти «ще не реалізовано»).
+  `ecrprivatjson.md` §6.7, `acquiring-operation.md`, `bpo-contract.md` (`ECR-1` і §4.3: 17, 22–24), `tech-debt.md` (`ECR-1`), глосарій (зняти «ще не реалізовано»;
+  «Часткове схвалення», «Автоскасування»), `ecrprivatjson.md` §6.8, `ecr-privatjson.md` §3.3.
 - Спека §5.3.5: без методу або з незнайомою версією розширення фінансових команд **не шле** (сесія `SMP_SimplyConnect`; у цьому репо неперевірюване).
 - **Готово, коли:** жодне правило не записано двічі; гард якорів не має нових помилок.
 
