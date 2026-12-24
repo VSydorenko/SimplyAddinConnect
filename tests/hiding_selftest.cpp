@@ -2,6 +2,7 @@
 // Проходить tests/data/journal/hiding-cases.json: expect.journal кожного прикладу. Інший файл - першим аргументом.
 // УВАГА: pch.h тут НЕ підключається (правило tests/).
 #include "../src/platform/HidingRules.h"
+#include "../src/helpers/UAPKIConnect/UapkiHidingRules.h"
 #include <windows.h>
 #include <cstdio>
 #include <filesystem>
@@ -88,7 +89,8 @@ static std::string Str(const Json& one, const char* key) { return one.contains(k
 /// Те, що пише журнал. false - таблиця чи місце невідомі.
 static bool Run(const Json& one, Json& out) {
     static const Table empty;
-    static const std::map<std::string, const Table*> tables = { { "test", &TestTable() }, { "empty", &empty } };
+    static const std::map<std::string, const Table*> tables = {
+        { "test", &TestTable() }, { "empty", &empty }, { "uapki", &UapkiHiding::Rules() } };
     static const std::map<std::string, Place> places = {
         { "args", Place::Args }, { "result", Place::Result }, { "out", Place::Out }, { "frame", Place::Frame } };
     const std::string table = Str(one, "table"), at = Str(one, "at");

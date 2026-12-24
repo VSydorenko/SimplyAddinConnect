@@ -1,10 +1,12 @@
 {
 "waiting": {
-  "4": ["src/components/AddinUAPKIConnect.cpp", "src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp"],
   "5": ["src/components/AddinLabelPrinter.cpp", "src/components/BpoFacadeBase.cpp", "src/components/SimplyPRRODriverInfo.cpp", "src/TestComponent.cpp", "src/TestComponent_COM.cpp", "src/drivers/label_printer/LabelXml.cpp::LabelXml::ParseLabelsTable"],
   "7": ["src/components/AcquiringFacadeBase.cpp", "src/components/AddinECRPrivatJSON.cpp", "src/drivers/AcquiringFields.cpp", "src/drivers/AcquiringOperation.cpp", "src/drivers/IAcquiringDriver.h", "src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.cpp", "src/drivers/ecr_privatjson/EcrPrivatJsonDriver.cpp", "src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.cpp", "src/drivers/ecr_ssijson/EcrSsiJsonDriver.cpp", "src/drivers/ecr_ssijson/SsiClassifier.cpp", "src/drivers/ecr_ssijson/SsiFramer.cpp", "src/drivers/ecr_ssijson/SsiLink.cpp", "src/drivers/ecr_ssijson/SsiOutcome.cpp", "src/drivers/ecr_ssijson/SsiReceipt.cpp", "src/platform/JobEngine.cpp"]
 },
 "entries": [
+  ["src/components/AddinUAPKIConnect.cpp", "AddinUAPKIConnect::CallUapki", "UAPKIConnectHelper::MethodForText(method)", 2, "складено в UAPKIConnectHelper::MethodForText"],
+  ["src/components/AddinUAPKIConnect.cpp", "AddinUAPKIConnect::CallUapki", "errorMessage", 1, "складено в AddinUAPKIConnect::CallUapki"],
+  ["src/components/AddinUAPKIConnect.cpp", "AddinUAPKIConnect::RegisterMethods", "errorMessage", 1, "складено в AddinUAPKIConnect::RegisterMethods"],
   ["src/core/AddInNative.cpp", "AddInNative::AddError", "(WCHAR_T*)text.c_str()", 1, "пересилання"],
   ["src/core/AddInNative.cpp", "AddInNative::AddError", "Utf8(descr)", 1, "пересилання"],
   ["src/core/AddInNative.cpp", "AddInNative::CallErrorSet", "text", 1, "пересилання"],
@@ -44,6 +46,18 @@
   ["src/drivers/label_printer/LabelZplGenerator.cpp", "LabelZplGenerator::BuildLabel", "be.errCode", 1, "сталий текст"],
   ["src/drivers/label_printer/LabelZplGenerator.cpp", "LabelZplGenerator::BuildLabel", "be.errDesc", 1, "складено в BarcodeZpl::Emit"],
   ["src/helpers/ServiceTools_Log.cpp", "ReportComponentEvent", "SafeMB2WCHAR((\"[\" + std::string(method) + \"] \" + message).c_str())", 1, "пересилання"],
+  ["src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp", "UAPKIConnectHelper::EnsureProviderDeployed", "std::to_string(static_cast<unsigned long>(GetLastError()))", 8, "число"],
+  ["src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp", "UAPKIConnectHelper::EnsureProviderDeployed", "std::to_string(static_cast<unsigned long>(moveErr))", 1, "число"],
+  ["src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp", "UAPKIConnectHelper::ExecuteUapkiCommand", "MethodForText(method)", 2, "складено в UAPKIConnectHelper::MethodForText"],
+  ["src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp", "UAPKIConnectHelper::ExecuteUapkiCommand", "ServiceTools::Foreign(e.what())", 1, "чуже"],
+  ["src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp", "UAPKIConnectHelper::GetOwnModuleDir", "std::to_string(static_cast<unsigned long>(GetLastError()))", 2, "число"],
+  ["src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp", "UAPKIConnectHelper::HandleAlreadyInitialized", "ServiceTools::Foreign(e.what())", 1, "чуже"],
+  ["src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp", "UAPKIConnectHelper::HandleAlreadyInitialized", "std::to_string(count)", 2, "число"],
+  ["src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp", "UAPKIConnectHelper::HandleAlreadyInitialized", "std::to_string(mismatch.size())", 1, "число"],
+  ["src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp", "UAPKIConnectHelper::InjectProviderConfig", "archSuffix", 2, "сталий текст"],
+  ["src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp", "UAPKIConnectHelper::ProvidersLoadedOrFail", "ServiceTools::Foreign(e.what())", 1, "чуже"],
+  ["src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp", "UAPKIConnectHelper::ProvidersLoadedOrFail", "std::to_string(expected)", 3, "число"],
+  ["src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp", "UAPKIConnectHelper::ProvidersLoadedOrFail", "std::to_string(loaded)", 1, "число"],
   ["src/transport/DeviceSession.cpp", "DeviceSession::OnTransportError", "message", 1, "пересилання"],
   ["src/transport/DeviceSession.cpp", "DeviceSession::OnTransportError", "std::to_string(code)", 1, "число"],
   ["src/transport/DeviceSession.cpp", "DeviceSession::ReconnectLoop", "std::to_string(tries)", 1, "число"],

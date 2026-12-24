@@ -860,12 +860,12 @@ else {
     # native_host case4/5 указують UAPKI CerStore на dataDir\certs. CerStore іменує серти за
     # вмістом (thumbprint) — tests/data/certs зберігаються ВЖЕ в канонічній формі upstream,
     # тож повторне сканування ідемпотентне (не перейменовує, git-diff не зʼявляється).
-    # Кейс 6 (пароль не в лозі) і кейс 10 (вибір ключа за сертифікатом) не потребують
+    # Кейси 6 і 19 (прихованих значень у журналі немає) і кейс 10 (вибір ключа за сертифікатом) не потребують
     # SKIP-семантики — у них усе вхідне лежить у git, тож завжди PASS/FAIL, і вони йдуть
     # у тому ж циклі, що й 1..4. Кейс 5 (діапазон ПРРО) навмисно НЕ в переліку: йому
     # потрібен окремий аргумент-каталог і власне трактування exit 3, тому він — окремим
     # блоком нижче. Кейс 11 — теж окремим блоком (потребує local-keys.json).
-    foreach ($kase in 1,2,3,4,6,10,12,13,16,14,15,17,18) {
+    foreach ($kase in 1,2,3,4,6,10,12,13,16,14,15,17,18,19) {
         $argList = @("$kase", "`"$MainDll`"", "`"$DataDir`"", "`"$BinRelease`"")
         $outF = Join-Path ([System.IO.Path]::GetTempPath()) ("nh_${kase}_" + [guid]::NewGuid().ToString('N').Substring(0,6) + '.out')
         $p = Start-Process -FilePath $NativeHostExe -ArgumentList $argList `

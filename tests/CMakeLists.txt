@@ -77,6 +77,7 @@ endif()
 # Таблиці правил класів і протоколів - дані, тож лінкуються сюди без самих класів.
 # ---------------------------------------------------------------------------
 add_executable(hiding_selftest hiding_selftest.cpp
+    $<TARGET_OBJECTS:hiding_tables_component>
     $<TARGET_OBJECTS:base_component>
     $<TARGET_OBJECTS:helpers_component>
 )

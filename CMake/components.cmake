@@ -28,6 +28,7 @@ set(HEADER_FILES
     src/transport/Transport_SpoolerRaw.h
     # src/helpers/BPOS1Parser.h
     src/helpers/UAPKIConnect/UAPKIConnectHelper.h
+    src/helpers/UAPKIConnect/UapkiHidingRules.h
     # src/components/AddinECRCommX.h
     # src/components/AddinPOSAPI.h
     src/components/AddinUAPKIConnect.h
@@ -70,6 +71,7 @@ set(SOURCE_FILES
     src/transport/Transport_SpoolerRaw.cpp
     # src/helpers/BPOS1Parser.cpp
     src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp
+    src/helpers/UAPKIConnect/UapkiHidingRules.cpp
     # src/components/AddinECRCommX.cpp
     # src/components/AddinPOSAPI.cpp
     src/components/AddinUAPKIConnect.cpp
@@ -499,6 +501,23 @@ target_include_directories(prro_driver_info_component PRIVATE
 target_compile_definitions(prro_driver_info_component PRIVATE _WINDOWS UNICODE _UNICODE)
 add_dependencies(prro_driver_info_component base_component nlohmann_json helpers_component)
 
+## @var hiding_tables_component
+## @brief Таблиці правил журналу (HidingRules) - дані без класу, бібліотеки й мережі.
+## @note Окремою ціллю, бо hiding_selftest проходить ними приклади й тоді, коли самого класу в збірці немає
+##       (ЕЦП без BUILD_WITH_UAPKI).
+add_library(hiding_tables_component OBJECT
+    src/helpers/UAPKIConnect/UapkiHidingRules.h
+    src/helpers/UAPKIConnect/UapkiHidingRules.cpp
+)
+set_target_properties(hiding_tables_component PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(hiding_tables_component PRIVATE include ${CMAKE_SOURCE_DIR} src ${NLOHMANN_JSON_INCLUDE_DIR})
+target_compile_definitions(hiding_tables_component PRIVATE _WINDOWS UNICODE _UNICODE)
+add_dependencies(hiding_tables_component base_component nlohmann_json)
+
 ## @var uapki_helper_component
 ## @brief Вспомогательный компонент для работы с библиотекой UAPKI
 if(BUILD_WITH_UAPKI)
@@ -601,6 +620,7 @@ add_library(${TARGET} SHARED
     $<TARGET_OBJECTS:driver_ecr_ssijson_component>
     $<TARGET_OBJECTS:ecr_ssi_bpo_facade_component>
     $<TARGET_OBJECTS:prro_driver_info_component>
+    $<TARGET_OBJECTS:hiding_tables_component>
     # $<TARGET_OBJECTS:ecrcommx_component>
     # $<TARGET_OBJECTS:posapi_component>
 
