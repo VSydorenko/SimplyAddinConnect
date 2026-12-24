@@ -12,6 +12,7 @@ struct PrivatTerminal {
     std::atomic<int>  refunds{ 0 };
     std::atomic<int>  status{ 0 };              ///< не 0 - термінал зайнятий, з'ясування долі триває
     std::atomic<bool> dropPurchase{ false };    ///< наступну оплату прийняти й обірвати зв'язок
+    std::atomic<bool> dropRefund{ false };      ///< те саме з поверненням
     std::mutex        m;
     std::string       purchase = Answer("0000", "100.50", "555000111", "77");
     std::string       refund = Answer("0000", "100.50", "555000222", "78", "Refund");
@@ -40,11 +41,16 @@ struct PrivatTerminal {
             std::lock_guard<std::mutex> lk(m);
             return purchase;
         });
-        emu.OnRequest("Refund", [this](const json& q) {
+        // Як N950 (журнал 29.08.2026): повернення має RRN оплати із запиту й txnType 5.
+        emu.OnRequest("Refund", [this](const json& q) -> std::string {
             ++refunds;
             std::lock_guard<std::mutex> lk(m);
             refundedRrn = q.contains("params") ? q["params"].value("rrn", std::string{}) : std::string{};
-            return refund;
+            if (dropRefund.exchange(false)) { emu.DropConnection(); return ""; }
+            json answer = json::parse(refund);
+            answer["params"]["txnType"] = kRefundType;
+            if (!refundedRrn.empty()) answer["params"]["rrn"] = refundedRrn;
+            return answer.dump();
         });
         emu.OnRequest("Withdrawal", [this](const json& q) {
             ++withdrawals;
@@ -58,6 +64,7 @@ struct PrivatTerminal {
         });
     }
 
+    static constexpr const char* kRefundType = "5";
     static constexpr const char* kWithdrawn =
         R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"91"},"error":false})";
     static std::string Answer(const char* code, const char* amount, const char* rrn, const char* invoice,
@@ -68,8 +75,8 @@ struct PrivatTerminal {
                                    { "terminalId", "TSTSALE2" } } } }.dump();
     }
     void SetPurchase(const std::string& answer) { std::lock_guard<std::mutex> lk(m); purchase = answer; }
-    /// Останній чек термінала: оплата 100.50, щойно.
-    void SetReceipt(const char* rrn, const char* invoice) {
+    /// Останній чек термінала: 100.50, щойно; типово оплата.
+    void SetReceipt(const char* rrn, const char* invoice, const char* type = "1") {
         const std::time_t now = std::time(nullptr);
         std::tm t{};
         localtime_s(&t, &now);
@@ -78,7 +85,7 @@ struct PrivatTerminal {
         std::strftime(time, sizeof(time), "%H:%M:%S", &t);
         std::lock_guard<std::mutex> lk(m);
         receipt = json{ { "method", "GetReceiptInfo" }, { "error", false },
-                        { "params", { { "responseCode", "0000" }, { "amount", "100.50" }, { "txnType", "1" }, { "rrn", rrn },
+                        { "params", { { "responseCode", "0000" }, { "amount", "100.50" }, { "txnType", type }, { "rrn", rrn },
                                       { "invoiceNumber", invoice }, { "date", date }, { "time", time } } } }.dump();
     }
 };
@@ -113,7 +120,7 @@ static bool Empty(const json& s) {
 }
 static const char* const kRepeatText = "уже виконували";
 
-/// Сценарії 2, 3, 4: дві однакові оплати й обрив; обрив із чеком, що збігся; повтор після review.
+/// Сценарії 2, 3, 4: дві однакові оплати й обрив; обрив із чеком, що збігся; повтор після review. І обрив повернення.
 static void TestPrivatLostPayment(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-lost: " + what).c_str()); };
     PrivatTerminal t;
@@ -146,6 +153,18 @@ static void TestPrivatLostPayment(GetClassObjectPtr create, DestroyObjectPtr des
     s = Summary(d, "lost");
     check(Str(s, "status") == "error" && Str(s, "description").find(kRepeatText) != std::string::npos && !s.contains("verdict"),
           "підсумок повтореного ідентифікатора -> error: " + s.dump());
+
+    check(PayAs(d, "sold"), "оплата, яку повернуть, проходить");
+    t.SetReceipt("555000111", "1234567890", PrivatTerminal::kRefundType);   // RRN той самий, що в оплати 77
+    t.dropRefund = true;
+    BpoDevice::Slots original;
+    original.rrn = "555000111";
+    d.SetRequestId("lost-back");
+    check(!d.Command(BpoDevice::Refund, 100.50, original) && d.Error() == 17 && t.refunds == 1, "її повернення обірвалось -> 17");
+    check(WaitFor(20000, [&] { s = Summary(d, "lost-back"); return Str(s, "verdict") != "pending"; }), "долю повернення з'ясовано");
+    check(Str(s, "verdict") == "review" && s.value("cashierMayConfirm", false) && s.value("amount", json()) == 100.50
+              && Str(s, "rrn") == "555000111" && Str(s, "invoiceNumber") == "1234567890" && Str(s, "operation") == "refund",
+          "чек повернення з RRN оплати - свій: review, вирішує касир, поля заповнено: " + s.dump());
 }
 
 /// Повтор під гейтом не замінює запису операції, що з'ясовується (інваріант 1); previous живий (§5.2.3).
@@ -273,7 +292,7 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         const json s = Summary(d, id);
         check(ok == (row.number == 0) && number == row.number && Str(s, "verdict") == row.verdict
                   && Str(s, "operation") == row.operation && !s.value("cashierMayConfirm", true)
-                  && (row.number == 22 ? Empty(s) : s["amount"] == std::stod(row.amount) && Str(s, "rrn") == "555000888"),
+                  && (row.number == 22 ? Empty(s) : s["amount"] == std::stod(row.amount) && Str(s, "rrn") == (sale ? "555000888" : slots.rrn)),
               std::string(row.what) + " -> " + std::to_string(row.number) + ": " + s.dump());
         check(t.withdrawals == before + (sale ? 1 : 0) && t.cancelledInvoice == (sale ? "94" : ""),
               std::string(row.what) + ": Withdrawal " + (sale ? "рівно один, за чеком оплати" : "немає"));

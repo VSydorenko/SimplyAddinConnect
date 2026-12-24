@@ -130,7 +130,7 @@ static Receipt MakeReceipt(EmuState& st, const std::string& amount, const std::s
     r.has           = true;
     r.amount        = amount;
     r.invoiceNumber = std::to_string(seq);
-    r.rrn           = std::string(rbuf) + tail;   // 12 цифр, різні на кожну операцію
+    r.rrn           = std::string(rbuf) + tail;   // 12 цифр, різні на кожну оплату; повернення бере RRN оплати
     r.date          = dbuf;
     r.time          = tbuf;
     r.responseCode  = "0000";
@@ -179,6 +179,7 @@ static std::string FinancialFrame(const EmuState& st, const char* method, const 
         {"pan",           cur.pan},
         {"date",          cur.date},
         {"time",          cur.time},
+        {"txnType",       cur.txnType},
         {"merchant",      MerchantNumber(cur.merchantId)}};
     if (st.reject.load()) {
         p["receipt"] = "ЕМУЛЯТОР\nАВТОРИЗАЦІЮ ВІДХИЛЕНО!\nКОД " + code;
@@ -346,7 +347,8 @@ int main(int argc, char** argv) {
         }
         return FinancialFrame(st, "Purchase", st.Snapshot());
     });
-    // Refund фіксує чек так само, як Purchase (txnType "2" - протокол §5.2): інакше після
+    // Refund фіксує чек так само, як Purchase, але як N950 (журнал 29.08.2026): RRN оплати із запиту, txnType "5"
+    // (у протоколі §5.2 - "2"), номер чека свій. Без власного чека після
     // обриву на поверненні GetReceiptInfo віддав би чек ПОПЕРЕДНЬОЇ оплати, і каса вирішила б
     // «чек не наш» там, де гроші реально пішли.
     emu.OnRequest("Refund", [&st](const nlohmann::json& q) -> std::string {
@@ -354,7 +356,9 @@ int main(int argc, char** argv) {
         const std::string merchantId = MerchantOf(q);
         st.NoteMerchant(merchantId);
         if (st.alreadyComplete.load()) return AlreadyCompleteFrame("Refund");
-        const Receipt rec = MakeReceipt(st, amount, "2", merchantId);
+        Receipt rec = MakeReceipt(st, amount, "5", merchantId);
+        const std::string saleRrn = q.contains("params") ? q["params"].value("rrn", std::string{}) : std::string{};
+        if (!saleRrn.empty()) rec.rrn = saleRrn;
         st.Store(rec);
         PrintReceipt("[ЧЕК] Refund зафіксовано:", rec);
         // Часткове повернення (RC 10, error:false) - те саме правило старшинства, що в Purchase:

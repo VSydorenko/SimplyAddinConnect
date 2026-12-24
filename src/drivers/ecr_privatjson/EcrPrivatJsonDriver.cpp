@@ -188,8 +188,8 @@ TerminalAmount ReadAmount(const nlohmann::json& params, const std::optional<long
     if (n->kopecks == *requested) {
         a.is = AmountIs::Requested;
     } else if (n->kopecks == *requested * 100) {
-        // Рівно в 100 разів більше - схоже на копійки (формат живого N950 не виміряно, #60). З роздільником це вже
-        // здогад, а «інша сума» скасувала б справжню оплату.
+        // Рівно в 100 разів більше - схоже на копійки (формат живого N950 виміряно на 1.00; більших сум не міряли, #60).
+        // З роздільником це вже здогад, а «інша сума» скасувала б справжню оплату.
         if (n->hasSeparator) return a;
         a.is = AmountIs::RequestedInKopecks;
     } else if (n->hasSeparator) {
@@ -307,18 +307,22 @@ std::vector<std::string> Mismatches(const AcquiringIntent& intent, const nlohman
 
     const std::string type = FactText(facts, "txnType");
     const bool refund = intent.method == "Refund";
-    if (ResponseCodeNumber(type) != (refund ? 2 : 1))
+    const int typeNumber = ResponseCodeNumber(type);
+    // Повернення: 2 - за протоколом; 5 - N950 у відповіді на Refund (журнал 29.08.2026), хоча в переліку BPOS
+    // (docs/ECRCommXBPOS1_Protokol.md) це IdentifyCard.
+    if (refund ? typeNumber != 2 && typeNumber != 5 : typeNumber != 1)
         found.push_back(type.empty() ? std::string("тип чека не названо")
                                      : "тип чека " + AcquiringPrintable(type) + (refund ? " - це не повернення" : " - це не оплата"));
 
     if (before.state != LastReceipt::State::None) {
         const LastReceipt now = ReceiptOf(facts);
-        // Нумерація чеків після звірки може початись заново: коли RRN є в обох, номера не питаємо.
-        const bool byRrn = !before.rrn.empty() && !now.rrn.empty();
-        const bool byNumber = !byRrn && !before.invoiceNumber.empty() && !now.invoiceNumber.empty();
-        if (before.state == LastReceipt::State::Unknown || (!byRrn && !byNumber))
+        // Попередній - той, у якого збіглось усе, що є в обох. Самого RRN мало: повернення на N950 має RRN своєї оплати.
+        // Самого номера теж: нумерація після звірки може початись заново.
+        const bool rrns = !before.rrn.empty() && !now.rrn.empty();
+        const bool numbers = !before.invoiceNumber.empty() && !now.invoiceNumber.empty();
+        if (before.state == LastReceipt::State::Unknown || (!rrns && !numbers))
             found.push_back("попередню операцію теж не з'ясовано, тож чек може бути її");
-        else if (byRrn ? before.rrn == now.rrn : before.invoiceNumber == now.invoiceNumber)
+        else if ((!rrns || before.rrn == now.rrn) && (!numbers || before.invoiceNumber == now.invoiceNumber))
             found.push_back(refund ? "це чек попередньої операції" : "це чек попередньої оплати");
     }
 
