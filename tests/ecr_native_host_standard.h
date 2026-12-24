@@ -598,33 +598,19 @@ static json JsonResult(BpoDevice& d) {
     return json::parse(text, nullptr, false);
 }
 
-/// Результат JSON каже правду про суму (§5.2.4): прямий клас, синхронно й асинхронно, і асинхронна пара фасаду.
+/// Результат JSON каже правду про суму (§5.2.4): асинхронна пара фасаду.
 /// Скасування тут немає ніколи. Під гейтом вердикт чужий: лишається UNKNOWN_OUTCOME.
-static void TestPrivatJsonAmount(GetClassObjectPtr create, DestroyObjectPtr destroy, bool direct) {
-    const std::string tag = direct ? "L3-std-json(прямий): " : "L3-std-json(БПО): ";
+static void TestPrivatJsonAmount(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    const std::string tag = "L3-std-json(БПО): ";
     const auto check = [&](bool ok, const std::string& what) { CHECK(ok, (tag + what).c_str()); };
     PrivatTerminal t;
     check(t.emu.Start(), "емулятор стартував");
-    const auto device = direct ? std::make_unique<BpoDevice>(create, destroy, L"ECRPrivatJSON", 0)
-                               : PrivatDevice(create, destroy, 3004, t.emu.Port());
-    check(device->Created() && (direct ? device->Call(L"Connect", { "tcp://127.0.0.1:" + std::to_string(t.emu.Port()) }) : device->Connect()),
-          "Подключить");
+    const auto device = PrivatDevice(create, destroy, 3004, t.emu.Port());
+    check(device->Created() && device->Connect(), "Подключить");
     if (!device->Created()) return;
     BpoDevice& d = *device;
-    if (direct) check(d.EnableEvents(), "ВключитьСобытия");
-    // Подія - рівно одна й той самий конверт, що віддає читання; state - за ok.
-    const auto sameEvent = [&](const json& result) {
-        const std::vector<std::string> events = d.TakeResultEvents();
-        json event = events.size() == 1 ? json::parse(events[0], nullptr, false) : json();
-        if (!event.is_object() || !result.is_object()) return false;
-        const std::string state = Str(event, "state");
-        event.erase("state");
-        return event == result && state == (result.value("ok", false) ? "Done" : "Error");
-    };
-    const std::vector<std::string> args[] = { { "100.50", "555000111" }, { "100.50" } };   // [sale]
     const auto start = [&](bool sale) {
-        const bool started = direct ? d.Call(sale ? L"НачатьОплату" : L"НачатьВозврат", args[sale])
-                                    : sale ? d.StartPurchase(100.50) : d.StartRefund(100.50, "555000111");
+        const bool started = sale ? d.StartPurchase(100.50) : d.StartRefund(100.50, "555000111");
         return started && WaitDone(d);
     };
 
@@ -647,13 +633,6 @@ static void TestPrivatJsonAmount(GetClassObjectPtr create, DestroyObjectPtr dest
         const bool done = start(sale);
         const json async = JsonResult(d);
         check(done && JsonSaysAmount(async, row, sale, "100.50") && t.purchases + t.refunds == sent + 1, what + ", асинхронно: " + async.dump());
-        if (!direct) continue;
-        check(sameEvent(async), what + ": подія асинхронної команди = результат");
-        std::string text;
-        d.Call(sale ? L"Оплата" : L"Возврат", args[sale], nullptr, &text);
-        const json sync = json::parse(text, nullptr, false);
-        check(JsonSaysAmount(sync, row, sale, "100.50") && JsonResult(d) == sync, what + ", синхронно й повторним читанням: " + sync.dump());
-        check(sameEvent(sync), what + ": подія синхронної команди = результат");
     }
 
     // Незабраний результат на іншу суму тримає гейт: далі йде відповідь про ПОПЕРЕДНЮ операцію.
@@ -666,15 +645,6 @@ static void TestPrivatJsonAmount(GetClassObjectPtr create, DestroyObjectPtr dest
     json r;
     if (start(true) && start(true)) r = JsonResult(d);
     check(held(r), "друга НачатьОплату під гейтом -> UNKNOWN_OUTCOME: " + r.dump());
-    if (direct) {
-        t.SetPurchase(PrivatTerminal::Answer("0000", "200.00", "555000888", "96"));
-        std::string text;
-        if (start(true)) d.Call(L"Оплата", args[1], nullptr, &text);
-        r = json::parse(text, nullptr, false);
-        check(r.is_object() && Str(r, "code") == "UNKNOWN_OUTCOME" && r["payload"].contains("outcome") && t.purchases == sent + 2,
-              "Оплата під гейтом -> UNKNOWN_OUTCOME: " + r.dump());
-        check(d.TakeResultEvents().size() == 2, "подій result - лише від двох оплат, що дійшли до термінала; гейт їх не шле");
-    }
     check(t.withdrawals == 0, "Withdrawal на дроті немає");
 }
 
@@ -1244,12 +1214,11 @@ static void TestSsiSameTerminal(GetClassObjectPtr create, DestroyObjectPtr destr
           "наступна оплата йде на підключений термінал, а не на перевірений");
 }
 
-/// Версія контракту (§5.3.5): на БПО-фасадах без підключення й без сліду в ПолучитьОшибку; у прямого класу методу немає.
+/// Версія контракту (§5.3.5): на БПО-фасадах без підключення й без сліду в ПолучитьОшибку.
 static void TestContractVersion(GetClassObjectPtr create, DestroyObjectPtr destroy) {
-    const struct { const wchar_t* cls; int rev; bool has; } rows[] = {
-        { L"ECRPrivatBPO3004", 3004, true }, { L"ECRPrivatBPO4000", 4000, true },
-        { L"ECRSSIBPO3004", 3004, true },    { L"ECRSSIBPO4000", 4000, true },
-        { L"ECRPrivatJSON", 0, false },
+    const struct { const wchar_t* cls; int rev; } rows[] = {
+        { L"ECRPrivatBPO3004", 3004 }, { L"ECRPrivatBPO4000", 4000 },
+        { L"ECRSSIBPO3004", 3004 },    { L"ECRSSIBPO4000", 4000 },
     };
     for (const auto& row : rows) {
         const auto check = [&](bool ok, const std::string& what) {
@@ -1258,7 +1227,6 @@ static void TestContractVersion(GetClassObjectPtr create, DestroyObjectPtr destr
         BpoDevice d(create, destroy, row.cls, row.rev);
         if (!d.Created()) { check(false, "об'єкт створено"); continue; }
         const bool en = d.Has(L"AcquiringContractVersion"), ru = d.Has(L"ВерсияКонтрактаЭквайринга");
-        if (!row.has) { check(!en && !ru, "методу немає"); continue; }
         const auto one = [&] {
             return en && ru && d.Number(L"AcquiringContractVersion") == 1 && d.Number(L"ВерсияКонтрактаЭквайринга") == 1;
         };
@@ -1285,7 +1253,7 @@ static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     all.emplace_back([=] { TestPrivatOneEntry(create, destroy); });
     all.emplace_back([=] { TestPrivatOtherAmount(create, destroy); });
     all.emplace_back([=] { TestSsiOtherAmount(create, destroy); });
-    for (const bool direct : { true, false }) all.emplace_back([=] { TestPrivatJsonAmount(create, destroy, direct); });
+    all.emplace_back([=] { TestPrivatJsonAmount(create, destroy); });
     all.emplace_back([=] { TestSsiJsonAmount(create, destroy); });
     all.emplace_back([=] { TestSsiHeldByApproved(create, destroy); });
     using Outcome = SsiTerminalEmulator::Outcome;

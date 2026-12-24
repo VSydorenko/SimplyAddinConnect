@@ -1,6 +1,6 @@
 //
 // @file tests/ecr_native_host.cpp
-// @brief L3-харнес компоненти ECRPrivatJSON поверх ГОЛОВНОЇ DLL.
+// @brief L3-харнес БПО-фасадів еквайрингу поверх ГОЛОВНОЇ DLL.
 //        Емулює платформу 1С: вантажить головну DLL через LoadLibraryW,
 //        отримує IComponentBase через експорт GetClassObject, надає власні
 //        IAddInDefBase та IMemoryManager і викликає методи "Подключить"/"Оплата"
@@ -114,14 +114,7 @@ public:
     bool ADDIN_API RegisterProfileAs(WCHAR_T* /*wszProfileName*/) override { return true; }
     bool ADDIN_API SetEventBufferDepth(long /*lDepth*/) override { return true; }
     long ADDIN_API GetEventBufferDepth() override { return 0; }
-    bool ADDIN_API ExternalEvent(WCHAR_T* /*wszSource*/, WCHAR_T* wszMessage, WCHAR_T* wszData) override {
-        if (wz2u8(wszMessage) != "result") return true;
-        std::lock_guard<std::mutex> lk(eventMutex);   // подію шле робочий потік
-        resultEvents.push_back(wz2u8(wszData));
-        return true;
-    }
-    std::mutex               eventMutex;
-    std::vector<std::string> resultEvents;   ///< дані подій result прямого класу
+    bool ADDIN_API ExternalEvent(WCHAR_T* /*wszSource*/, WCHAR_T* /*wszMessage*/, WCHAR_T* /*wszData*/) override { return true; }
     void ADDIN_API CleanEventBuffer() override {}
     bool ADDIN_API SetStatusLine(WCHAR_T* /*wszStatusLine*/) override { return true; }
     void ADDIN_API ResetStatusLine() override {}
@@ -337,10 +330,10 @@ static void TestOriginalRef(GetClassObjectPtr getClass, DestroyObjectPtr destroy
 }
 
 // ==================== видимість асинхронного результату (#100, #90, #105) ====================
-// Н8, прямий клас і БПО: поки оплата йде, старий результат за її результат не видається; синхронна команда,
+// Н8, БПО: поки оплата йде, старий результат за її результат не видається; синхронна команда,
 // відбита CONCURRENT, нічого не ховає; прочитаний результат після нової оплати не повертається.
-static void TestAsyncResultVisibility(GetClassObjectPtr getClass, DestroyObjectPtr destroy, TerminalEmulator& emu, bool direct) {
-    const std::string tag = direct ? "L3-async(прямий): " : "L3-async(БПО): ";
+static void TestAsyncResultVisibility(GetClassObjectPtr getClass, DestroyObjectPtr destroy, TerminalEmulator& emu) {
+    const std::string tag = "L3-async(БПО): ";
     auto check = [&](bool ok, const std::string& what) { CHECK(ok, (tag + what).c_str()); };
 
     std::atomic<int> purchases{ 0 };
@@ -353,7 +346,7 @@ static void TestAsyncResultVisibility(GetClassObjectPtr getClass, DestroyObjectP
     });
 
     IComponentBase* comp = nullptr;
-    getClass(direct ? L"ECRPrivatJSON" : L"ECRPrivatBPO3004", &comp);
+    getClass(L"ECRPrivatBPO3004", &comp);
     if (!comp) { check(false, "компонента створена"); return; }
     HostConnect conn; HostMemoryManager mem;
     comp->Init((void*)&conn);
@@ -366,13 +359,11 @@ static void TestAsyncResultVisibility(GetClassObjectPtr getClass, DestroyObjectP
         return flag;
     };
     std::string id;
-    if (direct) {
-        check(call(L"Connect", { "tcp://127.0.0.1:" + std::to_string(emu.Port()) }), "Подключить");
-    } else {
-        call(L"SetParameter", { "EquipmentType", "ЭквайринговыйТерминал" });
-        call(L"SetParameter", { "TransportKind", "tcp" });
-        call(L"SetParameter", { "Host", "127.0.0.1" });
-        call(L"SetParameter", { "Port", std::to_string(emu.Port()) });
+    call(L"SetParameter", { "EquipmentType", "ЭквайринговыйТерминал" });
+    call(L"SetParameter", { "TransportKind", "tcp" });
+    call(L"SetParameter", { "Host", "127.0.0.1" });
+    call(L"SetParameter", { "Port", std::to_string(emu.Port()) });
+    {
         tVariant p, ret; tVarInit(&p); tVarInit(&ret);
         comp->CallAsFunc(comp->FindMethod(L"Connect"), &ret, &p, 1);
         if (p.vt == VTYPE_PWSTR && p.pwstrVal) {
@@ -383,11 +374,6 @@ static void TestAsyncResultVisibility(GetClassObjectPtr getClass, DestroyObjectP
     }
     // Синхронна оплата: "OK", "CONCURRENT" або інше.
     auto pay = [&]() -> std::string {
-        if (direct) {
-            call(L"Purchase", { "1.00" });
-            const json j = json::parse(text, nullptr, false);
-            return j.is_object() ? j.value("code", std::string{}) : text;
-        }
         tVariant p[7];
         for (auto& v : p) tVarInit(&v);
         const std::wstring w = u8to16(id);
@@ -416,9 +402,7 @@ static void TestAsyncResultVisibility(GetClassObjectPtr getClass, DestroyObjectP
         return ready();
     };
 
-    if (direct) {
-        call(L"StartPurchase", { "1.00" });
-    } else {   // БПО бере суму лише числом
+    {   // БПО бере суму лише числом
         tVariant p, ret; tVarInit(&p); tVarInit(&ret);
         p.vt = VTYPE_R8; p.dblVal = 1.00;
         comp->CallAsFunc(comp->FindMethod(L"StartPurchase"), &ret, &p, 1);
@@ -433,11 +417,9 @@ static void TestAsyncResultVisibility(GetClassObjectPtr getClass, DestroyObjectP
     check(result().find("\"ASYNC\"") != std::string::npos, "результат - саме асинхронної оплати");
     check(pay() == "OK" && purchases.load() == 2, "наступна синхронна оплата проходить");
     const std::string after = result();
-    check(state() == 0 && (direct ? after.find("\"SYNC\"") != std::string::npos : after == "{}"),
-          direct ? "після неї РезультатОперацииJSON - її результат, стан 0" : "після неї РезультатОперацииJSON -> {}, стан 0");
+    check(state() == 0 && after == "{}", "після неї РезультатОперацииJSON -> {}, стан 0");
 
-    if (direct) comp->CallAsProc(comp->FindMethod(L"Disconnect"), nullptr, 0);
-    else call(L"Disconnect", { id });
+    call(L"Disconnect", { id });
     destroy(&comp);
 }
 
@@ -494,7 +476,7 @@ int main(int argc, char** argv) {
     });
     CHECK(emu.Start(), "L3: емулятор стартував");
 
-    // 2) Завантажити ГОЛОВНУ DLL і створити компоненту ECRPrivatJSON.
+    // 2) Завантажити ГОЛОВНУ DLL.
     std::wstring dllPath = std::wstring(L"" HOST_BIN_DIR) + L"/SimplyAddinConnectWin" ARCH_W L".dll";
     std::printf("  dllPath=%s\n", w2u8(dllPath).c_str());
     HMODULE h = LoadLibraryW(dllPath.c_str());
@@ -518,80 +500,7 @@ int main(int argc, char** argv) {
         return g_failed ? 1 : 0;
     }
 
-    IComponentBase* comp = nullptr; // GetClassObject вимагає *pIntf == nullptr
-    pGetClassObject(L"ECRPrivatJSON", &comp);
-    CHECK(comp != nullptr, "L3: компонента ECRPrivatJSON створена через DLL");
-    if (!comp) { std::printf("\nFAILED\n"); return 1; }
-
-    // 3) Ініціалізація життєвого циклу точно як платформа 1С.
-    HostConnect conn;
-    HostMemoryManager mem;
-    bool initOk = comp->Init((void*)&conn) && comp->setMemManager((void*)&mem);
-    CHECK(initOk, "L3: Init + setMemManager");
-
-    // 4) Подключить(tcp://127.0.0.1:<emuPort>) → bool true.
-    long idxConnect = comp->FindMethod(L"Connect"); // англ. і рос. аліаси обидва зареєстровані
-    CHECK(idxConnect >= 0, "L3: метод Connect/Подключить знайдено");
-    if (idxConnect >= 0) {
-        std::string url = std::string("tcp://127.0.0.1:") + std::to_string(emu.Port());
-        bool rb = false; std::string rs; bool gotStr = false;
-        bool ok = callFunc(comp, idxConnect, { url }, rb, rs, gotStr);
-        CHECK(ok && !gotStr && rb, "L3: Подключить → true");
-    }
-
-    // 5) Оплата("100.50") → JSON-рядок; звірити responseCode 0000 + invoiceNumber 77.
-    long idxPurchase = comp->FindMethod(L"Purchase");
-    CHECK(idxPurchase >= 0, "L3: метод Purchase/Оплата знайдено");
-    if (idxPurchase >= 0) {
-        bool rb = false; std::string rs; bool gotStr = false;
-        bool ok = callFunc(comp, idxPurchase, { "100.50" }, rb, rs, gotStr);
-        std::printf("  Оплата result: %s\n", rs.c_str());
-        CHECK(ok && gotStr && !rs.empty(), "L3: Оплата повернула JSON-рядок");
-        if (gotStr && !rs.empty()) {
-            json j;
-            bool parsed = false;
-            try { j = json::parse(rs); parsed = true; }
-            catch (...) { std::printf("  [json] не розпарсено: %s\n", rs.c_str()); }
-            CHECK(parsed, "L3: результат Оплата — валідний JSON");
-            if (parsed) {
-                // ResultEnvelope::ToJson: code/payload на верхньому рівні.
-                std::string code = j.value("code", std::string{});
-                std::string invoice;
-                if (j.contains("payload") && j["payload"].is_object())
-                    invoice = j["payload"].value("invoiceNumber", std::string{});
-                CHECK(code == "OK", "L3: Оплата code == OK");
-                CHECK(invoice == "77", "L3: Оплата invoiceNumber == 77");
-            }
-        }
-    }
-
-    // 5-біс) Прямий API: знімок долі доступний і тут, тими самими іменами.
-    {
-        long idxSetId = comp->FindMethod(L"SetRequestId");
-        CHECK(idxSetId >= 0, "L3: метод УстановитьИдентификаторЗапроса знайдено в ECRPrivatJSON");
-        long idxOutcome = comp->FindMethod(L"InquireLastOutcome");
-        CHECK(idxOutcome >= 0, "L3: метод ИсходПоследнейОперацииJSON знайдено в ECRPrivatJSON");
-        if (idxOutcome >= 0) {
-            bool rb = false; std::string rs; bool gotStr = false;
-            callFunc(comp, idxOutcome, {}, rb, rs, gotStr);
-            CHECK(gotStr && !rs.empty(), "L3: ИсходПоследнейОперацииJSON повернув рядок");
-            json j = json::parse(rs, nullptr, false);
-            // Оплата на кроці 5 пройшла успішно, тож питання про долю не стояло взагалі.
-            CHECK(!j.is_discarded() && j.value("ok", false) == true &&
-                  j.value("code", std::string{}) == "OK",
-                  "L3: після успішної оплати знімок - ok/OK, не помилка");
-            CHECK(j["payload"]["outcome"].value("state", std::string{}) == "none",
-                  "L3: state=none - з'ясовувати нема чого");
-        }
-    }
-
-    // 6) Відключити прямий клас — доступ до термінала монопольний, і БПО-фасад
-    //    нижче має підключитися сам.
-    comp->FindMethod(L"Disconnect") >= 0
-        ? (void)comp->CallAsProc(comp->FindMethod(L"Disconnect"), nullptr, 0)
-        : (void)0;
-
-    // ================= 7) БПО-фасад ревізії 3004 через ту саму DLL =================
+    // ================= 3) БПО-фасад ревізії 3004 через ту саму DLL =================
     // Перевіряє найризикованіше: диспетчеризацію семи параметрів, IN/OUT-запис у
     // слоти платформи, числову СуммаОперации (VTYPE_R8) і чесну відмову там, де
     // драйвер операції не має. Контракт — docs/architecture/bpo-contract.md §2.4.
@@ -1637,16 +1546,14 @@ int main(int argc, char** argv) {
 
     TestOriginalRef(pGetClassObject, pDestroyObject, emu, 3004);
     TestOriginalRef(pGetClassObject, pDestroyObject, emu, 4000);
-    TestAsyncResultVisibility(pGetClassObject, pDestroyObject, emu, /*direct=*/true);
-    TestAsyncResultVisibility(pGetClassObject, pDestroyObject, emu, /*direct=*/false);
+    TestAsyncResultVisibility(pGetClassObject, pDestroyObject, emu);
     {
         std::thread standard([&] { TestStandard(pGetClassObject, pDestroyObject); });   // свої емулятори й об'єкти
         TestSsiAndDisconnect(pGetClassObject, pDestroyObject);
         standard.join();
     }
 
-    // 9) Прибирання: знищити об'єкт компоненти й вивантажити DLL.
-    pDestroyObject(&comp);
+    // Прибирання: вивантажити DLL.
     FreeLibrary(h);
     emu.Stop();
 

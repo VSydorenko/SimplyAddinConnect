@@ -99,21 +99,11 @@ public:
     static AcquiringJudgement JudgementOf(const AcquiringEvidence& evidence, const std::string& merchantCheck,
                                           const LastReceipt& before);
 
-    /// Увімкнути/вимкнути wire-трасування (діє з наступного Connect).
-    void SetTrace(bool on) { traceEnabled_.store(on); }
-
-    /// Опційний обробник подій термінала (state/status/result) → у 1С через ExternalEvent.
-    /// Викликається з poller/worker-потоку; nullptr → події не емітяться (за замовчуванням).
-    using EventHandler = std::function<void(const std::string& event, const std::string& dataJson)>;
-    void SetEventHandler(EventHandler h);
-
     AcquiringReply Purchase(const std::string& amount, const nlohmann::json& extra = {});
     AcquiringReply Refund(const std::string& amount, const std::string& rrn, const nlohmann::json& extra = {});
     /// Скасування за номером чека (протокол §5.3, docs/architecture/ecrprivatjson.md §6.8). Порожній номер -
     /// BAD_INPUT до дроту. НЕ фінансовий у сенсі IsFinancial (причина - коментар над IsFinancial у .cpp).
     AcquiringReply Withdrawal(const std::string& invoiceNumber);
-    ResultEnvelope CheckConnection();
-    ResultEnvelope GetReceiptInfo(const std::string& invoiceNumber);
     /// X-звіт (протокол §5.17 "Audit. Він же X-balance") — підсумки без вилучення.
     ResultEnvelope Audit(const std::string& merchantId = "0");
     /// Звірка / Загальний звіт (протокол §5.18 "Verify") — звірка підсумків із хостом.
@@ -212,7 +202,6 @@ private:
     /// Лише будить фонове з'ясування: гейт відповідає одразу, а не тримає касу до ліміту класу.
     std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query, const AcquiringContext& ctx) override;
     void OnPending(std::uint64_t generation, const AcquiringIntent& intent) override;
-    void OnAnswerReady(const AcquiringIntent& intent, const AcquiringReply& reply) override;
     AcquiringJudgement Judge(const AcquiringEvidence& evidence) override;
     AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
     std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
@@ -223,14 +212,13 @@ private:
 
     /// NOT_CONNECTED / RECONNECTING, коли команду слати не можна; nullopt - можна.
     std::optional<ResultEnvelope> RefuseByLink();
-    /// Спільний хід команди primary-доріжкою: подія state, poller, GateSend, відправка, відповідь.
+    /// Спільний хід команди primary-доріжкою: poller, GateSend, відправка, відповідь.
     /// onWire кличеться безпосередньо перед відправкою.
     RequestResult Exchange(const std::string& method, const nlohmann::json& params, int timeoutMs,
                            const AcquiringContext& ctx, const std::function<void()>& onWire = {});
     /// Звичайна (нефінансова) команда; слот уже зайнято.
     ResultEnvelope RunPlainCommand(const std::string& method, const nlohmann::json& params, int timeoutMs,
                                    const AcquiringContext& ctx);
-    void EmitResult(const ResultEnvelope& env);
 
     LastReceipt CurrentReceipt() const;
     /// Команда йде на дріт: доки її чека немає, останній чек невідомий. Саме перед відправкою, а не після відповіді:
@@ -245,8 +233,7 @@ private:
     /// Хендшейк, Identify і постійна сесія; старої вже немає.
     bool OpenSession();
 
-    /// Вузький запит чека для з'ясування долі операції: БЕЗ EmitEvent, без дотику до
-    /// lastStatus_ і без слота. Публічний GetReceiptInfo (ПолучитьЧек) лишається як є.
+    /// Вузький запит чека для з'ясування долі операції: без дотику до lastStatus_ і без слота.
     ResultEnvelope RequestReceiptFacts(const std::string& invoiceNumber);
 
     /// Єдина точка старту фонового відновлення (ecrprivatjson.md §6.6). Ідемпотентна: якщо джоб іде -
@@ -320,9 +307,9 @@ private:
     std::string        resolvingTarget_;     ///< sessionTarget_ на старті операції, яку з'ясовує resolving_
 
     /// Єдина точка зміни стану зв'язку. Пишуть три потоки: dispatcher-хук, фоновий джоб
-    /// і потік 1С. reason - для події; epoch береться до участі ЛИШЕ для Ready: Ping зі
-    /// вже мертвої епохи не має піднімати прапорець на новому сокеті.
-    void SetLinkState(LinkState target, const char* reason, std::uint64_t epoch = 0);
+    /// і потік 1С. epoch береться до участі ЛИШЕ для Ready: Ping зі вже мертвої епохи не має
+    /// піднімати прапорець на новому сокеті.
+    void SetLinkState(LinkState target, std::uint64_t epoch = 0);
 
     mutable std::mutex linkMutex_;
     LinkState          linkState_ = LinkState::Disconnected;   ///< під linkMutex_
@@ -330,26 +317,6 @@ private:
     /// Не «вихід із Ready»: в гонці «Ping відповіли, сокет упав» хук вийшов би без інкременту,
     /// а Ready ліг би на мертвий сокет (ecrprivatjson.md §5.2).
     std::uint64_t      linkEpoch_ = 0;
-    /// Серіалізує ЕМІСІЮ подій "connection" (ecrprivatjson.md §6.1): порядок подій = порядок переходів,
-    /// остання отримана подія відповідає поточному стану. Береться ЗОВНІ linkMutex_, на весь
-    /// SetLinkState - інакше джоб (пише Ready, витісняється) і хук (пише Connecting, емітить
-    /// одразу) можуть емітити "ready" ПІСЛЯ "connecting", хоча стан УЖЕ Connecting - 1С бачила б
-    /// ready останнім при фактичному Connecting. Порядок узяття - ЗАВЖДИ linkEmitMutex_ →
-    /// linkMutex_ і linkEmitMutex_ → eventMutex_ (усередині EmitEvent), НІКОЛИ навпаки: жоден
-    /// обробник події не кличе SetLinkState, тож дедлоку це не додає. Свідомий, задокументований
-    /// ВИНЯТОК із правила «під linkMutex_ жодного EmitEvent» - сам EmitEvent лишається ПОЗА
-    /// linkMutex_ (коротким лишається лише внутрішній лок), просто тепер ще й ПІД linkEmitMutex_.
-    /// Наступний читач: не «полагодь» це назад, прибравши linkEmitMutex_ - саме він і є фіксом.
-    std::mutex linkEmitMutex_;
-    /// Wire-трасування: якщо true — MakeSession чіпляє SetWireTraceHandler (діє з наступного Connect).
-    std::atomic<bool> traceEnabled_{ false };
-
-    /// Події термінала → 1С (опційно). EmitEvent будує JSON і кличе eventHandler_ (якщо є).
-    void EmitEvent(const std::string& event, const nlohmann::json& data);
-    static std::string StatusText(int code);   ///< getLastStatMsgCode → людський текст (укр)
-    EventHandler eventHandler_;
-    std::mutex eventMutex_;                     ///< захист eventHandler_ (set із 1С vs виклик з poller)
-
     mutable std::mutex sendGateMutex_;
     std::chrono::steady_clock::time_point lastSend_{};
     static constexpr int kSendGapMs = 100;     ///< 0.1с між командами (протокол)

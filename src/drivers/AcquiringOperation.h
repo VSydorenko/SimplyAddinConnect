@@ -150,13 +150,6 @@ public:
     virtual void OnPending(std::uint64_t generation, const AcquiringIntent& intent) {
         (void)generation; (void)intent;
     }
-    /// Відповідь команди готова, конверт і вердикт остаточні. Рівно раз на команду, що дійшла до Perform, у потоці
-    /// операції; на гейті не кличеться. Слот ще зайнято, а каса результату ще не має: State асинхронної
-    /// операції - Running або Interrupting. Тут драйвер шле подію; «віддано касі» вона не означає.
-    /// Знімок звідси читати лише через PeekOutcome: Inquire позначив би факти відданими.
-    virtual void OnAnswerReady(const AcquiringIntent& intent, const AcquiringReply& reply) {
-        (void)intent; (void)reply;
-    }
     /// Вердикт операції. Мережею не ходити, стану не змінювати. Кличеться раз на кожен доказ, з будь-якого потоку,
     /// зокрема ПАРАЛЕЛЬНО з Perform. Типової реалізації немає: драйвер, що забув про вердикт, не збереться.
     virtual AcquiringJudgement Judge(const AcquiringEvidence& evidence) = 0;
@@ -289,7 +282,6 @@ private:
     AcquiringJudgement SafeJudge(const AcquiringEvidence& evidence);
     /// Відповідь команди, що до Perform не дійшла або скінчилась у ньому до відправки.
     AcquiringReply Untouched(const AcquiringIntent& intent, ResultEnvelope envelope);
-    void NotifyAnswerReady(const AcquiringIntent& intent, const AcquiringReply& reply);
     void NotifyPending(std::uint64_t generation, const AcquiringIntent& intent);
     void ResolveOnce(const std::string& currentTarget, std::chrono::milliseconds limit);
     /// Спроба з'ясування для Inquire: лише коли доля невідома й слот вільний.

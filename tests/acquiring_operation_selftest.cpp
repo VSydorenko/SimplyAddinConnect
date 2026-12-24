@@ -63,7 +63,6 @@ struct FakePort : IAcquiringPort {
     bool                      busyInPending = false;
 
     // Додаткові методи порту; не задано - як у порту, що їх не перекриває.
-    std::function<void(const AcquiringIntent&, const ResultEnvelope&)> answerReady;
     std::function<std::string(const std::string& reason, const AcquiringResolution*)> unknownText;
     std::function<AcquiringJudgement(const AcquiringEvidence&)> judge;
     Json performData, gateData;                  // portData, з якими прийшли Perform і GateText
@@ -101,9 +100,6 @@ struct FakePort : IAcquiringPort {
 
     std::string TargetKey() override { return target; }
 
-    void OnAnswerReady(const AcquiringIntent& intent, const AcquiringReply& env) override {
-        if (answerReady) answerReady(intent, env);
-    }
     std::string UnknownOutcomeText(const AcquiringIntent&, const std::string& reason, const AcquiringResolution* r) override {
         return unknownText ? unknownText(reason, r) : std::string{};
     }
@@ -764,52 +760,6 @@ static void TestPeek(bool background) {
     }
 }
 
-// «Відповідь готова» - раз на кожну команду, що дійшла до порту, доки каса результату ще не має.
-static void TestAnswerReady(bool background) {
-    const struct { const char* name; std::function<AcquiringOutcome(AcquiringIntent&, AcquiringContext&)> perform; } cases[] = {
-        { "відома", [](AcquiringIntent&, AcquiringContext& ctx) { ctx.OnWire(); return Success(); } },
-        { "невідома", [](AcquiringIntent&, AcquiringContext& ctx) {
-            ctx.OnWire(); return AcquiringOutcome::Unknown("TIMEOUT", std::nullopt, "свій текст"); } },
-        { "виняток до відправки", [](AcquiringIntent&, AcquiringContext&) -> AcquiringOutcome { throw std::runtime_error("до"); } },
-        { "виняток після відправки", [](AcquiringIntent&, AcquiringContext& ctx) -> AcquiringOutcome {
-            ctx.OnWire(); throw std::runtime_error("після"); } } };
-    for (const bool async : { false, true }) {
-        for (const auto& c : cases) {
-            const std::string how = std::string(" (") + c.name + (async ? ", Start)" : ", Run)");
-            FakePort port(background);
-            AcquiringOperation op(port);
-            port.perform = c.perform;
-            int calls = 0, pendings = -1;
-            bool busy = false, early = false;
-            JobState state = JobState::Idle;
-            Json ready;
-            port.answerReady = [&](const AcquiringIntent&, const ResultEnvelope& env) {
-                ++calls;
-                busy = op.Busy();
-                state = op.State();
-                AcquiringReply tmp;
-                early = op.TryGetResult(tmp);
-                pendings = port.pendings;
-                ready = env.ToJson();
-                throw std::runtime_error("збій події");
-            };
-            const auto command = [&]() -> ResultEnvelope {
-                if (!async) return op.Run(Payment());
-                return op.Start(Payment()) ? WaitResult(op) : ResultEnvelope::Fail("NOT_STARTED", "");
-            };
-            const ResultEnvelope env = command();
-            CHECK(calls == 1 && busy && !early && state == (async ? JobState::Running : JobState::Idle)
-                  && pendings == port.pendings, "Відповідь готова: раз, слот зайнято, результату каса ще не має" + how);
-            CHECK(ready == env.ToJson() && env.code != "NO_RESULT" && (!async || op.State() == JobState::Done),
-                  "Відповідь готова: конверт остаточний, виняток його не псує" + how);
-            if (StateOf(env) != "pending") continue;
-            port.answer = Approved();
-            CHECK(IsUnknown(command(), background ? "pending" : "resolved") && calls == 1 && port.performs == 1,
-                  "Відповідь готова: на гейті не кличеться" + how);
-        }
-    }
-}
-
 static void TestPortDataAndText(bool background) {
     FakePort port(background);
     AcquiringOperation op(port);
@@ -885,8 +835,6 @@ static void TestGateVerdictAndRepeat(bool background) {
     FakePort port(background);
     JudgeBySource(port, afterBreak);
     AcquiringOperation op(port);
-    int ready = 0;
-    port.answerReady = [&](const AcquiringIntent&, const ResultEnvelope&) { ++ready; };
     port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
     AcquiringIntent refund = Payment();
     refund.method = "Refund";
@@ -911,7 +859,7 @@ static void TestGateVerdictAndRepeat(bool background) {
     const AcquiringReply repeat = op.Run(Payment());
     CHECK(repeat.code == "UNKNOWN_OUTCOME" && !repeat.payload.contains("outcome") && repeat.marks.repeatRefused
           && repeat.marks.moneyUntouched && !repeat.marks.heldByGate && repeat.generation == 0
-          && port.performs == 1 && ready == 1, "Повтор після гейта: 17 без знімка, команди на порту немає");
+          && port.performs == 1, "Повтор після гейта: 17 без знімка, команди на порту немає");
     CHECK(op.Run(Payment()).ok && port.performs == 2, "Повтор: ознака діє один раз");
 }
 
@@ -969,7 +917,6 @@ int main() {
         TestUnreadResult(background);
         TestSnapshotShape(background);
         TestPeek(background);
-        TestAnswerReady(background);
         TestPortDataAndText(background);
         TestMarks(background);
         TestGateVerdictAndRepeat(background);

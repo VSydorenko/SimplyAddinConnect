@@ -126,17 +126,6 @@ public:
         const json outcome = j["payload"].value("outcome", json::object());
         return outcome.is_object() ? outcome : json::object();
     }
-    bool EnableEvents() {   // прямий клас
-        tVariant p, ret; tVarInit(&p); tVarInit(&ret);
-        p.vt = VTYPE_BOOL; p.bVal = true;
-        comp_->CallAsFunc(comp_->FindMethod(L"EnableEvents"), &ret, &p, 1);
-        return ret.vt == VTYPE_BOOL && ret.bVal;
-    }
-    /// Події result від попереднього питання.
-    std::vector<std::string> TakeResultEvents() {
-        std::lock_guard<std::mutex> lk(conn_.eventMutex);
-        return std::exchange(conn_.resultEvents, {});
-    }
     /// REPORT_ERROR від попереднього питання; порожньо - не було.
     std::string TakeReported() { return std::exchange(conn_.lastReported, {}); }
     long Number(const wchar_t* name) { long n = 0; Call(name, {}, nullptr, nullptr, &n); return n; }

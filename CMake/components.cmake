@@ -31,7 +31,6 @@ set(HEADER_FILES
     # src/components/AddinECRCommX.h
     # src/components/AddinPOSAPI.h
     src/components/AddinUAPKIConnect.h
-    src/components/AddinECRPrivatJSON.h
     src/components/AddinLabelPrinter.h
     src/platform/MoneyFormat.h
     src/platform/JsonDepth.h
@@ -71,7 +70,6 @@ set(SOURCE_FILES
     # src/components/AddinECRCommX.cpp
     # src/components/AddinPOSAPI.cpp
     src/components/AddinUAPKIConnect.cpp
-    src/components/AddinECRPrivatJSON.cpp
     src/components/AddinLabelPrinter.cpp
     src/components/BpoFacadeBase.cpp
     src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.cpp
@@ -330,26 +328,6 @@ target_include_directories(driver_label_printer_component PRIVATE
 target_compile_definitions(driver_label_printer_component PRIVATE _WINDOWS UNICODE _UNICODE)
 add_dependencies(driver_label_printer_component base_component nlohmann_json)
 
-## @var ecr_facade_component
-## @brief 1С-фасад AddinECRPrivatJSON: реєстрація методів компоненти, делегування драйверу.
-## @note Компонента-фасад над пілотним драйвером; входить у фінальну DLL.
-add_library(ecr_facade_component OBJECT
-    src/components/AddinECRPrivatJSON.h
-    src/components/AddinECRPrivatJSON.cpp
-)
-set_target_properties(ecr_facade_component PROPERTIES
-    POSITION_INDEPENDENT_CODE ON
-    CXX_STANDARD 17
-    CXX_STANDARD_REQUIRED ON
-)
-target_include_directories(ecr_facade_component PRIVATE
-    ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/src
-    ${NLOHMANN_JSON_INCLUDE_DIR}
-)
-target_compile_definitions(ecr_facade_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(ecr_facade_component base_component nlohmann_json helpers_component driver_ecr_privatjson_component platform_component)
-
 ## @var label_facade_component
 ## @brief 1С-фасад AddinLabelPrinter: БПО-методи (системні+функціональні), XML I/O, GetLastError.
 ## @note Компонента-фасад над драйвером принтера етикеток; входить у фінальну DLL.
@@ -583,7 +561,6 @@ add_library(${TARGET} SHARED
     $<TARGET_OBJECTS:wire_component>
     $<TARGET_OBJECTS:platform_component>
     $<TARGET_OBJECTS:driver_ecr_privatjson_component>
-    $<TARGET_OBJECTS:ecr_facade_component>
     $<TARGET_OBJECTS:driver_label_printer_component>
     $<TARGET_OBJECTS:label_facade_component>
     $<TARGET_OBJECTS:bpo_facade_component>

@@ -328,10 +328,7 @@ AcquiringOperation::Reply AcquiringOperation::Execute(AcquiringIntent& intent) {
     // Після гейта: під ним каса мусить дістати факти попередньої операції, а не відмову на номер.
     if (intent.repeated) return RefuseRepeat(intent);
 
-    Reply reply = Conduct(intent);
-    // Єдина точка для всіх виходів Conduct, зокрема винятку до відправки. Стан і результат пише вже викликач.
-    NotifyAnswerReady(intent, reply.envelope);
-    return reply;
+    return Conduct(intent);
 }
 
 AcquiringOperation::Reply AcquiringOperation::RefuseRepeat(const AcquiringIntent& intent) {
@@ -437,17 +434,6 @@ void AcquiringOperation::NotifyPending(std::uint64_t generation, const Acquiring
         NEUTRAL_REPORT_ERROR(kLog, std::string("Фонове з'ясування не запущено: ") + e.what());
     } catch (...) {
         NEUTRAL_REPORT_ERROR(kLog, "Фонове з'ясування не запущено");
-    }
-}
-
-void AcquiringOperation::NotifyAnswerReady(const AcquiringIntent& intent, const AcquiringReply& reply) {
-    // Виняток звідси зробив би з готової відповіді «збій»: результат операції важливіший за подію.
-    try {
-        port_.OnAnswerReady(intent, reply);
-    } catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kLog, std::string("Збій порту в сповіщенні про готову відповідь: ") + e.what());
-    } catch (...) {
-        NEUTRAL_REPORT_ERROR(kLog, "Збій порту в сповіщенні про готову відповідь");
     }
 }
 
