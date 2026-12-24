@@ -48,6 +48,31 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
+# journal_selftest — L0.11-харнес журналу компоненти (без 1С, без UAPKI).
+# Другий процес у тестах — цей самий exe з аргументом.
+# ---------------------------------------------------------------------------
+add_executable(journal_selftest journal_selftest.cpp
+    $<TARGET_OBJECTS:base_component>
+    $<TARGET_OBJECTS:helpers_component>
+)
+set_target_properties(journal_selftest PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    OUTPUT_NAME "journal_selftest${_TEST_ARCH_SUFFIX}"
+)
+target_include_directories(journal_selftest PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src
+    ${SPDLOG_INCLUDE_DIR}
+)
+target_compile_definitions(journal_selftest PRIVATE _WINDOWS UNICODE _UNICODE)
+# mpr — тимчасовий мережевий диск, advapi32 — тека без прав; самому журналу вони не потрібні.
+target_link_libraries(journal_selftest PRIVATE spdlog::spdlog mpr advapi32)
+if(MSVC)
+    target_compile_options(journal_selftest PRIVATE /utf-8)
+endif()
+
+# ---------------------------------------------------------------------------
 # wire_selftest — L0.6-харнес device-facing ядра (framer/classifier/session).
 # Не залежить від UAPKI; лінкує wire_component+helpers+base напряму.
 # ---------------------------------------------------------------------------

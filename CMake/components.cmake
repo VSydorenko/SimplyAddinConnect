@@ -35,6 +35,7 @@ set(HEADER_FILES
     src/components/AddinLabelPrinter.h
     src/platform/MoneyFormat.h
     src/platform/JsonDepth.h
+    src/platform/JournalFile.h
     src/components/BpoFacadeBase.h
     src/drivers/IAcquiringDriver.h
     src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.h
@@ -60,6 +61,7 @@ set(SOURCE_FILES
     src/helpers/ServiceTools_Conversion.cpp
     src/helpers/ServiceTools_Errors.cpp
     src/helpers/ServiceTools_Log.cpp
+    src/platform/JournalFile.cpp
     src/transport/Transport_COM.cpp
     src/transport/Transport_TCP.cpp
     src/transport/Transport_SpoolerRaw.cpp
@@ -125,6 +127,9 @@ add_library(helpers_component OBJECT
     src/helpers/ServiceTools_Conversion.cpp
     src/helpers/ServiceTools_Errors.cpp
     src/helpers/ServiceTools_Log.cpp
+    # Журнал - тут, а не в platform_component: цю ціль уже мають DLL і всі тести, що логують.
+    src/platform/JournalFile.h
+    src/platform/JournalFile.cpp
 )
 
 # add_library(ecrcommx_component OBJECT

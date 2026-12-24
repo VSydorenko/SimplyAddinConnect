@@ -13,6 +13,7 @@
             ComRoundtrip: потрібна пара com0com) — це НЕ FAIL.
         L0.9 — ssi_emulator_selftest.exe: емулятор термінала SSI проти фікстур запису.
         L0.10 — acquiring_operation_selftest.exe: життєвий цикл фінансової операції.
+        L0.11 — journal_selftest.exe: файл журналу компоненти (місце, частини, чужі файли).
       L2/L3 — native_host.exe: e2e поверх ГОЛОВНОЇ DLL через IComponentBase (кейси 1..4, 6
             і 10 — вибір ключа за сертифікатом у двоключовому контейнері), крос-валідація
             ПРРО (кейс 5) — лише за наявності еталонів, реальні контейнери КНЕДП (кейс 7)
@@ -69,6 +70,7 @@ $EcrSelftestExe  = Join-Path $BinRelease ("ecr_privatjson_selftest" + $ArchSuffi
 $SsiSelftestExe  = Join-Path $BinRelease ("ecr_ssijson_selftest" + $ArchSuffix + ".exe")
 $SsiEmuSelftestExe = Join-Path $BinRelease ("ssi_emulator_selftest" + $ArchSuffix + ".exe")
 $OperationSelftestExe = Join-Path $BinRelease ("acquiring_operation_selftest" + $ArchSuffix + ".exe")
+$JournalSelftestExe = Join-Path $BinRelease ("journal_selftest" + $ArchSuffix + ".exe")
 $EcrNativeHostExe= Join-Path $BinRelease ("ecr_native_host" + $ArchSuffix + ".exe")
 $LabelSelftestExe = Join-Path $BinRelease ("label_printer_selftest" + $ArchSuffix + ".exe")
 $LabelNativeHostExe = Join-Path $BinRelease ("label_native_host" + $ArchSuffix + ".exe")
@@ -484,6 +486,36 @@ else {
     else {
         $fails = ($txt -split "`n" | Where-Object { $_ -match '\[FAIL\]' }) -join ' | '
         Add-Result 'L0.10' 'acquiring_operation_selftest' 'FAIL' "exit=$($p.ExitCode) $fails"
+    }
+    Remove-Item $outF, "$outF.err" -ErrorAction SilentlyContinue
+}
+
+# =====================================================================
+# ЕТАП 0.11 (L0.11): journal_selftest — файл журналу компоненти. Не залежить від UAPKI.
+# [SKIP] — немає прав на мережевий диск, символьне посилання чи заборону ACL; критерій — exit-код 0.
+# =====================================================================
+Section 'ЕТАП 0.11 (L0.11): journal_selftest журналу компоненти'
+
+if (-not (Test-Path $JournalSelftestExe)) {
+    Add-Result 'L0.11' 'journal_selftest' 'FAIL' `
+        "немає journal_selftest.exe: $JournalSelftestExe — зберіть з -WithTests (journal_selftest збирається завжди при BUILD_TESTS=ON, без UAPKI)"
+}
+else {
+    $outF = Join-Path ([System.IO.Path]::GetTempPath()) ("journal_selftest_" + [guid]::NewGuid().ToString('N').Substring(0,6) + '.out')
+    $p = Start-Process -FilePath $JournalSelftestExe `
+            -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outF -RedirectStandardError "$outF.err"
+    $txt = ''
+    if (Test-Path $outF) { $txt = Get-Content -Raw $outF }
+    $nSkipLines = ([regex]::Matches($txt, '\[SKIP\]')).Count
+    if ($p.ExitCode -eq 0) {
+        $lastLine = ($txt -split "`n" | Where-Object { $_ -match '===' } | Select-Object -Last 1)
+        $detail = "$lastLine".Trim()
+        if ($nSkipLines -gt 0) { $detail += "  (задокументованих SKIP: $nSkipLines)" }
+        Add-Result 'L0.11' 'journal_selftest' 'PASS' $detail
+    }
+    else {
+        $fails = ($txt -split "`n" | Where-Object { $_ -match '\[FAIL\]' }) -join ' | '
+        Add-Result 'L0.11' 'journal_selftest' 'FAIL' "exit=$($p.ExitCode) $fails"
     }
     Remove-Item $outF, "$outF.err" -ErrorAction SilentlyContinue
 }
