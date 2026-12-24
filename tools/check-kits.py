@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Повний сценарій польового комплекту проти емулятора термінала. Клієнту НЕ передавати.
+
+    python tools/check-kits.py <privat|ssi> <exe емулятора> [-v] [--keep]
+
+Доводить: комплект проходить усі кроки, запобіжники тримають, запис придатний для anonymize-live-run.py.
+Не доводить поведінки справжнього термінала: емулятор відтворює наші припущення.
+Емулятор запускається власний, на вільному порту; чужих процесів скрипт не чіпає.
+"""
+import concurrent.futures
+import hashlib
+import json
+import pathlib
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent
+V = "-v" in sys.argv
+fails = 0
+
+
+def check(name, ok, info=""):
+    global fails
+    fails += not ok
+    print(("PASS " if ok else "FAIL ") + name + ("" if ok else "  <<< " + str(info)[-1500:]), flush=True)
+
+
+class Bench:
+    def __init__(self, kit, exe, tmp):
+        with socket.socket() as s: s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]
+        self.ps1 = HERE / ("%s-field-test" % kit) / ("%s-test.ps1" % kit)
+        self.dir = pathlib.Path(tmp) / ("%s-session" % kit)
+        self.out = open(pathlib.Path(tmp) / "emulator.log", "wb")
+        self.emu = subprocess.Popen([exe, str(self.port)], stdin=subprocess.PIPE, stdout=self.out, stderr=self.out)
+        time.sleep(1)
+
+    def tell(self, line): self.emu.stdin.write((line + "\n").encode()); self.emu.stdin.flush(); time.sleep(0.3)
+
+    def run(self, case, *a, answer="Yes"):
+        p = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(self.ps1), "-Case", case,
+                            "-Session", str(self.dir), "-SelfTest", answer, *map(str, a)], capture_output=True)
+        o = p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
+        if V: print("--- %s %s -> %d\n%s" % (case, a, p.returncode, o), flush=True)
+        return p.returncode, o
+
+    def step(self, name, want, case, *a, code=0, answer="Yes"):
+        rc, o = self.run(case, *a, answer=answer)
+        want = [want] if isinstance(want, str) else want
+        check("%s: %s" % (case, name), rc == code and all(w in o for w in want), "код %d\n%s" % (rc, o))
+        return o
+
+    def ledger(self):
+        ops, f = {}, self.dir / "ledger.jsonl"
+        for l in f.read_text(encoding="utf-8").splitlines() if f.exists() else []:
+            r = json.loads(l); ops.setdefault(r["op"], {}).update(r)
+        return ops
+
+    def refund_all(self):
+        for n, x in self.ledger().items():
+            if x["method"] == "Purchase" and x["fate"] == "paid" and not x.get("compensated"): self.step("повернути гроші №%d" % n, "УСПІШНА", "Cancel", "-Op", n)
+        self.step("неповернутих немає", "треба скасувати: немає", "Status")
+
+    def record(self):
+        """Запис прогону: без збоїв скрипта й придатний для очищення."""
+        raw = "".join(f.read_text(encoding="utf-8") for f in sorted(self.dir.glob("[0-9]*.jsonl")))
+        check("збоїв скрипта немає", '"ev":"fatal"' not in raw)
+        (self.dir / "agent-report.md").write_text("ок", encoding="utf-8")
+        self.step("архів зібрано", "ГОТОВО", "Pack")
+        clean = self.dir.parent / "clean"
+        for args in (["anonymize-live-run.py", self.dir, clean], ["compare-live-run.py", clean, self.dir]):
+            p = subprocess.run([sys.executable, str(ROOT / "scripts" / args[0]), *map(str, args[1:])], capture_output=True)
+            check(args[0] + " приймає запис", p.returncode == 0, (p.stdout + p.stderr).decode("utf-8", "replace"))
+
+    def close(self):
+        try: self.tell("quit"); self.emu.wait(10)
+        except (OSError, subprocess.TimeoutExpired): self.emu.kill()
+        self.out.close()
+
+
+def read_privat(b): b.step("читання", ["PAX s800", "версія"], "A1", "-Ip", "127.0.0.1", "-Port", b.port)
+
+
+def privat_basic(b):
+    b.step("без A1 грошовий крок не стартує", "Спершу успішний", "C1", "-Ip", "127.0.0.1", code=7)
+    read_privat(b)
+    b.step("маски", "мерчантів 3", "A2")
+    b.step("простій", "розриву немає", "A3", "-MaxIdleSec", 2)
+    b.step("останній чек", "Останній чек", "A4")
+    n = len(b.ledger())
+    b.step("людина натиснула Ні", "не підтвердила", "C1", code=4, answer="No"); b.step("Ні на звірку", "не підтвердила", "C16", code=4, answer="No")
+    check("після «Ні» нічого не надіслано", len(b.ledger()) == n)
+    b.step("переривання", ["interruptTransmitted", "НЕ проведена"], "B3")
+    b.step("оплата", ["9 -> 1 -> 6 -> 3 -> 10", "УСПІШНА"], "C1")
+    b.step("чек за номером", "txnType='1'", "C12")
+    b.step("повернення за rrn", "УСПІШНА", "C5")
+    b.step("чужа адреса з -SelfTest", "лише для 127.0.0.1", "A1", "-Ip", "192.0.2.1", code=7)
+
+
+def privat_fate(b):
+    read_privat(b); b.step("оплата", "УСПІШНА", "C1")
+    b.tell("complete on"); b.step("повтор дає 1008, доля невідома", ["1008", "НЕВІДОМА"], "C2", code=5)
+    b.step("невідома доля блокує далі", "невідома", "C4", code=5); b.tell("complete off")
+    b.step("свідчення людини знімає блок", "notpaid", "Witness", "-Op", max(b.ledger()), "-Fate", "notpaid")
+    b.step("оплата й Withdrawal", ["УСПІШНА", "txnType='3'"], "C3")
+    # Термінал повернув гроші, людина каже «ні»: оплата знову в переліку боргів.
+    n = [k for k, x in b.ledger().items() if x["method"] == "Withdrawal"][-1]
+    b.step("розбіжність названо", "РОЗБІЖНІСТЬ", "Witness", "-Op", n, "-Fate", "notpaid")
+    b.step("борг повернувся в перелік", "треба скасувати: №", "Status"); b.step("і знову закрито свідченням", "paid", "Witness", "-Op", n, "-Fate", "paid")
+    b.tell("reject 0005"); b.step("відмова банку", ["0005", "НЕ проведена"], "C6"); b.tell("reject off")
+    b.step("ще оплата", "УСПІШНА", "C4"); pay = max(b.ledger())
+    b.tell("withdraw-fail 5"); b.step("термінал відмовив у скасуванні", "НЕ проведена", "Cancel", "-Op", pay); b.tell("withdraw-fail off")
+    b.step("людина каже «скасовано»", "РОЗБІЖНІСТЬ", "Witness", "-Op", max(b.ledger()), "-Fate", "paid")
+    b.step("борг лишився", "скасувати: №1, №%d" % pay, "Status")      # №1 - оплата C1
+
+
+def privat_breaks(b):
+    read_privat(b); b.step("чіп", "УСПІШНА", "C4")
+    b.step("розрив на старті: доля за чеком", "УСПІШНА", "C7")
+    b.step("розрив після картки: доля за чеком", ["закрив з'єднання", "УСПІШНА"], "C8")
+    b.step("аварія з кодом 9", "Аварія", "C9", code=9)
+    b.step("після аварії нова оплата заблокована", "невідома", "C11", code=5)
+    b.step("доля після аварії", "УСПІШНА", "Recover")
+
+
+def privat_rest(b):
+    read_privat(b); b.step("мертва сесія", "Термінал відпустив", "A5")
+    b.tell("partial 0.50"); b.step("часткове схвалення", ["ЧАСТКОВО: 0.50", "0010"], "C15"); b.tell("partial off")
+    b.step("скасування часткової: сума - схвалена", "УСПІШНА", "Cancel", "-Op", max(b.ledger()))      # емулятор тримає лише останній чек
+    b.step("без інтернету", "УСПІШНА", "C10"); b.step("після збою", "УСПІШНА", "C11")
+    b.step("X-звіт", "Audit", "C14"); b.step("X-звіт іншого мерчанта", "мерчант 1", "C14", "-Merchant", 1)
+    b.step("звірка", "Verify", "C16")
+
+
+def read_ssi(b, step="step 1500 1200"):
+    b.tell(step); b.step("читання", "Мерчант", "A1", "-Ip", "127.0.0.1", "-Port", b.port)
+
+
+def ssi_basic(b):
+    read_ssi(b)
+    b.step("швидкість", "збоїв 0", "A2"); b.step("простій", "розриву немає", "A3", "-MaxIdleSec", 2)
+    b.step("хибні запити", ["E05", "E02", "E03", "E01", "E08"], "A4"); b.step("останній результат", "GetLastResult", "A5")
+    b.step("стан", "status=S00", "A6"); b.step("після сну", "status=S00", "A8")
+    b.step("хибні оплати", ["E07", "E09", "E04"], "B1")
+
+
+def ssi_nocard(b):
+    read_ssi(b)
+    b.tell("cardtimeout"); b.tell("step 1500 1200"); b.step("без картки", "НЕ проведена", "B2")
+    b.tell("cancel"); b.tell("step 1500 1200"); b.step("скасування на терміналі", "НЕ проведена", "B4")
+    b.tell("approve"); b.tell("step 6000 1200")
+    for c in ("B3", "B5", "B6", "B7"): b.step("перервано", "НЕ проведена", c)
+
+
+def ssi_money(b):
+    read_ssi(b, "step 1500 1500")
+    b.step("оплата", "УСПІШНА", "C1"); b.step("повтор uid", "E22", "C2"); b.step("скасування", "УСПІШНА", "C3")
+    b.step("оплата, uid - GUID", "УСПІШНА", "C4"); b.step("повернення за RRN", "C5", "C5")
+    if [x for x in b.ledger().values() if x["case"] == "C4"][-1].get("compensated") is not True:
+        b.step("повернення за кодом авторизації", "УСПІШНА", "Refund", "-By", "auth")
+    b.tell("decline"); b.tell("step 1500 1200"); b.step("відмова банку", "ДОЛЯ операції", "C6")
+    for n, x in b.ledger().items():
+        if x["fate"] == "unknown": b.step("свідчення людини", "notpaid", "Witness", "-Op", n, "-Fate", "notpaid")
+
+
+def ssi_breaks(b):
+    read_ssi(b, "step 1500 2500")
+    b.step("розрив на старті", "УСПІШНА", "C7"); b.step("розрив після картки", "УСПІШНА", "C8")
+    b.step("аварія з кодом 9", "Аварія", "C9", code=9); b.step("нова оплата заблокована", "невідома", "C11", code=5)
+    b.step("доля після аварії", "УСПІШНА", "Recover")
+
+
+def ssi_rest(b):
+    read_ssi(b)
+    b.tell("nobank"); b.tell("step 1500 1200"); b.step("без інтернету", "НЕ проведена", "C10")
+    b.tell("approve"); b.tell("step 1500 1200"); b.step("після збою", "УСПІШНА", "C11"); b.step("вимкнення", "УСПІШНА", "C15")
+    b.step("старі операції", "uid операції", "C12"); b.step("Echo", "Echo", "C13")
+    b.step("X-звіт", "XReport", "C14"); b.step("Z-звіт", "ZReport", "C16")
+
+
+# Частини незалежні: у кожної свій емулятор і своя тека, тож ідуть одночасно.
+PARTS = {"privat": (privat_basic, privat_fate, privat_breaks, privat_rest),
+         "ssi": (ssi_basic, ssi_nocard, ssi_money, ssi_breaks, ssi_rest)}
+
+
+def run_part(part, kit, exe, tmp):
+    d = pathlib.Path(tmp) / part.__name__; d.mkdir()
+    b = Bench(kit, exe, d)
+    try:
+        part(b); b.refund_all()
+        if part is privat_basic: b.step("чеки всіх операцій", "Refund", "C13")
+        b.record()
+    except Exception as e: check(part.__name__, False, repr(e))
+    finally: b.close()
+
+
+def pinned(kit):
+    """Сценарій називає SHA-256 скрипта: агент на місці звіряє саме його."""
+    d = HERE / ("%s-field-test" % kit)
+    real = hashlib.sha256((d / ("%s-test.ps1" % kit)).read_bytes()).hexdigest().upper()
+    check("SHA-256 скрипта в сценарії правильний", re.findall(r"`([0-9A-F]{64})`", (d / ("%s-test-agent.md" % kit)).read_text(encoding="utf-8")) == [real], real)
+
+
+if __name__ == "__main__":
+    for s in (sys.stdout, sys.stderr): s.reconfigure(encoding="utf-8")
+    kit, exe = sys.argv[1], str(pathlib.Path(sys.argv[2]).resolve())
+    pinned(kit)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        if "--keep" in sys.argv: tmp = tempfile.mkdtemp(); print("Запис прогону:", tmp, flush=True)
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            list(pool.map(lambda part: run_part(part, kit, exe, tmp), PARTS[kit]))
+    print("ЗБОЇВ:", fails)
+    sys.exit(bool(fails))

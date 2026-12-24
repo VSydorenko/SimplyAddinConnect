@@ -5,10 +5,14 @@
 Сирий запис у репозиторій не входить. Правило - ПЕРЕЛІК ДОЗВОЛЕНОГО: лише події tx/rx і ключі з ALLOW;
 усе інше відкидається. Значення, що ідентифікують клієнта, замінюються нейтральними, однаковими в усіх файлах.
 Наприкінці вивід перевіряється на приватні значення; збіг - нічого не записується.
+Заміни, кадр і пошук приватних значень - спільне ядро scripts/live_run (очищений прогін цілком - live-*/run.jsonl).
 """
 import glob, json, os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "..", "scripts"))
+from live_run.core import Names, dump, find_tokens
+from live_run.rules_ssi import frame
 SCENARIOS = {  # крок польового запису -> файл фікстури
     "001": "read_only", "003": "idle_close", "004": "bad_requests", "008": "purchase_rejected", "009": "card_timeout",
     "010": "interrupt", "011": "cancel_on_terminal", "012": "busy", "013": "drop_waiting_card", "016": "purchase_ok",
@@ -29,29 +33,15 @@ ALLOW = {
 TOP = ["method", "error", "errorCode", "errorDescription", "status", "params"]
 TXN = "date time originalTrnName transactionResult responseCode transAmount authCode rrn invoiceNum transactionEcrUid merchantId pan posEntryMode".split()
 
-seen = {}
-
-
-def neutral(kind, v, fmt):
-    if not v or v == "*":
-        return v
-    d = seen.setdefault(kind, {})
-    return d.setdefault(v, fmt % (len(d) + 1))
+KIND = {"merchantId": "mer", "terminalId": "term", "rrn": "rrn", "authCode": "auth", "invoiceNum": "inv", "transactionUid": "uid",
+        "transactionEcrUid": "uid", "pan": "pan", "terminalSerialNumber": "sn"}
+names = Names({"mer": "MERCHANT%07d", "term": "TERM%04d", "rrn": "9000000000%02d", "auth": "A000%02d", "inv": "0001%02d",
+               "uid": lambda v: "00000000-0000-4000-8000-0000000000%02d" if len(v) == 36 else "uid-%012d",
+               "pan": "400000******%04d", "sn": "SN%08d"})
 
 
 def value(k, v):
-    if not isinstance(v, str):
-        return v
-    if k == "merchantId": return neutral("mer", v, "MERCHANT%07d")
-    if k == "terminalId": return neutral("term", v, "TERM%04d")
-    if k == "rrn": return neutral("rrn", v, "9000000000%02d")
-    if k == "authCode": return neutral("auth", v, "A000%02d")
-    if k == "invoiceNum": return neutral("inv", v, "0001%02d")
-    if k in ("transactionUid", "transactionEcrUid"):
-        return neutral("uid", v, "00000000-0000-4000-8000-0000000000%02d" if len(v) == 36 else "uid-%012d")
-    if k == "pan": return neutral("pan", v, "400000******%04d")
-    if k == "terminalSerialNumber": return neutral("sn", v, "SN%08d")
-    return v
+    return names.get(v, KIND[k]) if isinstance(v, str) and k in KIND else v
 
 
 def pick(d, keys):
@@ -74,7 +64,7 @@ def receipt(text):
         for f in ("text", "data"):
             if f in it and it["type"] == "TextItem":
                 s = NAMES.get(info, it[f])
-                for kind in seen.values():                # номери вже замінено в результаті тієї ж операції
+                for kind in names.map.values():                # номери вже замінено в результаті тієї ж операції
                     for a, b in kind.items():
                         s = s.replace(a, b)
                 it[f] = s
@@ -93,15 +83,6 @@ def params(label, p):
     return r
 
 
-def frame(data):
-    x = 0
-    for b in data: x ^= b
-    return (b"\x02\x66\x01" + len(data).to_bytes(2, "big") + data + bytes([x])).hex()
-
-
-def dump(o): return json.dumps(o, ensure_ascii=False, separators=(",", ":"))
-
-
 def convert(path):
     steps, req = [], None
     for line in open(path, encoding="utf-8"):
@@ -116,7 +97,7 @@ def convert(path):
                 if "params" in q: q["params"] = {k: value(k, v) for k, v in q["params"].items()}
                 s["json"] = q
                 # Кадр без приватних значень лишається байт у байт: для хибних запитів це і є предмет сценарію.
-                s["hex"] = e["hex"] if dump(q) == same else frame(dump(q).encode())
+                s["hex"] = e["hex"] if dump(q) == same else frame(dump(q).encode()).hex()
             except ValueError:
                 s["hex"] = e["hex"]
             req = s; steps.append(s)
@@ -128,8 +109,8 @@ def convert(path):
             verbatim = dump(r) == e["body"]
             s = {"ev": "rx", "t": e["t"], "verbatim": verbatim, "json": r}
             data = dump(r).encode()
-            if verbatim: assert frame(data)[-2:] == e["lrc"], path      # LRC, порахований ТЕРМІНАЛОМ
-            if len(data) < 1500: s["hex"] = frame(data)
+            if verbatim: assert frame(data).hex()[-2:] == e["lrc"], path      # LRC, порахований ТЕРМІНАЛОМ
+            if len(data) < 1500: s["hex"] = frame(data).hex()
             prev = [x for x in steps[-4:] if x["ev"] == "rx"]
             if b["method"] == "GetStatus" and prev and prev[-1].get("json") == r and steps[-2]["ev"] == "rx":
                 steps.pop(); prev[-1]["repeat"] = prev[-1].get("repeat", 1) + 1; continue
@@ -154,7 +135,7 @@ def main(src, private):
     def leaks(text):
         # Маска PAN і номер можуть стояти і в тексті, і в hex-кадрі.
         plain = text + "".join(bytes.fromhex(h).decode("utf-8", "replace") for h in re.findall(r'"hex":"([0-9a-f]+)"', text))
-        return [t for t in tokens if (re.search(r"(?<!\d)%s(?!\d)" % re.escape(t), plain) if t.isdigit() else t in plain)]
+        return find_tokens(tokens, plain)
     assert leaks('{"hex":"%s"}' % tokens[-1].encode().hex()) == [tokens[-1]] or tokens[-1] in leaks(tokens[-1]), "перевірка витоку не працює"
     bad = {n: len(leaks(t)) for n, t in out.items() if leaks(t)}
     if bad: sys.exit("ВИТІК, нічого не записано: %s" % bad)
