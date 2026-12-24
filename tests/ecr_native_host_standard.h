@@ -233,15 +233,17 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
     const char* const declined =
         R"({"method":"Withdrawal","params":{"responseCode":"0005"},"error":true,"errorDescription":"Declined"})";
     const struct {
-        const char* what; BpoDevice::Kind kind; const char* amount; const char* withdrawal;
-        long number; const char* verdict; const char* operation;
+        const char* what; BpoDevice::Kind kind; const char* code; const char* amount; const char* withdrawal;
+        long number; const char* verdict; const char* operation; const char* text; const char* cancelCode;
     } rows[] = {
-        { "менша сума", BpoDevice::Pay, "60.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale" },
-        { "більша сума", BpoDevice::Pay, "200.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale" },
-        { "скасування відхилено", BpoDevice::Pay, "60.00", declined, 23, "review", "sale" },
-        { "повернення на іншу суму", BpoDevice::Refund, "200.00", declined, 23, "review", "refund" },
-        { "скасування поверненням на іншу суму", BpoDevice::Void, "60.00", declined, 23, "review", "void" },
-        { "скасування поверненням", BpoDevice::Void, "100.50", declined, 0, "approved", "void" },
+        { "менша сума", BpoDevice::Pay, "0000", "60.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale", "на 60.00 замість 100.50", "OK" },
+        { "більша сума", BpoDevice::Pay, "0000", "200.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale", "на 200.00 замість 100.50", "OK" },
+        { "0010, суму не розібрано", BpoDevice::Pay, "0010", "3000", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
+          "на нерозпізнану суму («3000») замість 100.50", "OK" },
+        { "скасування відхилено", BpoDevice::Pay, "0000", "60.00", declined, 23, "review", "sale", "на 60.00 замість 100.50", "BANK_DECLINED" },
+        { "повернення на іншу суму", BpoDevice::Refund, "0000", "200.00", declined, 23, "review", "refund", "Повернено 200.00 замість 100.50", nullptr },
+        { "скасування поверненням на іншу суму", BpoDevice::Void, "0000", "60.00", declined, 23, "review", "void", "Повернено 60.00 замість 100.50", nullptr },
+        { "скасування поверненням", BpoDevice::Void, "0000", "100.50", declined, 0, "approved", "void", "", nullptr },
     };
     int n = 0;
     for (const auto& row : rows) {
@@ -249,7 +251,7 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         const bool sale = row.kind == BpoDevice::Pay;
         {
             std::lock_guard<std::mutex> lk(t.m);
-            (sale ? t.purchase : t.refund) = PrivatTerminal::Answer("0000", row.amount, "555000888", "94", sale ? "Purchase" : "Refund");
+            (sale ? t.purchase : t.refund) = PrivatTerminal::Answer(row.code, row.amount, "555000888", "94", sale ? "Purchase" : "Refund");
             t.withdrawal = row.withdrawal;
             t.cancelledInvoice.clear();
         }
@@ -270,9 +272,10 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         check(t.withdrawals == before + (sale ? 1 : 0) && t.cancelledInvoice == (sale ? "94" : ""),
               std::string(row.what) + ": Withdrawal " + (sale ? "рівно один, за чеком оплати" : "немає"));
         if (row.number != 0)
-            check(text.find(row.amount) != std::string::npos && text.find("100.50") != std::string::npos
-                      && text.find("лише") == std::string::npos && Str(error, "approvedAmount") == row.amount
-                      && Str(error, "requestedAmount") == "100.50" && Str(error, "deviceCode") == "0000",
+            check(text.find(row.text) != std::string::npos && text.find("лише") == std::string::npos
+                      && Str(error, "approvedAmount") == row.amount && Str(error, "requestedAmount") == "100.50"
+                      && Str(error, "deviceCode") == row.code
+                      && Str(s["diagnostic"], "cancelCode") == (row.cancelCode ? row.cancelCode : "<немає>"),
                   std::string(row.what) + ": обидві суми в тексті й машинних полях: " + text);
     }
 }
@@ -383,12 +386,15 @@ static void TestSsiHeldByApproved(GetClassObjectPtr create, DestroyObjectPtr des
           "її підсумок - rejected, previous - перша, approved: " + s.dump());
 }
 
-/// Сценарій 5. Автоскасування лишило долю невідомою; далі термінал його підтверджує або відхиляє. Обрив - справжня хвилина.
-static void TestSsiReversalUnknown(GetClassObjectPtr create, DestroyObjectPtr destroy, bool reversed) {
-    const auto check = [&](bool ok, const std::string& what) {
-        CHECK(ok, (std::string("L3-std-reversal, ") + (reversed ? "підтверджено: " : "відхилено: ") + what).c_str());
-    };
+/// Сценарій 5. Автоскасування лишило долю невідомою (обрив - справжня хвилина), далі термінал називає його результат.
+/// Долю тут з'ясовує гейт: наступної оплати, а для чужого RRN - звірки.
+static void TestSsiReversalUnknown(GetClassObjectPtr create, DestroyObjectPtr destroy, SsiTerminalEmulator::Outcome reversal) {
     using Outcome = SsiTerminalEmulator::Outcome;
+    const bool reversed = reversal == Outcome::Approve;
+    const bool report = reversal == Outcome::WrongRrn;
+    const auto check = [&](bool ok, const std::string& what) {
+        CHECK(ok, (std::string("L3-std-reversal, ") + (reversed ? "підтверджено: " : report ? "інший RRN: " : "відхилено: ") + what).c_str());
+    };
     SsiTerminalEmulator emu;
     check(emu.Start(), "емулятор стартував");
     emu.SetStepMs(100, 1500);
@@ -397,26 +403,44 @@ static void TestSsiReversalUnknown(GetClassObjectPtr create, DestroyObjectPtr de
     check(device->Created() && device->Connect(), "Подключить");
     if (!device->Created()) return;
     BpoDevice& d = *device;
+    std::string text;
+    const std::string charged = "Попередню оплату проведено на 4.50 замість 9.00, ";
+    const std::string notDone = report ? "Звірку не виконано" : "Нову команду не виконано";
+    const auto held = [&](const std::string& id) {   // true - відповідь гейта
+        const bool ok = report ? d.Call(L"CardDayTotals", { d.Id(), "" }) : PayAs(d, id, 9.00);
+        return !ok && d.Error(&text) == 17;
+    };
 
     std::thread cut([&] {
         // Наслідок команди емулятор бере на її старті: оплата вже часткова, скасування дістане новий.
         WaitFor(10000, [&] { return emu.Count("Purchase") == 1; });
-        emu.SetOutcome(reversed ? Outcome::Approve : Outcome::Decline);
+        emu.SetOutcome(reversal);
         WaitFor(20000, [&] { return emu.Count("Void") == 1 && emu.Status() == "S04"; });
         emu.SetOnline(false);
     });
     const bool paid = PayAs(d, "sale", 9.00);
     cut.join();
     check(!paid && d.Error() == 24 && emu.Count("Void") == 1, "обрив на автоскасуванні -> 24");
-    check(!PayAs(d, "next", 9.00) && d.Error() == 17, "нова оплата -> 17");
-    json s = Summary(d, "next");
-    json previous = s.value("previous", json());
-    check(Str(s, "verdict") == "rejected" && Str(previous, "requestId") == "sale" && Str(previous, "verdict") == "pending"
-              && Str(previous, "operation") == "sale" && previous.value("requestedAmount", json()) == 9.00,
-          "previous - оплата, а не її приховане скасування; pending: " + s.dump());
+    const bool pending = held("next");
+    check(pending && text == charged + "результат скасування ще з'ясовується. " + notDone + ", НЕ повторюйте оплату карткою",
+          "гейт, доля невідома -> 17 про оплату: " + text);
+    json s;
+    if (!report) {
+        s = Summary(d, "next");
+        const json previous = s.value("previous", json());
+        check(Str(s, "verdict") == "rejected" && Str(previous, "requestId") == "sale" && Str(previous, "verdict") == "pending"
+                  && Str(previous, "operation") == "sale" && previous.value("requestedAmount", json()) == 9.00
+                  && Str(previous["diagnostic"], "reason") == "DISCONNECTED" && Str(previous["diagnostic"], "cancelCode") == "UNKNOWN_OUTCOME",
+              "previous - оплата, а не її приховане скасування; pending: " + s.dump());
+    }
 
     emu.SetOnline(true);
-    check(WaitFor(30000, [&] { s = Summary(d, "sale"); return Str(s, "verdict") != "pending"; }), "долю скасування з'ясовано");
+    const bool settled = WaitFor(30000, [&] { return !held("later") || text.find("ще з'ясовується") == std::string::npos; });
+    const std::string expected = reversed ? "її скасовано. " + notDone + ", повторіть команду"
+        : "скасування не підтверджено (чек 000102). " + notDone + ". Розберіть попередню операцію вручну, НЕ повторюйте оплату карткою";
+    check(settled && text == charged + expected && emu.Count("Purchase") == 1 && emu.Count("ZReport") == 0,
+          "гейт, долю з'ясовано -> 17 про оплату: " + text);
+    s = Summary(d, "sale");
     if (reversed)
         check(Str(s, "verdict") == "rejected" && Empty(s) && s["requestedAmount"] == 9.00
                   && Str(s, "description").find("4.50 замість 9.00") != std::string::npos,
@@ -425,11 +449,30 @@ static void TestSsiReversalUnknown(GetClassObjectPtr create, DestroyObjectPtr de
         check(Str(s, "verdict") == "review" && !s.value("cashierMayConfirm", true) && s["amount"] == 4.50 && !Str(s, "rrn").empty()
                   && Str(s, "description").find("НЕ повторюйте") != std::string::npos,
               "оплата - review, вирішує оператор, поля оплати: " + s.dump());
-    std::string text;
     const bool repeated = PayAs(d, "sale", 9.00);
     const long number = d.Error(&text);
     check(!repeated && number == 17 && text.find(kRepeatText) != std::string::npos && emu.Count("Purchase") == 1,
           "повтор ідентифікатора оплати на дріт не йде: " + text);
+}
+
+/// Термінал скасував не ту операцію: це не 22, хоч скасування й успішне.
+static void TestSsiReversalWrongRrn(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-wrongrrn: " + what).c_str()); };
+    SsiTerminalEmulator emu;
+    check(emu.Start(), "емулятор стартував");
+    emu.SetOutcome(SsiTerminalEmulator::Outcome::Partial);
+    const auto device = SsiDevice(create, destroy, 3004, emu.Port());
+    check(device->Created() && device->Connect(), "Подключить");
+    if (!device->Created()) return;
+    std::thread change([&] {
+        WaitFor(10000, [&] { return emu.Count("Purchase") == 1; });
+        emu.SetOutcome(SsiTerminalEmulator::Outcome::WrongRrn);
+    });
+    const bool paid = PayAs(*device, "sale", 9.00);
+    change.join();
+    const json s = Summary(*device, "sale");
+    check(!paid && device->Error() == 24 && emu.Count("Void") == 1 && Str(s, "verdict") == "review" && s["amount"] == 4.50,
+          "автоскасування з іншим RRN -> 24, review: " + s.dump());
 }
 
 static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
@@ -443,7 +486,9 @@ static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     all.emplace_back([=] { TestPrivatOneEntry(create, destroy); });
     all.emplace_back([=] { TestPrivatOtherAmount(create, destroy); });
     all.emplace_back([=] { TestSsiHeldByApproved(create, destroy); });
-    for (const bool reversed : { true, false })
-        all.emplace_back([=] { TestSsiReversalUnknown(create, destroy, reversed); });
+    using Outcome = SsiTerminalEmulator::Outcome;
+    for (const Outcome reversal : { Outcome::Approve, Outcome::Decline, Outcome::WrongRrn })
+        all.emplace_back([=] { TestSsiReversalUnknown(create, destroy, reversal); });
+    all.emplace_back([=] { TestSsiReversalWrongRrn(create, destroy); });
     for (auto& thread : all) thread.join();
 }

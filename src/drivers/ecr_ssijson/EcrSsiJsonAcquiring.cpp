@@ -182,8 +182,9 @@ AcquiringReply EcrSsiJsonAcquiring::Refund(double amount, const OriginalRef& ori
 AcquiringReply EcrSsiJsonAcquiring::Void(double amount, const OriginalRef& orig) {
     return Guarded("Void", [&] { return drv_.Void(amount, Trim(orig)); });
 }
-AcquiringReply EcrSsiJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber) {
-    return Guarded("CancelByReceipt", [&] { return drv_.CancelByReceipt(Trim(invoiceNumber)); });
+AcquiringReply EcrSsiJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) {
+    // rrn - слова термінала, порівняють його з ними ж: не обрізаємо.
+    return Guarded("CancelByReceipt", [&] { return drv_.CancelByReceipt(Trim(invoiceNumber), rrn); });
 }
 AcquiringReply EcrSsiJsonAcquiring::DayTotals() {
     return Guarded("DayTotals", [&] { return drv_.DayTotals(); });

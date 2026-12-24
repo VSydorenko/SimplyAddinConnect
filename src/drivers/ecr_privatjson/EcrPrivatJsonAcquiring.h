@@ -35,7 +35,7 @@ public:
     AcquiringReply Purchase(double amount) override;
     /// На дріт іде лише orig.rrn. Порожній теж: протокол §5.2 його обов'язковим не називає.
     AcquiringReply Refund(double amount, const OriginalRef& orig) override;
-    AcquiringReply CancelByReceipt(const std::string& invoiceNumber) override;   ///< -> Withdrawal драйвера
+    AcquiringReply CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) override;   ///< -> Withdrawal драйвера
     AcquiringReply DayTotals() override;
     ResultEnvelope Audit() override;
     // Void/EmergencyVoid НЕ перевизначені: власних операцій протокол не має,

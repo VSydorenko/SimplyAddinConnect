@@ -135,19 +135,26 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
     if (invoice.empty()) {
         cancel = ResultEnvelope::Fail("BAD_INPUT", "Термінал не повернув номера чека оплати");
     } else {
-        try { cancel = Driver().CancelByReceipt(invoice); }
+        try { cancel = Driver().CancelByReceipt(invoice, PayloadStr(payment, "rrn")); }
         catch (const std::exception& e) {
             // Виняток міг вилетіти вже після дроту - доля скасування невідома (рядок 24).
             cancel = ResultEnvelope::Fail("EXCEPTION", e.what());
         }
         memory_.Observe(cancel);
     }
+    // Чим скінчилось скасування: у підсумок оплати за всіх чисел 22-24.
+    const auto note = [&cancel](AcquiringReply& reply) {
+        reply.judgement.diagnostic["cancelCode"] = cancel.code;
+        const std::string reason = AcquiringOutcomeReason(cancel);
+        if (!reason.empty()) reply.judgement.diagnostic["reason"] = reason;
+    };
 
     if (cancel.ok && cancel.code == "OK") {
         AcquiringReply reply = Composed(payment, PartialEnvelope("PARTIAL_REVERSED",
             what + ", операцію скасовано. Оберіть інший спосіб оплати", payment, amount, cancel.code));
         AcquiringSettleReversal(reply.judgement, AcquiringVerdict::Approved);
         reply.judgement.description = reply.description;
+        note(reply);
         return reply;
     }
 
@@ -162,7 +169,9 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
         const std::string text = what + ", скасувати не вдалося (чек " + invoice + ", код " + why
             + "). Розберіть операцію вручну, НЕ повторюйте оплату карткою";
         REPORT_ERROR(text);
-        return Composed(payment, PartialEnvelope("PARTIAL_NOT_REVERSED", text, payment, amount, cancel.code));
+        AcquiringReply reply = Composed(payment, PartialEnvelope("PARTIAL_NOT_REVERSED", text, payment, amount, cancel.code));
+        note(reply);
+        return reply;
     }
 
     // Рядок 24: відповіді немає або вона не виключає, що скасування пройшло.
@@ -176,6 +185,7 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
         reply.generation = cancel.generation;
         AcquiringSettleReversal(reply.judgement, cancel.judgement.verdict);
     }
+    note(reply);
     return reply;
 }
 
@@ -269,6 +279,7 @@ bool AcquiringFacadeBase::RunPayment(const PaymentCommand& command, const FillOu
     }
 
     memory_.Observe(reply);
+    ExplainHeldReversal(reply, "Нову команду не виконано", "повторіть команду");
     // Лише відмова самого класу, після гейта: повтор, зупинений раніше, про першу операцію нічого не каже.
     if (repeated && reply.marks.repeatRefused) known->repeatRefusal = reply.description;
     if (!ConcludePayment(command, reply, record)) return false;
@@ -323,6 +334,10 @@ bool AcquiringFacadeBase::ConcludePayment(const PaymentCommand& command, const A
             if (judgement.verdict == AcquiringVerdict::Review)
                 judgement.description += (judgement.description.empty() ? "" : "; ") + std::string(kOperatorAdvice);
         }
+        if (judgement.reversal == AcquiringReversal::Pending) {
+            record->reversalAmounts = AcquiringAmountsText(judgement);
+            record->reversalInvoice = judgement.invoiceNumber;
+        }
         record->judgement = std::move(judgement);
         record->number = LastErrorCode();
         const std::string category = CodeName(record->number);
@@ -336,6 +351,21 @@ bool AcquiringFacadeBase::ConcludePayment(const PaymentCommand& command, const A
         memory_.Close(record);
     }
     return done;
+}
+
+void AcquiringFacadeBase::ExplainHeldReversal(AcquiringReply& reply, const char* notDone, const char* retry) const {
+    if (!reply.marks.heldByGate) return;
+    const AcquiringMemory::Ptr payment = memory_.HolderOf(reply);
+    if (payment->reversalAmounts.empty()) return;
+    std::string text = "Попередню оплату проведено на " + payment->reversalAmounts;
+    if (payment->judgement.verdict == AcquiringVerdict::Pending)
+        text += std::string(", результат скасування ще з'ясовується. ") + notDone + ", НЕ повторюйте оплату карткою";
+    else if (payment->judgement.reversal == AcquiringReversal::Done)
+        text += std::string(", її скасовано. ") + notDone + ", " + retry;
+    else
+        text += ", скасування не підтверджено (чек " + payment->reversalInvoice + "). " + notDone
+            + ". Розберіть попередню операцію вручну, НЕ повторюйте оплату карткою";
+    reply.description = std::move(text);
 }
 
 AcquiringReply AcquiringFacadeBase::RefusedByLastError() const {
@@ -443,6 +473,7 @@ AcquiringReply AcquiringFacadeBase::RunDayTotals() {
     try {
         AcquiringReply env = Driver().DayTotals();
         memory_.Observe(env);
+        ExplainHeldReversal(env, "Звірку не виконано", "повторіть звірку");
         if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
         return env;
     }

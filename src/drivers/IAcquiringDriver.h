@@ -128,8 +128,10 @@ public:
     }
     /// Скасування операції за номером чека термінала (invoiceNumber). Потрібне фасаду, щоб
     /// скасувати часткове схвалення: протокол ПриватБанку вимагає для цього саме такий метод.
-    virtual AcquiringReply CancelByReceipt(const std::string& invoiceNumber) {
-        (void)invoiceNumber; return AcquiringUnsupported("Скасування за чеком");
+    /// rrn - скасовуваної операції, як його назвав термінал; порожній - не назвав. Протокол, що називає RRN у відповіді на
+    /// скасування, звіряє його: скасувати термінал міг не ту операцію.
+    virtual AcquiringReply CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) {
+        (void)invoiceNumber; (void)rrn; return AcquiringUnsupported("Скасування за чеком");
     }
     virtual AcquiringReply DayTotals()     { return AcquiringUnsupported("Підсумки дня по картах"); }
     virtual ResultEnvelope Audit()         { return AcquiringUnsupported("X-звіт"); }

@@ -1355,7 +1355,7 @@ static void TestPartial() {
 
     rig.emulator.SetOutcome(Outcome::Approve);
     rig.driver.SetRequestId("stale", false);
-    const ResultEnvelope cancelled = rig.driver.CancelByReceipt(part.payload["invoiceNumber"]);
+    const ResultEnvelope cancelled = rig.driver.CancelByReceipt(part.payload["invoiceNumber"], part.payload["rrn"]);
     const Json sent = rig.LastParams("Void");
     CHECK(cancelled.ok && sent.value("invoiceNum", "") == part.payload["invoiceNumber"]
           && sent.value("transactionUid", "").size() == 36, "О27: автоскасування проходить гейт, номер згенеровано");
@@ -1364,7 +1364,7 @@ static void TestPartial() {
     const ResultEnvelope again = rig.driver.Purchase(2.0);
     rig.driver.SetRequestId("stale", false);
     const ResultEnvelope lost = rig.BreakAndClose("Void", "S04",
-        [&] { return rig.driver.CancelByReceipt(again.payload["invoiceNumber"]); });
+        [&] { return rig.driver.CancelByReceipt(again.payload["invoiceNumber"], again.payload["rrn"]); });
     const nlohmann::json intent = OutcomeOf(lost).value("intent", nlohmann::json::object());
     CHECK(IsPending(lost, "STOPPED") && intent["method"] == "Void" && intent["requestId"] == ""
           && intent["invoiceNumber"] == again.payload["invoiceNumber"], "О27: невідома доля автоскасування - «очікує»");

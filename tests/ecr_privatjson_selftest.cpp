@@ -1676,7 +1676,7 @@ public:
         return ResultEnvelope::Ok({ { "rrn", "R-1" } });
     }
     AcquiringReply Purchase(double) override { return s_->command(); }
-    AcquiringReply CancelByReceipt(const std::string&) override { return s_->reversal(); }
+    AcquiringReply CancelByReceipt(const std::string&, const std::string&) override { return s_->reversal(); }
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t) override { ++s_->inquiries; return std::nullopt; }
     void SetRequestId(const std::string& id, bool repeated) override { if (!id.empty()) s_->repeated = repeated; }
 private:

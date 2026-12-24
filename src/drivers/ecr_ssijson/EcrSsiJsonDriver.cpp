@@ -212,9 +212,10 @@ AcquiringReply EcrSsiJsonDriver::Void(double amount, const OriginalRef& orig) {
     return op_.Run(MakeIntent("Void", amount, orig));
 }
 
-AcquiringReply EcrSsiJsonDriver::CancelByReceipt(const std::string& invoiceNumber) {
+AcquiringReply EcrSsiJsonDriver::CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) {
     OriginalRef orig;
     orig.invoiceNumber = invoiceNumber;
+    orig.rrn = rrn;   // на дріт не йде: ним звіряють, яку операцію скасував термінал
     AcquiringIntent intent = MakeIntent("Void", 0.0, orig);
     intent.fields["transactionUid"] = NewUid();   // готовий номер каже Perform не брати ідентифікатора каси
     return op_.Run(std::move(intent));

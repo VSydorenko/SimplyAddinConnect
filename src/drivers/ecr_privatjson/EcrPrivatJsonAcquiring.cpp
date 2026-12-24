@@ -261,7 +261,7 @@ AcquiringReply EcrPrivatJsonAcquiring::Refund(double amount, const OriginalRef& 
     }
 }
 
-AcquiringReply EcrPrivatJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber) {
+AcquiringReply EcrPrivatJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber, const std::string&) {
     try { return drv_.Withdrawal(invoiceNumber); }
     catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка CancelByReceipt: ") + e.what());

@@ -14,7 +14,8 @@ std::string Money(long long kopecks) { return MoneyToString(static_cast<double>(
 }
 
 std::string AcquiringAmountsText(const AcquiringJudgement& judgement, const std::string& named) {
-    return (judgement.amount ? Money(*judgement.amount) : named.empty() ? std::string("не названу терміналом суму") : named)
+    return (judgement.amount ? Money(*judgement.amount) : named.empty() ? std::string("не названу терміналом суму")
+                                                             : "нерозпізнану суму («" + named + "»)")
         + " замість " + (judgement.requested ? Money(*judgement.requested) : std::string("запитаної"));
 }
 
