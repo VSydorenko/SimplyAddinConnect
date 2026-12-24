@@ -1794,7 +1794,7 @@ static RequestResult Frame(const std::string& rc, bool error, const std::string&
 }
 
 static void TestMapResultMatrix() {
-    // 1. rc 0 / порожній, error:false -> OK (bank / terminal); "00" == "0000"
+    // 1. rc 0 / порожній, error:false -> OK; "00" == "0000"
     auto r = EcrPrivatJsonDriver::MapResult(Frame("0000", false), "Purchase");
     CHECK(r.ok && r.code == "OK" && r.deviceCode == "0000", "MapResult р.1: 0000 -> OK");
     r = EcrPrivatJsonDriver::MapResult(Frame("00", false), "Purchase");
@@ -1824,7 +1824,7 @@ static void TestMapResultMatrix() {
     r = EcrPrivatJsonDriver::MapResult(Frame("0005", false), "Purchase");
     CHECK(!r.ok && r.code == "BANK_DECLINED" && r.payload.value("protocolViolation", false),
           "MapResult р.5б: 0005 + error:false -> !ok, BANK_DECLINED, protocolViolation:true");
-    // 6. rc нечисловий, error:false -> BAD_RESPONSE / component
+    // 6. rc нечисловий, error:false -> BAD_RESPONSE
     r = EcrPrivatJsonDriver::MapResult(Frame("ABCD", false), "Purchase");
     CHECK(!r.ok && r.code == "BAD_RESPONSE" && r.deviceCode.empty(),
           "MapResult р.6: нечисловий rc + error:false -> BAD_RESPONSE");
