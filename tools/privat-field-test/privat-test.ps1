@@ -61,25 +61,32 @@ function Hide-CardRuns([string]$s) {
             if (Test-Luhn ($m.Value -replace '\D', '')) { $script:maskHits += 'run'; $m.Value -replace '\d', '0' } else { $m.Value }
         })
 }
+# $cut - значення обірвано посередині: скільки цифр номера вже прийшло, невідомо, тож хвіст ховаємо цілком.
+function Hide-Value([string]$k, [string]$v, [bool]$cut) {
+    $n = $v
+    switch -Regex ($k) {
+        '^track\d?$' { $n = $v -replace '\d', '0' -creplace '[A-Za-z]', 'A'; break }
+        '^pan$' { if ($cut) { $n = $v.Substring(0, [Math]::Min(6, $v.Length)) + ($v.Substring([Math]::Min(6, $v.Length)) -replace '\d', '0') } elseif ($v.Length -gt 10) { $n = $v.Substring(0, 6) + ($v.Substring(6, $v.Length - 10) -replace '\d', '0') + $v.Substring($v.Length - 4) } else { $n = $v -replace '\d', '0' }; break }
+        '^(cardHolderName|pinBlock|otpCode|OTPpassword|phoneNumber)$' { $n = $v -replace '[^\s/*]', 'A'; break }
+        '^(card)?expir(y|e|ation)Date$' { $n = $v -replace '\d', '0'; break }
+        '^(merchant|merchantId|terminalId|rrn|rrnExt|invoiceNumber)$' { break }
+        default { $n = Hide-CardRuns $v; if ($cut) { $n = [regex]::Replace($n, '\d[\d -]*$', { param($m) $m.Value -replace '\d', '0' }) } }
+    }
+    if ($n -cne $v) { $script:maskHits += $k }
+    if ($k -match '^(track\d?|pan)$' -and $v -match '\d{12,}') { $script:exposed[$k] = $true }
+    return $n
+}
 function Hide-Card([string]$s, [bool]$clean) {
-    $script:maskHits = @()
-    $r = [regex]::Replace($s, '"([A-Za-z0-9_]+)"(\s*:\s*)"((?:[^"\\]|\\.)*)"', [System.Text.RegularExpressions.MatchEvaluator] {
-            param($m)
-            $k = $m.Groups[1].Value; $v = $m.Groups[3].Value; $n = $v
-            switch -Regex ($k) {
-                '^track\d?$' { $n = $v -replace '\d', '0' -creplace '[A-Za-z]', 'A'; break }
-                '^pan$' { if ($v.Length -gt 10) { $n = $v.Substring(0, 6) + ($v.Substring(6, $v.Length - 10) -replace '\d', '0') + $v.Substring($v.Length - 4) } else { $n = $v -replace '\d', '0' }; break }
-                '^(cardHolderName|pinBlock|otpCode|OTPpassword|phoneNumber)$' { $n = $v -replace '[^\s/*]', 'A'; break }
-                '^(card)?expir(y|e|ation)Date$' { $n = $v -replace '\d', '0'; break }
-                '^(merchant|merchantId|terminalId|rrn|rrnExt|invoiceNumber)$' { break }
-                default { $n = Hide-CardRuns $v }
-            }
-            if ($n -cne $v) { $script:maskHits += $k }
-            if ($k -match '^(track\d?|pan)$' -and $v -match '\d{12,}') { $script:exposed[$k] = $true }
-            '"' + $k + '"' + $m.Groups[2].Value + '"' + $n + '"'
+    $script:maskHits = @(); $pair = '"([A-Za-z0-9_]+)"(\s*:\s*)"((?:[^"\\]|\\.)*'
+    $r = [regex]::Replace($s, "$pair)`"", [System.Text.RegularExpressions.MatchEvaluator] {
+            param($m) '"' + $m.Groups[1].Value + '"' + $m.Groups[2].Value + '"' + (Hide-Value $m.Groups[1].Value $m.Groups[3].Value $false) + '"'
         })
-    if (-not $clean) { $r = Hide-CardRuns $r }
-    return $r
+    if ($clean) { return $r }
+    # Обірваний кадр: останнє значення без закритих лапок.
+    $r = [regex]::Replace($r, "$pair\\?)\z", [System.Text.RegularExpressions.MatchEvaluator] {
+            param($m) '"' + $m.Groups[1].Value + '"' + $m.Groups[2].Value + '"' + (Hide-Value $m.Groups[1].Value $m.Groups[3].Value $true)
+        })
+    return (Hide-CardRuns $r)
 }
 
 # ---- Кадр і з'єднання: JSON, у кінці 0x00 ------------------------------------
@@ -140,7 +147,7 @@ function Read-Msg($c, [int]$timeoutMs, [string]$label) {
             else { $part = New-Object byte[] $n; [Array]::Copy($tmp, $part, $n); $c.buf.AddRange($part); $c.chunks++; continue }
         }
         catch { $e = Get-NetError $_; if ($e -eq 'TimedOut') { continue }; $state = "error:$e" }
-        $rec = @{ label = $label; state = $state; bytes = $c.buf.Count }
+        $rec = @{ label = $label; state = $state; bytes = $c.buf.Count }; if ($c.buf.Count) { $rec.partial = Hide-Card ($utf8.GetString($c.buf.ToArray())) $false }
         Write-Rec 'rx' $rec; $c.ok = $false; $c.tcp.Close()
         return [pscustomobject]@{ state = $state; json = $null; ms = $clock.ElapsedMilliseconds - $t0 }
     }
@@ -184,7 +191,7 @@ function Invoke-Method([string]$method, $params, [hashtable]$plan = @{}, [int]$w
             if (-not (Send-Msg $c 'ServiceMessage' ([ordered]@{ msgType = 'getLastStatMsgCode' }))) { $r.state = 'lost'; return $r }
         }
     }
-    if (-not $r.state) { $r.state = 'timeout'; Write-Rec 'rx' @{ label = $method; state = 'timeout'; bytes = $c.buf.Count } }
+    if (-not $r.state) { $r.state = 'timeout'; $rec = @{ label = $method; state = 'timeout'; bytes = $c.buf.Count }; if ($c.buf.Count) { $rec.partial = Hide-Card ($utf8.GetString($c.buf.ToArray())) $false }; Write-Rec 'rx' $rec }
     if ($r.seen.Count) { Add-Answer 'Послідовність станів' ($r.seen -join ' -> ') }
     if ($plan.cut -and -not $r.cut) { Add-Answer 'Розрив' 'потрібний стан не впіймано, розриву НЕ було' }
     return $r

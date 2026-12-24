@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -201,6 +202,60 @@ def against_n950(b):
     if V: print(o)
 
 
+# ---- Обірваний кадр ---------------------------------------------------------
+CUT_PAN, CUT_NAME = "4539578763621486", "IVAN TESTENKO"
+CUTS = {"track2": '"track2":"%s=2609 %s/1188' % (CUT_PAN, CUT_NAME), "pan": '"pan":"' + CUT_PAN[:12], "ім'я": '"cardHolderName":"IVAN TESTE',
+        "чек": r'"receipt":"{\"x\":\"%s %s %s' % (CUT_PAN[:4], CUT_PAN[4:8], CUT_PAN[8:11])}
+
+
+def cut_frames(kit, tmp):
+    """Термінал-заглушка обриває відповідь посеред значення: на диску лишається кадр, але не дані картки."""
+    ask, case = {"privat": ("GetReceiptInfo", "A4"), "ssi": ("GetLastResult", "A5")}[kit]
+    cut = [None]
+
+    def serve(c):
+        buf = b""
+        with c:
+            while True:
+                d = c.recv(65536)
+                if not d: return
+                buf += d
+                if kit == "privat": buf = buf.lstrip(b"\0"); whole = b"\0" in buf
+                else: whole = len(buf) >= 5 and len(buf) >= 6 + int.from_bytes(buf[3:5], "big")
+                if not whole: continue
+                q = json.loads(buf.rstrip(b"\0") if kit == "privat" else buf[5:-1]); buf = b""
+                a = {"method": q["method"], "error": False, "errorDescription": "", "params": {"msgType": (q.get("params") or {}).get("msgType", "")}}
+                if q["method"] == "GetStatus": a["status"] = "S00"
+                body = json.dumps(a).encode()
+                broken = cut[0] and q["method"] == ask
+                if broken: body = ('{"method":"%s","error":false,"params":{"date":"01.01.2027",%s' % (ask, cut[0])).encode()
+                if kit == "privat": c.sendall(body + (b"" if broken else b"\0"))
+                else:
+                    x = 0
+                    for b in body: x ^= b
+                    c.sendall(b"\x02\x66\x01" + (len(body) + 50 * bool(broken)).to_bytes(2, "big") + body + (b"" if broken else bytes([x])))
+                if broken: return
+
+    def loop():
+        while True:
+            try: c, _ = srv.accept()
+            except OSError: return
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+
+    d = pathlib.Path(tmp) / "cut_frames"; d.mkdir()
+    with socket.socket() as srv:
+        srv.bind(("127.0.0.1", 0)); srv.listen(20); threading.Thread(target=loop, daemon=True).start()
+        b = Bench.__new__(Bench); b.ps1, b.dir = HERE / ("%s-field-test" % kit) / ("%s-test.ps1" % kit), d / "session"
+        b.run("A1", "-Ip", "127.0.0.1", "-Port", srv.getsockname()[1])
+        for name, text in CUTS.items():
+            cut[0] = text; b.run(case)
+        rows = [json.loads(x) for f in sorted(b.dir.glob("[0-9]*-%s.jsonl" % case)) for x in f.read_text(encoding="utf-8").splitlines()]
+        got = [x["partial"] for x in rows if x.get("partial")]
+        for (name, _), line in zip(CUTS.items(), got): check("обірваний кадр посеред «%s»: дані картки сховано" % name, not re.search(
+            r"IVAN|TESTE|2609|1188|%s|%s|%s" % (CUT_PAN[6:9], CUT_PAN[4:8], CUT_PAN[8:11]), re.sub(r'("pan":"\d{6})', '"pan":"', line)), line)
+        check("обірваний кадр лишився в записі", len(got) == len(CUTS), rows)
+
+
 # Частини незалежні: у кожної свій емулятор і своя тека, тож ідуть одночасно.
 PARTS = {"privat": (privat_basic, privat_fate, privat_breaks, privat_rest),
          "ssi": (ssi_basic, ssi_nocard, ssi_money, ssi_breaks, ssi_rest)}
@@ -232,6 +287,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         if "--keep" in sys.argv: tmp = tempfile.mkdtemp(); print("Запис прогону:", tmp, flush=True)
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            list(pool.map(lambda part: run_part(part, kit, exe, tmp), PARTS[kit]))
+            broken = pool.submit(cut_frames, kit, tmp)
+            list(pool.map(lambda part: run_part(part, kit, exe, tmp), PARTS[kit])); broken.result()
     print("ЗБОЇВ:", fails)
     sys.exit(bool(fails))

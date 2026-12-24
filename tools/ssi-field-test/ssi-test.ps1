@@ -61,25 +61,32 @@ function Hide-CardRuns([string]$s) {
             if (Test-Luhn ($m.Value -replace '\D', '')) { $script:maskHits += 'run'; $m.Value -replace '\d', '0' } else { $m.Value }
         })
 }
+# $cut - значення обірвано посередині: скільки цифр номера вже прийшло, невідомо, тож хвіст ховаємо цілком.
+function Hide-Value([string]$k, [string]$v, [bool]$cut) {
+    $n = $v
+    switch -Regex ($k) {
+        '^track\d?$' { $n = $v -replace '\d', '0' -creplace '[A-Za-z]', 'A'; break }
+        '^pan$' { if ($cut) { $n = $v.Substring(0, [Math]::Min(6, $v.Length)) + ($v.Substring([Math]::Min(6, $v.Length)) -replace '\d', '0') } elseif ($v.Length -gt 10) { $n = $v.Substring(0, 6) + ($v.Substring(6, $v.Length - 10) -replace '\d', '0') + $v.Substring($v.Length - 4) } else { $n = $v -replace '\d', '0' }; break }
+        '^(cardholderName|firstName|familyName|parValue|pinBlock|otpCode)$' { $n = $v -replace '[^\s/*]', 'A'; break }
+        '^expir(y|e)Date$' { $n = $v -replace '\d', '0'; break }
+        '^(merchantId|terminalId|rrn|transactionUid|bankProfileId|invoiceNum)$' { break }
+        default { $n = Hide-CardRuns $v; if ($cut) { $n = [regex]::Replace($n, '\d[\d -]*$', { param($m) $m.Value -replace '\d', '0' }) } }
+    }
+    if ($n -cne $v) { $script:maskHits += $k }
+    if ($k -match '^(track\d?|pan)$' -and $v -match '\d{12,}') { $script:exposed[$k] = $true }
+    return $n
+}
 function Hide-Card([string]$s, [bool]$clean) {
-    $script:maskHits = @()
-    $r = [regex]::Replace($s, '"([A-Za-z0-9_]+)"(\s*:\s*)"((?:[^"\\]|\\.)*)"', [System.Text.RegularExpressions.MatchEvaluator] {
-            param($m)
-            $k = $m.Groups[1].Value; $v = $m.Groups[3].Value; $n = $v
-            switch -Regex ($k) {
-                '^track\d?$' { $n = $v -replace '\d', '0'; break }
-                '^pan$' { if ($v.Length -gt 10) { $n = $v.Substring(0, 6) + ($v.Substring(6, $v.Length - 10) -replace '\d', '0') + $v.Substring($v.Length - 4) } else { $n = $v -replace '\d', '0' }; break }
-                '^(cardholderName|firstName|familyName|parValue|pinBlock|otpCode)$' { $n = $v -replace '[^\s/*]', 'A'; break }
-                '^expir(y|e)Date$' { $n = $v -replace '\d', '0'; break }
-                '^(merchantId|terminalId|rrn|transactionUid|bankProfileId|invoiceNum)$' { break }
-                default { $n = Hide-CardRuns $v }
-            }
-            if ($n -cne $v) { $script:maskHits += $k }
-            if ($k -match '^(track\d?|pan)$' -and $v -match '\d{12,}') { $script:exposed[$k] = $true }
-            '"' + $k + '"' + $m.Groups[2].Value + '"' + $n + '"'
+    $script:maskHits = @(); $pair = '"([A-Za-z0-9_]+)"(\s*:\s*)"((?:[^"\\]|\\.)*'
+    $r = [regex]::Replace($s, "$pair)`"", [System.Text.RegularExpressions.MatchEvaluator] {
+            param($m) '"' + $m.Groups[1].Value + '"' + $m.Groups[2].Value + '"' + (Hide-Value $m.Groups[1].Value $m.Groups[3].Value $false) + '"'
         })
-    if (-not $clean) { $r = Hide-CardRuns $r }
-    return $r
+    if ($clean) { return $r }
+    # Обірваний кадр: останнє значення без закритих лапок.
+    $r = [regex]::Replace($r, "$pair\\?)\z", [System.Text.RegularExpressions.MatchEvaluator] {
+            param($m) '"' + $m.Groups[1].Value + '"' + $m.Groups[2].Value + '"' + (Hide-Value $m.Groups[1].Value $m.Groups[3].Value $true)
+        })
+    return (Hide-CardRuns $r)
 }
 
 # ---- Кадр і з'єднання ------------------------------------------------------
@@ -289,7 +296,8 @@ function Read-Outcome([hashtable]$o, [string]$oldHash, [bool]$quiet) {
     if ($f -eq 'unknown' -and $quiet) { $f = 'notpaid'; Add-Answer 'Пояснення' 'ознак успіху немає, картку не прикладали' }
     $p = $src.json.params; $rec = @{ op = $o.op; fate = $f }
     if ($f -eq 'paid') { $rec.invoice = "$($p.invoiceNum)"; $rec.rrn = "$($p.rrn)"; $rec.auth = "$($p.authCode)" }
-    Set-Ledger $rec
+    $rec.terminal = $rec.fate
+    Set-Ledger $rec; if ($f -eq 'unknown') { $script:code = 5 }
     if ($f -eq 'paid' -and $o.target) { Set-Ledger @{ op = $o.target; compensated = $true } }
     Add-Answer "ДОЛЯ операції №$($o.op)" $(switch ($f) { 'paid' { 'УСПІШНА за ознаками термінала' } 'notpaid' { 'НЕ проведена' } default { 'НЕВІДОМА. Потрібні чек і виписка, далі -Case Witness' } })
     return $f
@@ -312,7 +320,7 @@ function Invoke-Op([string]$method, $params, [hashtable]$plan) {
         $a = Invoke-Raw $c $bytes $method; Add-Answer "Відповідь на $method" (Get-Brief $a)
         if ($a.json -and $a.json.error -eq $true) {
             $l = Ask 'GetLastResult'; Add-Answer 'Останній результат після відмови' $(if ($l.hash -eq $before.hash) { 'не змінився' } else { 'ЗМІНИВСЯ' })
-            Set-Ledger @{ op = $n; fate = 'rejected' }; return 'rejected'
+            Set-Ledger @{ op = $n; fate = 'rejected'; terminal = 'notpaid' }; return 'rejected'
         }
     }
     Start-Sleep -Milliseconds 500
@@ -343,7 +351,7 @@ $main = {
         Add-Answer "Відкритий порт 3000 або 2000 у мережах $($nets -join ', ')" $(if ($found) { $found -join ', ' } else { 'ніде' }); return
     }
     if ($Case -eq 'Status') {
-        foreach ($x in (Get-Ledger).Values) { Write-Host "  №$($x.op) $($x.case) $($x.method) доля=$($x.fate)$(if ($x.target) { " для №$($x.target)" })$(if ($x.compensated) { ' ГРОШІ ПОВЕРНУТО' }) чек=$($x.invoice) свідок=$($x.witness)" }
+        foreach ($x in (Get-Ledger).Values) { Write-Host "  №$($x.op) $($x.case) $($x.method) доля=$($x.fate)$(if ($x.target) { " для №$($x.target)" })$(if ($x.compensated) { ' ГРОШІ ПОВЕРНУТО' }) чек=$($x.invoice) свідок=$($x.witness)$(if ($x.conflict) { ' РОЗБІЖНІСТЬ' })" }
         $left = @((Get-Ledger).Values | Where-Object { $_.method -eq 'Purchase' -and $_.fate -eq 'paid' -and -not $_.compensated } | ForEach-Object { "№$($_.op)" })
         Add-Answer 'Оплати, які ще треба скасувати' $(if ($left) { $left -join ', ' } else { 'немає' })
         Add-Answer 'Операції з невідомою долею' "$(@(Get-Unknown).Count)"; return
@@ -352,8 +360,14 @@ $main = {
         $x = (Get-Ledger)["$Op"]; if (-not $x -or -not $Fate) { Stop-Run 7 'Потрібні -Op N і -Fate paid або notpaid. У -Note - що видно на чеку й у виписці.' }
         $r = @{ op = $Op; witness = $Fate; witnessNote = (Hide-CardRuns $Note) }
         if ($Invoice) { $r.invoice = $Invoice }; if ($Rrn) { $r.rrn = $Rrn }
-        if ($x.fate -eq 'unknown') { $r.fate = $Fate; if ($Fate -eq 'paid' -and $x.target) { Set-Ledger @{ op = $x.target; compensated = $true } } }
-        elseif (($x.fate -eq 'paid') -ne ($Fate -eq 'paid')) { $r.conflict = $true; Add-Answer 'РОЗБІЖНІСТЬ' "термінал: $($x.fate), людина: $Fate. Зупиніться й опишіть це у звіті." }
+        # terminal - що сказав сам термінал. Не згодні - рахуємо гірше: борг лишається чи повертається, доки обидва не згодні.
+        $t = if ($x.terminal) { "$($x.terminal)" } else { "$($x.fate)" -replace '^rejected$', 'notpaid' }
+        if ($t -eq 'unknown' -or $t -eq $Fate) { $r.conflict = $false; $back = ($Fate -eq 'paid'); if ($x.fate -ne 'rejected' -or $Fate -eq 'paid') { $r.fate = $Fate } }
+        else {
+            $r.conflict = $true; $back = $false; $r.fate = if ($x.target) { 'notpaid' } else { 'paid' }
+            Add-Answer 'РОЗБІЖНІСТЬ' "термінал: $t, людина: $Fate. Зупиніться й опишіть це у звіті."
+        }
+        if ($x.target) { Set-Ledger @{ op = $x.target; compensated = $back } }
         Set-Ledger $r; Add-Answer "Свідчення для №$Op" "$Fate $(Hide-CardRuns $Note)"; return
     }
     if ($Case -eq 'Pack') {
