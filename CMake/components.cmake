@@ -37,6 +37,7 @@ set(HEADER_FILES
     src/platform/JsonDepth.h
     src/platform/JournalFile.h
     src/platform/Journal.h
+    src/platform/HidingRules.h
     src/components/BpoFacadeBase.h
     src/drivers/IAcquiringDriver.h
     src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.h
@@ -63,6 +64,7 @@ set(SOURCE_FILES
     src/helpers/ServiceTools_Log.cpp
     src/platform/JournalFile.cpp
     src/platform/Journal.cpp
+    src/platform/HidingRules.cpp
     src/transport/Transport_COM.cpp
     src/transport/Transport_TCP.cpp
     src/transport/Transport_SpoolerRaw.cpp
@@ -132,7 +134,14 @@ add_library(helpers_component OBJECT
     src/platform/JournalFile.cpp
     src/platform/Journal.h
     src/platform/Journal.cpp
+    # Приховування даних журналу; XML розбирає pugixml, його ж бере драйвер принтера.
+    src/platform/HidingRules.h
+    src/platform/HidingRules.cpp
+    ${CMAKE_SOURCE_DIR}/extern/pugixml/src/pugixml.cpp
 )
+target_include_directories(helpers_component PRIVATE ${CMAKE_SOURCE_DIR}/extern/pugixml/src)
+# pugixml - чужий код: наш pch.h йому не підставляємо.
+set_source_files_properties(${CMAKE_SOURCE_DIR}/extern/pugixml/src/pugixml.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
 # add_library(ecrcommx_component OBJECT
 #     src/components/AddinECRCommX.h
@@ -303,7 +312,7 @@ add_dependencies(driver_ecr_ssijson_component base_component nlohmann_json wire_
 ## @var driver_label_printer_component
 ## @brief Драйвер принтера етикеток (ZPL): модель/одиниці, генератор ZPL (LabelZplGenerator),
 ##        растр GDI+ (LabelRaster), ^GF-енкодер (GfEncoder), штрихкоди (BarcodeZpl),
-##        XML-адаптер (LabelXml, pugixml вкомпільовано) і оркестратор (LabelPrinterDriver).
+##        XML-адаптер (LabelXml) і оркестратор (LabelPrinterDriver).
 ## @note Входить у фінальну DLL разом із label_facade_component (див. add_library(${TARGET} ...)).
 add_library(driver_label_printer_component OBJECT
     ${CMAKE_SOURCE_DIR}/src/drivers/label_printer/LabelModel.h
@@ -320,7 +329,6 @@ add_library(driver_label_printer_component OBJECT
     ${CMAKE_SOURCE_DIR}/src/drivers/label_printer/LabelPrinterDriver.h
     ${CMAKE_SOURCE_DIR}/src/drivers/label_printer/LabelXml.cpp
     ${CMAKE_SOURCE_DIR}/src/drivers/label_printer/LabelXml.h
-    ${CMAKE_SOURCE_DIR}/extern/pugixml/src/pugixml.cpp
 )
 set_target_properties(driver_label_printer_component PROPERTIES
     POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)

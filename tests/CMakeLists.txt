@@ -72,6 +72,31 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
+# hiding_selftest — L0.13-харнес приховування даних журналу (без 1С, без UAPKI).
+# Таблиці правил класів і протоколів - дані, тож лінкуються сюди без самих класів.
+# ---------------------------------------------------------------------------
+add_executable(hiding_selftest hiding_selftest.cpp
+    $<TARGET_OBJECTS:base_component>
+    $<TARGET_OBJECTS:helpers_component>
+)
+set_target_properties(hiding_selftest PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    OUTPUT_NAME "hiding_selftest${_TEST_ARCH_SUFFIX}"
+)
+target_include_directories(hiding_selftest PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src
+    ${NLOHMANN_JSON_INCLUDE_DIR}
+)
+target_compile_definitions(hiding_selftest PRIVATE _WINDOWS UNICODE _UNICODE
+    HIDING_CASES="${CMAKE_SOURCE_DIR}/tests/data/journal/hiding-cases.json"
+)
+if(MSVC)
+    target_compile_options(hiding_selftest PRIVATE /utf-8)
+endif()
+
+# ---------------------------------------------------------------------------
 # wire_selftest — L0.6-харнес device-facing ядра (framer/classifier/session).
 # Не залежить від UAPKI; лінкує wire_component+helpers+base напряму.
 # ---------------------------------------------------------------------------
