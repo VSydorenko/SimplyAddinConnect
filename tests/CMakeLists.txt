@@ -138,8 +138,8 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-# ecr_ssijson_selftest — кадрувальник/кодек/класифікатор/суми/чек SSI JSON на фікстурах
-# tests/data/ssi, зв'язок SsiLink на loopback і хід операції EcrSsiJsonDriver проти емулятора термінала (без UAPKI).
+# ecr_ssijson_selftest — кадрувальник/кодек/класифікатор/суми/чек SSI JSON на еталоні живого
+# прогону (tests/data/ssi/live-*), зв'язок SsiLink на loopback і хід операції EcrSsiJsonDriver проти емулятора термінала (без UAPKI).
 # ---------------------------------------------------------------------------
 add_executable(ecr_ssijson_selftest ecr_ssijson_selftest.cpp
     support/SsiTerminalEmulator.cpp
@@ -163,14 +163,14 @@ target_include_directories(ecr_ssijson_selftest PRIVATE
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(ecr_ssijson_selftest PRIVATE _WINDOWS UNICODE _UNICODE
-    SSI_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/ssi")
+    SSI_LIVE_RUN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/ssi/live-20261218")
 target_link_libraries(ecr_ssijson_selftest PRIVATE ws2_32)
 if(MSVC)
     target_compile_options(ecr_ssijson_selftest PRIVATE /utf-8)
 endif()
 
 # ---------------------------------------------------------------------------
-# Емулятор термінала SSI JSON (спека SSI §5.5): самотест проти фікстур tests/data/ssi і
+# Емулятор термінала SSI JSON (спека SSI §5.5): самотест проти еталона живого прогону і
 # консольний exe для ручних прогонів. Кадр свій - драйверні об'єкти свідомо НЕ лінкуються.
 # ---------------------------------------------------------------------------
 add_executable(ssi_emulator_selftest ssi_emulator_selftest.cpp support/SsiTerminalEmulator.cpp
@@ -188,7 +188,7 @@ foreach(_target ssi_emulator_selftest ssi_terminal_emulator)
     endif()
 endforeach()
 target_compile_definitions(ssi_emulator_selftest PRIVATE
-    SSI_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/ssi")
+    SSI_LIVE_RUN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/ssi/live-20261218")
 
 # ---------------------------------------------------------------------------
 # acquiring_operation_selftest — правила життєвого циклу фінансової операції на підставних

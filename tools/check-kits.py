@@ -4,7 +4,8 @@
     python tools/check-kits.py <privat|ssi> <exe емулятора> [-v] [--keep]
 
 Доводить: комплект проходить усі кроки, запобіжники тримають, запис придатний для anonymize-live-run.py.
-Не доводить поведінки справжнього термінала: емулятор відтворює наші припущення.
+Звіряє емулятор з еталоном живого прогону: різниця поза переліком KNOWN або новий пропуск у звірці - провал.
+Емулятор відтворює лише те, що є в еталоні; решта його поведінки - наші припущення.
 Емулятор запускається власний, на вільному порту; чужих процесів скрипт не чіпає.
 """
 import concurrent.futures
@@ -16,10 +17,16 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import live_run
+from live_run import compare
+
+ETALON = {"privat": "tests/data/ecr_privat/live-n950-20260829", "ssi": "tests/data/ssi/live-20261218"}
 V = "-v" in sys.argv
 fails = 0
 
@@ -94,8 +101,8 @@ def privat_basic(b):
     n = len(b.ledger())
     b.step("людина натиснула Ні", "не підтвердила", "C1", code=4, answer="No"); b.step("Ні на звірку", "не підтвердила", "C16", code=4, answer="No")
     check("після «Ні» нічого не надіслано", len(b.ledger()) == n)
-    b.step("переривання", ["interruptTransmitted", "НЕ проведена"], "B3")
-    b.step("оплата", ["9 -> 1 -> 6 -> 3 -> 10", "УСПІШНА"], "C1")
+    b.tell("wait 4500"); b.step("переривання", ["interruptTransmitted", "НЕ проведена"], "B3"); b.tell("wait 2400")
+    b.step("оплата", ["9 -> 3 -> 10 -> 5", "УСПІШНА"], "C1")
     b.step("чек за номером", "txnType='1'", "C12")
     b.step("повернення за rrn", "УСПІШНА", "C5")
     b.step("чужа адреса з -SelfTest", "лише для 127.0.0.1", "A1", "-Ip", "192.0.2.1", code=7)
@@ -137,7 +144,7 @@ def privat_rest(b):
 
 
 def read_ssi(b, step="step 1500 1200"):
-    b.tell(step); b.step("читання", "Мерчант", "A1", "-Ip", "127.0.0.1", "-Port", b.port)
+    b.tell(step); b.tell("merchants AA0000000000001"); b.step("читання", "Мерчант", "A1", "-Ip", "127.0.0.1", "-Port", b.port)
 
 
 def ssi_basic(b):
@@ -151,54 +158,176 @@ def ssi_basic(b):
 def ssi_nocard(b):
     read_ssi(b)
     b.tell("cardtimeout"); b.tell("step 1500 1200"); b.step("без картки", "НЕ проведена", "B2")
+    b.tell("approve"); b.tell("step 6000 1200"); b.step("перервано", "НЕ проведена", "B3")
     b.tell("cancel"); b.tell("step 1500 1200"); b.step("скасування на терміналі", "НЕ проведена", "B4")
     b.tell("approve"); b.tell("step 6000 1200")
-    for c in ("B3", "B5", "B6", "B7"): b.step("перервано", "НЕ проведена", c)
+    for c in ("B5", "B6", "B7"): b.step("перервано", "НЕ проведена", c)
 
 
 def ssi_money(b):
     read_ssi(b, "step 1500 1500")
     b.step("оплата", "УСПІШНА", "C1"); b.step("повтор uid", "E22", "C2"); b.step("скасування", "УСПІШНА", "C3")
-    b.step("оплата, uid - GUID", "УСПІШНА", "C4"); b.step("повернення за RRN", "C5", "C5")
+    b.tell("card 2"); b.step("оплата, uid - GUID", "УСПІШНА", "C4"); b.step("повернення за RRN", "C5", "C5")
     if [x for x in b.ledger().values() if x["case"] == "C4"][-1].get("compensated") is not True:
         b.step("повернення за кодом авторизації", "УСПІШНА", "Refund", "-By", "auth")
-    b.tell("decline"); b.tell("step 1500 1200"); b.step("відмова банку", "ДОЛЯ операції", "C6")
+    b.tell("card 1"); b.tell("decline"); b.tell("step 1500 1200"); b.step("відмова банку", "ДОЛЯ операції", "C6")
     for n, x in b.ledger().items():
         if x["fate"] == "unknown": b.step("свідчення людини", "notpaid", "Witness", "-Op", n, "-Fate", "notpaid")
 
 
 def ssi_breaks(b):
-    read_ssi(b, "step 1500 2500")
+    read_ssi(b)
     b.step("розрив на старті", "УСПІШНА", "C7"); b.step("розрив після картки", "УСПІШНА", "C8")
     b.step("аварія з кодом 9", "Аварія", "C9", code=9); b.step("нова оплата заблокована", "невідома", "C11", code=5)
-    b.step("доля після аварії", "УСПІШНА", "Recover")
+    time.sleep(2); b.step("доля після аварії", "УСПІШНА", "Recover")
 
 
 def ssi_rest(b):
     read_ssi(b)
     b.tell("nobank"); b.tell("step 1500 1200"); b.step("без інтернету", "НЕ проведена", "C10")
     b.tell("approve"); b.tell("step 1500 1200"); b.step("після збою", "УСПІШНА", "C11"); b.step("вимкнення", "УСПІШНА", "C15")
-    b.step("старі операції", "uid операції", "C12"); b.step("Echo", "Echo", "C13")
+    b.step("старі операції", "uid операції", "C12"); b.step("Echo", "Echo", "C13"); b.refund_all()
     b.step("X-звіт", "XReport", "C14"); b.step("Z-звіт", "ZReport", "C16")
 
 
-# Чим емулятор ПриватБанку відрізняється від N950 сьогодні. Різниця поза переліком - дефект комплекту чи порівняння.
-_LESS = ("adv adv2p approvalCode bankAcquirer captureReference cardExpiryDate cardHolderName discount hstFld63Sf89 issuerName merchant "
-         "paymentSystem posConditionCode posEntryMode processingCode receipt rrnExt signVerif terminalId track1 trnStatus txnType")
-KNOWN_PRIVAT = [re.compile(x) for x in (
-    r"rx (Purchase|Refund|GetReceiptInfo): зникло поле (%s)$" % _LESS.replace(" ", "|"), r"rx GetReceiptInfo: нове поле trnStatus$",
-    r"(Purchase|Refund|GetReceiptInfo) / (pan|merchant|invoiceNumber): інший вигляд", r"rx Refund / (rrn|pan): зв'язок порушено",
-    r"identify / (vendor|model|result): ", r"GetTerminalInfo / version: ", r"rx CheckConnection: зникло поле code$",
-    r"^(C1|B3)( №\d+)?: порядок станів", r"^B3 / .*errorDescription: ")]
+# ---- Емулятор проти живого термінала ------------------------------------------
+# Свідомі відмінності: (різниця, причина). Різниця поза переліком - дефект емулятора; рядок, що не спрацював, - зайвий.
+KNOWN = {
+    "privat": (
+        (r"identify / (vendor|model): ", "приклад протоколу; його називають інструкція для 1С і тести"),
+        (r"GetTerminalInfo / version: ", "приклад протоколу: на ньому стоять перевірки серійного номера"),
+        (r"^C12: стани операції лише в еталоні: 3>10$", "чек емулятор віддає миттєво: комплект питає його перед кожною операцією"),
+        (r" / (merchant|terminalId): інший вигляд: A9A999A9 -> AAA99999", "EMU0000<індекс>: видно, який мерчант дійшов із 1С")),
+    "ssi": (
+        (r" / terminalId: інший вигляд: AA999999 -> AAAA9999", "TERM0001: вигаданий номер, довжина та сама"),
+        (r"^A3: немає на своєму місці: (tx|rx) PingDevice", "у гейті простій обмежено 2 с, на живому терміналі - до розриву"))}
+# Пропуски, що залежать від миті опитування: можуть бути, а можуть і ні.
+TIMING = re.compile(r": (кількість опитувань стану|короткий стан застало не кожне опитування|стани після відповіді|стани опитано лише з одного боку)")
+SKIPS = HERE / "check-kits-skips.json"      # решта «не порівнювалось» - поіменно: новий пропуск означає, що звірка звузилась
 
 
-def against_n950(b):
-    p = subprocess.run([sys.executable, str(ROOT / "scripts/compare-live-run.py"), str(ROOT / "tests/data/ecr_privat/live-n950-20260829"), str(b.dir)], capture_output=True)
-    o = p.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
-    diffs = re.findall(r"^  - (.*?)(?: \(\d+\))?$", o.split("Немає з чим порівняти")[0], re.M)
-    odd = [d for d in diffs if not any(k.search(d) for k in KNOWN_PRIVAT)]
-    check("проти еталона N950: лише відомі відмінності емулятора", p.returncode == 1 and diffs and not odd, "\n".join(odd) or o)
-    if V: print(o)
+def against_terminal(kit, tmp):
+    """Усі частини проти еталона живого прогону. Кроку без еталона - рядок у звіті, не провал."""
+    proto, etalon = live_run.load_clean(ROOT / ETALON[kit])
+    diffs, skipped, walked, extra = [], set(), set(), set()
+    for part in PARTS[kit]:
+        lines, _ = live_run.anonymize(pathlib.Path(tmp) / part.__name__ / ("%s-session" % kit))
+        clean = [json.loads(x) for x in lines[1:]]
+        r = compare.compare(proto, etalon, clean)
+        diffs += ["%s: %s" % (part.__name__, x) for x in r.diffs]
+        skipped |= {re.sub(r"^Link №\d+", "Link", x) for x in r.skipped if not TIMING.search(x)}
+        walked |= {e["case"] for e in clean}
+        extra |= {x.split(" (у записі")[0] for x in r.missing if "немає в еталоні" in x}
+        skipped |= {x for x in r.missing if "немає в" not in x}
+    skipped |= {"крок %s: жодна частина гейта не проходить" % c for c in dict.fromkeys(e["case"] for e in etalon) if c not in walked}
+    known = [(re.compile(x), why) for x, why in KNOWN[kit]]
+    odd = [d for d in diffs if not any(k.search(d.split(": ", 1)[1]) for k, _ in known)]
+    check("проти живого термінала: лише свідомі відмінності емулятора", diffs and not odd, "\n".join(odd))
+    idle = [k.pattern for k, _ in known if not any(k.search(d.split(": ", 1)[1]) for d in diffs)]
+    check("перелік свідомих відмінностей без зайвих рядків", not idle, idle)
+    want = set(json.loads(SKIPS.read_text(encoding="utf-8")).get(kit, []))
+    check("«не порівнювалось» - рівно закріплений перелік", skipped == want, json.dumps({"нові": sorted(skipped - want), "зникли": sorted(want - skipped)}, ensure_ascii=False, indent=1))
+    print("Немає еталона, лише у звіті: " + "; ".join(sorted(extra)), flush=True)
+    for k, why in KNOWN[kit]: print("Свідома відмінність: %s - %s" % (k, why), flush=True)
+
+
+# ---- Обірваний кадр ---------------------------------------------------------
+CUT_PAN, CUT_NAME = "4539578763621486", "IVAN TESTENKO"
+CUTS = {"track2": '"track2":"%s=2609 %s/1188' % (CUT_PAN, CUT_NAME), "pan": '"pan":"' + CUT_PAN[:12], "ім'я": '"cardHolderName":"IVAN TESTE',
+        "чек": r'"receipt":"{\"x\":\"%s %s %s' % (CUT_PAN[:4], CUT_PAN[4:8], CUT_PAN[8:11])}
+
+
+# Кадри, з яких на диск не сміє потрапити нічого з MASK_BAD: (назва, текст, чи це цілий правильний JSON, що має лишитись).
+MASK_BAD = r"IVAN|TESTE|VANYA|78763|2812|87636"
+MASKS = (
+    ("цілий кадр", '{"params":{"pan":"%s","track2":"%s=2812","cardHolderName":"%s"}}' % (CUT_PAN, CUT_PAN, CUT_NAME), True),
+    ("номер без лапок", '{"params":{"pan":%s,"x":1}}' % CUT_PAN, True),
+    ("ім'я рядком чека", r'{"params":{"receipt":"[{\"type\":\"TextItem\",\"text\":\"%s\",\"infoType\":\"cardHolderName\",\"data\":\"%s\"}]"}}' % (CUT_NAME, CUT_NAME), True),
+    ("ім'я в чеку, відоме з кадру", '{"params":{"cardHolderName":"%s","receipt":"<p>ivan testenko</p>"}}' % CUT_NAME, True),
+    ("ім'я після переносу рядка", r'{"params":{"cardHolderName":"%s","receipt":"Card\nIVAN\nTESTENKO\n"}}' % CUT_NAME, True),
+    ("коротке ім'я не псує екранування", r'{"params":{"cardHolderName":"LI NA","receipt":"Sum\nAddress\nA 1"}}', True, r"Sum\nAddress\nA 1"),
+    ("ім'я не псує інших слів", '{"params":{"cardHolderName":"CHASE PRO","receipt":"Purchase APPROVED"}}', True, "Purchase APPROVED"),
+    ("екранування в рядку чека з ім'ям", r'{"params":{"receipt":"[{\"text\":\"IVAN\\nTESTENKO\",\"infoType\":\"cardHolderName\"}]"}}', True),
+    ("чуже число без лапок", '{"params":{"x":%s,"y":1}}' % CUT_PAN, True),
+    ("обрив у рядку чека", r'{"params":{"receipt":"[{\"type\":\"TextItem\",\"text\":\"IVAN TESTE', False),
+    ("обрив після зворотної риски", r'{"params":{"receipt":"PAN 453957876362\\'[:-1], False),
+    ("хвіст імені", 'N TESTENKO","pan":"453957******1486"}}', False),
+    ("хвіст назви поля", 'Name":"%s","x":"1"}}' % CUT_NAME, False),
+    ("хвіст із цілим значенням", '"%s","x":"1"}}' % CUT_NAME, False), ("хвіст із двокрапки", ':"%s","x":"1"}}' % CUT_NAME, False),
+    ("хвіст номера", '78763621486=2812","x":"1"}}', False),
+    ("зайві лапки в імені", '{"params":{"cardHolderName":"IVAN "VANYA" TESTENKO","x":"1"}}', False))
+
+
+def masks(kit, tmp):
+    """Самі функції маски з комплекту, без термінала."""
+    text = (HERE / ("%s-field-test" % kit) / ("%s-test.ps1" % kit)).read_text(encoding="utf-8-sig")
+    body = text[text.index("# ---- Захист даних картки"):text.index("# ---- Кадр")]
+    d = pathlib.Path(tmp) / "masks"; d.mkdir()
+    (d / "in.json").write_text(json.dumps([{"s": s, "clean": c} for _, s, c, *_ in MASKS], ensure_ascii=False), encoding="utf-8")
+    (d / "m.ps1").write_text("""$ErrorActionPreference = 'Stop'; $script:exposed = @{}; $script:maskHits = @()
+%s
+$all = [IO.File]::ReadAllText("$PSScriptRoot\\in.json") | ConvertFrom-Json
+[IO.File]::WriteAllText("$PSScriptRoot\\out.txt", (@($all | ForEach-Object { Hide-Card $_.s $_.clean }) -join "`n"))
+""" % body, encoding="utf-8-sig")
+    p = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(d / "m.ps1")], capture_output=True)
+    out = (d / "out.txt").read_text(encoding="utf-8").split("\n") if (d / "out.txt").exists() else []
+    check("маску виконано", p.returncode == 0 and len(out) == len(MASKS), p.stderr.decode("utf-8", "replace"))
+    for (name, src, clean, *keep), got in zip(MASKS, out):
+        valid = True
+        if clean:
+            try:
+                inner = json.loads(got)["params"].get("receipt", "")
+                if inner.startswith("[{"): json.loads(inner)
+            except ValueError: valid = False
+        check("маска, %s" % name, valid and got != src and all(k in got for k in keep) and not re.search(MASK_BAD, got, re.I), got)
+
+
+def cut_frames(kit, tmp):
+    """Термінал-заглушка обриває відповідь посеред значення: на диску лишається кадр, але не дані картки."""
+    ask, case = {"privat": ("GetReceiptInfo", "A4"), "ssi": ("GetLastResult", "A5")}[kit]
+    cut = [None]
+
+    def serve(c):
+        buf = b""
+        with c:
+            while True:
+                d = c.recv(65536)
+                if not d: return
+                buf += d
+                if kit == "privat": buf = buf.lstrip(b"\0"); whole = b"\0" in buf
+                else: whole = len(buf) >= 5 and len(buf) >= 6 + int.from_bytes(buf[3:5], "big")
+                if not whole: continue
+                q = json.loads(buf.rstrip(b"\0") if kit == "privat" else buf[5:-1]); buf = b""
+                a = {"method": q["method"], "error": False, "errorDescription": "", "params": {"msgType": (q.get("params") or {}).get("msgType", "")}}
+                if q["method"] == "GetStatus": a["status"] = "S00"
+                body = json.dumps(a).encode()
+                broken = cut[0] and q["method"] == ask
+                if broken: body = ('{"method":"%s","error":false,"params":{"date":"01.01.2027",%s' % (ask, cut[0])).encode()
+                if kit == "privat": c.sendall(body + (b"" if broken else b"\0"))
+                else:
+                    x = 0
+                    for b in body: x ^= b
+                    c.sendall(b"\x02\x66\x01" + (len(body) + 50 * bool(broken)).to_bytes(2, "big") + body + (b"" if broken else bytes([x])))
+                if broken: return
+
+    def loop():
+        while True:
+            try: c, _ = srv.accept()
+            except OSError: return
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+
+    d = pathlib.Path(tmp) / "cut_frames"; d.mkdir()
+    with socket.socket() as srv:
+        srv.bind(("127.0.0.1", 0)); srv.listen(20); threading.Thread(target=loop, daemon=True).start()
+        b = Bench.__new__(Bench); b.ps1, b.dir = HERE / ("%s-field-test" % kit) / ("%s-test.ps1" % kit), d / "session"
+        b.run("A1", "-Ip", "127.0.0.1", "-Port", srv.getsockname()[1])
+        for name, text in CUTS.items():
+            cut[0] = text; b.run(case)
+        rows = [json.loads(x) for f in sorted(b.dir.glob("[0-9]*-%s.jsonl" % case)) for x in f.read_text(encoding="utf-8").splitlines()]
+        got = [x["partial"] for x in rows if x.get("partial")]
+        for (name, _), line in zip(CUTS.items(), got): check("обірваний кадр посеред «%s»: дані картки сховано" % name, not re.search(
+            r"IVAN|TESTE|2609|1188|%s|%s|%s" % (CUT_PAN[6:9], CUT_PAN[4:8], CUT_PAN[8:11]), re.sub(r'("pan":"\d{6})', '"pan":"', line)), line)
+        check("обірваний кадр лишився в записі", len(got) == len(CUTS), rows)
 
 
 # Частини незалежні: у кожної свій емулятор і своя тека, тож ідуть одночасно.
@@ -213,7 +342,6 @@ def run_part(part, kit, exe, tmp):
         part(b); b.refund_all()
         if part is privat_basic: b.step("чеки всіх операцій", "Refund", "C13")
         b.record()
-        if part is privat_basic: against_n950(b)
     except Exception as e: check(part.__name__, False, repr(e))
     finally: b.close()
 
@@ -232,6 +360,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         if "--keep" in sys.argv: tmp = tempfile.mkdtemp(); print("Запис прогону:", tmp, flush=True)
         with concurrent.futures.ThreadPoolExecutor() as pool:
+            broken = [pool.submit(f, kit, tmp) for f in (cut_frames, masks)]
             list(pool.map(lambda part: run_part(part, kit, exe, tmp), PARTS[kit]))
+            for x in broken: x.result()
+        against_terminal(kit, tmp)
     print("ЗБОЇВ:", fails)
     sys.exit(bool(fails))

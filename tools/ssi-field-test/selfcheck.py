@@ -5,7 +5,7 @@ import glob, json, os, shutil, socket, subprocess, sys, tempfile, threading, tim
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PS1 = os.path.join(HERE, "ssi-test.ps1")
-PING_LIVE = b'\x02f\x01\x00V{"errorCode":"","errorDescription":"","error":false,"method":"PingDevice","params":{}}_'  # tests/data/ssi/read_only.json
+PING_LIVE = b'\x02f\x01\x00V{"errorCode":"","errorDescription":"","error":false,"method":"PingDevice","params":{}}_'  # tests/data/ssi/live-20261218, крок A1
 PAN, NAME, MER = "4111111111111111", "IVAN TESTENKO", "000000060007176"
 V = "-v" in sys.argv
 
@@ -219,11 +219,11 @@ check("збоїв скрипта за прохід не було", '"ev":"fatal"
 t = Term(); k = Kit(t); k.a1()
 rc, o = k("C1", test="No"); check("людина натиснула Ні: нічого не надіслано", rc == 4 and not t.count("Purchase") and not os.path.exists(k.dir + "/ledger.jsonl"), o)
 rc, o = k("C16", test="No"); check("Ні на Z-звіт", rc == 4 and not t.count("ZReport"), o)
-t.mode = "weird"; rc, o = k("C1"); check("незнайомий результат = невідомо", rc == 0 and "НЕВІДОМА" in o, o)
+t.mode = "weird"; rc, o = k("C1"); check("незнайомий результат = невідомо, код 5", rc == 5 and "НЕВІДОМА" in o, o)
 n = t.count("Purchase"); t.mode = "approve"; rc, o = k("B2"); check("невідома доля блокує далі", rc == 5 and t.count("Purchase") == n, o)
 rc, o = k("Witness", "-Op", 1, "-Fate", "paid", "-Invoice", "000011", "-Note", "чек " + PAN); check("Witness знімає блок", rc == 0 and PAN not in open(k.dir + "/ledger.jsonl", encoding="utf-8").read(), o)
 rc, o = k("Cancel", "-Op", 1); check("Cancel за номером із чека", rc == 0 and "УСПІШНА" in o, o)
-t.mode = "partial"; rc, o = k("C1"); check("часткова сума = невідомо", "НЕВІДОМА" in o, o)
+t.mode = "partial"; rc, o = k("C1"); check("часткова сума = невідомо, код 5", rc == 5 and "НЕВІДОМА" in o, o)
 rc, o = k("Witness", "-Op", 3, "-Fate", "notpaid"); t.mode = "approve"; k("C1")
 rc, o = k("Witness", "-Op", 4, "-Fate", "notpaid"); check("розбіжність людини й термінала названо", "РОЗБІЖНІСТЬ" in o and k.ledger()[4]["fate"] == "paid", o)
 t.hang = True; rc, o = k("C1", "-WaitSec", 4); check("зависла операція: код 5, доля невідома", rc == 5 and k.ledger()[5]["fate"] == "unknown", o)
@@ -235,6 +235,14 @@ rc, o = k2("A1", "-Ip", "127.0.0.1", "-Port", t2.port, "-Merchant", "M2"); check
 p = subprocess.Popen(k2.cmd("A3", "-MaxIdleSec", 8), stdout=subprocess.DEVNULL); time.sleep(4); rc, o = k2("A2"); check("другий запуск одночасно: код 6", rc == 6, o); p.wait()
 s = socket.socket(); s.bind(("127.0.0.1", 0)); free = s.getsockname()[1]; s.close()
 rc, o = Kit(t)("A1", "-Ip", "127.0.0.1", "-Port", free); check("термінала немає: код 2", rc == 2, o)
+# Термінал скасував, людина каже «ні»: оплата знову в переліку боргів, доки обидва не згодні.
+t4 = Term(); k4 = Kit(t4); k4.a1(); k4("C1"); rc, o = k4("Cancel", "-Op", 1); rc, o = k4("Status"); check("скасовано: боргів немає", "треба скасувати: немає" in o, o)
+rc, o = k4("Witness", "-Op", 2, "-Fate", "notpaid"); rc2, o2 = k4("Status"); check("розбіжність: борг повернувся", "РОЗБІЖНІСТЬ" in o and "треба скасувати: №1" in o2, o + o2)
+rc, o = k4("Witness", "-Op", 2, "-Fate", "paid"); rc2, o2 = k4("Status"); check("згодні обидва: борг закрито", "РОЗБІЖНІСТЬ" not in o + o2 and "треба скасувати: немає" in o2, o + o2)
+k4("C1"); t4.mode = "decline"; rc, o = k4("Cancel", "-Op", 3); t4.mode = "approve"
+rc, o = k4("Witness", "-Op", 4, "-Fate", "paid"); rc2, o2 = k4("Status"); check("людина каже «скасовано», термінал - ні: борг лишився", "РОЗБІЖНІСТЬ" in o and "треба скасувати: №3" in o2, o + o2)
+rc, o = k4("Witness", "-Op", 4, "-Fate", "notpaid"); rc, o = k4("Cancel", "-Op", 3); rc, o = k4("Witness", "-Op", 4, "-Fate", "notpaid"); rc2, o2 = k4("Status")
+check("оплату скасовано з другої спроби: свідчення про першу боргу не повертає", "треба скасувати: немає" in o2, o + o2)
 t3 = Term(); k3 = Kit(t3); k3.a1(); k3("C1")
 with open(k3.dir + "/ledger.jsonl", "a", encoding="utf-8") as f:
     for i in range(2, 31): f.write(json.dumps({"op": i, "case": "B2", "method": "Purchase", "uid": "u%d" % i, "fate": "notpaid"}) + "\n")

@@ -11,9 +11,12 @@
             над LoopbackTransport + TCP-echo смоук). Не залежить від UAPKI —
             збирається завжди при BUILD_TESTS=ON. Задокументовані [SKIP] (напр.
             ComRoundtrip: потрібна пара com0com) — це НЕ FAIL.
-        L0.9 — ssi_emulator_selftest.exe: емулятор термінала SSI проти фікстур запису.
+        L0.9 — ssi_emulator_selftest.exe: емулятор термінала SSI проти еталона живого прогону.
         L0.10 — acquiring_operation_selftest.exe: життєвий цикл фінансової операції.
         L0.11 — journal_selftest.exe: файл журналу компоненти (місце, частини, чужі файли).
+        L0.12 — живі прогони терміналів (python, ОБОВ'ЯЗКОВИЙ: без нього FAIL, бо це єдина звірка консольних
+            емуляторів із терміналом): самоперевірка порівняння й польові комплекти проти емуляторів, запис
+            яких compare-live-run.py звіряє з еталоном. Три прогони йдуть одночасно.
       L2/L3 — native_host.exe: e2e поверх ГОЛОВНОЇ DLL через IComponentBase (кейси 1..4, 6
             і 10 — вибір ключа за сертифікатом у двоключовому контейнері), крос-валідація
             ПРРО (кейс 5) — лише за наявності еталонів, реальні контейнери КНЕДП (кейс 7)
@@ -411,7 +414,7 @@ else {
 
 # =====================================================================
 # ЕТАП 0.8 (L0.8): ecr_ssijson_selftest — кадрувальник, кодек, класифікатор, суми
-# й чек SSI JSON на фікстурах tests/data/ssi. Не залежить від UAPKI. Критерій — exit-код 0.
+# й чек SSI JSON на еталоні живого прогону. Не залежить від UAPKI. Критерій — exit-код 0.
 # =====================================================================
 Section 'ЕТАП 0.8 (L0.8): ecr_ssijson_selftest кодека SSI JSON'
 
@@ -437,8 +440,8 @@ else {
 }
 
 # =====================================================================
-# ЕТАП 0.9 (L0.9): ssi_emulator_selftest — емулятор термінала SSI проти фікстур
-# tests/data/ssi і його методи керування. Не залежить від UAPKI. Критерій — exit-код 0.
+# ЕТАП 0.9 (L0.9): ssi_emulator_selftest — емулятор термінала SSI проти еталона
+# живого прогону і його методи керування. Не залежить від UAPKI. Критерій — exit-код 0.
 # =====================================================================
 Section 'ЕТАП 0.9 (L0.9): ssi_emulator_selftest емулятора термінала SSI'
 
@@ -518,6 +521,51 @@ else {
         Add-Result 'L0.11' 'journal_selftest' 'FAIL' "exit=$($p.ExitCode) $fails"
     }
     Remove-Item $outF, "$outF.err" -ErrorAction SilentlyContinue
+}
+
+# =====================================================================
+# ЕТАП 0.12 (L0.12): живі прогони терміналів — порівняння запису й емулятори проти еталонів.
+# Польовий комплект проходить сценарій проти консольного емулятора, запис звіряється з прогоном
+# справжнього термінала: tools/check-kits.py. Не залежить від UAPKI. Критерій — exit-код 0.
+# =====================================================================
+Section 'ЕТАП 0.12 (L0.12): емулятори терміналів проти еталонів живих прогонів'
+
+$LiveRuns = @(
+    @{ Name = 'live-run-selftest'; Exe = $null; Args = @('scripts/live-run-selftest.py') },
+    @{ Name = 'check-kits privat'; Exe = "ecr_terminal_emulator$ArchSuffix.exe"; Args = @('tools/check-kits.py', 'privat') },
+    @{ Name = 'check-kits ssi';    Exe = "ssi_terminal_emulator$ArchSuffix.exe"; Args = @('tools/check-kits.py', 'ssi') })
+$livePython = (Get-Command python -ErrorAction SilentlyContinue)
+if (-not $livePython) { $livePython = (Get-Command py -ErrorAction SilentlyContinue) }
+$liveStarted = @()
+foreach ($run in $LiveRuns) {
+    if (-not $livePython) {
+        Add-Result 'L0.12' $run.Name 'FAIL' 'немає python у PATH: без нього нічим звірити емулятори терміналів з еталонами живих прогонів. Встановіть Python 3'
+        continue
+    }
+    $liveArgs = $run.Args
+    if ($run.Exe) {
+        $exe = Join-Path $BinRelease $run.Exe
+        if (-not (Test-Path $exe)) { Add-Result 'L0.12' $run.Name 'FAIL' "немає $exe — зберіть з -WithTests"; continue }
+        $liveArgs = $liveArgs + "`"$exe`""
+    }
+    $outF = Join-Path ([System.IO.Path]::GetTempPath()) ('live_run_' + [guid]::NewGuid().ToString('N').Substring(0,6) + '.out')
+    $p = Start-Process -FilePath $livePython.Source -ArgumentList $liveArgs -NoNewWindow -PassThru `
+            -RedirectStandardOutput $outF -RedirectStandardError "$outF.err"
+    $null = $p.Handle        # без цього ExitCode після WaitForExit порожній
+    $liveStarted += @{ Name = $run.Name; Process = $p; Out = $outF }
+}
+foreach ($run in $liveStarted) {
+    $run.Process.WaitForExit()
+    $txt = "$(Get-Content -Raw -Encoding UTF8 $run.Out)"
+    if ($run.Process.ExitCode -eq 0) {
+        Add-Result 'L0.12' $run.Name 'PASS' "усі перевірки пройшли (PASS: $(([regex]::Matches($txt, '(?m)^PASS ')).Count))"
+        $txt -split "`n" | Where-Object { $_ -match '^(Немає еталона|Свідома відмінність)' } | ForEach-Object { Write-Host "      $_" -ForegroundColor DarkGray }
+    }
+    else {
+        $fails = [regex]::Matches($txt, '(?ms)^FAIL .*?(?=^PASS |^FAIL |^ЗБОЇВ|\z)') | ForEach-Object { $_.Value.Trim() }
+        Add-Result 'L0.12' $run.Name 'FAIL' "exit=$($run.Process.ExitCode) $($fails -join ' | ') $(Get-Content -Raw -Encoding UTF8 "$($run.Out).err")"
+    }
+    Remove-Item $run.Out, "$($run.Out).err" -ErrorAction SilentlyContinue
 }
 
 # =====================================================================

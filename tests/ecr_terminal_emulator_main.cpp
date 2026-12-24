@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <initializer_list>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -47,6 +48,8 @@ struct Receipt {
     std::string txnType;
     std::string trnStatus;
     std::string pan;             ///< маскований номер картки, як у протоколі §5.30
+    std::string approvalCode;    ///< лише в оплати: повернення N950 віддає порожнім
+    std::string rrnExt;          ///< так само
     std::string merchantId;      ///< індекс мерчанта із запиту (Purchase/Refund); Withdrawal успадковує
 };
 
@@ -63,6 +66,7 @@ struct EmuState {
     std::atomic<bool> rejectSoft{false};   // стара пара error:false + "05" (порушення протоколу) у Purchase/Refund
     std::atomic<bool> withdrawDrop{false}; // Withdrawal: обрив з'єднання замість відповіді
     std::atomic<bool> alreadyComplete{false}; // Purchase/Refund: error:true + 1008, НОВОГО чека не фіксує
+    std::atomic<int>  waitCardMs{2400};    // скільки триває стан 9 (очікування картки)
     std::atomic<int>  busyCode{-1};        // -1 = вимкнено; інакше утримуваний getLastStatMsgCode
     std::atomic<long long> invoiceSeq{1000};   // монотонний номер чека (перший буде 1001)
 
@@ -108,10 +112,12 @@ static std::string Frame(const std::string& method, const nlohmann::json& params
     return j.dump();
 }
 
-// Зафіксувати новий чек. ⚠️ Формат date/time узято з протоколу §5.30
+// Поля, стани й формат номерів - як у живого N950 (tests/data/ecr_privat/live-n950-20260829/run.jsonl): звіряє їх
+// tools/check-kits.py у гейті, там же перелік свідомих відмінностей. Чого в еталоні немає (Withdrawal, відмова,
+// часткове схвалення, звіти) - за протоколом.
+//
+// Зафіксувати новий чек. Формат date/time - протокол §5.30, N950 віддає такий самий
 // (docs/ECR_Privat_JSON_Protokol.md, рядки 2115-2135): date = DD.MM.YYYY, time = HH:MM:SS.
-// ПІДЛЯГАЄ ЗВІРЦІ НА ЗАЛІЗІ: у ecrprivatjson.md §9.2 п.5 це відкрите питання разом із тим,
-// чи монотонний invoiceNumber на живому N950.
 static Receipt MakeReceipt(EmuState& st, const std::string& amount, const std::string& txnType,
                            const std::string& merchantId = std::string{}) {
     const std::time_t t = std::time(nullptr);
@@ -123,13 +129,15 @@ static Receipt MakeReceipt(EmuState& st, const std::string& amount, const std::s
     std::strftime(rbuf, sizeof(rbuf), "%m%d%H%M%S", &tmv);   // 10 цифр часу транзакції
 
     const long long seq = ++st.invoiceSeq;
-    char tail[4] = {0};
+    char tail[4] = {0}, number[16] = {0}, code[8] = {0};
     std::snprintf(tail, sizeof(tail), "%02d", static_cast<int>(seq % 100));
+    std::snprintf(number, sizeof(number), "%010lld", seq);                         // N950: 10 цифр
+    std::snprintf(code, sizeof(code), "%06d", static_cast<int>(seq % 1000000));
 
     Receipt r;
     r.has           = true;
     r.amount        = amount;
-    r.invoiceNumber = std::to_string(seq);
+    r.invoiceNumber = number;
     r.rrn           = std::string(rbuf) + tail;   // 12 цифр, різні на кожну оплату; повернення бере RRN оплати
     r.date          = dbuf;
     r.time          = tbuf;
@@ -137,13 +145,9 @@ static Receipt MakeReceipt(EmuState& st, const std::string& amount, const std::s
     r.txnType       = txnType;
     r.trnStatus     = (txnType == "3") ? "4" : "1";   // Withdrawal: орієнтир із BPOS-переліку (протокол, ~599), на залізі не звірено
     r.merchantId    = merchantId;
-    // Маскований PAN за протоколом (§5.1 відповідь Purchase, §5.30 чек): ім'я поля саме
-    // "pan", не "cardPAN" - останнього в специфікації немає взагалі. Маска як у прикладах
-    // протоколу: перші 6 і останні 4 цифри відкриті. Останні 4 різні на кожну операцію,
-    // щоб звірка каси розрізняла дві оплати.
-    char pbuf[24] = {0};
-    std::snprintf(pbuf, sizeof(pbuf), "473118XXXXXX%04d", static_cast<int>(seq % 10000));
-    r.pan           = pbuf;
+    if (txnType == "1") { r.approvalCode = code; r.rrnExt = std::string("90") + rbuf; }
+    // Маска N950: перші 4 й останні 4 цифри. Картка одна на всі операції, повернення йде на неї ж.
+    r.pan           = "4731********0001";
     return r;
 }
 
@@ -169,6 +173,29 @@ static std::string MerchantNumber(const std::string& merchantId) { return "EMU00
 
 // Відповідь фінансової операції. Відмова за протоколом (reject): error:true, responseCode, чек і
 // errorDescription - як у зразку рядків 452-463. reject-soft лишає error:false (порушення протоколу).
+// Чек розміткою, як у N950: ті самі рядки-мітки в тому самому порядку, решта вигадана.
+static std::string ReceiptMarkup(const Receipt& r, bool copy) {
+    const auto line = [](const std::string& text) { return "<p>" + text + "</p>"; };
+    const bool refund = r.txnType == "5";
+    std::string out = "<html><body>" + line("ПРИВАТБАНК") + line("ТЕСТОВИЙ МЕРЧАНТ") + line("ЄДРПОУ: 00000000");
+    if (copy) out += line("Копія");
+    out += line(refund ? "ЗАЯВКА НА ПОВЕРНЕННЯ" : r.txnType == "3" ? "СКАСУВАННЯ" : "ОПЛАТА") + line("Сума: " + r.amount + " ГРН");
+    if (refund) out += line("Буде зарахована на карту") + line("після оплати повернення") + line("торговою точкою");
+    out += line(r.pan) + line("Підпис власника картки не потрібен") + line("AID: A0000000031010") + line("Чек № " + r.invoiceNumber)
+        + line("Пакет: 000001") + line("Мерчант: " + MerchantNumber(r.merchantId)) + line("Термінал № " + MerchantNumber(r.merchantId))
+        + line("Код авторизації: " + r.approvalCode) + line("RRN: " + r.rrn) + line(r.date + " " + r.time);
+    return out + "</body></html>";
+}
+
+// Ідентифікатор сеансу в тексті скасування (вигляд - як у N950).
+static std::string CancelledText(const std::string& amount) {
+    char sum[24] = {0};
+    std::snprintf(sum, sizeof(sum), "%.2f", std::atof(amount.c_str()));
+    std::string shortSum = sum;                      // N950 друкує суму без зайвих нулів: 1.0
+    if (shortSum.back() == '0') shortSum.pop_back();
+    return "Oперація скасов. Сума: " + shortSum + " UAH. SessionId: PAXSESSIONEMU000000001-000000000000000000000001";
+}
+
 static std::string FinancialFrame(const EmuState& st, const char* method, const Receipt& cur) {
     const std::string code = CodeNow(st, cur);
     nlohmann::json p = {
@@ -181,6 +208,19 @@ static std::string FinancialFrame(const EmuState& st, const char* method, const 
         {"time",          cur.time},
         {"txnType",       cur.txnType},
         {"merchant",      MerchantNumber(cur.merchantId)}};
+    if (!st.reject.load()) {
+        const bool refund = cur.txnType == "5";
+        p.update({
+            {"adv", refund ? "ПриватБанк." : R"({"er":false,"natr":"e0a000000000001"})"}, {"adv2p", "Беремо i робимо!"},
+            {"approvalCode", cur.approvalCode}, {"bankAcquirer", "ПриватБанк"}, {"captureReference", ""},
+            {"cardExpiryDate", "2812"}, {"cardHolderName", ""}, {"discount", "0.00"},
+            {"hstFld63Sf89", refund ? "ЗАЯВКА НА ПОВЕРНЕННЯ\nПРИЙНЯТА\nID ЗАЯВКИ: 0000000001\nПОВЕРНЕННЯ " + cur.amount
+                                          + "\nТЕРМIНАЛ: " + MerchantNumber(cur.merchantId) + "\n" + cur.date : ""},
+            {"issuerName", "Visa Credit"}, {"paymentSystem", "VISA"}, {"posConditionCode", "00"}, {"posEntryMode", "071"},
+            {"processingCode", "000000"}, {"receipt", ReceiptMarkup(cur, false)}, {"rrnExt", cur.rrnExt},
+            {"terminalId", MerchantNumber(cur.merchantId)}, {"track1", ""}, {"trnStatus", cur.trnStatus}});
+        if (!refund) p["signVerif"] = "0";
+    }
     if (st.reject.load()) {
         p["receipt"] = "ЕМУЛЯТОР\nАВТОРИЗАЦІЮ ВІДХИЛЕНО!\nКОД " + code;
         return Frame(method, p, true, "ВІДХИЛЕНО! (емулятор, код " + code + ")");
@@ -238,6 +278,7 @@ static void PrintHelp() {
         "  merchantId      останній merchantId із Purchase/Refund/Audit/Verify (також у status);\n"
         "                  у відповідях поле merchant = EMU0000<індекс>\n"
         "  busy <код>      утримувати getLastStatMsgCode = <код> (напр. busy 3);\n"
+        "  wait <мс>       скільки триває стан 9, очікування картки (типово 2400)\n"
         "  busy off        зняти утримання - статус знову йде за ходом операції\n"
         "  status          поточні режими й останній чек\n"
         "  help            цей список\n"
@@ -295,24 +336,45 @@ int main(int argc, char** argv) {
     });
     emu.OnRequest("ServiceMessage", [&st](const nlohmann::json& q)->std::string{
         auto mt = q.contains("params") ? q["params"].value("msgType", std::string{}) : std::string{};
-        if (mt == "identify") return R"({"method":"ServiceMessage","step":0,"params":{"msgType":"identify","result":"OK","vendor":"PAX","model":"s800"},"error":false,"errorDescription":""})";
+        if (mt == "identify") return R"({"method":"ServiceMessage","step":0,"params":{"msgType":"identify","result":"true","vendor":"PAX","model":"s800"},"error":false,"errorDescription":""})";
         if (mt == "getLastStatMsgCode") {
             const int held = st.busyCode.load();
             const int code = (held >= 0) ? held : st.statusCode.load();
             return std::string(R"({"method":"ServiceMessage","step":0,"params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":")")
                 + std::to_string(code) + R"("},"error":false,"errorDescription":""})";
         }
-        if (mt == "interrupt") { st.interruptFlag.store(true); return R"({"method":"ServiceMessage","step":0,"params":{"msgType":"interruptTransmitted"},"error":false,"errorDescription":""})"; }
+        if (mt == "interrupt") { st.interruptFlag.store(true); return R"({"method":"ServiceMessage","step":0,"params":{"msgType":"interruptTransmitted"},"error":false,"errorDescription":"Операція була перервана за запитом користувача або системи."})"; }
         // Маски мерчантів - приклад протоколу §6.5; перша - та, з якої починається version нижче.
         if (mt == "getMaskList") return R"({"method":"ServiceMessage","step":0,"params":{"1":"TESTKKM0","2":"TESTKKM1","3":"X1110B6L","msgType":"getMaskList"},"error":false,"errorDescription":""})";
         return R"({"method":"ServiceMessage","step":0,"params":{"msgType":"methodNotImplemented"},"error":true,"errorDescription":"Not implemented"})";
     });
-    emu.OnRequest("CheckConnection", [](const nlohmann::json&){ return R"({"method":"CheckConnection","step":0,"params":{"responseCode":"0000"},"error":false,"errorDescription":""})"; });
+    emu.OnRequest("CheckConnection", [](const nlohmann::json&){ return R"({"method":"CheckConnection","step":0,"params":{"code":"00","responseCode":"0000"},"error":false,"errorDescription":""})"; });
     // version - приклад протоколу §5.8: «ПЗ» + «маска мерчанта + с/н» (серійний номер - 00CT22927302).
     emu.OnRequest("GetTerminalInfo", [](const nlohmann::json&){ return R"({"method":"GetTerminalInfo","step":0,"params":{"version":"TE7E132 TESTKKM000CT22927302"},"error":false,"errorDescription":""})"; });
-    // Purchase — РЕАЛІСТИЧНИЙ: ~4с з прогресом статусу (9→1→6→3→10), переривається interrupt-ом.
-    // Дає вікно для НачатьОплату→ПрерватьОперацию і для poller-а (СтатусТерминала).
-    emu.OnRequest("Purchase", [&st](const nlohmann::json& q) -> std::string {
+    // Хід операції на екрані термінала: стани N950, переривається interrupt-ом. Дає вікно для НачатьОплату→ПрерватьОперацию
+    // і для poller-а (СтатусТерминала). false - перервано; тоді термінал ще трохи показує 9, далі 10, і лише потім відповідає.
+    const auto show = [&st](std::initializer_list<int> states) {
+        const auto hold = [&st](int code, int ms, bool breakable) {
+            st.statusCode.store(code);
+            for (int left = ms; left > 0; left -= 50) {
+                if (breakable && st.interruptFlag.load()) return false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            return true;
+        };
+        bool done = true;
+        for (const int code : states)
+            if (done) done = hold(code, code == 9 ? st.waitCardMs.load() : 800, true);
+        if (!done) { hold(st.statusCode.load(), 800, false); hold(10, 900, false); }
+        st.statusCode.store(0);
+        return done;
+    };
+    const auto cancelled = [&st](const char* method, const std::string& amount) {
+        st.SetCode("1001");              // чек лишається, але зі скасуванням
+        return Frame(method, nlohmann::json{{"responseCode", "1001"}}, true, CancelledText(amount));
+    };
+    // Purchase — РЕАЛІСТИЧНИЙ: ~5 с, стани 9→3→10→5 (картка → авторизація → проведення → друк чека).
+    emu.OnRequest("Purchase", [&st, show, cancelled](const nlohmann::json& q) -> std::string {
         std::string amount = q.contains("params") ? q["params"].value("amount", std::string{}) : std::string{};
         if (st.alreadyComplete.load()) return AlreadyCompleteFrame("Purchase");
         st.interruptFlag.store(false);
@@ -325,20 +387,8 @@ int main(int argc, char** argv) {
         st.Store(rec);
         PrintReceipt("[ЧЕК] Purchase зафіксовано:", rec);
 
-        const int steps[] = {9, 1, 6, 3, 10};   // waiting card → card read → pin → auth → in progress
-        for (int code : steps) {
-            st.statusCode.store(code);
-            for (int i = 0; i < 16; ++i) {       // ~0.8с на крок
-                if (st.interruptFlag.load()) {   // прийшов interrupt → скасування
-                    st.statusCode.store(0);
-                    st.SetCode("1001");          // чек лишається, але зі скасуванням
-                    return R"({"method":"Purchase","step":0,"params":{"responseCode":"1001"},"error":true,"errorDescription":"Операція скасована"})";
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
-        }
-        st.statusCode.store(0);
-        // Режими могли змінитись за ці ~4с, тому partial читаємо тут. Часткове схвалення (протокол,
+        if (!show({9, 3, 10, 5})) return cancelled("Purchase", amount);
+        // Режими могли змінитись за цей час, тому partial читаємо тут. Часткове схвалення (протокол,
         // рядок 449: RC=10 -> error:false) ховається за відмовою: reject/reject-soft старші.
         const std::string partial = st.Partial();
         if (!partial.empty() && !st.reject.load() && !st.rejectSoft.load()) {
@@ -352,7 +402,7 @@ int main(int argc, char** argv) {
     // (у протоколі §5.2 - "2"), номер чека свій. Без власного чека після
     // обриву на поверненні GetReceiptInfo віддав би чек ПОПЕРЕДНЬОЇ оплати, і каса вирішила б
     // «чек не наш» там, де гроші реально пішли.
-    emu.OnRequest("Refund", [&st](const nlohmann::json& q) -> std::string {
+    emu.OnRequest("Refund", [&st, show, cancelled](const nlohmann::json& q) -> std::string {
         std::string amount = q.contains("params") ? q["params"].value("amount", std::string{}) : std::string{};
         const std::string merchantId = MerchantOf(q);
         st.NoteMerchant(merchantId);
@@ -362,6 +412,8 @@ int main(int argc, char** argv) {
         if (!saleRrn.empty()) rec.rrn = saleRrn;
         st.Store(rec);
         PrintReceipt("[ЧЕК] Refund зафіксовано:", rec);
+        st.interruptFlag.store(false);
+        if (!show({3, 9, 3, 10, 5})) return cancelled("Refund", amount);
         // Часткове повернення (RC 10, error:false) - те саме правило старшинства, що в Purchase:
         // reject/reject-soft накривають partial. Чек показує фактично повернену суму.
         const std::string partial = st.Partial();
@@ -424,16 +476,26 @@ int main(int argc, char** argv) {
                         asked.c_str(), r.invoiceNumber.c_str());
             std::fflush(stdout);
         }
-        return Frame("GetReceiptInfo", nlohmann::json{
+        nlohmann::json p{
             {"responseCode",  CodeNow(st, r)},
             {"invoiceNumber", r.invoiceNumber},
             {"amount",        r.amount},
+            {"approvalCode",  r.approvalCode},
+            {"bankAcquirer",  "ПриватБанк"},
+            {"issuerName",    "Visa Credit"},
+            {"merchant",      MerchantNumber(r.merchantId)},
+            {"terminalId",    MerchantNumber(r.merchantId)},
+            {"paymentSystem", "VISA"},
+            {"posEntryMode",  "071"},
+            {"receipt",       ReceiptMarkup(r, true)},
+            {"signVerif",     "0"},
             {"rrn",           r.rrn},
             {"pan",           r.pan},
             {"date",          r.date},
             {"time",          r.time},
-            {"txnType",       r.txnType},
-            {"trnStatus",     r.trnStatus}});
+            {"txnType",       r.txnType}};
+        if (r.txnType == "3") p["trnStatus"] = r.trnStatus;     // у чеку оплати N950 цього поля немає; скасування не виміряно
+        return Frame("GetReceiptInfo", p);
     });
     // Звіти (протокол §5.17/§5.18): X-звіт і Звірка — receipt як у реального термінала.
     emu.OnRequest("Audit",  [&st](const nlohmann::json& q){
@@ -518,6 +580,10 @@ int main(int argc, char** argv) {
         } else if (cmd == "merchantId") {
             const std::string m = st.LastMerchant();
             std::printf("Останній merchantId: %s\n", m.empty() ? "-" : m.c_str());
+        } else if (cmd == "wait") {
+            const int ms = std::atoi(arg.c_str());
+            if (ms < 50) { std::printf("Очікую: wait <мс, від 50>\n"); }
+            else { st.waitCardMs.store(ms); std::printf("wait=%d мс у стані 9\n", ms); }
         } else if (cmd == "busy") {
             if (arg == "off" || arg.empty()) { st.busyCode.store(-1); std::printf("busy знято - статус іде за операцією\n"); }
             else {

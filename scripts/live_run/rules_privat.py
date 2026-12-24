@@ -52,5 +52,8 @@ def unframe(b):
     return b.strip(b"\0"), {"lead0": b[:1] == b"\0", "term0": b[-1:] == b"\0"}
 
 
+# Доказ - еталон live-n950-20260829: у першому поверненні 9>3>10, у другому 9>10.
+SHORT = {"3": (("9", "10"),)}
+
 PROTOCOL = Protocol("privat", RULES, {}, METHODS, LABELS, ("merchant", "terminalId"), poll, unframe, containers=("params",),
-                    version=re.compile(r"\d{1,3}(?:\.\d{1,4}){1,4} ([0-9A-Za-z\-]{4,40})"))
+                    short=SHORT, version=re.compile(r"\d{1,3}(?:\.\d{1,4}){1,4} ([0-9A-Za-z\-]{4,40})"))

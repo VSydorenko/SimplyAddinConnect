@@ -59,6 +59,7 @@ void Help() {
     for (const Preset& p : kPresets) std::printf("  %-14s %s\n", p.name, p.text);
     std::printf("  step <карткаМс> <банкМс>   тривалість S02 і S04\n"
                 "  merchants <id> [id...]     перелік мерчантів\n"
+                "  card 1|2                   якою карткою платять\n"
                 "  reject <method> <код>      одна відмова при прийнятті (E04, E06, E07, E21, E22)\n"
                 "  dropafter <method> [before] раз: закрити з'єднання, команду виконати\n"
                 "  lose <method>              раз: закрити з'єднання, команду не виконати\n"
@@ -111,6 +112,7 @@ int main(int argc, char** argv) {
         else if (command == "help") Help();
         else if (command == "status") std::printf("status %s, з'єднань %d\n", terminal.Status().c_str(), terminal.Connections());
         else if (command == "step" && !b.empty()) terminal.SetStepMs(std::atoi(a.c_str()), std::atoi(b.c_str()));
+        else if (command == "card" && (a == "1" || a == "2")) terminal.SetCard(std::atoi(a.c_str()));
         else if (command == "merchants" && !a.empty()) {
             std::vector<std::string> ids{ a };
             if (!b.empty()) ids.push_back(b);

@@ -46,9 +46,10 @@ Json Reply(const std::string& method, const std::string& code, bool error, Json 
                  { "error", error }, { "method", method }, { "params", std::move(params) } };
 }
 Json Ok(const std::string& method, Json params = Json::object()) { return Reply(method, "", false, std::move(params)); }
-Json Fail(const std::string& method, const std::string& code, const std::string& details = "") {
+Json Fail(const std::string& method, const std::string& code, const std::string& details = "", const char* param = "") {
     Json params = Json::object();
     if (!details.empty()) params["errorDetails"] = details;
+    if (*param) params["errorParam"] = param;      // яке саме поле не підійшло
     return Reply(method, code, true, std::move(params));
 }
 
@@ -78,6 +79,9 @@ std::string Money(const std::string& kopecks) {
 }
 
 const char* const kPan = "400000******0001";
+const char* const kPan2 = "400000******0002";
+const char* const kTrack2 = "4000001234560001=28122010000000000000";      // вигаданий: живий термінал віддає його відкритим
+const char* const kBank = "ТЕСТОВИЙ БАНК";
 
 Json TextItem(const std::string& text, const char* infoType, const char* align = "left") {
     return Json{ { "type", "TextItem" }, { "text", text }, { "alignAttribute", align }, { "data", text },
@@ -88,7 +92,7 @@ Json NewLine() {
                  { "sizeAttribute", "small" }, { "weightAttribute", "normal" } };
 }
 
-// Чек торговця з результату операції (форма елементів - за фікстурою, §5.0.8).
+// Чек торговця з результату операції (форма елементів - за еталоном прогону, §5.0.8).
 std::string Receipt(const Json& p) {
     const std::string op = Field(p, "originalTrnName");
     const bool approved = Field(p, "responseCode") == "00";
@@ -96,16 +100,28 @@ std::string Receipt(const Json& p) {
     items.push_back(Json{ { "type", "DynamicImageItem" }, { "alignAttribute", "center" }, { "data", "89504e47" },
                           { "infoType", "bankLogo" }, { "sizeAttribute", "small" }, { "weightAttribute", "normal" } });
     items.push_back(TextItem("ТЕСТОВИЙ МЕРЧАНТ", "merchantName", "center"));
-    items.push_back(TextItem(op == "Void" ? "Скасування" : op == "Refund" ? "Повернення" : "Оплата",
+    items.push_back(TextItem("ЄДРПОУ: 00000000", "merchantAddress4", "center"));
+    items.push_back(TextItem(op == "Void" ? "Скасування операції" : op == "Refund" ? "Повернення за кодом авторизації" : "Оплата",
                              "transactionName", "center"));
+    // Без зв'язку з банком чек інший: замість суми, номерів і копії - сам підсумок.
+    const bool timeout = Field(p, "transactionResult") == "CONNECTION_TIMEOUT";
+    if (timeout) items.push_back(TextItem("ТАЙМАУТ З’ЄДНАННЯ", "transactionResultString", "center"));
     items.push_back(NewLine());
-    items.push_back(TextItem("Заг. сума:||" + Money(Field(p, "transAmount")) + "₴",
-                             "string:total_amount,amount,currencySymbol"));
+    if (!timeout)
+        items.push_back(TextItem("Заг. сума:||" + Money(Field(p, "transAmount")) + "₴",
+                                 "string:total_amount,amount,currencySymbol"));
     items.push_back(TextItem("Номер картки:||" + Field(p, "pan"), "string:card_number,pan"));
+    items.push_back(TextItem("Безконтактна операція", "pos_entry_mode", "center"));
     items.push_back(TextItem("Термінал №:||Торговець №:", "string:terminal_id,string:merchant_id", "center"));
     items.push_back(TextItem(" " + Field(p, "terminalId") + "||" + Field(p, "merchantId"),
                              "terminalIDForPrinter,merchantIDForPrinter", "center"));
     items.push_back(TextItem(Field(p, "date") + " " + Field(p, "time").substr(0, 5), "tranDate,tranTime", "center"));
+    const auto version = [&](const char* text) {
+        items.push_back(TextItem(text, "string:serial_no_short,serialNumber,string:version,version", "center"));
+        items.push_back(NewLine());
+        return items.dump();
+    };
+    if (timeout) return version("S/N SN00000001||Версія: 2.2.00.086");
     if (!Field(p, "authCode").empty())
         items.push_back(TextItem("Код авторизації:||" + Field(p, "authCode"), "string:approval_code,approvalCode"));
     items.push_back(TextItem("Номер чеку:||" + Field(p, "invoiceNum"), "string:invoice_no,invoiceNumber"));
@@ -113,9 +129,9 @@ std::string Receipt(const Json& p) {
         items.push_back(TextItem("Номер операції:||" + Field(p, "rrn"), "string:rrn_receipt,rrn"));
     items.push_back(TextItem(approved ? "ОПЕРАЦІЮ СХВАЛЕНО" : "ОПЕРАЦІЮ НЕ ВИКОНАНО",
                              "transactionResultString", "center"));
-    items.push_back(TextItem("Чек торговця", "receiptType", "center"));
     items.push_back(NewLine());
-    return items.dump();
+    items.push_back(TextItem("Чек торговця", "receiptType", "center"));
+    return version("S/N SN00000001||Версія 2.2.00.086");
 }
 
 struct Result {
@@ -170,6 +186,7 @@ struct SsiTerminalEmulator::Impl {
     int cardMs = 60;
     int bankMs = 60;
     int startDelayMs = 0;
+    int card = 1;
     std::optional<std::string> recordAmount;
     int idleMs = 0;
     std::vector<std::string> merchants{ "MERCHANT0000001" };
@@ -228,15 +245,28 @@ struct SsiTerminalEmulator::Impl {
                 const std::string& responseCode, const std::string& amount, const std::string& authCode,
                 const std::string& rrn, const std::string& uid, const std::string& merchant,
                 const std::string& pan, const std::string& details) const {
-        Json p{ { "date", Now("%d/%m/%Y") }, { "authCode", authCode }, { "originalTrnName", operation },
-                { "terminalId", "TERM0001" }, { "invoiceNum", Digits(invoice, 6) },
-                { "transactionResult", transactionResult }, { "transactionUid", uid },
-                { "responseCode", responseCode }, { "rrn", rrn }, { "transAmount", amount },
-                { "merchantId", merchant } };
+        Json p{ { "date", Now("%d/%m/%Y") } };
+        if (shape != Shape::NoCard) p["track2"] = kTrack2;
+        p["manualEntry"] = false;
+        p["authCode"] = authCode;
+        p["cardHolderName"] = pan == kPan2 ? " " : "";      // друга картка живого прогону віддає пробіл
+        p["originalTrnName"] = operation;
+        p["bankName"] = kBank;
+        p["terminalId"] = "TERM0001";
+        if (operation == "Void") p["mcc"] = "";
+        p["invoiceNum"] = Digits(invoice, 6);
+        p["transactionResult"] = transactionResult;
+        if (operation != "Echo") p["transactionUid"] = uid;
+        p["responseCode"] = responseCode;
+        p["rrn"] = rrn;
+        p["transAmount"] = amount;
+        p["binName"] = shape == Shape::NoCard ? "" : "VISA";
+        p["merchantId"] = merchant;
         if (shape != Shape::NoCard) p["posEntryMode"] = "CONTACTLESS";
         p["time"] = Now("%H:%M:%S");
         p["pan"] = shape == Shape::NoCard ? "*" : pan;
-        if (shape != Shape::Success) p["errorDetails"] = details;
+        p["parEnabled"] = "false";
+        if (!details.empty()) p["errorDetails"] = details;
         return p;
     }
 
@@ -249,11 +279,15 @@ struct SsiTerminalEmulator::Impl {
     void AddSuccess(const Result& result) {
         const Json& p = result.params;
         journal[Field(p, "transactionUid")] = result;
-        Json row{ { "date", p["date"] }, { "authCode", p["authCode"] }, { "originalTrnName", p["originalTrnName"] },
-                  { "invoiceNum", p["invoiceNum"] }, { "transactionResult", p["transactionResult"] },
-                  { "rrn", p["rrn"] }, { "responseCode", p["responseCode"] }, { "transAmount", p["transAmount"] },
-                  { "transactionEcrUid", p["transactionUid"] }, { "merchantId", p["merchantId"] },
-                  { "posEntryMode", p["posEntryMode"] }, { "time", p["time"] }, { "pan", p["pan"] } };
+        const std::string operation = Field(p, "originalTrnName");
+        Json row{ { "date", p["date"] }, { "authCode", p["authCode"] }, { "cardHolderName", p["cardHolderName"] },
+                  { "processingCode", operation == "Void" ? "020000" : operation == "Refund" ? "200000" : "000000" },
+                  { "originalTrnName", operation }, { "grossAmount", p["transAmount"] }, { "invoiceNum", p["invoiceNum"] },
+                  { "transactionResult", p["transactionResult"] }, { "rrn", p["rrn"] }, { "responseCode", p["responseCode"] },
+                  { "receiptBankName", kBank }, { "transAmount", p["transAmount"] }, { "binName", p["binName"] },
+                  { "transactionEcrUid", p["transactionUid"] }, { "ecrMethodName", operation }, { "merchantId", p["merchantId"] },
+                  { "stan", p["invoiceNum"] }, { "posEntryMode", p["posEntryMode"] }, { "time", p["time"] }, { "pan", p["pan"] },
+                  { "batchNumber", std::to_string(batchNumber) } };
         batch.push_back(std::move(row));
     }
 
@@ -265,15 +299,13 @@ struct SsiTerminalEmulator::Impl {
         r.present = true;
 
         if (op.method == "Echo") {
-            r.params = Record(Shape::Success, "Echo", "APPROVED_ONLINE", "00", "", "", "", "", merchant, "*", "");
-            r.params.erase("transactionUid");
-            r.params.erase("posEntryMode");
+            r.params = Record(Shape::NoCard, "Echo", "APPROVED_ONLINE", "00", "", "", "", "", merchant, "*", "");
             last = r;
             return;
         }
 
         std::string amount = Field(q, "transAmount");
-        std::string pan = kPan;
+        std::string pan = card == 2 ? kPan2 : kPan;
         const Json* original = nullptr;
         if (op.method == "Void") {
             original = FindSuccess("invoiceNum", Field(q, "invoiceNum"));
@@ -332,8 +364,20 @@ struct SsiTerminalEmulator::Impl {
         }
     }
 
+    // S01 після картки чи банку: на живому терміналі опитування застає його завжди, триває він трохи менше за обмін із банком.
+    int Closing() const { return std::min(1200, std::max(40, bankMs * 3 / 4)); }
+
+    // Що термінал каже про свою зайнятість у GetStatus і у відмові фінансовій команді.
+    Json Busy() const {
+        if (status == "S00") return Json::object();
+        const bool card = status == "S02", bank = status == "S04";
+        const std::string handler = op.method == "Echo" ? "UiClient" : "SJson" + op.method + "Handler";
+        return Json{ { "busyCause", (card ? "Task[ShowPaymentScreen]" : bank ? "HostExchange" : handler) + "@1a2b3c" } };
+    }
+
     void StartOp(const std::string& method, const Json& params) {
         const int transit = std::min(400, std::max(40, bankMs / 4));
+        const int closing = Closing();
         op = Op{};
         op.active = true;
         op.method = method;
@@ -343,18 +387,18 @@ struct SsiTerminalEmulator::Impl {
         if (startDelayMs > 0 && method != "Echo") op.phases.push_back({ "S00", startDelayMs });
         if (method == "Echo") {
             op.phases.push_back({ "S04", bankMs });
-            op.phases.push_back({ "S01", transit });
+            op.phases.push_back({ "S01", closing });
         }
         else if (op.outcome == Outcome::CardTimeout || op.outcome == Outcome::CancelOnTerminal) {
             op.phases.push_back({ "S02", cardMs });
-            op.phases.push_back({ "S01", transit });
+            op.phases.push_back({ "S01", closing });
         }
         else {
             op.phases.push_back({ "S02", cardMs });
-            // У записі S01 між карткою й банком є лише в Purchase; Void і Refund ідуть S02 -> S04.
-            if (method == "Purchase") op.phases.push_back({ "S01", transit });
-            op.phases.push_back({ "S04", op.outcome == Outcome::StayInBank ? -1 : bankMs });
+            // Короткий: на живому терміналі опитування застає його не щоразу.
             op.phases.push_back({ "S01", transit });
+            op.phases.push_back({ "S04", op.outcome == Outcome::StayInBank ? -1 : bankMs });
+            op.phases.push_back({ "S01", closing });
         }
         EnterPhase();
     }
@@ -370,10 +414,10 @@ struct SsiTerminalEmulator::Impl {
         if (method == "Void") required = { "invoiceNum", "merchantId", "transactionUid" };
         if (method == "Refund") required = { "transAmount", "transCurrency", "authCode", "merchantId", "transactionUid" };
         for (const char* key : required)
-            if (Field(params, key).empty()) return Fail(method, "E04");
+            if (Field(params, key).empty()) return Fail(method, "E04", "", key);
 
         const std::string amount = Field(params, "transAmount");
-        if (amount.find_first_not_of("0123456789") != std::string::npos) return Fail(method, "E09");
+        if (amount.find_first_not_of("0123456789") != std::string::npos) return Fail(method, "E09", "", "transAmount");
         if (!KnownMerchant(Field(params, "merchantId"))) return Fail(method, "E07");
 
         const std::string uid = Field(params, "transactionUid");
@@ -383,7 +427,7 @@ struct SsiTerminalEmulator::Impl {
             const std::string number = Field(params, "invoiceNum");
             const Json* original = FindSuccess("invoiceNum", number);
             if (!original || Field(*original, "originalTrnName") != "Purchase" || voided.count(number))
-                return Fail(method, "E21", "Номер чеку не знайдено");
+                return Fail(method, "E21", "Номер чеку не знайдено", "invoiceNum");
         }
 
         if (method == "XReport" || method == "ZReport") {
@@ -413,7 +457,7 @@ struct SsiTerminalEmulator::Impl {
         const auto sum = [&](const char* op) { return std::to_string(totals[op].second); };
         report = EmptyTotals();
         if (!batch.empty()) {
-            report = Json{ { "isBatchEmpty", false }, { "totalRefundCount", count("Refund") },
+            report = Json{ { "manualEntry", false }, { "isBatchEmpty", false }, { "totalRefundCount", count("Refund") },
                            { "originalTrnName", name }, { "totalFinAuthAmount", "0" }, { "transactions", batch },
                            { "totalCashCount", "0" }, { "transactionResult", "APPROVED_ONLINE" },
                            { "totalSaleAmount", sum("Purchase") }, { "totalVoidAmount", sum("Void") },
@@ -432,10 +476,32 @@ struct SsiTerminalEmulator::Impl {
         return Reply(method, r.code, r.error, r.params);
     }
 
+    // Склад ПЗ: імена й версії - як на живому терміналі, чужі програми й час установлення вигадані.
+    static Json TerminalInfo() {
+        constexpr long long installed = 1700000000000LL;
+        const auto app = [](const char* name, const char* package, int code, const char* version, long long time) {
+            return Json{ { "firstInstallTime", time }, { "lastUpdateTime", time }, { "name", name }, { "packageName", package },
+                         { "versionCode", code }, { "versionName", version } };
+        };
+        const auto part = [](const char* name, const char* version) {
+            return Json{ { "firstInstallTime", 0 }, { "lastUpdateTime", 0 }, { "name", name }, { "versionCode", 0 }, { "versionName", version } };
+        };
+        const Json payment = app("Термінал", "com.paydustry.register.external", 3045, "2.2.00.086(3045)", installed);
+        return Json{ { "terminalModel", "Verifone X990 Pro+" },
+            { "serviceApps", Json::array({ app("MiniVFSystemService", "com.vfi.smartpos.system_service", 1000500, "1.3.0", installed),
+                                           app("MiniVFService", "com.vfi.smartpos.deviceservice", 2030302, "2.3.3.2", installed) }) },
+            { "rom", part("ROM", "1A.1.10(202604291002 INTL)") }, { "terminalSerialNumber", "SN00000001" },
+            { "thirdPartyApps", Json::array({ app("Тест-1", "test.app.1", 101, "1.0.0-emulator1", installed),
+                                              app("Тестова програма2", "test.emulator.app.two.2", 102, "1.0.2", installed) }) },
+            { "securityDriver", part("ServiceVer", "V1.0.6.20231019 (H554-I-B-1A.0.2(202512300000) H554-I-P-1A.0.23(202604240100))") },
+            { "androidVersion", "14 (UPSIDE_DOWN_CAKE)" }, { "sdkVersion", 34 }, { "externalRegisterApps", Json::array() },
+            { "paymentApps", Json::array({ payment }) }, { "currentApp", payment } };
+    }
+
     Json EmptyLast() const {
         Json p = Json::object();
-        for (const char* key : { "date", "authCode", "originalTrnName", "terminalId", "invoiceNum",
-                                 "transactionResult", "transactionUid", "responseCode", "rrn", "transAmount",
+        for (const char* key : { "date", "authCode", "originalTrnName", "bankName", "terminalId", "mcc", "invoiceNum",
+                                 "transactionResult", "transactionUid", "responseCode", "rrn", "transAmount", "binName",
                                  "merchantId", "posEntryMode", "time", "pan" })
             p[key] = "";
         return Reply("GetLastResult", "E20", true, std::move(p));
@@ -454,13 +520,12 @@ struct SsiTerminalEmulator::Impl {
         if (method == "PingDevice") return Ok(method);
         if (method == "GetStatus") {
             Json r{ { "status", status } };
-            const Json base = Ok(method);       // не тимчасовий: items() тримає посилання на нього
+            const Json base = Ok(method, Busy());       // не тимчасовий: items() тримає посилання на нього
             for (const auto& item : base.items()) r[item.key()] = item.value();
             return r;
         }
         if (method == "GetTerminalInfo")
-            return Ok(method, { { "terminalModel", "Verifone X990 Pro+" }, { "terminalSerialNumber", "SN00000001" },
-                                { "currentApp", { { "name", "Термінал" }, { "versionName", "2.2.00.086(3045)" } } } });
+            return Ok(method, TerminalInfo());
         if (method == "GetMerchantList")
             return Ok(method, { { "merchantCount", merchants.size() }, { "merchantList", merchants } });
         if (method == "GetMerchantListDetailed") {
@@ -470,11 +535,11 @@ struct SsiTerminalEmulator::Impl {
                                  { "merchantName", "Тестовий мерчант" } });
             return Ok(method, { { "merchantCount", merchants.size() }, { "merchantList", list } });
         }
-        if (method == "GetMultiPosBankListDetailed") return Ok(method);
+        if (method == "GetMultiPosBankListDetailed") return Ok(method, { { "bankList", Json::array() }, { "bankCount", 0 } });
         if (method == "Interrupt") {
             if (!op.active || (status != "S02" && status != "S03" && status != "S08")) return Fail(method, "E08");
             op.outcome = Outcome::CancelOnTerminal;
-            op.phases = { { "S01", std::min(400, std::max(40, bankMs / 4)) } };
+            op.phases = { { "S01", Closing() } };
             op.index = 0;
             EnterPhase();
             return Ok(method);
@@ -484,18 +549,22 @@ struct SsiTerminalEmulator::Impl {
                                || method == "XReport" || method == "ZReport";
         const bool query = method == "GetLastResult" || method == "GetResultByUid" || method == "GetLastReceipt"
                            || method == "GetLastReport" || method == "GetLastReportReceipt";
-        if (!financial && !query) return Fail("unknown", "E05");
+        if (!financial && !query) return Reply("unknown", "E05", true, { { "method", method } });
         // S00 з активною операцією буває лише під час затримки старту: пошук тоді ще нової операції не бачить.
-        if (op.active && (financial || status != "S00")) return Fail(method, "E06");
+        if (op.active && (financial || status != "S00")) return Reply(method, "E06", true, financial ? Busy() : Json::object());
         if (financial) return Financial(method, params);
 
         if (method == "GetLastResult") return last.present ? LastReply(method, last) : EmptyLast();
         if (method == "GetResultByUid") {
             const std::string uid = Field(params, "transactionUid");
             if (uid.empty()) return Fail(method, "E04");
-            if (last.present && Field(last.params, "transactionUid") == uid) return LastReply(method, last);
             const auto found = journal.find(uid);
-            if (found != journal.end()) return LastReply(method, found->second);
+            const bool isLast = last.present && Field(last.params, "transactionUid") == uid;
+            if (isLast || found != journal.end()) {
+                Json reply = LastReply(method, isLast ? last : found->second);
+                if (!reply["error"].get<bool>()) reply["params"].erase("manualEntry");     // лише в GetLastResult і в помилках
+                return reply;
+            }
             return Fail(method, "E21", "Операцію з таким UID не знайдено");
         }
         if (method == "GetLastReceipt") return Ok(method, { { "receipt", lastReceipt } });
@@ -669,6 +738,7 @@ void SsiTerminalEmulator::LoseNext(const std::string& method) { SSI_LOCK; impl_-
 void SsiTerminalEmulator::SilenceNext(const std::string& method) { SSI_LOCK; impl_->faults.silence.insert(method); }
 void SsiTerminalEmulator::DropWhenStatus(const std::string& status) { SSI_LOCK; impl_->faults.dropStatus = status; }
 void SsiTerminalEmulator::SetRecordAmount(std::optional<std::string> transAmount) { SSI_LOCK; impl_->recordAmount = std::move(transAmount); }
+void SsiTerminalEmulator::SetCard(int number) { SSI_LOCK; impl_->card = number; }
 void SsiTerminalEmulator::SetStartDelayMs(int ms) { SSI_LOCK; impl_->startDelayMs = ms; }
 void SsiTerminalEmulator::SetSilent(const std::string& method, bool on) {
     SSI_LOCK;
@@ -709,10 +779,8 @@ void SsiTerminalEmulator::EchoLastResult() {
     SSI_LOCK;
     Result r;
     r.present = true;
-    r.params = impl_->Record(Impl::Shape::Success, "Echo", "APPROVED_ONLINE", "00", "", "", "", "",
+    r.params = impl_->Record(Impl::Shape::NoCard, "Echo", "APPROVED_ONLINE", "00", "", "", "", "",
                              impl_->merchants.empty() ? "" : impl_->merchants[0], "*", "");
-    r.params.erase("transactionUid");
-    r.params.erase("posEntryMode");
     impl_->last = r;
 }
 

@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
 N950 = ROOT / "tests/data/ecr_privat/live-n950-20260829"
 SSI = ROOT / "tests/data/ssi/live-20261218"
 fails = 0
@@ -74,6 +75,17 @@ def compare_cases(tmp):
 
     def more(ev):
         e = next(e for e in ev if e["ev"] == "rx" and e["case"] == "C1" and "repeat" in e); e["repeat"] += 40
+    def extra(code, **top):
+        """Ще одне опитування після відповіді на останню оплату: порядок станів там не порівнюється, а сам стан - так."""
+        def change(ev):
+            e = [e for e in ev if e.get("step") == "C1#2" and "LastStatMsgCode" in ((e.get("json") or {}).get("params") or {})][-1]
+            e["json"].update(top); e["json"]["params"]["LastStatMsgCode"] = code
+        return change
+    red("відомий стан після відповіді: 0", extra("10"), "стани після відповіді", 0)
+    red("вигаданий стан після відповіді: 1", extra("99"), "стан 99, якого в еталоні немає")
+    red("відомий стан з іншим вмістом: 1", extra("10", error=True), "error: false -> true")
+    red("станів операції немає зовсім: 1", lambda ev: ev.__setitem__(slice(None), [e for e in ev if not (e.get("case") == "C5" and (e.get("json") or {}).get("params", {}).get("msgType") == "getLastStatMsgCode")]),
+        "C5 №1: стани операції лише в еталоні: 3>9>3>10>5")
     red("більше опитувань того самого стану: 0, названо у звіті", more, "кількість опитувань стану", 0)
     red("крок без еталона: 3", lambda ev: ev.extend(dict(copy.deepcopy(e), case="C6", run=99) for e in base if e.get("run") == 1), "крок C6: немає в еталоні", 3)
     whole = lambda ev: [e.update(state="frame", json=copy.deepcopy(rx(base, "Refund"))) for e in ev if e.get("state") == "incomplete"]
@@ -184,9 +196,56 @@ def recorder_fields(tmp):
         rc, o = tool("compare-live-run.py", SSI, write(pathlib.Path(tempfile.mkdtemp(dir=tmp)), ev)); check(name + ": різниця", rc == 1 and want in o, o)
 
 
+def run_of_play(tmp):
+    """Короткі стани, попередня операція й підсумки: де інший хід прогону, а де інший термінал."""
+    base = [json.loads(x) for x in (SSI / "run.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def case(name, change, code, want, no=None):
+        ev = copy.deepcopy(base); ev = change(ev) or ev
+        rc, o = tool("compare-live-run.py", SSI, write(pathlib.Path(tempfile.mkdtemp(dir=tmp)), ev))
+        check(name, rc == code and want in o and not (no and no in o), o)
+
+    def statuses(ev, step): return [e for e in ev if e.get("step") == step and e["ev"] == "rx" and "status" in (e.get("json") or {})]
+    def without(step, status, after):
+        """Відповіді зі станом status, що йдуть одразу за станом after, зникли разом зі своїм запитом."""
+        def change(ev):
+            st = statuses(ev, step); gone = []
+            for a, b in zip(st, st[1:]):
+                if b["json"]["status"] == status and (a["json"]["status"] == after or any(a is g for g in gone)): gone.append(b)
+            assert gone; return [e for i, e in enumerate(ev) if not any(e is g for g in gone) and not (i + 1 < len(ev) and any(ev[i + 1] is g for g in gone))]
+        return change
+
+    case("S01 між карткою й банком не застали: 0, названо", without("C1", "S01", "S02"), 0, "C1: короткий стан")
+    case("S01 після банку зник: 1", without("C1", "S01", "S04"), 1, "C1: порядок станів")
+    case("S04 зник: 1", without("C1", "S04", "S01"), 1, "C1: порядок станів")
+    def short(**top):
+        """S01 між карткою й банком у C9: сам еталон стану S01 у цьому кроці не має, але має в інших."""
+        def change(ev):
+            s04 = next(i for i, e in enumerate(ev) if e.get("step") == "C9" and (e.get("json") or {}).get("status") == "S04")
+            e = copy.deepcopy(next(e for e in ev if (e.get("json") or {}).get("status") == "S01"))
+            e.update(run=ev[s04]["run"], case="C9", step="C9"); e["json"].update(top); ev[s04 - 1:s04 - 1] = [copy.deepcopy(ev[s04 - 1]), e]
+        return change
+    case("S01, якого цей крок еталона не застав: 0", short(), 0, "C9: короткий стан")
+    case("той самий S01 з error:true: 1", short(error=True), 1, "C9 / стан S01 / error: false -> true")
+    case("новий стан: 1", lambda ev: next(e for e in statuses(ev, "C1") if e["json"]["status"] == "S01")["json"].update(status="S03"), 1, "C1: порядок станів")
+    case("без попереднього кроку: 3, результат попередньої операції - поіменно", lambda ev: [e for e in ev if e.get("case") not in ("C10", "C12", "C14")],
+         3, "C11: результат попередньої операції - в еталоні C10, у записі C9", "  - C11 /")
+    case("та сама попередня операція, інший результат: 1", lambda ev: [e for e in ev if e.get("step") == "C11" and (e.get("json") or {}).get("errorCode")][0]["json"].update(errorCode="E12"),
+         1, "C11 / rx GetLastResult / errorCode")
+
+    from live_run import core, rules_ssi
+    def report(amounts, **totals):
+        a = core.Anonymizer(rules_ssi.PROTOCOL)
+        return a, a.clean(dict({"transactions": [{"originalTrnName": "Purchase", "transAmount": x} for x in amounts]}, **totals), "params")
+    a, out = report(["100", "100"], totalSaleAmount="200", totalSaleCount="2", totalVoidAmount="7788")
+    check("підсумок лишається, коли дорівнює сумі рядків", out["totalSaleAmount"] == "200" and out["totalSaleCount"] == "2" and out["totalVoidAmount"] == {"~": "str"}
+          and any("totalVoidAmount" in k for k in a.warnings), str(out))
+    a, out = report(["100", "458790"], totalSaleAmount="458890", totalSaleCount="2")
+    check("чужа сума в рядку: підсумок сховано", out["totalSaleAmount"] == {"~": "str"} and "458790" not in str(out) and not a.known, str(out))
+
+
 def wrapped_name():
     """Ім'я великими літерами, з перенесенням і латинськими двійниками кирилиці - те саме ім'я."""
-    sys.path.insert(0, str(ROOT / "scripts"))
     from live_run import core, rules_privat
     a = core.Anonymizer(rules_privat.PROTOCOL); a._secret(NAME)
     try: a.check([core.dump({"ev": "rx", "json": {"x": "ВИГА-  ДАHEHKO"}})]); ok = False
@@ -197,7 +256,7 @@ def wrapped_name():
 if __name__ == "__main__":
     for s in (sys.stdout, sys.stderr): s.reconfigure(encoding="utf-8")
     with tempfile.TemporaryDirectory() as tmp:
-        compare_cases(tmp); anonymizer_cases(tmp); recorder_fields(tmp)
+        compare_cases(tmp); anonymizer_cases(tmp); recorder_fields(tmp); run_of_play(tmp)
     wrapped_name()
     print("ЗБОЇВ:", fails)
     sys.exit(bool(fails))

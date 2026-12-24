@@ -73,10 +73,13 @@ class Protocol:
     """name, poll(json) -> стан або None, rules, prime (поля мерчанта), labels чека, unframe(bytes) -> (дані, факти)."""
 
     def __init__(self, name, rules, overrides, methods, labels, prime, poll, unframe, version=None,
-                 frame=None, receipt_items=None, containers=(), sealed=()):
+                 frame=None, receipt_items=None, containers=(), sealed=(), derived=None, short=None, money=(), recall=(),
+                 lookup=None, uid=None, row_uid=None, refs=()):
         self.name, self.rules, self.overrides, self.methods, self.labels = name, rules, overrides, methods, labels
         self.prime, self.poll, self.unframe, self.version = prime, poll, unframe, version
-        self.frame, self.receipt_items = frame, receipt_items
+        self.frame, self.receipt_items, self.derived = frame, receipt_items, derived
+        self.money, self.recall, self.lookup, self.uid, self.row_uid, self.refs = money, recall, lookup, uid, row_uid, refs
+        self.short = short or {}     # стан -> сусіди (до, після), між якими опитування може його не застати
         self.keys = set(rules) | {k for _, k in overrides} | set(containers)      # відомі назви полів
         self.containers, self.sealed = {"", "params"} | set(containers), set(sealed)
         const = [str(v) for r in list(rules.values()) + list(overrides.values()) for v in r.vocab if isinstance(v, str)]
@@ -92,24 +95,14 @@ class Protocol:
 
 # ---- Заміни ---------------------------------------------------------------------------------------------------------
 class Names:
-    """Справжнє значення -> заміна. Одне значення - одна заміна в усьому прогоні.
+    """Справжнє значення -> заміна того самого вигляду: довжина, цифри, літери, маска. Одна на весь прогін."""
 
-    formats: вид -> printf-формат (фікстури SSI). Без формату зберігається вигляд: довжина, цифри, літери, маска."""
+    def __init__(self): self.map, self.used, self.count = {}, set(), {}
 
-    def __init__(self, formats=None):
-        self.formats, self.map, self.used, self.count = formats or {}, {}, set(), {}
-
-    def get(self, v, kind=""):
-        if not re.search(r"\w", v):
-            return v
-        d = self.map.setdefault(kind, {})
-        if v not in d:
-            if kind in self.formats:
-                f = self.formats[kind]
-                d[v] = (f(v) if callable(f) else f) % (len(d) + 1)
-            else:
-                d[v] = self._alike(v)
-        return d[v]
+    def get(self, v):
+        if not re.search(r"\w", v): return v
+        if v not in self.map: self.map[v] = self._alike(v)
+        return self.map[v]
 
     def _alike(self, v):
         form = shape(v)
@@ -159,7 +152,7 @@ LOG_HEAD = re.compile(rb"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})\] \[([^\]]*)
 
 
 def read_component_log(data, steps):
-    """Журнал компоненти з трасуванням ПриватБанк JSON -> події формату комплекту.
+    """Старий текстовий журнал компоненти з трасуванням ПриватБанк JSON -> події формату комплекту.
 
     Рядок RX - одне читання сокета, а не кадр. Кадр закінчується байтом 0x00; без нього він неповний."""
     heads = list(LOG_HEAD.finditer(data))
@@ -229,7 +222,7 @@ class Anonymizer:
     def __init__(self, proto):
         self.p, self.names, self.warnings = proto, Names(), {}
         self.secrets, self.plain = set(), set()     # plain - дати й час: порівнюються як є, без нормалізації
-        self.sealed = 0
+        self.sealed, self.known = 0, set()          # known - числа, які й так випливають з еталона
         self.shift, self.real_times, self.new_times, self.now = dt.timedelta(0), set(), set(), None
 
     # -- вхід --
@@ -345,8 +338,19 @@ class Anonymizer:
                     self._secret(k); self._warn("назва поля", parent); k = "~key%d" % i
                     r[k] = self.value(UNKNOWN, v, k)
                 else: r[k] = self.value(UNKNOWN if self.sealed else self.p.rule(parent, k), v, k)
+            if self.p.derived and not self.sealed: self._derived(o, r)
             return r
         return self.value(UNKNOWN, o, parent)
+
+    def _derived(self, o, r):
+        """Підсумок, що дорівнює сумі рядків журналу того самого звіту, нового не каже, якщо самі рядки лишились як є.
+        Хоч одну суму рядка замінено - підсумок видав би її відніманням, тож лишається схованим."""
+        totals = self.p.derived(o)
+        whole = totals == self.p.derived(r)
+        for k, v in totals.items():
+            if not isinstance(r.get(k), dict): continue
+            if whole and o[k] == v: r[k] = v; self.known.add(norm(v))
+            else: self._warn("підсумок, що не випливає з рядків,", k)
 
     def value(self, rule, v, key):
         """Значення за правилом. Піддерево sealed ховається цілком: чужі програми на терміналі - справа клієнта."""
@@ -418,7 +422,7 @@ class Anonymizer:
 
     def _glued(self, s):
         """«Маска мерчанта + серійний номер» без розділювача: маску впізнаємо за відомим номером мерчанта."""
-        for known in sorted(self.names.map.get("", {}), key=len, reverse=True):
+        for known in sorted(self.names.map, key=len, reverse=True):
             if len(known) > 3 and s.startswith(known) and s != known: return self._link(known) + self._link(s[len(known):])
         return self._link(s)
 
@@ -462,13 +466,14 @@ class Anonymizer:
         out = {k: v if v in keep[k] else "?" for k, v in item.items() if k in keep and isinstance(v, str)}
         if "?" in out.values(): self._warn("атрибут рядка чека", "receipt")
         if item.get("type") == "DynamicImageItem": out["data"] = "89504e47"         # логотип прибрано, елемент лишено
+        if item.get("type") == "NewLinetItem" and item.get("data") == "\n": out["data"] = "\n"
         for f in ("text", "data"):
             if item.get("type") != "TextItem" or not isinstance(item.get(f), str): continue
             s, info = item[f], str(item.get("infoType", ""))
             if info in names: out[f] = names[info]; continue
             slots, rest = [], s
             def hold(new): slots.append(new); return "\0"
-            for real, new in sorted(self.names.map.get("", {}).items(), key=lambda x: -len(x[0])): rest = rest.replace(real, "\1%s\1" % new)
+            for real, new in sorted(self.names.map.items(), key=lambda x: -len(x[0])): rest = rest.replace(real, "\1%s\1" % new)
             rest = re.sub("\1([^\1]*)\1", lambda m: hold(m[1]), rest)
             m = re.search(r"(\d\d/\d\d/\d{4}) (\d\d:\d\d)", rest)
             if m:
@@ -494,7 +499,7 @@ class Anonymizer:
         raw, flat = "\n".join(out), "\n".join(map(norm, out))
         bad, seen = 0, 0
         for s in self.secrets | self.plain:
-            if s in self.p.exempt or len(s) < 4 or len(set(s)) == 1: continue
+            if s in self.p.exempt or s in self.known or len(s) < 4 or len(set(s)) == 1: continue
             if s.isdigit() and int(s) < 10: continue         # 0001 нічого не розкриває, а перша заміна має саме такий кінець
             seen += 1
             if s in self.plain: hit = s in raw or (":" not in s and s in "\n".join(walls))

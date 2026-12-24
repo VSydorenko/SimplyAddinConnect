@@ -61,25 +61,57 @@ function Hide-CardRuns([string]$s) {
             if (Test-Luhn ($m.Value -replace '\D', '')) { $script:maskHits += 'run'; $m.Value -replace '\d', '0' } else { $m.Value }
         })
 }
+# $cut - значення обірвано посередині: скільки цифр номера вже прийшло, невідомо, тож хвіст ховаємо цілком.
+function Hide-Value([string]$k, [string]$v, [bool]$cut) {
+    $n = $v
+    switch -Regex ($k) {
+        '^track\d?$' { $n = $v -replace '\d', '0' -creplace '[A-Za-z]', 'A'; break }
+        '^pan$' { if ($cut) { $n = $v.Substring(0, [Math]::Min(6, $v.Length)) + ($v.Substring([Math]::Min(6, $v.Length)) -replace '\d', '0') } elseif ($v.Length -gt 10) { $n = $v.Substring(0, 6) + ($v.Substring(6, $v.Length - 10) -replace '\d', '0') + $v.Substring($v.Length - 4) } else { $n = $v -replace '\d', '0' }; break }
+        '^(cardHolderName|pinBlock|otpCode|OTPpassword|phoneNumber)$' { $n = $v -replace '[^\s/*]', 'A'; break }
+        '^(card)?expir(y|e|ation)Date$' { $n = $v -replace '\d', '0'; break }
+        '^(merchant|merchantId|terminalId|rrn|rrnExt|invoiceNumber)$' { break }
+        default {
+            $n = Hide-CardRuns (Hide-Names $v $cut)
+            if ($cut) { $n = [regex]::Replace($n, '\d[\d -]*\\?$', { param($m) $m.Value -replace '\d', '0' }) }
+        }
+    }
+    if ($n -cne $v) { $script:maskHits += $k }
+    if ($k -match '^(track\d?|pan)$' -and $v -match '\d{12,}') { $script:exposed[$k] = $true }
+    return $n
+}
+# Літера одразу після "\" - частина екранування: без неї рядок уже не JSON.
+function Hide-All([string]$v) { $v -replace '\d', '0' -replace '(?<!\\)[^\W\d_]', 'A' }
+# Ім'я власника всередині іншого поля (чек): відоме з cardHolderName того ж кадру або з рядка чека, що так і зветься.
+function Hide-Names([string]$v, [bool]$cut) {
+    $text = '(\\"(?:text|data)\\"\s*:\s*\\")((?:(?!\\").)*)'
+    $hide = { param($m) $m.Groups[1].Value + (Hide-All $m.Groups[2].Value) }
+    $v = [regex]::Replace($v, '\{[^{}]*cardHolderName[^{}]*', { param($m) [regex]::Replace($m.Value, $text, $hide) }, 'IgnoreCase')
+    if ($cut) { $v = [regex]::Replace($v, '\{(?![^{}]*infoType)[^{}]*\z', { param($m) [regex]::Replace($m.Value, $text, $hide) }) }     # назви рядка ще не видно
+    # Лише ціле слово: перед ним не літера або екранування (\n, \t...).
+    foreach ($w in $script:cardNames) { $v = [regex]::Replace($v, '(?<=^|[\W\d_]|\\[nrtbf])' + [regex]::Escape($w) + '(?![^\W\d_])', { param($m) if ($m.Index -and $v[$m.Index - 1] -eq '\' -and 'nrtbfu'.Contains($m.Value.Substring(0, 1))) { $m.Value.Substring(0, 1) + 'A' * ($m.Length - 1) } else { 'A' * $m.Length } }, 'IgnoreCase') }
+    return $v
+}
 function Hide-Card([string]$s, [bool]$clean) {
-    $script:maskHits = @()
-    $r = [regex]::Replace($s, '"([A-Za-z0-9_]+)"(\s*:\s*)"((?:[^"\\]|\\.)*)"', [System.Text.RegularExpressions.MatchEvaluator] {
-            param($m)
-            $k = $m.Groups[1].Value; $v = $m.Groups[3].Value; $n = $v
-            switch -Regex ($k) {
-                '^track\d?$' { $n = $v -replace '\d', '0' -creplace '[A-Za-z]', 'A'; break }
-                '^pan$' { if ($v.Length -gt 10) { $n = $v.Substring(0, 6) + ($v.Substring(6, $v.Length - 10) -replace '\d', '0') + $v.Substring($v.Length - 4) } else { $n = $v -replace '\d', '0' }; break }
-                '^(cardHolderName|pinBlock|otpCode|OTPpassword|phoneNumber)$' { $n = $v -replace '[^\s/*]', 'A'; break }
-                '^(card)?expir(y|e|ation)Date$' { $n = $v -replace '\d', '0'; break }
-                '^(merchant|merchantId|terminalId|rrn|rrnExt|invoiceNumber)$' { break }
-                default { $n = Hide-CardRuns $v }
-            }
-            if ($n -cne $v) { $script:maskHits += $k }
-            if ($k -match '^(track\d?|pan)$' -and $v -match '\d{12,}') { $script:exposed[$k] = $true }
-            '"' + $k + '"' + $m.Groups[2].Value + '"' + $n + '"'
+    $script:maskHits = @(); $pair = '"([A-Za-z0-9_]+)"(\s*:\s*)"((?:[^"\\]|\\.)*'
+    $script:cardNames = @([regex]::Matches($s, '"cardHolderName"\s*:\s*"([^"]*)', 'IgnoreCase') | ForEach-Object { $_.Groups[1].Value -split '[\s/\\*]+' } | Where-Object { $_.Length -gt 1 } | Select-Object -Unique)
+    if (-not $clean) {
+        # Текст не з початку JSON - хвіст чужого поля: ховаємо все до першого цілого "ключ":.
+        if ($s -notmatch '^[^"{]{0,16}\{') { $s = ([regex]'(?s)^.*?(?="[A-Za-z0-9_]+"\s*:|\z)').Replace($s, [System.Text.RegularExpressions.MatchEvaluator] { param($m) Hide-All $m.Value }, 1) }
+        # Зайві лапки в імені чи track: значення тягнеться до наступного поля.
+        $s = [regex]::Replace($s, '("(?:cardHolderName|firstName|familyName|track\d?)"\s*:\s*")(.*?)(?=",\s*"[A-Za-z0-9_]+"\s*:|"\s*\}|\z)', { param($m) $m.Groups[1].Value + (Hide-All $m.Groups[2].Value) }, 'IgnoreCase, Singleline')
+    }
+    $r = [regex]::Replace($s, "$pair)`"", [System.Text.RegularExpressions.MatchEvaluator] {
+            param($m) '"' + $m.Groups[1].Value + '"' + $m.Groups[2].Value + '"' + (Hide-Value $m.Groups[1].Value $m.Groups[3].Value $false) + '"'
         })
-    if (-not $clean) { $r = Hide-CardRuns $r }
-    return $r
+    # Номер числом, без лапок: лишаємо перші 6 цифр.
+    $r = [regex]::Replace($r, '("(?:pan|track\d?)"\s*:\s*\d{1,6})(\d+)', { param($m) $script:maskHits += 'pan'; $m.Groups[1].Value + ('0' * $m.Groups[2].Length) }, 'IgnoreCase')
+    $r = [regex]::Replace($r, '(:\s*)(\d{15,19})(?=\s*[,}\]]|\s*\z)', { param($m) if ((Hide-CardRuns $m.Groups[2].Value) -ceq $m.Groups[2].Value) { $m.Value } else { $m.Groups[1].Value + '0' } })
+    if ($clean) { return $r }
+    # Обірваний кадр: останнє значення без закритих лапок.
+    $r = [regex]::Replace($r, "$pair\\?)\z", [System.Text.RegularExpressions.MatchEvaluator] {
+            param($m) '"' + $m.Groups[1].Value + '"' + $m.Groups[2].Value + '"' + (Hide-Value $m.Groups[1].Value $m.Groups[3].Value $true)
+        })
+    return (Hide-CardRuns $r)
 }
 
 # ---- Кадр і з'єднання: JSON, у кінці 0x00 ------------------------------------
@@ -140,7 +172,7 @@ function Read-Msg($c, [int]$timeoutMs, [string]$label) {
             else { $part = New-Object byte[] $n; [Array]::Copy($tmp, $part, $n); $c.buf.AddRange($part); $c.chunks++; continue }
         }
         catch { $e = Get-NetError $_; if ($e -eq 'TimedOut') { continue }; $state = "error:$e" }
-        $rec = @{ label = $label; state = $state; bytes = $c.buf.Count }
+        $rec = @{ label = $label; state = $state; bytes = $c.buf.Count }; if ($c.buf.Count) { $rec.partial = Hide-Card ($utf8.GetString($c.buf.ToArray())) $false }
         Write-Rec 'rx' $rec; $c.ok = $false; $c.tcp.Close()
         return [pscustomobject]@{ state = $state; json = $null; ms = $clock.ElapsedMilliseconds - $t0 }
     }
@@ -184,7 +216,7 @@ function Invoke-Method([string]$method, $params, [hashtable]$plan = @{}, [int]$w
             if (-not (Send-Msg $c 'ServiceMessage' ([ordered]@{ msgType = 'getLastStatMsgCode' }))) { $r.state = 'lost'; return $r }
         }
     }
-    if (-not $r.state) { $r.state = 'timeout'; Write-Rec 'rx' @{ label = $method; state = 'timeout'; bytes = $c.buf.Count } }
+    if (-not $r.state) { $r.state = 'timeout'; $rec = @{ label = $method; state = 'timeout'; bytes = $c.buf.Count }; if ($c.buf.Count) { $rec.partial = Hide-Card ($utf8.GetString($c.buf.ToArray())) $false }; Write-Rec 'rx' $rec }
     if ($r.seen.Count) { Add-Answer 'Послідовність станів' ($r.seen -join ' -> ') }
     if ($plan.cut -and -not $r.cut) { Add-Answer 'Розрив' 'потрібний стан не впіймано, розриву НЕ було' }
     return $r
@@ -368,7 +400,11 @@ $main = {
             $r.conflict = $true; $back = $false; $r.fate = if ($x.target) { 'notpaid' } else { 'paid' }
             Add-Answer 'РОЗБІЖНІСТЬ' "термінал: $t, людина: $Fate. Зупиніться й опишіть це у звіті."
         }
-        if ($x.target) { Set-Ledger @{ op = $x.target; compensated = $back } }
+        if ($x.target) {
+            # Борг могла закрити й інша операція: повторне скасування чи повернення тієї самої оплати.
+            $closed = @((Get-Ledger).Values | Where-Object { $_.target -eq $x.target -and $_.op -ne $Op -and $_.fate -eq 'paid' -and -not $_.conflict }).Count -gt 0
+            Set-Ledger @{ op = $x.target; compensated = ($back -or $closed) }
+        }
         Set-Ledger $r; Add-Answer "Свідчення для №$Op" "$Fate $(Hide-CardRuns $Note)"; return
     }
     if ($Case -eq 'Pack') {

@@ -1,15 +1,15 @@
-// Самотест емулятора термінала SSI: фікстури tests/data/ssi - оракул (ті самі запити дають відповіді
-// тієї самої форми) плюс по одній перевірці на кожен метод керування. pch НЕ підключаємо.
+// Самотест емулятора термінала SSI: еталон живого прогону (tests/data/ssi/live-*) - оракул: ті самі запити
+// дають відповіді тієї самої форми; плюс по одній перевірці на кожен метод керування. pch НЕ підключаємо.
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include "support/LiveRun.h"
 #include "support/SsiTerminalEmulator.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
-#include <filesystem>
-#include <fstream>
+#include <map>
 #include <string>
 #include <thread>
 #include <windows.h>
@@ -106,7 +106,12 @@ static std::string Str(const Json& j, const char* key) {
 static Json Params(const Json& j) { return j.is_object() && j.contains("params") ? j["params"] : Json::object(); }
 
 // Однаковий набір ключів на всіх рівнях (масиви - за першим елементом); значення не порівнюються.
+// Позначка еталона - те саме, що в compare-live-run.py: поле є, тип відомий, значення сховано.
 static bool SameKeys(const Json& a, const Json& b) {
+    if (LiveRun::IsMark(a)) {
+        const std::string type = a["~"];
+        return type == "int" ? b.is_number_integer() : type == "bool" ? b.is_boolean() : b.is_string() && !b.get<std::string>().empty();
+    }
     if (a.type() != b.type() && !(a.is_number() && b.is_number())) return false;
     if (a.is_object()) {
         if (a.size() != b.size()) return false;
@@ -127,51 +132,69 @@ static std::string Difference(const Json& expected, const Json& actual) {
     if (!SameKeys(expected, actual)) return "набір ключів: " + actual.dump();
     const Json e = Params(expected), a = Params(actual);
     if (Str(e, "transactionResult") != Str(a, "transactionResult")) return "transactionResult";
-    if (Str(e, "receipt").empty() != Str(a, "receipt").empty()) return "порожність чека";
+    if (Str(LiveRun::Plain(e), "receipt").empty() != Str(a, "receipt").empty()) return "порожність чека";
     return "";
 }
 
-static Json LoadFixture(const std::string& name) {
-    std::ifstream in(std::filesystem::u8path(std::string(SSI_FIXTURES_DIR) + "/" + name + ".json"), std::ios::binary);
-    return in ? Json::parse(in, nullptr, false) : Json();
-}
-
-static void Scenario(SsiTerminalEmulator& t, const std::string& name) {
+// Чим у цьому кроці керувала людина: картка, скасування, інтернет.
+static void Scenario(SsiTerminalEmulator& t, const std::string& step) {
     int cardMs = 200;
     Outcome outcome = Outcome::Approve;
-    if (name == "card_timeout") outcome = Outcome::CardTimeout;
-    if (name == "cancel_on_terminal") outcome = Outcome::CancelOnTerminal;
-    if (name == "no_internet") outcome = Outcome::NoBank;
-    // Тут операцію завершує Interrupt із фікстури, а не час.
-    if (name == "interrupt" || name == "busy" || name == "drop_waiting_card") cardMs = 5000;
+    if (step == "B2") outcome = Outcome::CardTimeout;
+    if (step == "B4") outcome = Outcome::CancelOnTerminal;
+    if (step == "C10") outcome = Outcome::NoBank;
+    // Тут операцію завершує Interrupt із запису, а не час.
+    if (step == "B3" || step == "B5" || step == "B6" || step == "B7" || step == "B7#2") cardMs = 5000;
     t.SetOutcome(outcome);
     t.SetStepMs(cardMs, 200);
-    t.SetIdleCloseMs(name == "idle_close" ? 300 : 0);
+    t.SetCard(step == "C4" ? 2 : 1);
+    t.SetIdleCloseMs(step == "A3" ? 300 : 0);
 }
 
-// Операції дня, що є в записі, але не мають фікстури: на них спирається find_by_uid.
-static void MissingHistory(SsiTerminalEmulator& t, const char* uid) {
-    Client c;
-    c.Open(t.Port());
-    c.Call("Purchase", { { "transAmount", "100" }, { "transCurrency", "980" },
-                         { "merchantId", "MERCHANT0000001" }, { "transactionUid", uid } });
-    for (int i = 0; i < 400 && t.Status() != "S00"; ++i) Sleep_(5);
+// Номери термінала в еталоні й в емулятора різні: каса далі посилається на той, що дав їй цей термінал.
+using Numbers = std::map<std::string, std::string>;
+static const char* const kNumbers[] = { "invoiceNum", "authCode", "rrn" };
+
+static void Learn(Numbers& numbers, const Json& expected, const Json& actual) {
+    const Json e = Params(expected), a = Params(actual);
+    for (const char* key : kNumbers)
+        if (!Str(e, key).empty() && !Str(a, key).empty()) numbers[std::string(key) + Str(e, key)] = Str(a, key);
 }
 
-static void Replay(SsiTerminalEmulator& t, const std::string& name) {
-    const Json fixture = LoadFixture(name);
-    if (!fixture.is_object()) { CHECK(false, "Фікстура " + name + " читається"); return; }
-    Scenario(t, name);
+static bool Translate(const Numbers& numbers, Json& request) {
+    bool changed = false;
+    if (!request.is_object() || !request.contains("params")) return false;
+    for (const char* key : kNumbers) {
+        const auto it = numbers.find(key + Str(request["params"], key));
+        if (it != numbers.end()) { request["params"][key] = it->second; changed = true; }
+    }
+    return changed;
+}
 
+// Стан S01 на живому терміналі короткий у тих самих місцях, що й у таблиці SHORT правил порівняння: перед карткою,
+// між карткою й банком, серед очікування картки. Решта станів - строго.
+static bool ShortAt(const std::string& previous, const std::string& next) {
+    return (previous == "S00" && next == "S02") || (previous == "S02" && (next == "S04" || next == "S02"));
+}
+static std::string NextStatus(const std::vector<Json>& events, size_t from, const std::string& current) {
+    for (size_t i = from + 1; i < events.size(); ++i) {
+        const std::string status = events[i].contains("json") ? Str(events[i]["json"], "status") : "";
+        if (!status.empty() && status != current) return status;
+    }
+    return "";
+}
+
+static void Replay(SsiTerminalEmulator& t, const LiveRun::Step& scenario, Numbers& numbers) {
+    Scenario(t, scenario.name);
     Client primary, secondary;
-    const Json& steps = fixture["steps"];
+    const std::vector<Json>& steps = scenario.events;
     std::string failure, previous = "S00", path;
     bool freshConnection = true;
     Json sent;
     for (size_t i = 0; i < steps.size() && failure.empty(); ++i) {
         const Json& step = steps[i];
         const std::string ev = Str(step, "ev");
-        const std::string where = "крок " + std::to_string(i) + ": ";
+        const std::string where = "подія " + std::to_string(i) + ", " + (sent.is_object() ? Str(sent, "method") : "") + ": ";
         if (ev == "connect") {
             Client& c = primary.IsOpen() ? secondary : primary;
             if (!c.Open(t.Port())) failure = where + "з'єднання";
@@ -183,7 +206,8 @@ static void Replay(SsiTerminalEmulator& t, const std::string& name) {
         else if (ev == "tx") {
             sent = step.contains("json") ? step["json"] : Json();
             if (i + 1 < steps.size() && Str(steps[i + 1], "state") == "closed") Sleep_(600);
-            primary.SendRaw(step.contains("hex") ? Hex(Str(step, "hex")) : Client::Frame(sent.dump()));
+            const bool translated = Translate(numbers, sent);
+            primary.SendRaw(step.contains("hex") && !translated ? Hex(Str(step, "hex")) : Client::Frame(sent.dump()));
         }
         else if (ev == "rx") {
             std::string frame;
@@ -193,20 +217,22 @@ static void Replay(SsiTerminalEmulator& t, const std::string& name) {
             }
             const Json& expected = step["json"];
             const std::string want = Str(expected, "status");
-            // S01 на живому терміналі непостійний саме в двох місцях: на старті (причина невідома,
-            // спека §5.0.3) і між карткою та банком (є не в кожній оплаті запису). Решта - строго.
-            if (want == "S01" && previous == "S00") {
-                if (primary.Receive(frame) != "frame") failure = where + "відповіді немає";
+            if (want == "S01" && ShortAt(previous, NextStatus(steps, i, "S01"))) {
+                const std::string next = NextStatus(steps, i, "S01");
+                const std::string got = primary.Receive(frame) == "frame" ? Str(Client::Data(frame), "status") : "відповіді немає";
+                if (got != "S01" && got != previous && got != next) failure = where + "стан " + got + " замість S01, " + previous + " чи " + next;
                 continue;
             }
-            const bool verbatim = step.value("verbatim", false) && step.contains("hex");
+            // Перед самим S00 термінал раз віддав S01 без busyCause: звіряємо лише стан.
+            const bool bare = want == "S01" && Params(expected).empty();
+            const bool verbatim = !bare && step.value("verbatim", false) && step.contains("hex");
             std::string state = primary.Receive(frame);
             if (!want.empty()) {
                 // Стан опитуємо до потрібного. Інший стан, крім попереднього, - зайвий у послідовності;
                 // після нового з'єднання проміжні стани операції, що йшла без каси, пропускаємо.
                 for (int tries = 0; state == "frame" && Str(Client::Data(frame), "status") != want; ++tries) {
                     const std::string got = Str(Client::Data(frame), "status");
-                    const bool transit = got == "S01" && previous == "S02" && want == "S04";
+                    const bool transit = got == "S01" && ShortAt(previous, want);
                     if (tries > 1000 || (got != previous && !transit && !(freshConnection && want == "S00"))) {
                         failure = where + "стан " + got + " замість " + want + " після " + path;
                         break;
@@ -223,41 +249,43 @@ static void Replay(SsiTerminalEmulator& t, const std::string& name) {
             if (state != "frame") failure = where + state;
             else if (verbatim && frame != Hex(Str(step, "hex")))
                 failure = where + "байти: " + frame.substr(5, frame.size() - 6);
-            else {
-                const std::string difference = Difference(expected, Client::Data(frame));
+            else if (!bare) {
+                const Json actual = Client::Data(frame);
+                const std::string difference = Difference(expected, actual);
                 if (!difference.empty()) failure = where + difference;
+                Learn(numbers, expected, actual);
             }
         }
     }
-    CHECK(failure.empty(), "Фікстура " + name + (failure.empty() ? "" : " - " + failure));
+    CHECK(failure.empty(), "Крок еталона " + scenario.name + (failure.empty() ? "" : " - " + failure));
 }
 
-static void TestFixtures() {
+static void TestLiveRun() {
+    LiveRun run;
+    if (!run.Load(SSI_LIVE_RUN_DIR)) { CHECK(false, "Еталон прогону читається"); return; }
     SsiTerminalEmulator t;
     if (!t.Start()) { CHECK(false, "Емулятор стартує"); return; }
-    // Порядок польового запису: кожна фікстура продовжує стан термінала після попередньої.
-    for (const char* name : { "read_only", "idle_close", "bad_requests", "purchase_rejected", "card_timeout",
-                              "interrupt", "cancel_on_terminal", "busy", "drop_waiting_card", "purchase_ok",
-                              "duplicate_uid", "void_ok_and_rejected", "purchase_ok_guid", "refund_by_rrn_rejected",
-                              "refund_by_auth_ok", "drop_after_send", "drop_in_bank_exchange",
-                              "crash_in_bank_exchange", "recover_after_crash", "no_internet" })
-        Replay(t, name);
-    Scenario(t, "");
-    MissingHistory(t, "uid-000000000024");
-    MissingHistory(t, "uid-000000000025");
-    for (const char* name : { "find_by_uid", "echo_overwrites", "x_report" }) Replay(t, name);
+    t.SetMerchants({ Params(run.Got("A1", "GetMerchantList", LiveRun::kFirst))["merchantList"][0].get<std::string>() });
+    Numbers numbers;
+    // Порядок запису: кожен крок продовжує стан термінала після попереднього.
+    for (const LiveRun::Step& step : run.Steps()) {
+        if (step.name == "A7") { std::printf("[SKIP] Крок еталона A7: перезавантаження термінала емулятор не відтворює\n"); continue; }
+        Replay(t, step, numbers);
+    }
 
-    // Негативний контроль: звірка мусить бачити зайвий ключ, інший результат і порожній чек.
+    // Негативний контроль: звірка мусить бачити зайвий ключ, інший результат, порожній чек і зникле сховане поле.
     const Json good = Json::parse(R"({"errorCode":"E12","errorDescription":"","error":true,"method":"GetLastResult",
         "params":{"transactionResult":"CANCELLED","errorDetails":"x"}})");
     Json extra = good, other = good;
     extra["params"]["rrn"] = "";
     other["params"]["transactionResult"] = "FAILED";
-    Json receipt = good, blank = good;
+    Json receipt = good, blank = good, marked = good;
     receipt["params"]["receipt"] = "x";
     blank["params"]["receipt"] = "";
+    marked["params"]["receipt"] = Json{ { "~", "str" }, { "empty", false } };
     CHECK(Difference(good, good).empty() && !Difference(good, extra).empty() && !Difference(good, other).empty()
-              && !Difference(extra, good).empty() && !Difference(receipt, blank).empty(), "Негативний контроль звірки");
+              && !Difference(extra, good).empty() && !Difference(receipt, blank).empty() && Difference(marked, receipt).empty()
+              && !Difference(marked, blank).empty() && !Difference(marked, good).empty(), "Негативний контроль звірки");
 }
 
 static Json Purchase(const std::string& uid, const char* amount = "100") {
@@ -469,7 +497,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
-    TestFixtures();
+    TestLiveRun();
     TestControls();
     TestStop();
     std::printf("\n=== ssi_emulator_selftest: %s (FAIL: %d) ===\n", g_failed ? "FAIL" : "PASS", g_failed);

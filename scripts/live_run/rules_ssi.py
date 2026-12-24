@@ -76,6 +76,21 @@ def frame(data):
     return b"\x02\x66\x01" + len(data).to_bytes(2, "big") + data + bytes([lrc])
 
 
+def derived(report):
+    """Підсумки звіту, пораховані з його ж рядків transactions."""
+    rows = report.get("transactions")
+    if not isinstance(rows, list) or not all(isinstance(x, dict) and str(x.get("transAmount", "")).isdigit() for x in rows): return {}
+    out = {}
+    for total, method in (("Sale", "Purchase"), ("Refund", "Refund"), ("Void", "Void")):
+        sums = [int(x["transAmount"]) for x in rows if x.get("originalTrnName") == method]
+        out.update({"total%sCount" % total: str(len(sums)), "total%sAmount" % total: str(sum(sums))})
+    return {k: v for k, v in out.items() if k in report}
+
+
+# Стани, які опитування застає не завжди. Доказ - еталон live-20261218: S01 перед карткою є в B7 і C4, у C1 немає; між карткою
+# й банком є в C1 і першому Cancel, у C3 і останньому Cancel немає; серед очікування картки - лише в другому Cancel.
+SHORT = {"S01": ((None, "S02"), ("S02", "S04"), ("S02", "S02"))}
+
 RECEIPT_ITEMS = (
     {"merchantName": "ТЕСТОВИЙ МЕРЧАНТ", "merchantAddress1": "МІСТО", "merchantAddress2": "ВУЛИЦЯ, 1", "merchantAddress3": "example.com",
      "merchantAddress4": "ЄДРПОУ: 00000000", "cardHolderName": " "},
@@ -90,4 +105,8 @@ RECEIPT_ITEMS = (
     r"1\.00₴|A0000000031010|A0000000041010|A0000000043060|VISA CREDIT|VISA|MASTERCARD|\b\d\.\d\.\d\d\.\d{3}\b")
 
 PROTOCOL = Protocol("ssi", RULES, {}, METHODS, LABELS, ("merchantId", "terminalId", "merchantList"), poll, unframe,
-                    frame=frame, receipt_items=RECEIPT_ITEMS, containers=CONTAINERS, sealed=("thirdPartyApps",))
+                    frame=frame, receipt_items=RECEIPT_ITEMS, containers=CONTAINERS, sealed=("thirdPartyApps",),
+                    derived=derived, short=SHORT,
+                    # Чиї це номери: операцію веде transactionUid каси, на неї посилаються invoiceNum, authCode і rrn.
+                    money=("Purchase", "Void", "Refund", "Echo"), recall=("GetLastResult", "GetLastReceipt"), lookup="GetResultByUid",
+                    uid="transactionUid", row_uid="transactionEcrUid", refs=("invoiceNum", "authCode", "rrn"))

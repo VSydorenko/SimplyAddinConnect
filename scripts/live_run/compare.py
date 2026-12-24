@@ -25,29 +25,80 @@ def compare(proto, etalon, new):
     r = Report()
     old_steps, new_steps = split_steps(etalon, proto), split_steps(new, proto)
     links, blind = Links(), unwritten(etalon)
+    states = {}                # усі відповіді на опитування в еталоні: стан, якого крок не має, звіряється з іншим кроком
+    for i in (i for xs in old_steps.values() for x in xs for i in x.items if i["kind"] == "states"):
+        for s, answers in i["answers"].items(): states.setdefault(s, []).extend(answers)
+    names = [{x.name for xs in side.values() for x in xs} for side in (old_steps, new_steps)]
     for case in list(dict.fromkeys(list(old_steps) + list(new_steps))):
         a, b = old_steps.get(case, []), new_steps.get(case, [])
         if not a: r.missing.append("крок %s: немає в еталоні (у записі %d)" % (case, len(b))); continue
         if not b: r.missing.append("крок %s: є в еталоні, немає в записі" % case); continue
-        for i, step in enumerate(b):
-            j = min(i, len(a) - 1)
+        used = [0] * len(a)
+        for i, y in enumerate(b):
+            # Скасування різних оплат - різні виконання: пара та, що стосується тієї самої оплати, інакше за порядком.
+            j = next((k for k, x in enumerate(a) if y.about and x.about == y.about), min(i, len(a) - 1))
             where = case if len(b) == 1 else "%s №%d" % (case, i + 1)
-            Step(proto, r, links, where, i - j, blind).run(a[j], step)
-        if len(a) > len(b): r.skip("крок %s: зайві виконання в еталоні" % case, len(a) - len(b))
+            Step(proto, r, links, where, used[j], blind, names, states).run(*recalled(proto, r, where, a[j], y))
+            used[j] += 1
+        if 0 in used: r.skip("крок %s: зайві виконання в еталоні" % case, used.count(0))
     links.report(r)
     return r
 
 
+class Run:
+    """Одне виконання кроку. about - крок, чиєї операції воно стосується (для скасування й повернення); before - остання
+    проведена перед ним операція: саме її показує GetLastResult, доки крок не провів власної."""
+
+    def __init__(self, case, items): self.case, self.items, self.about, self.before, self.name = case, items, None, None, case
+
+
 def split_steps(events, proto):
-    """Крок сценарію -> його виконання; виконання - список елементів tx / rx / states."""
+    """Крок сценарію -> його виконання; елементи виконання - tx / rx / states."""
     runs = {}
     for e in events:
         if e["ev"] in ("connect", "close", "tx", "rx"): runs.setdefault((e["run"], e["case"], e.get("link", 0)), []).append(e)
-    out = {}
+    out, owner, refs, last = {}, {}, {}, None
     for (_, case, _), es in runs.items():
-        items = to_items(es, proto)
-        if any(i["kind"] == "rx" for i in items): out.setdefault(case, []).append(items)
+        x = Run(case, to_items(es, proto))
+        x.before = last
+        for i, e in enumerate(es):
+            p, method = _params(e), _method(e)
+            if e["ev"] == "tx" and method in proto.money:
+                x.about = x.about or next((refs[p[k]] for k in proto.refs if p.get(k) in refs), None)
+                if x.about: x.name = "%s(%s)" % (case, x.about)
+                if p.get(proto.uid): owner.setdefault(p[proto.uid], x.name)
+                reply = next((z for z in es[i + 1:] if z["ev"] == "rx" and _method(z) == method), None)
+                if reply is None or not reply["json"].get("error"): last = x.name
+            elif e["ev"] == "rx" and p.get(proto.uid) in owner:
+                for k in proto.refs:
+                    if p.get(k): refs.setdefault(p[k], owner[p[proto.uid]])
+        if any(i["kind"] == "rx" for i in x.items): out.setdefault(case, []).append(x)
+    for x in (x for xs in out.values() for x in xs):
+        for i in x.items: i["owner"] = owner
     return out
+
+
+def _params(e):
+    p = e["json"].get("params") if isinstance(e.get("json"), dict) else None
+    return p if isinstance(p, dict) else {}
+
+
+def _method(e): return e["json"].get("method") if isinstance(e.get("json"), dict) else None
+
+
+def recalled(proto, r, where, x, y):
+    """Результат попередньої операції порівнюється, лише коли попередня та сама: інакше різний хід прогону, а не термінал."""
+    if x.before == y.before: return x.items, y.items
+    def rest(items):
+        out, own = [], False
+        for i, it in enumerate(items):
+            if it["kind"] == "tx" and _method(it["e"]) in proto.money:
+                reply = next((z["e"] for z in items[i + 1:] if z["kind"] == "rx" and _method(z["e"]) == _method(it["e"])), None)
+                own = own or reply is None or not reply["json"].get("error")
+            if own or it["kind"] not in ("tx", "rx") or _method(it["e"]) not in proto.recall: out.append(it)
+        return out
+    r.skip("%s: результат попередньої операції - в еталоні %s, у записі %s" % (where, x.before or "немає", y.before or "немає"))
+    return rest(x.items), rest(y.items)
 
 
 def to_items(events, proto):
@@ -118,14 +169,15 @@ class Links:
 
 
 class Step:
-    def __init__(self, proto, r, links, where, ns, blind):
-        self.p, self.r, self.links, self.where, self.ns, self.blind = proto, r, links, where, ns, blind
+    def __init__(self, proto, r, links, where, ns, blind, names, known):
+        self.p, self.r, self.links, self.where, self.ns, self.blind, self.names, self.known = proto, r, links, where, ns, blind, names, known
 
     def run(self, a, b):
         for kind, text in (("peer-close", "з'єднання закрив термінал"), ("refused", "невдалі спроби з'єднання")):
             n, m = sum(i["kind"] == kind for i in a), sum(i["kind"] == kind for i in b)
             if n != m: self.r.skip("%s: %s, в еталоні %d, у записі %d" % (self.where, text, n, m))
-        a, b = self._settled(a), self._settled(b)
+        self.owners = [next((i["owner"] for i in side), {}) for side in (a, b)]
+        a, b = self._asked(self._settled(a, False), 0), self._asked(self._settled(b, True), 1)
         ka, kb = [i["key"] for i in a], [i["key"] for i in b]
         for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ka, kb, autojunk=False).get_opcodes():
             if op == "equal":
@@ -135,23 +187,51 @@ class Step:
                 self._uncovered(a[i1:i2])
                 for k in kb[j1:j2]: self.r.missing.append("%s: немає з чим порівняти %s" % (self.where, k))
                 continue
-            if self.p.name == "privat" and set(ka[i1:i2] + kb[j1:j2]) == {"стани"}:      # відповідь прийшла раніше за опитування
-                self.r.skip("%s: стани опитано лише з одного боку" % self.where); continue
+            if self.p.name == "privat" and set(ka[i1:i2] + kb[j1:j2]) == {"стани"}:
+                one = (a[i1:i2] + b[j1:j2])[0]["seq"]
+                # Один стан: відповідь могла випередити опитування. Кілька станів - це хід операції, якого інший бік не має.
+                if len(one) == 1:
+                    self.r.skip("%s: стани опитано лише з одного боку" % self.where)
+                    for y in b[j1:j2]: self._answers({}, y["answers"])
+                else: self.r.diff(self.where, "стани операції лише %s: %s" % ("в еталоні" if i1 < i2 else "у записі", ">".join(one)))
+                continue
             for k in ka[i1:i2]: self.r.diff(self.where, "немає на своєму місці: " + k)
             for k in kb[j1:j2]: self.r.diff(self.where, "зайве на цьому місці: " + k)
+
+    def _asked(self, items, side):
+        """Крок, що лише перепитує старі операції за номером: запит називається за операцією, а не за порядком."""
+        if not self.p.lookup or any(i["kind"] == "tx" and _method(i["e"]) in self.p.money for i in items): return items
+        out, name, skip = [], None, False
+        for i in items:
+            if i["kind"] in ("tx", "rx") and _method(i["e"]) == self.p.lookup:
+                if i["kind"] == "tx": name, skip = self._origin(_params(i["e"]).get(self.p.uid), side)
+                if skip: continue
+                if name: i = dict(i, key="%s (%s)" % (i["key"], name))
+            out.append(i)
+        return out
+
+    def _origin(self, uid, side):
+        """Операція, якій належить номер, і чи пропустити її: в іншому записі такої операції немає."""
+        name = self.owners[side].get(uid)
+        skip = bool(name) and name not in self.names[1 - side]
+        if skip: self.r.skip("%s: операція %s, %s" % (self.where, name, ("у записі її немає", "в еталоні її немає")[side]))
+        return name, skip
 
     def _uncovered(self, items):
         for x in items:
             self.r.missing.append("%s: в еталоні кадр неповний (%s)" % (self.where, x["e"].get("label", "?")))
 
-    def _settled(self, items):
+    def _settled(self, items, new):
         """ПриватБанк: стан після відповіді операції залежить від миті опитування, тож у порівняння не йде."""
         items = [i for i in items if i["kind"] in ("tx", "rx", "states")]
         if self.p.name != "privat": return items
         out, busy = [], 0
         for i in items:
             if i["kind"] in ("tx", "rx") and "ServiceMessage" not in i["key"]: busy = 1 if i["kind"] == "tx" else 0
-            if i["kind"] == "states" and not busy: self.r.skip("%s: стани після відповіді" % self.where, len(i["seq"])); continue
+            if i["kind"] == "states" and not busy:
+                self.r.skip("%s: стани після відповіді" % self.where, len(i["seq"]))
+                if new: self._answers({}, i["answers"])
+                continue
             out.append(i)
         return out
 
@@ -176,15 +256,29 @@ class Step:
 
     def _states(self, x, y):
         a, b = x["seq"], y["seq"]
-        if a != b: self.r.diff(self.where, "порядок станів: %s -> %s" % (">".join(a), ">".join(b)))
+        if a != b:
+            if self._firm(a) == self._firm(b): self.r.skip("%s: короткий стан застало не кожне опитування" % self.where)
+            else: self.r.diff(self.where, "порядок станів: %s -> %s" % (">".join(a), ">".join(b)))
         if x["polls"] != y["polls"]: self.r.skip("%s: кількість опитувань стану %d і %d" % (self.where, x["polls"], y["polls"]))
-        for s, answers in y["answers"].items():
-            known = x["answers"].get(s)
-            if not known: continue                      # новий стан уже названо в порядку станів
+        self._answers(x["answers"], y["answers"])
+
+    def _answers(self, own, new):
+        """Вміст відповідей на опитування: проти того самого кроку, а якщо він стану не має - проти іншого кроку еталона."""
+        for s, answers in new.items():
+            known = own.get(s) or self.known.get(s)
+            if not known: self.r.diff(self.where, "стан %s, якого в еталоні немає" % s); continue
             for e in answers:
                 twin = next((k for k in known if k["json"] == e["json"]), known[0])      # та сама відповідь, інакше перша
                 where = "%s / стан %s" % (self.where, s)
                 self._facts(where, twin, e); self._value(where, "", "", twin["json"], e["json"])
+
+    def _firm(self, seq):
+        """Порядок станів без коротких на їхніх місцях (таблиця short протоколу). Короткий стан деінде лишається."""
+        out = []
+        for i, s in enumerate(seq):
+            around = (seq[i - 1] if i else None, seq[i + 1] if i + 1 < len(seq) else None)
+            if around not in self.p.short.get(s, ()) and (not out or out[-1] != s): out.append(s)
+        return out
 
     # -- значення --
     def _value(self, where, parent, key, a, b):
@@ -199,8 +293,12 @@ class Step:
             return
         rule = self.p.rule(parent, key)
         if isinstance(a, list) and isinstance(b, list):
-            if key == "transactions":       # журнал зміни: скільки в ньому операцій, залежить від дня
-                if len(a) != len(b): self.r.skip("%s: рядків журналу %d і %d" % (at, len(a), len(b)))
+            if key == "transactions":       # журнал зміни: рядок впізнаємо за операцією, а не за порядком
+                rows = [[(n, x) for x in side for n, skip in [self._origin(x.get(self.p.row_uid), k)] if not skip] for k, side in enumerate((a, b))]
+                if [n for n, _ in rows[0]] != [n for n, _ in rows[1]]:
+                    self.r.diff(at, "операції журналу: %s -> %s" % tuple(", ".join(map(str, (n for n, _ in x))) for x in rows))
+                for (_, x), (_, y) in zip(*rows): self._value(where, parent, key, x, y)
+                return
             elif len(a) != len(b): self.r.diff(at, "елементів %d -> %d" % (len(a), len(b)))
             for x, y in zip(a, b): self._value(where, parent, key, x, y)
             return
