@@ -425,10 +425,10 @@ void AcquiringOperation::NotifyPending(std::uint64_t generation, const Acquiring
     }
 }
 
-void AcquiringOperation::NotifyAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) {
+void AcquiringOperation::NotifyAnswerReady(const AcquiringIntent& intent, const AcquiringReply& reply) {
     // Виняток звідси зробив би з готової відповіді «збій»: результат операції важливіший за подію.
     try {
-        port_.OnAnswerReady(intent, envelope);
+        port_.OnAnswerReady(intent, reply);
     } catch (const std::exception& e) {
         NEUTRAL_REPORT_ERROR(kLog, std::string("Збій порту в сповіщенні про готову відповідь: ") + e.what());
     } catch (...) {

@@ -112,8 +112,14 @@ public:
     bool ADDIN_API RegisterProfileAs(WCHAR_T* /*wszProfileName*/) override { return true; }
     bool ADDIN_API SetEventBufferDepth(long /*lDepth*/) override { return true; }
     long ADDIN_API GetEventBufferDepth() override { return 0; }
-    bool ADDIN_API ExternalEvent(WCHAR_T* /*wszSource*/, WCHAR_T* /*wszMessage*/,
-                                 WCHAR_T* /*wszData*/) override { return true; }
+    bool ADDIN_API ExternalEvent(WCHAR_T* /*wszSource*/, WCHAR_T* wszMessage, WCHAR_T* wszData) override {
+        if (wz2u8(wszMessage) != "result") return true;
+        std::lock_guard<std::mutex> lk(eventMutex);   // подію шле робочий потік
+        resultEvents.push_back(wz2u8(wszData));
+        return true;
+    }
+    std::mutex               eventMutex;
+    std::vector<std::string> resultEvents;   ///< дані подій result прямого класу
     void ADDIN_API CleanEventBuffer() override {}
     bool ADDIN_API SetStatusLine(WCHAR_T* /*wszStatusLine*/) override { return true; }
     void ADDIN_API ResetStatusLine() override {}

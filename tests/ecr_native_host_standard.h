@@ -425,6 +425,16 @@ static void TestPrivatJsonAmount(GetClassObjectPtr create, DestroyObjectPtr dest
           "Подключить");
     if (!device->Created()) return;
     BpoDevice& d = *device;
+    if (direct) check(d.EnableEvents(), "ВключитьСобытия");
+    // Подія - рівно одна й той самий конверт, що віддає читання; state - за ok.
+    const auto sameEvent = [&](const json& result) {
+        const std::vector<std::string> events = d.TakeResultEvents();
+        json event = events.size() == 1 ? json::parse(events[0], nullptr, false) : json();
+        if (!event.is_object() || !result.is_object()) return false;
+        const std::string state = Str(event, "state");
+        event.erase("state");
+        return event == result && state == (result.value("ok", false) ? "Done" : "Error");
+    };
     const std::vector<std::string> args[] = { { "100.50", "555000111" }, { "100.50" } };   // [sale]
     const auto start = [&](bool sale) {
         const bool started = direct ? d.Call(sale ? L"НачатьОплату" : L"НачатьВозврат", args[sale])
@@ -451,10 +461,12 @@ static void TestPrivatJsonAmount(GetClassObjectPtr create, DestroyObjectPtr dest
         const json async = JsonResult(d);
         check(done && JsonSaysAmount(async, row, sale, "100.50") && t.purchases + t.refunds == sent + 1, what + ", асинхронно: " + async.dump());
         if (!direct) continue;
+        check(sameEvent(async), what + ": подія асинхронної команди = результат");
         std::string text;
         d.Call(sale ? L"Оплата" : L"Возврат", args[sale], nullptr, &text);
         const json sync = json::parse(text, nullptr, false);
         check(JsonSaysAmount(sync, row, sale, "100.50") && JsonResult(d) == sync, what + ", синхронно й повторним читанням: " + sync.dump());
+        check(sameEvent(sync), what + ": подія синхронної команди = результат");
     }
 
     // Незабраний результат на іншу суму тримає гейт: далі йде відповідь про ПОПЕРЕДНЮ операцію.
@@ -474,6 +486,7 @@ static void TestPrivatJsonAmount(GetClassObjectPtr create, DestroyObjectPtr dest
         r = json::parse(text, nullptr, false);
         check(r.is_object() && Str(r, "code") == "UNKNOWN_OUTCOME" && r["payload"].contains("outcome") && t.purchases == sent + 2,
               "Оплата під гейтом -> UNKNOWN_OUTCOME: " + r.dump());
+        check(d.TakeResultEvents().size() == 2, "подій result - лише від двох оплат, що дійшли до термінала; гейт їх не шле");
     }
     check(t.withdrawals == 0, "Withdrawal на дроті немає");
 }

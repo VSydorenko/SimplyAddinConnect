@@ -165,12 +165,17 @@ std::optional<long long> ParseKopecks(const std::string& s) {
     return kopecks != 0 ? std::optional<long long>(kopecks) : std::nullopt;
 }
 
-/// Частка копійки в рядку каси (прямий клас ECRPrivatJSON). Нечисловий рядок судить термінал.
-std::optional<ResultEnvelope> RefuseFraction(const std::string& amount) {
+/// Сума рядком каси (прямий клас ECRPrivatJSON): частка копійки або запис, якого вердикт не прочитає: проведену за ним
+/// оплату він назвав би незбігом. Нечисловий рядок, нуль і від'ємне судить термінал.
+std::optional<ResultEnvelope> RefuseAmount(const std::string& amount) {
     std::string text = WithoutSpaces(amount);
     std::replace(text.begin(), text.end(), ',', '.');
     double value = 0.0;
-    return TryMoneyFromString(text, value) ? AcquiringRefuseFraction(value) : std::nullopt;
+    if (!TryMoneyFromString(text, value)) return std::nullopt;
+    if (std::optional<ResultEnvelope> refused = AcquiringRefuseFraction(value)) return refused;
+    if (!(value > 0.0) || ParseKopecks(amount)) return std::nullopt;
+    return ResultEnvelope::Fail("BAD_INPUT", "Суму «" + AcquiringPrintable(amount) + "» записано не так: очікується гривні "
+        "без пробілів і не більше двох знаків після роздільника, наприклад 100.50");
 }
 
 /// Збіг - лише той самий запис запитаної суми в гривнях. Здогадів немає, зокрема про копійки: сума мусить дорівнювати
@@ -1004,7 +1009,7 @@ AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, Acquiring
     }
     if (intent.portData.contains(kPendingForTest))
         return AcquiringOutcome::Unknown(intent.portData[kPendingForTest].get<std::string>());
-    if (std::optional<ResultEnvelope> refused = RefuseFraction(intent.amount)) return AcquiringOutcome::Known(std::move(*refused));
+    if (std::optional<ResultEnvelope> refused = RefuseAmount(intent.amount)) return AcquiringOutcome::Known(std::move(*refused));
     if (std::optional<ResultEnvelope> refused = RefuseByLink()) return AcquiringOutcome::Known(std::move(*refused));
 
     intent.portData[kStateSent] = true;
@@ -1075,8 +1080,9 @@ void EcrPrivatJsonDriver::OnPending(std::uint64_t generation, const AcquiringInt
     if (IsConnected() && !intent.portData.value(kDesync, false)) WaitOutcomeBounded(generation);
 }
 
-void EcrPrivatJsonDriver::OnAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) {
-    if (intent.portData.contains(kStateSent)) EmitResult(envelope);
+void EcrPrivatJsonDriver::OnAnswerReady(const AcquiringIntent& intent, const AcquiringReply& reply) {
+    // Подія йде касі повз фасад, тож мусить казати про суму те саме, що й результат.
+    if (intent.portData.contains(kStateSent)) EmitResult(AcquiringOutwardEnvelope(reply));
 }
 
 AcquiringJudgement EcrPrivatJsonDriver::Judge(const AcquiringEvidence& evidence) {

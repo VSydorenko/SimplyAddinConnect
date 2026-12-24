@@ -2811,12 +2811,15 @@ static void TestShownReceiptNotReused() {
     emu.Stop();
 }
 
-/// Сума з часткою копійки прямого класу: BAD_INPUT, на дроті нічого (спека стандарту §5.2.4).
+/// Сума прямого класу з часткою копійки або не в тому записі: BAD_INPUT, на дроті нічого (спека стандарту §5.2.4).
 static void TestFractionalAmount() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     std::atomic<int> commands{ 0 };
+    std::mutex sentMutex;
+    std::string sent;   // сума на дроті
     for (const char* method : { "Purchase", "Refund" })
-        emu.OnRequest(method, [&commands, method](const nlohmann::json&) {
+        emu.OnRequest(method, [&, method](const nlohmann::json& q) {
+            { std::lock_guard<std::mutex> lk(sentMutex); sent = q["params"].value("amount", std::string{}); }
             commands.fetch_add(1);
             return nlohmann::json{ { "method", method }, { "error", false },
                 { "params", { { "responseCode", "0000" }, { "amount", "100.50" }, { "rrn", "1" }, { "invoiceNumber", "1" } } } }.dump();
@@ -2829,17 +2832,26 @@ static void TestFractionalAmount() {
         CHECK(started && WaitDone(drv) && drv.TryGetOperationResult(reply), "Fractional: асинхронна команда завершилась");
         return reply;
     };
-    for (const std::string amount : { "100.504", "100,505" }) {
+    const char* const fraction = "не більше двох знаків після коми";
+    const char* const record = "записано не так";
+    const std::pair<std::string, const char*> refused[] = { { "100.504", fraction }, { "100,505", fraction },
+                                                            { "100.500", record }, { "1 000.00", record } };
+    for (const auto& [amount, text] : refused) {
         const struct { const char* what; AcquiringReply reply; } rows[] = {
             { "оплата", drv.Purchase(amount) }, { "повернення", drv.Refund(amount, "123456") },
             { "НачатьОплату", async(drv.StartPurchase(amount)) }, { "НачатьВозврат", async(drv.StartRefund(amount, "123456")) } };
         for (const auto& r : rows)
             CHECK(!r.reply.ok && r.reply.code == "BAD_INPUT" && r.reply.judgement.verdict == AcquiringVerdict::Rejected
-                  && r.reply.description.find("не більше двох знаків після коми") != std::string::npos,
+                  && r.reply.description.find(text) != std::string::npos,
                   ("Fractional: " + amount + ", " + r.what + " -> BAD_INPUT: " + r.reply.ToJson().dump()).c_str());
     }
     CHECK(commands.load() == 0, "Fractional: на дроті нічого");
-    CHECK(drv.Purchase("100,50").ok && commands.load() == 1, "Fractional: «100,50» проходить");
+    int passed = 0;
+    for (const char* amount : { "100,50", "100.50", "100" }) {
+        const bool ok = drv.Purchase(amount).ok;
+        std::lock_guard<std::mutex> lk(sentMutex);
+        CHECK(ok && commands.load() == ++passed && sent == amount, (std::string("Fractional: «") + amount + "» іде як є").c_str());
+    }
     drv.Disconnect();
     emu.Stop();
 }
@@ -3083,7 +3095,7 @@ const char* const kApproved =
 } // namespace
 
 
-// Еталони (старий драйвер).
+// Еталони (старий драйвер). Подія result за не підтвердженої суми - вже за правилом §5.2.4: ok:false, як і результат.
 namespace wire {
 const char* const kPayRefund = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
@@ -3096,7 +3108,7 @@ E result job=Idle ready=0 {"code":"OK","description":"","deviceCode":"0000","ok"
 R Purchase {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"amount":"100.51","invoiceNumber":"42","responseCode":"0000","rrn":"123456"},"source":"bank"}
 E state job=Idle {"method":"Refund","state":"Running"}
 W c3 {"method":"Refund","params":{"amount":"50.00","discount":"","merchantId":"0","rrn":"123456"},"step":0}\0
-E result job=Idle ready=0 {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"invoiceNumber":"43","responseCode":"0000","rrn":"123457"},"source":"bank","state":"Done"}
+E result job=Idle ready=0 {"code":"PARTIAL_APPROVED","description":"Повернено не названу терміналом суму замість 50.00 (чек 43). Розберіть операцію вручну, НЕ повторюйте повернення","deviceCode":"0000","ok":false,"payload":{"approvedAmount":"","invoiceNumber":"43","requestedAmount":"50.00","responseCode":"0000","rrn":"123457"},"source":"bank","state":"Error"}
 R Refund {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"invoiceNumber":"43","responseCode":"0000","rrn":"123457"},"source":"bank"}
 E connection job=Idle {"reason":"closed","state":"disconnected"}
 --
@@ -3106,7 +3118,7 @@ W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
 E state job=Idle {"method":"Purchase","state":"Running"}
 W c3 {"method":"Purchase","params":{"amount":"10.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-E result job=Idle ready=0 {"code":"PARTIAL_APPROVED","description":"","deviceCode":"0010","ok":true,"payload":{"amount":"3.00","approvedAmount":"3.00","invoiceNumber":"44","partial":true,"responseCode":"0010"},"source":"bank","state":"Done"}
+E result job=Idle ready=0 {"code":"PARTIAL_APPROVED","description":"Банк провів оплату на 3.00 замість 10.00 (чек 44). Розберіть операцію вручну, НЕ повторюйте оплату карткою","deviceCode":"0010","ok":false,"payload":{"amount":"3.00","approvedAmount":"3.00","invoiceNumber":"44","partial":true,"requestedAmount":"10.00","responseCode":"0010"},"source":"bank","state":"Error"}
 R Purchase {"code":"PARTIAL_APPROVED","description":"","deviceCode":"0010","ok":true,"payload":{"amount":"3.00","approvedAmount":"3.00","invoiceNumber":"44","partial":true,"requestedAmount":"10.00","responseCode":"0010"},"source":"bank"}
 E state job=Idle {"method":"Purchase","state":"Running"}
 W c3 {"method":"Purchase","params":{"amount":"11.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0

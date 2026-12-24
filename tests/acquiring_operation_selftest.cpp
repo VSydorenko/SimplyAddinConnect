@@ -101,7 +101,7 @@ struct FakePort : IAcquiringPort {
 
     std::string TargetKey() override { return target; }
 
-    void OnAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& env) override {
+    void OnAnswerReady(const AcquiringIntent& intent, const AcquiringReply& env) override {
         if (answerReady) answerReady(intent, env);
     }
     std::string UnknownOutcomeText(const AcquiringIntent&, const std::string& reason, const AcquiringResolution* r) override {
