@@ -182,6 +182,25 @@ def ssi_rest(b):
     b.step("X-звіт", "XReport", "C14"); b.step("Z-звіт", "ZReport", "C16")
 
 
+# Чим емулятор ПриватБанку відрізняється від N950 сьогодні. Різниця поза переліком - дефект комплекту чи порівняння.
+_LESS = ("adv adv2p approvalCode bankAcquirer captureReference cardExpiryDate cardHolderName discount hstFld63Sf89 issuerName merchant "
+         "paymentSystem posConditionCode posEntryMode processingCode receipt rrnExt signVerif terminalId track1 trnStatus txnType")
+KNOWN_PRIVAT = [re.compile(x) for x in (
+    r"rx (Purchase|Refund|GetReceiptInfo): зникло поле (%s)$" % _LESS.replace(" ", "|"), r"rx GetReceiptInfo: нове поле trnStatus$",
+    r"(Purchase|Refund|GetReceiptInfo) / (pan|merchant|invoiceNumber): інший вигляд", r"rx Refund / (rrn|pan): зв'язок порушено",
+    r"identify / (vendor|model|result): ", r"GetTerminalInfo / version: ", r"rx CheckConnection: зникло поле code$",
+    r"^(C1|B3)( №\d+)?: порядок станів", r"^B3 / .*errorDescription: ")]
+
+
+def against_n950(b):
+    p = subprocess.run([sys.executable, str(ROOT / "scripts/compare-live-run.py"), str(ROOT / "tests/data/ecr_privat/live-n950-20260829"), str(b.dir)], capture_output=True)
+    o = p.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+    diffs = re.findall(r"^  - (.*?)(?: \(\d+\))?$", o.split("Немає з чим порівняти")[0], re.M)
+    odd = [d for d in diffs if not any(k.search(d) for k in KNOWN_PRIVAT)]
+    check("проти еталона N950: лише відомі відмінності емулятора", p.returncode == 1 and diffs and not odd, "\n".join(odd) or o)
+    if V: print(o)
+
+
 # Частини незалежні: у кожної свій емулятор і своя тека, тож ідуть одночасно.
 PARTS = {"privat": (privat_basic, privat_fate, privat_breaks, privat_rest),
          "ssi": (ssi_basic, ssi_nocard, ssi_money, ssi_breaks, ssi_rest)}
@@ -194,6 +213,7 @@ def run_part(part, kit, exe, tmp):
         part(b); b.refund_all()
         if part is privat_basic: b.step("чеки всіх операцій", "Refund", "C13")
         b.record()
+        if part is privat_basic: against_n950(b)
     except Exception as e: check(part.__name__, False, repr(e))
     finally: b.close()
 

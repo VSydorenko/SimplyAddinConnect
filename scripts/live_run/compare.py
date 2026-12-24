@@ -24,7 +24,7 @@ class Report:
 def compare(proto, etalon, new):
     r = Report()
     old_steps, new_steps = split_steps(etalon, proto), split_steps(new, proto)
-    links = Links()
+    links, blind = Links(), unwritten(etalon)
     for case in list(dict.fromkeys(list(old_steps) + list(new_steps))):
         a, b = old_steps.get(case, []), new_steps.get(case, [])
         if not a: r.missing.append("крок %s: немає в еталоні (у записі %d)" % (case, len(b))); continue
@@ -32,7 +32,7 @@ def compare(proto, etalon, new):
         for i, step in enumerate(b):
             j = min(i, len(a) - 1)
             where = case if len(b) == 1 else "%s №%d" % (case, i + 1)
-            Step(proto, r, links, where, i - j).run(a[j], step)
+            Step(proto, r, links, where, i - j, blind).run(a[j], step)
         if len(a) > len(b): r.skip("крок %s: зайві виконання в еталоні" % case, len(a) - len(b))
     links.report(r)
     return r
@@ -75,7 +75,20 @@ def to_items(events, proto):
     return [i for i in items if i["kind"] != "states" or i["seq"]]
 
 
-def facts_of(e): return {k: e.get(k) for k in ("state", "lead0", "term0", "ver", "lrcOk", "jsonOk", "extra", "skipped")}
+# Службові поля пише комплект, а не термінал; журнал компоненти їх не має. Значення - те, що каже «кадр цілий».
+RECORDER = {"lrcOk": True, "jsonOk": True, "extra": 0, "skipped": 0}
+
+
+def facts_of(e):
+    """Факти кадру. Очищення пише extra і skipped лише ненульовими, тож немає поля - нуль."""
+    f = {k: e.get(k) for k in ("state", "lead0", "term0", "ver", "lrcOk", "jsonOk")}
+    return dict(f, extra=e.get("extra", 0), skipped=e.get("skipped", 0))
+
+
+def unwritten(events):
+    """Службові поля, яких джерело не пише взагалі: (подія, поле)."""
+    seen = {(e["ev"], k) for e in events for k in RECORDER if k in e}
+    return {(ev, k) for ev in ("tx", "rx") for k in ("lrcOk", "jsonOk") if (ev, k) not in seen}
 
 
 def key_of(e):
@@ -105,8 +118,8 @@ class Links:
 
 
 class Step:
-    def __init__(self, proto, r, links, where, ns):
-        self.p, self.r, self.links, self.where, self.ns = proto, r, links, where, ns
+    def __init__(self, proto, r, links, where, ns, blind):
+        self.p, self.r, self.links, self.where, self.ns, self.blind = proto, r, links, where, ns, blind
 
     def run(self, a, b):
         for kind, text in (("peer-close", "з'єднання закрив термінал"), ("refused", "невдалі спроби з'єднання")):
@@ -157,7 +170,9 @@ class Step:
     def _facts(self, where, ex, ey):
         a, b = facts_of(ex), facts_of(ey)
         for k in a:
-            if a[k] != b[k]: self.r.diff(where, "%s кадру: %s -> %s" % (k, a[k], b[k]))
+            if a[k] is None and (ex["ev"], k) in self.blind and b[k] in (None, RECORDER[k]):
+                if b[k] is not None: self.r.skip("%s: службове поле запису, джерело еталона його не пише" % k)
+            elif a[k] != b[k]: self.r.diff(where, "%s кадру: %s -> %s" % (k, a[k], b[k]))
 
     def _states(self, x, y):
         a, b = x["seq"], y["seq"]
@@ -167,9 +182,9 @@ class Step:
             known = x["answers"].get(s)
             if not known: continue                      # новий стан уже названо в порядку станів
             for e in answers:
-                if any(k["json"] == e["json"] and facts_of(k) == facts_of(e) for k in known): continue
+                twin = next((k for k in known if k["json"] == e["json"]), known[0])      # та сама відповідь, інакше перша
                 where = "%s / стан %s" % (self.where, s)
-                self._facts(where, known[0], e); self._value(where, "", "", known[0]["json"], e["json"])
+                self._facts(where, twin, e); self._value(where, "", "", twin["json"], e["json"])
 
     # -- значення --
     def _value(self, where, parent, key, a, b):
