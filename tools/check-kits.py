@@ -180,11 +180,12 @@ def ssi_basic(b):
 
 
 def ssi_nocard(b):
+    # 20 с на картку - лише межа: B3, B5-B7 перериває скрипт. Коротшої на завантаженій машині бракує, і оплата проходить.
     read_ssi(b)
     b.tell("cardtimeout"); b.tell("step 1500 1200"); b.step("без картки", "НЕ проведена", "B2")
-    b.tell("approve"); b.tell("step 6000 1200"); b.step("перервано", "НЕ проведена", "B3")
+    b.tell("approve"); b.tell("step 20000 1200"); b.step("перервано", "НЕ проведена", "B3")
     b.tell("cancel"); b.tell("step 1500 1200"); b.step("скасування на терміналі", "НЕ проведена", "B4")
-    b.tell("approve"); b.tell("step 6000 1200")
+    b.tell("approve"); b.tell("step 20000 1200")
     for c in ("B5", "B6", "B7"): b.step("перервано", "НЕ проведена", c)
 
 
