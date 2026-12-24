@@ -6,8 +6,8 @@ distributed under its own license; the full texts are reproduced verbatim.
 **SimplyAddinConnect** включає й лінкує перелічені нижче компоненти. Кожен
 поширюється за власною ліцензією; повні тексти наведено дослівно.
 
-Цей файл входить до архіву поставки (`SimplyAddinConnectWin.zip`), бо UAPKI і
-spdlog лінкуються **статично** — тобто їхній код фізично присутній у DLL, і
+Цей файл входить до архіву поставки (`SimplyAddinConnectWin.zip`), бо UAPKI
+лінкується **статично** — тобто його код фізично присутній у DLL, і
 вимога зберігати текст ліцензії поширюється на бінарник, а не лише на репозиторій.
 
 ## Межі дії ліцензії проєкту / Scope of the project license
@@ -64,46 +64,9 @@ tooling in `docs/prro-dps/tools/`.
 
 | Компонент | Версія | Ліцензія | Як підключено |
 |---|---|---|---|
-| spdlog | v1.17.0 | MIT | статичний лінк у DLL |
 | nlohmann/json | v3.12.0 | MIT | header-only |
 | pugixml | v1.16 | MIT | вихідники в DLL |
 | UAPKI | 2.0.17 | BSD 2-Clause | статичний лінк у DLL (лише `-WithUAPKI`) |
-
----
-
-## spdlog v1.17.0
-
-* **Ліцензія:** MIT
-* **Джерело:** https://github.com/gabime/spdlog
-* **Роль у проєкті:** Логування. Лінкується СТАТИЧНО в головну DLL.
-
-```
-The MIT License (MIT)
-
-Copyright (c) 2016 - present, Gabi Melman and spdlog contributors.
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
--- NOTE: Third party dependency used by this software --
-This software depends on the fmt lib (MIT License),
-and users must comply to its license: https://raw.githubusercontent.com/fmtlib/fmt/master/LICENSE
-```
 
 ---
 

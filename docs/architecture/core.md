@@ -6,7 +6,7 @@
 `AddInNative`, а весь прикладний код логує та конвертує рядки через `ServiceTools`.
 
 Ядро — власна реалізація з замороженим публічним контрактом ([ADR-0002](../adr/0002-own-addinnative-core.md)),
-логування лишається на `spdlog` ([ADR-0014](../adr/0014-logging-on-spdlog.md)).
+логування пише у власний журнал компоненти ([ADR-0026](../adr/0026-logging-without-spdlog.md)).
 
 Усі шляхи наведено відносно кореня репозиторію. Наведені імена
 файлів, функцій і полів звірені з кодом.
@@ -611,8 +611,8 @@ Init → setMemManager → GetInfo → робота → Done
   `loc.compare(0, 3, "rus") == 0` — прапорець мови повідомлень про помилки
   (укр./рос. vs англ., див. §3.5).
 
-Ресурси компоненти зазвичай звільняються через RAII; зокрема, компоненти в
-деструкторі вимикають логування (`ServiceTools::DisableComponentLogging`).
+Ресурси компоненти зазвичай звільняються через RAII. Журнал окремо в деструкторах класів не вимикають: об'єкт
+зникає з нього в деструкторі `AddInNative` ([journal.md](journal.md)).
 
 ---
 
@@ -623,8 +623,8 @@ Init → setMemManager → GetInfo → робота → Done
 
 ### 5.1. Логування: `REPORT_*` і `NEUTRAL_REPORT_*`
 
-Логування побудовано поверх `spdlog`; **прямий доступ до `spdlog` у компонентах
-заборонено** (див. [AGENTS.md](../../AGENTS.md) «Конвенції коду»).
+**Логування — лише макросами** (див. [AGENTS.md](../../AGENTS.md) «Конвенції коду»): вихід повідомлень один, там же
+діятиме приховування даних ([ADR-0026](../adr/0026-logging-without-spdlog.md)).
 
 Макроси для методів компоненти (використовують `this` і `__func__`,
 `src/helpers/ServiceTools.h`):
@@ -642,38 +642,14 @@ Init → setMemManager → GetInfo → робота → Done
 __func__, ...)`. Є два перевантаження `NeutralReportImpl` — з тегом і без;
 якщо тег не вказано, використовується `"General"`.
 
-**Neutral-канал прив'язано до файлового лога.** Логер `"General"` окремо ніде не
-реєструється, тож `InitLogging` після створення/оновлення
-файлового логера компоненти викликає `BindGeneralToLocked(logger)`
-(`ServiceTools_Log.cpp`): `"General"` отримує ті самі sink'и й рівень (семантика
-«останній `EnableLogging` виграє»; логер створюється вручну, повз глобальний
-реєстр spdlog). Інакше `NEUTRAL_REPORT_*` (транспорти, драйвери, статичні методи)
-не потрапляли б у файл, увімкнений через `ИспользоватьЛогирование`, і діагностика
-`Connect`/`TransportTCP` була б невидимою з 1С. `ShutdownLogging` переприв'язує
-`"General"` до будь-якого живого компонентного логера, а якщо їх не лишилось —
-прибирає (інакше він тримав би файл відкритим). Тест — `TestNeutralReportReachesFile`
-(`core_selftest`).
+**Куди йде повідомлення.** Обидва набори макросів сходяться в одну функцію `Report` у `ServiceTools_Log.cpp`: вона
+пише подію `msg` у журнал компоненти, а коли журналу немає — `Warn` і `Error` у `OutputDebugString`. Формат події,
+рівні, файл і ввімкнення — [journal.md](journal.md). `src` події — для компоненти ім'я класу
+(`GetComponentName`, RTTI), для нейтрального повідомлення тег.
 
-**Живий flush.** Файлові логери створюються з `flush_on(spdlog::level::info)`
-(і `"General"` теж): рядки info+ (Connect/Disconnect/помилки) лягають на диск
-одразу, а trace/debug (wire-дамп) буферизуються до наступного info+ або
-`ShutdownLogging` — спільний sink скидає їх разом. Без цього лог, скопійований
-при живому процесі 1С, обривався б посеред рядка й «губив» останні події.
-Тест — `TestInfoFlushedWithoutShutdown`.
+`ReportComponentEvent` для рівня `error` додатково викликає `component->AddError` з текстом `[метод] повідомлення`.
 
-`ReportComponentEvent(component, level, methodName, message)` (декларація
-в `ServiceTools.h`): якщо `level == "error"`, викликає `AddComponentError`;
-інакше перевіряє `IsComponentLoggingEnabled` і за потреби `AddComponentLog`.
-
-`AddComponentError(component, description, code)`
-(`src/helpers/ServiceTools_Errors.cpp`): визначає ім'я компонента через
-`GetComponentName` (RTTI; для `nullptr` — `"General"`), логує рядок
-`"[<name>] Ошибка компонента: <descr>, код: <code>"` через `Error(...)`, і якщо
-`component != nullptr` — викликає `component->AddError(description, code)`. Тобто
-саме через ядро `REPORT_ERROR` зрештою реєструє помилку в 1С, а не лише пише в
-лог-файл; для `nullptr` (нейтральний контекст) повертає `true`.
-
-> **Ключове правило:** `REPORT_ERROR` одночасно пише в лог **і** реєструє помилку
+> **Ключове правило:** `REPORT_ERROR` одночасно пише в журнал компоненти **і** реєструє помилку
 > для показу в 1С (через `AddError`).
 
 ### 5.2. Конвертації рядків: `Safe*` над `AddInNative::WCHAR2MB`/`MB2WCHAR`
@@ -693,7 +669,7 @@ __func__, ...)`. Є два перевантаження `NeutralReportImpl` — 
 > повертають порожній рядок. Підстава: `ServiceTools::SafeMB2WCHAR` (нижче) НЕ
 > ловить винятків, попри назву — «Safe» тут про керування пам'яттю, не про
 > винятки, — тож виняток проходив би крізь неї в тому числі в сам шлях
-> обробки помилки (`ReportComponentEvent` → `AddComponentError`, §5.1), тобто
+> обробки помилки (`ReportComponentEvent` → `AddError`, §5.1), тобто
 > аварія траплялась би усередині аварії. Виняток, що вилітає в 1С, — гірша
 > відмова, ніж символ заміни; порожній рядок (те, що дали б
 > `MB_ERR_INVALID_CHARS`) — тиха втрата даних, це теж гірше. Межу ризику
@@ -718,8 +694,8 @@ __func__, ...)`. Є два перевантаження `NeutralReportImpl` — 
 
 ### 5.3. Інше
 
-`ServiceTools` також надає керування логуванням з боку 1С
-(`EnableComponentLogging` / `DisableComponentLogging` — рівень + файл)
+`ServiceTools` також надає ввімкнення журналу компоненти з боку 1С (`EnableComponentLogging` — рівень + файл;
+`LogAttributesXml` — `LogIsEnabled` і `LogPath` для паспортів драйверів, [journal.md](journal.md) §1)
 і валідацію (`CalculateCRC32` у
 `ServiceTools_Validation.cpp`). Детальна реалізація `_Log.cpp` і `_Validation.cpp`
 у межах цього документа не розкривалася.
@@ -778,9 +754,8 @@ REGISTER_COMPONENT(u"AddinUAPKIConnect", AddinUAPKIConnect)   // AddinUAPKIConne
 `try/catch`. `MethDefaults{...}` тут пишеться з явним іменем типу (не
 нетипізованим `{...}`) навмисно: `AddFunction`/`AddProcedure` мають
 перевантаження з `const std::vector<ParamSpec>&` (§6.4), тож
-нетипізований `{...}` неоднозначний для компілятора. `DisableComponentLogging`
-лишається в деструкторах похідних (RTTI-ім'я в базовому деструкторі вже
-некоректне).
+нетипізований `{...}` неоднозначний для компілятора. Правила ввімкнення й вимкнення —
+[journal.md](journal.md) §1; вимикати журнал у деструкторах похідних не треба.
 
 ### 6.4. Декларативні параметри: `ParamSpec` + валідація
 
@@ -849,13 +824,10 @@ bool PostExternalEvent(const std::u16string& message, const std::u16string& data
   а не адресу, приведену до `long`: приведення 64-бітного вказівника до
   `long` усікає його (UB на x64). При `*pInterface != nullptr` — одразу `0`
   (відмова створювати поверх наявного).
-- **Fallback-sink логера.** До першого `EnableLogging` `GetLogger`
-  (`ServiceTools_Log.cpp`) повертає не «порожній» `spdlog::default_logger`, а
-  `GetFallbackLogger()` — `msvc_sink_mt(false)` (OutputDebugString), рівень
-  `warn`: рання діагностика старту DLL не губиться. Аргумент `false` вимикає
-  перевірку `IsDebuggerPresent`: DebugView читає буфер DBWIN, але відладчиком не
-  є, тож із дефолтним `check_debugger_present=true` він не бачив би ЖОДНОГО рядка,
-  а діагностику без Visual Studio зібрати було б неможливо.
+- **Діагностика без відкритого журналу.** Поки журнал не відкрито, `Warn` і `Error`
+  ідуть в `OutputDebugStringW` (`Report` у `ServiceTools_Log.cpp`): рання діагностика
+  старту DLL не губиться, а DebugView бачить її без відладчика. Формат і ввімкнення
+  журналу — [journal.md](journal.md).
 
 ### 6.7. Захист індексів методів/властивостей
 
@@ -881,13 +853,11 @@ if (lMethodNum < 0 || static_cast<size_t>(lMethodNum) >= meths_.size()) return f
 але явна перевірка `== 0` / `== 1` / інше лишається —
 вона і є весь контракт аліасу.
 
-### 6.8. `ShutdownLogging` без повторного захоплення м'ютекса
+### 6.8. Об'єкт у журналі компоненти
 
-`ShutdownLogging` (`ServiceTools_Log.cpp`) бере `loggersMutex` і логує **напряму через
-об'єкт логера** (`it->second->info(...)`), а не через `Info(...)`: `Info → GetLogger`
-бере той самий нерекурсивний м'ютекс — дедлок (увімкнули логування в 1С → закрили 1С →
-деструктор → `DisableComponentLogging` → зависання процесу; проявляється лише коли для
-компоненти вже існував логер).
+Конструктор `AddInNative` дає об'єкту номер (`JournalId`) ще до тіл похідних конструкторів, `CreateObject` після
+присвоєння `name` пише `object` `new` (з `JournalProtocol`), деструктор `AddInNative` — `object` `done`; з останнім
+об'єктом файл журналу закривається. Деталі — [journal.md](journal.md) §6.
 
 ### 6.9. Харнес `core_selftest` (L0.5)
 
@@ -897,7 +867,7 @@ OBJECT-бібліотеки `base_component`+`helpers_component` напряму,
 (pch тут НЕ підключається — правило `tests/`). Ціль збирається завжди при
 `BUILD_TESTS=ON`, незалежно від `BUILD_WITH_UAPKI` (`tests/CMakeLists.txt`).
 Тест-функції покривають усі механізми §6: смоук життєвого циклу, реєстр,
-boot-фікси, `Ret()`, `ShutdownLogging` без дедлоку, базовий `EnableLogging`,
-валідацію `ParamSpec`, захист індексів, `PostExternalEvent` (з фонового потоку +
-відсікання після `Done`), fallback-логер. У `run_tests.ps1` — рівень **L0.5**
+boot-фікси, `Ret()`, журнал (кілька класів в одному файлі, `object`, повідомлення без журналу),
+базовий `EnableLogging`, валідацію `ParamSpec`, захист індексів, `PostExternalEvent` (з фонового потоку +
+відсікання після `Done`). У `run_tests.ps1` — рівень **L0.5**
 (між L0-dumpbin і L1-selftest), проходить і без `-WithUAPKI`.

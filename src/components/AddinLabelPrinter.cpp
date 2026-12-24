@@ -65,13 +65,9 @@ AddinLabelPrinter::~AddinLabelPrinter() {
 // ============================ гачки BpoFacadeBase ============================
 
 BpoFacadeBase::DriverInfo AddinLabelPrinter::BuildDriverInfo() const {
-    // logEnabled=false: вимога ІТС про лог за замовчуванням стосується ККТ і
-    // POSTerminal; принтер етикеток у той перелік не входить, і параметрів
-    // LogPath/LogLevel у його формі налаштувань немає.
     return DriverInfo{ "Драйвер принтера этикеток (SimplyAddinConnect)",
                        "Друк етикеток на ZPL-принтер через spooler-RAW або TCP:9100",
-                       "LabelPrinter",
-                       /*logEnabled*/ false };
+                       "LabelPrinter" };
 }
 
 // Опис форми налаштувань підключення (транспорт/порт/DPI/…).

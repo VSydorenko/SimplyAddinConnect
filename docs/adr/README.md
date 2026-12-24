@@ -18,7 +18,7 @@
 | [0011](0011-dps-imitation-standalone-tool.md) | Імітація ДПС — окремий інструмент зі станом, спільний `UapkiOracle` | accepted |
 | [0012](0012-one-facade-object-one-device.md) | Один об'єкт фасаду БПО = один пристрій (#33 — not planned) | accepted |
 | [0013](0013-duplicate-payment-guard-in-1c.md) | Захист від повторної оплати після 23/24 — на боці 1С | accepted |
-| [0014](0014-logging-on-spdlog.md) | Логування лишається на spdlog | accepted |
+| [0014](0014-logging-on-spdlog.md) | Логування лишається на spdlog | superseded by 0026 |
 | [0015](0015-ssi-connection-per-request.md) | Драйвер SSI відкриває з'єднання на запит, без фонового утримання | accepted |
 | [0016](0016-ssi-fate-by-transaction-uid.md) | Доля операції SSI — за номером операції каси; номер — `ИдентификаторЗапроса` | accepted |
 | [0017](0017-original-operation-references.md) | Повернення й скасування отримують усі вихідні реквізити | accepted |
@@ -30,3 +30,4 @@
 | [0023](0023-ssi-device-id-by-target.md) | SSI: `ИДУстройства` залежить від термінала й мерчанта; один об'єкт — кілька терміналів почергово | accepted |
 | [0024](0024-journal-writes-only-allowed.md) | Журнал, польовий запис і еталон мають один формат; у файл іде лише дозволене | accepted |
 | [0025](0025-one-journal-per-process.md) | Журнал один на процес і пишеться лише за заданим шляхом | accepted |
+| [0026](0026-logging-without-spdlog.md) | Логування без spdlog: макроси пишуть у власний журнал | accepted |

@@ -25,7 +25,7 @@ protected:
     virtual std::unique_ptr<IAcquiringDriver> MakeDriver() const = 0;
 
     /// Драйвер створюється ЛІНИВО: віртуальний виклик у конструкторі базового класу
-    /// пішов би не в нащадка. Перший доступ — уже з методу, покликаного 1С.
+    /// пішов би не в нащадка. Перший доступ — після конструктора (JournalProtocol з CreateObject).
     IAcquiringDriver& Driver() const;
     AcquiringCapabilities Capabilities() const { return Driver().Capabilities(); }
 
@@ -102,6 +102,8 @@ protected:
     AcquiringReply RunDayTotals();
     /// Відмова «операція не підтримується обладнанням» у формі, якої вимагає ІТС §1.3.
     ResultEnvelope Unsupported(const std::string& method);
+
+    std::string JournalProtocol() const override { return Driver().ReferenceProtocol(); }
 
     // ---- гачки BpoFacadeBase ----
     DriverInfo BuildDriverInfo() const override;

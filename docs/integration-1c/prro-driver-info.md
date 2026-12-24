@@ -63,7 +63,8 @@
 | `IntegrationComponentVersion` | порожньо (issue #37) |
 | `MainDriverInstalled` | `true` |
 | `DriverVersion` | те саме, що `ПолучитьНомерВерсии` |
-| `IsEmulator`, `LocalizationSupported`, `LogIsEnabled` | `false` |
+| `IsEmulator`, `LocalizationSupported` | `false` |
+| `LogIsEnabled`, `LogPath` | зі стану [журналу компоненти](README.md): `true` і справжній файл, коли його відкрито; інакше `false` і порожньо |
 
 **Семипараметрова:** `ПолучитьОписание(Наименование, Описание, ТипОборудования, РевизияИнтерфейса,
 ИнтеграционныйКомпонент, ОсновнойДрайверУстановлен, URLЗагрузкиДрайвера)`. 1С передає всі сім

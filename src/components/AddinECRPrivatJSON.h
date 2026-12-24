@@ -13,6 +13,9 @@ public:
     AddinECRPrivatJSON();
     virtual ~AddinECRPrivatJSON();
 
+protected:
+    std::string JournalProtocol() const override { return "privat"; }   // як у EcrPrivatJsonAcquiring
+
 private:
     void RegisterMethods();
     EcrPrivatJsonDriver driver_;

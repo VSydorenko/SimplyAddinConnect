@@ -1,7 +1,8 @@
 #pragma once
 // Стандарт стику «1С - компонента» через головну DLL: пам'ять операцій, повтор ідентифікатора, ИтогОперацииJSON
 // (docs/specs/2026-12-23-acquiring-standard-design.md §5.2). Частина ecr_native_host.cpp, після ecr_native_host_ssi.h.
-// Кожен сценарій має власні емулятор і об'єкт, тож ідуть паралельно; лише вони - ключ запуску --standard.
+// Кожен сценарій має власні емулятор і об'єкт, тож ідуть паралельно; ключ запуску --standard лишає тільки їх і
+// TestJournalFacades, який main кличе перед ними.
 #include <ctime>
 #include <thread>
 
@@ -261,7 +262,7 @@ static void TestPrivatStrayFrameLog(GetClassObjectPtr create, DestroyObjectPtr d
     t.SetPurchase(late + '\0' + cut + '\0' + PrivatTerminal::Answer("0000", "100.50", "555000111", "77"));
     check(t.emu.Start(), "емулятор стартував");
     const char* const temp = std::getenv("TEMP");
-    const std::string path = std::string(temp ? temp : ".") + "\\ecr_native_host_stray.log";
+    const std::string path = std::string(temp ? temp : ".") + "\\ecr_native_host_stray_" + std::to_string(GetCurrentProcessId()) + ".log";
     std::remove(path.c_str());
     const auto device = PrivatDevice(create, destroy, 3004, t.emu.Port());
     if (!device->Created()) { check(false, "об'єкт створено"); return; }
@@ -269,9 +270,7 @@ static void TestPrivatStrayFrameLog(GetClassObjectPtr create, DestroyObjectPtr d
     device->Set("LogPath", path);
     check(device->Connect() && PayAs(*device, "stray"), "оплата проходить повз чужі кадри");
     std::string log;
-    // Рядок рівня Debug лежить у буфері до найближчого Info: його дає перепідключення.
     const bool logged = WaitFor(10000, [&] {
-        device->Connect();
         std::ifstream file(path, std::ios::binary);
         log.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
         return log.find("Кадр без запиту: method Refund, байтів " + std::to_string(late.size())) != std::string::npos
@@ -279,6 +278,68 @@ static void TestPrivatStrayFrameLog(GetClassObjectPtr create, DestroyObjectPtr d
     });
     check(logged && log.find("STRAY HOLDER") == std::string::npos && log.find("4999990000000019") == std::string::npos,
           "у журналі method і розмір, без імені й номера картки");
+}
+
+/// Журнал один на процес (#129): вмикають його фасади, паспорт каже про справжній стан, а не про параметр LogPath.
+/// main кличе сценарій першим і сам: журналу ще ніхто не чіпав і паралельно не чіпає.
+static void TestJournalFacades(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-journal: " + what).c_str()); };
+    PrivatTerminal privat;
+    SsiTerminalEmulator ssi;
+    check(privat.emu.Start() && ssi.Start(), "емулятори стартували");
+    const char* const temp = std::getenv("TEMP");
+    const std::string path = std::string(temp ? temp : ".") + "\\ecr_native_host_journal_" + std::to_string(GetCurrentProcessId()) + ".log";
+    std::remove(path.c_str());
+    auto first = PrivatDevice(create, destroy, 3004, privat.emu.Port());
+    auto second = SsiDevice(create, destroy, 4000, ssi.Port());
+    if (!first->Created() || !second->Created()) { check(false, "об'єкти створено"); return; }
+
+    const auto passport = [](BpoDevice& d, bool open, const std::string& logPath) {
+        std::vector<std::string> out;
+        d.Call(L"GetDescription", { "" }, &out);
+        return out[0].find(std::string("LogIsEnabled=\"") + (open ? "true" : "false") + "\" LogPath=\"" + logPath + "\"")
+            != std::string::npos;
+    };
+    /// Перший рядок журналу з такими ev і полем; немає - порожній об'єкт.
+    const auto find = [&](const char* ev, const char* field, const std::string& part) {
+        std::ifstream file(path, std::ios::binary);
+        for (std::string line; std::getline(file, line);) {
+            const json j = json::parse(line, nullptr, false);
+            if (j.is_object() && j.value("ev", "") == ev && j.value(field, "").find(part) != std::string::npos) return j;
+        }
+        return json::object();
+    };
+
+    first->Set("LogPath", path);
+    second->Set("LogPath", path);
+    check(passport(*first, false, ""), "до Подключить журналу немає, хоч LogPath задано");
+    check(first->Connect() && second->Connect(), "Подключить обох");
+    check(passport(*first, true, path) && passport(*second, true, path), "паспорт: журнал відкрито, шлях справжній");
+    const json writer = find("object", "cls", "ECRSSIBPO4000");
+    check(find("object", "cls", "ECRPrivatBPO3004").value("protocol", "") == "privat" && writer.value("protocol", "") == "ssi",
+          "рядок object фасаду термінала має protocol");
+
+    first.reset();
+    const std::string refusal = "JSON не прийнято";   // попередження власного методу другого фасаду
+    check(find("msg", "text", refusal).empty(), "стан перед перевіркою: попередження ще немає");
+    second->Call(L"УстановитьРеквизитыИсходнойОперации", { "не JSON" });
+    const json written = find("msg", "text", refusal);
+    check(!written.empty() && written.value("obj", 0) == writer.value("obj", -1), "один фасад знищено - другий пише");
+
+    second->Set("LogPath", "");
+    check(second->Connect() && passport(*second, false, ""), "порожній LogPath і Подключить вимикають журнал");
+
+    auto bare = PrivatDevice(create, destroy, 3004, privat.emu.Port());   // як принтер: LogPath не передано
+    bare->Call(L"ИспользоватьЛогирование", { "info", path });
+    check(bare->Connect() && passport(*bare, true, path), "LogPath не передано: Подключить журналу не чіпає");
+
+    // Відкритий журнал на запис більше ніхто не відкриє.
+    const auto writable = [&] { return std::ofstream(path, std::ios::app).is_open(); };
+    second.reset();
+    check(!writable(), "живий ще один фасад - файл відкрито");
+    bare.reset();
+    check(writable(), "знищено останній фасад - файл закрито");
+    std::remove(path.c_str());
 }
 
 /// Сума не числом - 12 до дроту, а не нуль на термінал; СуммаОригинальнойОперации рядком не обходить відмови (§5.2.4).

@@ -173,7 +173,7 @@ Write-Ok "тег $tag вільний"
 $zipPath = "$root\bin\Release\SimplyAddinConnectWin.zip"
 if (-not (Test-Path $zipPath)) { Fail "не знайдено артефакт $zipPath" }
 
-# Нотиси мусять бути В архіві: UAPKI і spdlog лінкуються статично, тож вимога
+# Нотиси мусять бути В архіві: залежності лінкуються статично, тож вимога
 # зберігати текст ліцензії стосується бінарника. Якщо їх немає — реліз порушує
 # умови BSD-2 і MIT, тому це FAIL, а не попередження.
 $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("sac_rel_" + [guid]::NewGuid().ToString('N').Substring(0,8))

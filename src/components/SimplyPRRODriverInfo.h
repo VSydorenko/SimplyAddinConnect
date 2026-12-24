@@ -18,7 +18,6 @@ class SimplyPRRODriverInfo : public AddInNative {
 public:
     static std::vector<std::u16string> names;
     SimplyPRRODriverInfo();
-    ~SimplyPRRODriverInfo() override;
 
     /// Ревізія інтерфейсу: 3000 — та, у якій 1С знає форму `ПолучитьОписание` з 7 параметрами.
     static constexpr int kInterfaceRevision = 3000;

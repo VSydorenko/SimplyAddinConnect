@@ -1,44 +1,13 @@
 #include "../core/pch.h"
 
 #include "ServiceTools.h"
-#include "../core/AddInNative.h"
 
 /**
  * @file ServiceTools_Errors.cpp
- * @brief Реализация функций для обработки ошибок
- * 
- * Этот файл содержит набор функций для обработки ошибок и добавления сообщений
- * об ошибках в компоненты 1С. Обеспечивает механизмы создания функций обратного
- * вызова для обработки ошибок.
+ * @brief Код и текст последней ошибки Windows
  */
 
 namespace ServiceTools {
-
-/**
- * @brief Добавляет ошибку в компонент AddInNative
- * 
- * @param component Указатель на объект компонента
- * @param description Описание ошибки в формате u16string
- * @param code Код ошибки
- * @return true, если ошибка успешно добавлена
- * @return false, если произошла ошибка при добавлении
- */
-bool AddComponentError(AddInNative* component, const std::u16string& description, int32_t code) {
-    // Получаем имя компонента для логирования
-    std::string componentName = component ? GetComponentName(component) : "General";
-    
-    // Логируем ошибку, используя функцию конвертации
-    std::string descriptionStr = SafeWCHAR2MB(description);
-    Error(componentName, "[" + componentName + "] Ошибка компонента: " + descriptionStr + ", код: " + std::to_string(code));
-    
-    // Если компонент не NULL, вызываем метод AddError компонента
-    if (component) {
-        return component->AddError(description, code);
-    }
-    
-    // Для nullptr (нейтрального логирования) возвращаем true, поскольку ошибка уже залогирована
-    return true;
-}
 
 /**
  * @brief Возвращает код последней ошибки Windows
