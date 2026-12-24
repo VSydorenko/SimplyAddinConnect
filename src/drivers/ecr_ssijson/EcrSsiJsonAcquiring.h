@@ -18,6 +18,7 @@ public:
     std::string SettingsXml() const override;
     AcquiringCapabilities Capabilities() const override;
     std::string TargetKey(const std::map<std::string, std::string>& params) const override;
+    std::string DeviceIdentity() const override;
     ResultEnvelope Probe() override;
     ResultEnvelope TerminalIdentity() override;
 
@@ -43,5 +44,6 @@ public:
 
 private:
     EcrSsiJsonDriver drv_;
-    std::string terminalId_;   ///< terminalId мерчанта, обраного на Open
+    std::string terminalId_;       ///< terminalId мерчанта, обраного на Open
+    std::string deviceIdentity_;   ///< за адресою й мерчантом останнього вдалого Open
 };

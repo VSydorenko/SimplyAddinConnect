@@ -150,8 +150,9 @@ ResultEnvelope EcrSsiJsonDriver::Open(const std::string& host, int port) {
     op_.Close([&] {
         CloseLink();
         if (target != target_) {
-            // Непридатні відповіді й стан - одного термінала: інший свого відліку ще не почав.
-            trail_.unusableSince.reset();
+            // До з'єднання: і тоді, коли нова адреса не відповість. Інший термінал про цю операцію нічого не доведе
+            // (ADR-0023).
+            op_.Abandon(SsiNotFoundResolution(/*sameTarget=*/false));
             lastStatus_ = -1;
         }
         target_ = target;
@@ -374,7 +375,8 @@ std::optional<AcquiringResolution> EcrSsiJsonDriver::TryResolve(const AcquiringQ
     const std::string status = AskStatus(watch);
     if (status.empty()) return std::nullopt;
     if (status != kIdle) {
-        if (query.sameTarget) trail_.leftIdle = true;   // стан іншого термінала про нашу команду не каже нічого
+        // Запобіжник: зміна цілі в Open завершує «очікує», а стан іншого термінала про нашу команду не каже нічого.
+        if (query.sameTarget) trail_.leftIdle = true;
         return std::nullopt;
     }
 

@@ -244,6 +244,12 @@ public:
     /// Close не можна: він чекав би слота, який тримає сам.
     void Close(const std::function<void()>& exclusive = {});
 
+    /// Ціль міняють, і долі «очікує» вже не з'ясувати: resolution стає її розв'язкою, одразу відданою, тож гейт за нею
+    /// не тримає. Покоління те саме: підсумок операції каса далі читає за ним. Решти не чіпає: з'ясоване, але не
+    /// віддане, і незабраний асинхронний результат каса ще мусить побачити.
+    /// Кликати ЛИШЕ з дії Close(exclusive): без слота цю долю могли б саме з'ясовувати.
+    void Abandon(AcquiringResolution resolution);
+
 private:
     friend class AcquiringContext;
     class SlotLease;
@@ -286,7 +292,8 @@ private:
     void ResolveOnce(const std::string& currentTarget, std::chrono::milliseconds limit);
     /// Спроба з'ясування для Inquire: лише коли доля невідома й слот вільний.
     void ResolveIfFree();
-    bool ApplyResolution(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget);
+    /// delivered - фактів каса не чекає: гейт за цією операцією не тримає.
+    bool ApplyResolution(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget, bool delivered = false);
     /// Факти асинхронного результату, якого каса не прочитала, стають знімком «з'ясовано, не віддано».
     /// Кликати перед кожним питанням до знімка й перед стиранням asyncReply_.
     void PromoteUnread();

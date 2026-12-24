@@ -556,7 +556,7 @@ bool AcquiringFacadeBase::OpenDevice(std::string& deviceIdOut) {
         return false;
     }
     activeTarget_ = Driver().TargetKey(Params());   // ціль живого каналу — її ж перевіряє ТестУстройства
-    deviceIdOut = "ECR-1";   // поняття власного id протокол не має — синтезуємо стабільний
+    deviceIdOut = Driver().DeviceIdentity();
     return true;
 }
 

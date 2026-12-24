@@ -279,6 +279,13 @@ void AcquiringOperation::Close(const std::function<void()>& exclusive) {
     if (exclusive) exclusive();
 }
 
+void AcquiringOperation::Abandon(AcquiringResolution resolution) {
+    const Snapshot s = CopySnapshot();
+    if (!ApplyResolution(s.generation, std::move(resolution), /*sameTarget=*/false, /*delivered=*/true)) return;
+    NEUTRAL_REPORT_WARN(kLog, "Ціль змінено до з'ясування долі: " + s.intent.method + ", сума " + s.intent.amount
+                        + ", ідентифікатор запиту " + s.intent.requestId + ", покоління " + std::to_string(s.generation));
+}
+
 std::optional<AcquiringOperation::Reply> AcquiringOperation::HoldAtGate(const std::string& currentTarget,
                                                                         const GateTextFn& gateText) {
     // Гейт: доля попередньої операції невідома або каса про неї ще не знає. Нова команда в цьому
@@ -446,7 +453,8 @@ void AcquiringOperation::ResolveOnce(const std::string& currentTarget, std::chro
     if (resolution) ApplyResolution(s.generation, std::move(*resolution), sameTarget);
 }
 
-bool AcquiringOperation::ApplyResolution(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget) {
+bool AcquiringOperation::ApplyResolution(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget,
+                                         bool delivered) {
     const std::string code = resolution.factsCode;
     const Snapshot s = CopySnapshot();
     if (s.fate != Fate::Pending || s.generation != generation) return false;
@@ -459,7 +467,7 @@ bool AcquiringOperation::ApplyResolution(std::uint64_t generation, AcquiringReso
         snapshot_.fate = Fate::Resolved;
         snapshot_.resolution = std::move(resolution);
         snapshot_.judgement = std::move(judgement);
-        delivered_ = false;
+        delivered_ = delivered;
     }
     NEUTRAL_REPORT_INFO(kLog, "Долю операції з'ясовано: покоління " + std::to_string(generation)
                         + ", факти " + code);

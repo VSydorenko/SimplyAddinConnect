@@ -3,6 +3,10 @@
 #include "../AcquiringFields.h"
 #include "../../helpers/ServiceTools.h"
 
+#include <cstdint>
+#include <cstdio>
+#include <string_view>
+
 /**
  * @file EcrSsiJsonAcquiring.cpp
  * @brief Параметри пристрою, вибір мерчанта й переклад операцій фасаду на драйвер SSI (спека SSI §5.4).
@@ -53,27 +57,37 @@ auto Guarded(const char* operation, F&& call) -> decltype(call()) {
         return ResultEnvelope::Fail("EXCEPTION", e.what());
     }
 }
+
+/// FNV-1a 64. Не std::hash: той різний на x86 і x64, а ИДУстройства мусить бути той самий у кожному сеансі.
+constexpr std::uint64_t Fnv1a64(std::string_view bytes) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const char c : bytes) {
+        hash ^= static_cast<unsigned char>(c);
+        hash *= 0x100000001b3ull;
+    }
+    return hash;
+}
+// Відомі вектори FNV; останній - байти понад 0x7F.
+static_assert(Fnv1a64("") == 0xcbf29ce484222325ull && Fnv1a64("a") == 0xaf63dc4c8601ec8cull
+              && Fnv1a64("foobar") == 0x85944171f73967e8ull && Fnv1a64("\xd0\xb0") == 0x0af61807b7452c4dull);
 } // namespace
 
 ResultEnvelope EcrSsiJsonAcquiring::Open(const std::map<std::string, std::string>& params) {
-    return Guarded("Open", [&]() -> ResultEnvelope {
-        Target target;
-        if (!ReadTarget(params, target))
-            return ResultEnvelope::Fail("BAD_INPUT",
-                "Задайте IP-адресу термінала (Host) і порт (Port) від 1 до 65535");
+    Target target;
+    if (!ReadTarget(params, target))   // ціль та сама, живий зв'язок лишається
+        return ResultEnvelope::Fail("BAD_INPUT",
+            "Задайте IP-адресу термінала (Host) і порт (Port) від 1 до 65535");
 
+    ResultEnvelope result = Guarded("Open", [&]() -> ResultEnvelope {
         drv_.SetTrace(IsTrace(Get(params, "LogLevel")));
         // Мерчант і TID попереднього підключення не переживають нового.
         drv_.SetMerchant({});
         terminalId_.clear();
 
-        // Відмова на будь-якому кроці закриває зв'язок: інакше команда старого ИДУстройства пішла б на нову
-        // ціль без мерчанта.
-        const auto refuse = [this](ResultEnvelope env) { drv_.Close(); return env; };
         ResultEnvelope opened = drv_.Open(target.host, target.port);
-        if (!opened.ok) return refuse(std::move(opened));
+        if (!opened.ok) return opened;
         ResultEnvelope listed = drv_.MerchantList();
-        if (!listed.ok) return refuse(std::move(listed));
+        if (!listed.ok) return listed;
 
         const std::string wanted = Get(params, "MerchantId");
         const auto& merchants = listed.payload.at("merchants");
@@ -90,12 +104,22 @@ ResultEnvelope EcrSsiJsonAcquiring::Open(const std::map<std::string, std::string
             const std::string text = merchants.empty() ? std::string("Термінал не повернув жодного мерчанта")
                 : wanted.empty() ? "На терміналі кілька мерчантів, задайте параметр MerchantId: " + known
                                  : "Мерчанта " + wanted + " на терміналі немає. Є: " + known;
-            return refuse(ResultEnvelope::Fail("BAD_INPUT", text));
+            return ResultEnvelope::Fail("BAD_INPUT", text);
         }
-        drv_.SetMerchant(chosen->value("merchantId", std::string{}));
+        const std::string merchantId = chosen->value("merchantId", std::string{});
+        drv_.SetMerchant(merchantId);
         terminalId_ = chosen->value("terminalId", std::string{});
+        // Обраний мерчант, а не параметр: порожній MerchantId і явний той самий - один пристрій.
+        char hash[17];
+        std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(
+            Fnv1a64(EcrSsiJsonDriver::TargetKeyOf(target.host, target.port) + "|" + merchantId)));
+        deviceIdentity_ = std::string("SSI-") + hash;
         return ResultEnvelope::Ok();
     });
+    // Відмова на будь-якому кроці, зокрема виняток, закриває зв'язок: інакше команда старого ИДУстройства, ще чинного у
+    // фасаді, пішла б на нову ціль без мерчанта.
+    if (!result.ok) drv_.Close();
+    return result;
 }
 
 void EcrSsiJsonAcquiring::Close() { drv_.Close(); }
@@ -162,6 +186,8 @@ std::string EcrSsiJsonAcquiring::TargetKey(const std::map<std::string, std::stri
     Target target;
     return ReadTarget(params, target) ? EcrSsiJsonDriver::TargetKeyOf(target.host, target.port) : std::string();
 }
+
+std::string EcrSsiJsonAcquiring::DeviceIdentity() const { return deviceIdentity_; }
 
 ResultEnvelope EcrSsiJsonAcquiring::Probe() {
     return Guarded("Probe", [&] { return drv_.Probe(); });

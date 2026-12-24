@@ -629,6 +629,149 @@ static void TestSsiReference(GetClassObjectPtr create, DestroyObjectPtr destroy)
     check(d.Command(D::Refund, 1.00) && LastParam(emu, "Refund", "authCode") == "A77777", "reference порожнє -> окремі ключі");
 }
 
+/// Скільки запитів термінал дістав про операцію uid.
+static int AsksAbout(const SsiTerminalEmulator& emu, const std::string& uid) {
+    int count = 0;
+    for (const auto& request : emu.Received())
+        if (request.contains("params") && request["params"].is_object()
+            && request["params"].value("transactionUid", std::string{}) == uid) ++count;
+    return count;
+}
+
+/// Інваріант 9: команда для попереднього термінала не йде нікуди (§5.4 п. 1, 2).
+static void TestSsiDeviceIdentity(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-identity: " + what).c_str()); };
+    using D = BpoDevice;
+    SsiTerminalEmulator first, second, gone;
+    check(first.Start() && second.Start() && gone.Start(), "емулятори стартували");
+    const int deadPort = gone.Port();
+    gone.Stop();
+    const auto device = SsiDevice(create, destroy, 3004, first.Port());
+    const auto twin = SsiDevice(create, destroy, 4000, first.Port());
+    if (!device->Created() || !twin->Created()) { check(false, "об'єкти створено"); return; }
+    D& d = *device;
+    const bool connected = d.Connect() && twin->Connect();
+    const std::string firstId = d.Id();
+    check(connected && firstId.size() == 20 && firstId.rfind("SSI-", 0) == 0 && twin->Id() == firstId,
+          "однакові налаштування, два об'єкти -> той самий ИДУстройства: " + firstId);
+    twin->Set("MerchantId", "MERCHANT0000001");
+    check(twin->Connect() && twin->Id() == firstId, "порожній і явний мерчант -> той самий ИДУстройства");
+    check(PayAs(d, "on-first") && first.Count("Purchase") == 1, "оплата на першому терміналі");
+
+    int n = 0;
+    const auto refused = [&](const std::string& what, const std::string& id) {
+        const std::size_t before = first.Received().size() + second.Received().size();
+        const std::string request = "stale-" + std::to_string(++n);
+        d.SetRequestId(request);
+        D::Slots slots;
+        const bool paid = d.Command(D::Pay, 100.50, slots, id);
+        const long payment = d.Error();
+        const bool totals = d.Call(L"CardDayTotals", { id, "" });
+        const std::size_t wire = first.Received().size() + second.Received().size() - before;
+        check(!paid && payment == 1 && !totals && d.Error() == 1 && wire == 0 && Str(Summary(d, request), "verdict") == "rejected",
+              what + " -> Ложь, 1, rejected; запитів до терміналів " + std::to_string(wire));
+    };
+    d.SetNumber("Port", second.Port());
+    check(d.Connect() && d.Id() != firstId, "Подключить до другого -> інший ИДУстройства");
+    refused("старий ИДУстройства", firstId);
+    const bool closed = d.Call(L"Disconnect", { firstId });
+    check(!closed && d.Error() == 1 && PayAs(d, "on-second") && second.Count("Purchase") == 1 && first.Count("Purchase") == 1,
+          "Отключить зі старим ИДУстройства нового каналу не закриває");
+    d.SetNumber("Port", deadPort);
+    check(!d.Connect() && d.Error() == 1, "нова адреса не відповідає -> Ложь");
+    refused("ИДУстройства, чинний до невдалого Подключить", d.Id());
+}
+
+/// Обірвати наступну команду method, коли її веде банк; синхронна оплата чекає справжню хвилину.
+static bool PayAndLose(BpoDevice& d, SsiTerminalEmulator& emu, const std::string& id, const char* method) {
+    std::thread cut([&] {
+        WaitFor(20000, [&] { return emu.Count(method) == 1 && emu.Status() == "S04"; });
+        emu.SetOnline(false);
+    });
+    const bool paid = PayAs(d, id, 9.00);
+    cut.join();
+    return !paid && Str(Summary(d, id), "verdict") == "pending";
+}
+
+/// Подключить до іншої адреси завершує «очікує» (§5.4 п. 3), зокрема автоскасування; інваріант 10 у цьому стику.
+static void TestSsiSwitchTerminal(GetClassObjectPtr create, DestroyObjectPtr destroy, bool reversal) {
+    const auto check = [&](bool ok, const std::string& what) {
+        CHECK(ok, ((reversal ? "L3-std-switch, автоскасування: " : "L3-std-switch, оплата: ") + what).c_str());
+    };
+    SsiTerminalEmulator first, second;
+    check(first.Start() && second.Start(), "емулятори стартували");
+    first.SetStepMs(100, 1500);
+    if (reversal) first.SetOutcome(SsiTerminalEmulator::Outcome::Partial);
+    const auto device = SsiDevice(create, destroy, 3004, first.Port());
+    check(device->Created() && device->Connect(), "Подключить");
+    if (!device->Created()) return;
+    BpoDevice& d = *device;
+    const std::string firstId = d.Id();
+    const char* const method = reversal ? "Void" : "Purchase";
+    const bool pending = PayAndLose(d, first, "first", method);
+    check(pending, "обрив на першому терміналі -> pending");
+    first.SetOutcome(SsiTerminalEmulator::Outcome::Approve);
+    first.SetOnline(true);   // відповідь перший термінал уже має: читати її не сміють
+    const std::string uid = LastParam(first, method, "transactionUid");
+    const int asks = AsksAbout(first, uid);
+
+    d.SetNumber("Port", second.Port());
+    check(d.Connect() && PayAs(d, "second", 9.00) && second.Count("Purchase") == 1, "оплата на другому проходить з першого разу");
+    // Підсумку першої ще не читали: інакше запис уже не pending, і драйвера ніхто не спитав би.
+    check(d.StartPurchase(7.00) && WaitFor(20000, [&] { return d.Number(L"OperationState") == 3; }), "НачатьОплату на другому завершено");
+    const json lost = Summary(d, "first");
+    check(Str(lost, "verdict") == "review" && !lost.value("cashierMayConfirm", true) && Str(lost, "operation") == "sale"
+              && (reversal ? lost["amount"] == 4.50 && !Str(lost, "reference").empty() : Empty(lost)),
+          "підсумок першої - review, вирішує оператор: " + lost.dump());
+    const bool passed = PayAs(d, "blocked", 9.00);
+    const json previous = Summary(d, "blocked").value("previous", json());
+    check(!passed && d.Error() == 17 && second.Count("Purchase") == 2 && Str(previous, "verdict") == "approved"
+              && previous.value("amount", json()) == 7.00,
+          "незабраний результат другого далі під гейтом -> 17: " + previous.dump());
+
+    d.SetNumber("Port", first.Port());
+    const int purchases = first.Count("Purchase");
+    const bool back = d.Connect() && d.Id() == firstId && PayAs(d, "back", 9.00);
+    check(back && first.Count("Purchase") == purchases + 1 && Summary(d, "first") == lost
+              && AsksAbout(first, uid) == asks && AsksAbout(second, uid) == 0,
+          "повернення на перший: ИДУстройства той самий, з'ясування не поновлено");
+}
+
+/// Термінал той самий: інший мерчант (§5.4 п. 4) і перевірки з іншою адресою (п. 5) «очікує» не завершують.
+static void TestSsiSameTerminal(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-same: " + what).c_str()); };
+    SsiTerminalEmulator emu, other;
+    check(emu.Start() && other.Start(), "емулятори стартували");
+    emu.SetStepMs(100, 1500);
+    for (SsiTerminalEmulator* each : { &emu, &other }) each->SetMerchants({ "MERCHANT0000001", "MERCHANT0000002" });
+    const auto device = SsiDevice(create, destroy, 3004, emu.Port());
+    if (!device->Created()) { check(false, "об'єкт створено"); return; }
+    BpoDevice& d = *device;
+    d.Set("MerchantId", "MERCHANT0000001");
+    check(d.Connect(), "Подключить");
+    const std::string id = d.Id();
+    check(PayAndLose(d, emu, "first", "Purchase"), "обрив -> pending");
+    for (const char* method : { "GetResultByUid", "GetLastResult" }) emu.SetError(method, "E06");   // запису ще не показує
+    emu.SetOnline(true);
+
+    d.Set("MerchantId", "MERCHANT0000002");
+    check(d.Connect() && d.Id() != id, "інший мерчант -> інший ИДУстройства");
+    check(!PayAs(d, "held", 9.00) && d.Error() == 17 && emu.Count("Purchase") == 1 && Str(Summary(d, "first"), "verdict") == "pending",
+          "інший мерчант: гейт тримає, перша далі pending");
+    d.SetNumber("Port", other.Port());
+    const bool tested = d.Call(L"EquipmentTest", { "", "" }) && d.Call(L"GetTerminalSerialNumber", { "", "" });
+    check(tested && other.Count("PingDevice") > 0 && other.Count("GetTerminalInfo") == 1
+              && Str(Summary(d, "first"), "verdict") == "pending",
+          "ТестУстройства й серійний номер з іншою адресою: перша далі pending");
+    for (const char* method : { "GetResultByUid", "GetLastResult" }) emu.SetError(method, "");
+    json s;
+    const bool settled = WaitFor(20000, [&] { s = Summary(d, "first"); return Str(s, "verdict") != "pending"; });
+    check(settled && Str(s, "verdict") == "approved" && AsksAbout(other, "first") == 0,
+          "далі її з'ясовано на своєму терміналі: " + s.dump());
+    check(PayAs(d, "next", 9.00) && emu.Count("Purchase") == 2 && other.Count("Purchase") == 0,
+          "наступна оплата йде на підключений термінал, а не на перевірений");
+}
+
 static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     std::vector<std::thread> all;
     for (const int rev : { 3004, 4000 }) {
@@ -646,5 +789,8 @@ static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     all.emplace_back([=] { TestSsiReversalWrongRrn(create, destroy); });
     all.emplace_back([=] { TestPrivatReference(create, destroy); });
     all.emplace_back([=] { TestSsiReference(create, destroy); });
+    all.emplace_back([=] { TestSsiDeviceIdentity(create, destroy); });
+    for (const bool reversal : { false, true }) all.emplace_back([=] { TestSsiSwitchTerminal(create, destroy, reversal); });
+    all.emplace_back([=] { TestSsiSameTerminal(create, destroy); });
     for (auto& thread : all) thread.join();
 }

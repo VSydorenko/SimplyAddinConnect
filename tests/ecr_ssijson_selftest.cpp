@@ -1446,7 +1446,12 @@ static void TestTargets() {
         // localhost може спершу дати ::1, де ніхто не слухає: доводимо, що запит дійшов до емулятора.
         const bool reached = rig.AwaitStatus("S00") && rig.driver.Open("localhost", rig.emulator.Port()).ok
             && rig.emulator.Connections() > connections;
-        CHECK(reached && IsResolved(rig.driver.InquireLastOutcome(), "OK"), "О24: інша адреса, власний запис є - факти");
+        const int searches = rig.emulator.Count("GetResultByUid");
+        const ResultEnvelope moved = rig.driver.InquireLastOutcome();
+        const bool back = rig.Reopen();
+        CHECK(reached && IsResolved(moved, "TARGET_CHANGED") && back && IsResolved(rig.driver.InquireLastOutcome(), "TARGET_CHANGED")
+              && rig.emulator.Count("GetResultByUid") == searches,
+              "О24: інша адреса завершує «очікує», хоч запис є; повернення не поновлює");
     }
     Rig rig(10);
     SsiTerminalEmulator second;
@@ -1454,13 +1459,14 @@ static void TestTargets() {
     const bool started = second.Start() && rig.driver.StartPurchase(1.0) && rig.AwaitStatus("S04");
     rig.emulator.SetOnline(false);
     const bool lost = WaitFor([&] { return !rig.driver.IsReady(); });
+    const bool silent = !rig.driver.Open(kHost, Listener::FreePort()).ok;   // завершує вже ця спроба
     const bool opened = rig.driver.Open(kHost, second.Port()).ok;
     AcquiringReply env;
-    CHECK(started && lost && opened && rig.driver.TryGetOperationResult(env) && IsPending(env, "STOPPED"),
+    CHECK(started && lost && silent && opened && rig.driver.TryGetOperationResult(env) && IsPending(env, "STOPPED"),
           "О34: Open на іншу ціль під час перепідключення - «очікує», STOPPED");
-    env = rig.driver.InquireLastOutcome();
-    CHECK(IsResolved(env, "TARGET_CHANGED") && OutcomeOf(env)["facts"].is_null(), "О24, О34: на іншій цілі не знайдено - TARGET_CHANGED");
     CHECK(rig.driver.Purchase(1.0).ok && second.Count("Purchase") == 1, "О34: гейт знято, оплата йде на новий термінал");
+    env = rig.driver.InquireLastOutcome();
+    CHECK(IsResolved(env, "TARGET_CHANGED") && OutcomeOf(env)["facts"].is_null(), "О34: попередню завершено - TARGET_CHANGED");
 }
 
 static void TestMaturity() {
