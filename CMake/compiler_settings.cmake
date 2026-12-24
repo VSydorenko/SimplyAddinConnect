@@ -9,7 +9,7 @@
 ##
 
 # Створюємо спільні налаштування для всіх таргетів
-target_include_directories(base_component PRIVATE include ${SPDLOG_INCLUDE_DIR})
+target_include_directories(base_component PRIVATE include ${SPDLOG_INCLUDE_DIR} ${NLOHMANN_JSON_INCLUDE_DIR})
 target_include_directories(test_component PRIVATE include src ${SPDLOG_INCLUDE_DIR})
 target_include_directories(helpers_component PRIVATE include src ${SPDLOG_INCLUDE_DIR} ${NLOHMANN_JSON_INCLUDE_DIR})
 

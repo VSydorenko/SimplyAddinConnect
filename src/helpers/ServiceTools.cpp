@@ -5,17 +5,10 @@
 
 /**
  * @file ServiceTools.cpp
- * @brief Базовая реализация сервисных инструментов
- * 
- * Этот файл содержит общие определения и вспомогательные функции
- * для модулей логирования и обработки ошибок.
+ * @brief Имя компонента для журнала
  */
 
 namespace ServiceTools {
-
-// Определение внешних переменных
-std::mutex loggersMutex;
-std::map<std::string, ComponentLogSettings> componentLogSettings;
 
 /**
  * @brief Получает имя компонента по его указателю
@@ -76,86 +69,6 @@ std::string GetComponentName(const AddInNative* component) {
         // В случае ошибки возвращаем уникальный идентификатор на основе адреса компонента
         return "UnknownComponent_" + std::to_string(reinterpret_cast<uintptr_t>(component));
     }
-}
-
-/**
- * @brief Записывает событие в лог компонента с указанным уровнем и именем метода
- * 
- * @param component Указатель на компонент
- * @param level Уровень логирования (строковое значение)
- * @param methodName Имя метода, в котором произошло событие
- * @param message Сообщение о событии
- */
-void ReportComponentEvent(AddInNative* component, const std::string& level, const std::string& methodName, const std::string& message) {
-    if (!component) {
-        return;
-    }
-    
-    // Получаем имя компонента
-    std::string componentName = GetComponentName(component);
-    
-    // Форматируем сообщение с добавлением имени метода
-    std::string formattedMessage = "[" + methodName + "] " + message;
-    
-    // Для ошибок вызываем специальную обработку
-    if (level == "error") {
-        std::u16string u16Msg = SafeMB2WCHAR(formattedMessage.c_str());
-        AddComponentError(component, u16Msg);
-        return;
-    }
-    
-    // Быстрая проверка без блокировок мьютексов
-    if (IsComponentLoggingEnabled(component, level)) {
-        // Используем напрямую функции логирования для записи сообщения с указанием пространства имен
-        if (level == "trace") {
-            ServiceTools::Trace(componentName, formattedMessage);
-        } else if (level == "debug") {
-            ServiceTools::Debug(componentName, formattedMessage);
-        } else if (level == "info") {
-            ServiceTools::Info(componentName, formattedMessage);
-        } else if (level == "warn") {
-            ServiceTools::Warn(componentName, formattedMessage);
-        } else {
-            // Неизвестный уровень, используем info
-            ServiceTools::Info(componentName, "Неизвестный уровень логирования '" + level + "': " + formattedMessage);
-        }
-    }
-}
-
-/**
- * @brief Реализация логирования без привязки к компоненту
- * 
- * @param level Уровень логирования
- * @param method Имя метода
- * @param tag Тег для группировки сообщений
- * @param message Сообщение
- */
-void NeutralReportImpl(const std::string& level, const std::string& method, const std::string& tag, const std::string& message) {
-    std::string componentName = "General";
-    std::string formattedMessage = "[" + tag + "::" + method + "] " + message;
-    
-    if (level == "trace") {
-        ServiceTools::Trace(componentName, formattedMessage);
-    } else if (level == "debug") {
-        ServiceTools::Debug(componentName, formattedMessage);
-    } else if (level == "info") {
-        ServiceTools::Info(componentName, formattedMessage);
-    } else if (level == "warn") {
-        ServiceTools::Warn(componentName, formattedMessage);
-    } else if (level == "error") {
-        ServiceTools::Error(componentName, formattedMessage);
-    }
-}
-
-/**
- * @brief Перегруженная реализация логирования без привязки к компоненту и без тега
- * 
- * @param level Уровень логирования
- * @param method Имя метода
- * @param message Сообщение
- */
-void NeutralReportImpl(const std::string& level, const std::string& method, const std::string& message) {
-    NeutralReportImpl(level, method, "General", message);
 }
 
 } // namespace ServiceTools

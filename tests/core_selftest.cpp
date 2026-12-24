@@ -3,13 +3,14 @@
 // УВАГА: pch.h тут НЕ підключається (правило tests/).
 #include "../src/core/AddInNative.h"
 #include "../src/helpers/ServiceTools.h"
+#include <windows.h>
+#include <nlohmann/json.hpp>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
-#include <chrono>
+#include <filesystem>
 #include <fstream>
-#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -94,7 +95,9 @@ static void TestComponentRegistry() {
 }
 
 static void TestRegisterComponentMacro() {
-    CHECK(AddInNative::CreateObject(u"MacroProbe") != nullptr, "REGISTER_COMPONENT works");
+    AddInNative* comp = AddInNative::CreateObject(u"MacroProbe");
+    CHECK(comp != nullptr, "REGISTER_COMPONENT works");
+    delete comp;   // живий об'єкт не дав би журналу закрити файл в останньому об'єкті інших тестів
 }
 
 // Експорти оголошені в ComponentBase.h (extern "C"); для прямого виклику з тесту:
@@ -303,89 +306,129 @@ static void TestWideArity() {
     comp->Done(); delete comp;
 }
 
-// ---- Дедлок ShutdownLogging: до фіксу зависав назавжди, після — миттєво ----
-static void TestShutdownLoggingNoDeadlock() {
-    const char* tempDir = std::getenv("TEMP");
-    std::string path = std::string(tempDir ? tempDir : ".") + "\\core_selftest_dl.log";
-    // Watchdog: якщо ShutdownLogging самозаблокується (регресія дедлоку), процес
-    // не має зависати назавжди — фіксуємо FAIL і аварійно виходимо через 5 с.
-    // (без цього регресія дедлоку повісила б увесь run_tests без жодного [FAIL]).
-    auto fut = std::async(std::launch::async, [&] {
-        ServiceTools::InitLogging("DeadlockProbe", ServiceTools::LogLevel::Info, path);
-        ServiceTools::ShutdownLogging("DeadlockProbe");
-    });
-    if (fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
-        fut.get();
-        CHECK(true, "ShutdownLogging does not deadlock");
-    } else {
-        CHECK(false, "ShutdownLogging DEADLOCK (timeout 5s)");
-        std::fflush(stdout);
-        std::_Exit(2);
+// ---- Журнал: два класи компоненти, що логують, і нейтральний виклик ----
+// Ім'я реєстрації навмисно інше за ім'я класу: cls - перше, src - друге.
+struct JournalFirst : public AddInNative {
+    void Say() { REPORT_INFO("повідомлення першого"); }
+    void Complain() { REPORT_WARN("попередження першого"); }
+    void Fail() { REPORT_ERROR("Помилка друку: немає паперу"); }
+};
+struct JournalSecond : public AddInNative {
+    void Say() { REPORT_DEBUG("повідомлення другого"); }
+    void SayAnsi() { REPORT_INFO("ansi \xCF\xF0\xE8 end"); }   // байти cp1251, як у e.what() від Windows
+};
+
+// Текст помилки для 1С - контракт: ім'я методу в дужках, пробіл, повідомлення.
+static void TestReportErrorText() {
+    MockConnect connect;
+    JournalFirst first;
+    first.Init(&connect);
+    first.Fail();
+    CHECK(connect.errors == std::vector<std::u16string>{ u"[Fail] Помилка друку: немає паперу" },
+          "REPORT_ERROR: текст AddError - рівно \"[метод] повідомлення\"");
+}
+
+/// Власна тимчасова тека тесту; прибирається на кожному виході.
+struct TempDir {
+    std::filesystem::path path;
+    explicit TempDir(const char* name) : path(std::filesystem::temp_directory_path()
+        / ("core_selftest_" + std::to_string(GetCurrentProcessId()) + "_" + name)) {
+        std::filesystem::create_directories(path);
     }
+    ~TempDir() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+};
+
+/// ИспользоватьЛогирование(рівень, шлях) так, як його кличе 1С.
+static bool EnableLogging(AddInNative* comp, std::u16string level, std::u16string path) {
+    tVariant args[2]; std::memset(args, 0, sizeof(args));
+    args[0].vt = VTYPE_PWSTR; args[0].pwstrVal = (WCHAR_T*)level.c_str(); args[0].wstrLen = (uint32_t)level.size();
+    args[1].vt = VTYPE_PWSTR; args[1].pwstrVal = (WCHAR_T*)path.c_str();  args[1].wstrLen = (uint32_t)path.size();
+    tVariant ret{}; std::memset(&ret, 0, sizeof(ret)); ret.vt = VTYPE_EMPTY;
+    return comp->CallAsFunc(comp->FindMethod((WCHAR_T*)u"ИспользоватьЛогирование"), &ret, args, 2)
+        && ret.vt == VTYPE_BOOL && ret.bVal;
 }
 
-// ---- Повторний InitLogging після ShutdownLogging: spdlog::drop у реєстрі ----
-// До фіксу 2-й init того ж імені кидав spdlog_ex "already exists" -> false,
-// і файлове логування ламалось для другої й наступних інстанцій типу в сесії 1С.
-static void TestReInitLoggingAfterShutdown() {
-    const char* tempDir = std::getenv("TEMP");
-    std::string path = std::string(tempDir ? tempDir : ".") + "\\core_selftest_reinit.log";
-    CHECK(ServiceTools::InitLogging("ReInitProbe", ServiceTools::LogLevel::Info, path),
-          "InitLogging(ReInitProbe) first");
-    ServiceTools::ShutdownLogging("ReInitProbe");
-    CHECK(ServiceTools::InitLogging("ReInitProbe", ServiceTools::LogLevel::Info, path),
-          "InitLogging(ReInitProbe) again after shutdown (spdlog::drop)");
-    ServiceTools::ShutdownLogging("ReInitProbe");
+/// Рядки журналу без t і wall; непридатний рядок - discarded.
+static std::vector<nlohmann::json> ReadEvents(const std::filesystem::path& path) {
+    std::vector<nlohmann::json> events;
+    std::ifstream in(path, std::ios::binary);
+    for (std::string line; std::getline(in, line);) {
+        events.push_back(nlohmann::json::parse(line, nullptr, false));
+        if (!events.back().is_object()) continue;
+        events.back().erase("t");
+        events.back().erase("wall");
+    }
+    return events;
 }
 
-// ---- Neutral-репорти (транспорти/драйвери) мають потрапляти у файловий лог ----
-// До фіксу NEUTRAL_REPORT_* писали в логер "General", який ніде не реєструвався:
-// уся діагностика Connect/TransportTCP ішла у fallback (OutputDebugString) і НЕ
-// досягала файлу, увімкненого через ИспользоватьЛогирование, — з 1С неможливо
-// було зрозуміти, чому Подключить() повернув Ложь.
-static void TestNeutralReportReachesFile() {
-    const char* tempDir = std::getenv("TEMP");
-    std::string path = std::string(tempDir ? tempDir : ".") + "\\core_selftest_neutral.log";
-    std::remove(path.c_str());
-    CHECK(ServiceTools::InitLogging("NeutralProbe", ServiceTools::LogLevel::Trace, path),
-          "InitLogging(NeutralProbe)");
-    NEUTRAL_REPORT_INFO("TransportTCP", "NEUTRAL-MARKER-7501");
-    ServiceTools::ShutdownLogging("NeutralProbe");
-
-    std::ifstream f(path, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    f.close();
-    CHECK(content.find("NEUTRAL-MARKER-7501") != std::string::npos,
-          "neutral report lands in component log file");
-
-    // Після Shutdown спільний sink звільнено: повторний InitLogging того ж файлу
-    // працює, а neutral-репорт без жодного активного логера не падає (fallback).
-    NEUTRAL_REPORT_INFO("TransportTCP", "після shutdown — у fallback");
-    CHECK(ServiceTools::InitLogging("NeutralProbe", ServiceTools::LogLevel::Info, path),
-          "re-InitLogging after shutdown");
-    ServiceTools::ShutdownLogging("NeutralProbe");
+/// Чи тримає хтось файл на запис: журнал відкриває його без спільного запису.
+static bool IsHeld(const std::filesystem::path& path) {
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_SHARING_VIOLATION;
+    CloseHandle(file);
+    return false;
 }
 
-// ---- info+ скидається на диск ОДРАЗУ, без Shutdown ----
-// Користувач копіював лог при живому процесі 1С: файл обривався посеред рядка, а
-// записи Disconnect сиділи в буфері spdlog — «останній» лог брехав про стан.
-// Вимога: рядок рівня info+ (Connect/Disconnect/помилки) видно у файлі одразу
-// після повернення з логуючого виклику; trace/debug можуть лишатись у буфері.
-static void TestInfoFlushedWithoutShutdown() {
-    const char* tempDir = std::getenv("TEMP");
-    std::string path = std::string(tempDir ? tempDir : ".") + "\\core_selftest_flush.log";
-    std::remove(path.c_str());
-    CHECK(ServiceTools::InitLogging("FlushProbe", ServiceTools::LogLevel::Trace, path),
-          "InitLogging(FlushProbe)");
-    NEUTRAL_REPORT_INFO("ECRPrivatJSON", "FLUSH-MARKER-7502");
+// Файл читаємо, поки журнал відкрито: подія мусить бути на диску одразу, без закриття.
+static void TestJournalOneFile() {
+    using nlohmann::json;
+    TempDir dir("one_file");
+    const std::filesystem::path path = dir.path / L"Журнал каси.log";
+    AddInNative::AddComponent(u"FirstAddIn", []() -> AddInNative* { return new JournalFirst; });
+    AddInNative::AddComponent(u"SecondAddIn", []() -> AddInNative* { return new JournalSecond; });
 
-    // Читаємо файл, поки логер ЖИВИЙ (без Shutdown/flush) — як користувач копіює лог.
-    std::ifstream f(path, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    f.close();
-    CHECK(content.find("FLUSH-MARKER-7502") != std::string::npos,
-          "info-line hits disk immediately (no shutdown)");
-    ServiceTools::ShutdownLogging("FlushProbe");
+    auto* first = static_cast<JournalFirst*>(AddInNative::CreateObject(u"FirstAddIn"));
+    CHECK(EnableLogging(first, u"trace", path.u16string()), "журнал: ИспользоватьЛогирование відкрило файл");
+    auto* second = static_cast<JournalSecond*>(AddInNative::CreateObject(u"SecondAddIn"));
+    const unsigned firstId = first->JournalId(), secondId = second->JournalId();
+    CHECK(firstId != 0 && secondId != 0 && firstId != secondId, "журнал: номери об'єктів різні");
+
+    first->Say();
+    second->Say();
+    NEUTRAL_REPORT_INFO("TransportTCP", "нейтральне");
+    NEUTRAL_REPORT_WARN("нейтральне без тега");
+    first->Fail();
+    second->SayAnsi();
+
+    std::vector<json> events = ReadEvents(path), messages;
+    bool parsed = !events.empty();
+    for (const json& event : events) {
+        if (!event.is_object()) parsed = false;
+        else if (event["ev"] == "msg") messages.push_back(event);
+    }
+    CHECK(parsed, "журнал: кожен рядок розбирається як JSON");
+
+    const std::string ansi = messages.empty() ? "" : messages.back().value("text", "");
+    CHECK(ansi.rfind("ansi ", 0) == 0 && ansi.size() > 9 && ansi.compare(ansi.size() - 4, 4, " end") == 0,
+          "журнал: повідомлення з байтами не UTF-8 лишилось подією");
+    const std::vector<json> expected = {
+        { { "ev", "msg" }, { "obj", firstId }, { "lvl", "info" }, { "src", "JournalFirst" }, { "fn", "Say" },
+          { "text", "повідомлення першого" } },
+        { { "ev", "msg" }, { "obj", secondId }, { "lvl", "debug" }, { "src", "JournalSecond" }, { "fn", "Say" },
+          { "text", "повідомлення другого" } },
+        { { "ev", "msg" }, { "lvl", "info" }, { "src", "TransportTCP" }, { "fn", __func__ },
+          { "text", "нейтральне" } },
+        { { "ev", "msg" }, { "lvl", "warn" }, { "src", "General" }, { "fn", __func__ },
+          { "text", "нейтральне без тега" } },
+        { { "ev", "msg" }, { "obj", firstId }, { "lvl", "error" }, { "src", "JournalFirst" }, { "fn", "Fail" },
+          { "text", "Помилка друку: немає паперу" } },
+        { { "ev", "msg" }, { "obj", secondId }, { "lvl", "info" }, { "src", "JournalSecond" }, { "fn", "SayAnsi" },
+          { "text", ansi } },
+    };
+    CHECK(messages == expected, "журнал: два класи й нейтральні в одному файлі, src, fn, obj, lvl, text правильні");
+
+    const auto object = [](unsigned id, const char* cls, const char* state) {
+        return json{ { "ev", "object" }, { "obj", id }, { "cls", cls }, { "state", state } };
+    };
+    CHECK(events.size() > 2 && events[2] == object(secondId, "SecondAddIn", "new"),
+          "журнал: CreateObject пише object new з іменем, під яким об'єкт створила 1С");
+    delete second;
+    CHECK(ReadEvents(path).back() == object(secondId, "SecondAddIn", "done"), "журнал: деструктор пише object done");
+    CHECK(IsHeld(path), "журнал: другий об'єкт живий, файл відкрито");
+    delete first;
+    CHECK(ReadEvents(path).back() == object(firstId, "FirstAddIn", "done"), "журнал: останній рядок - done останнього");
+    CHECK(!IsHeld(path), "журнал: останній об'єкт знищено, файл закрито");
 }
 
 // ---- Спільний EnableLogging/ИспользоватьЛогирование у базі ----
@@ -403,15 +446,7 @@ static void TestBaseEnableLogging() {
     long mru = comp->FindMethod((WCHAR_T*)u"ИспользоватьЛогирование");
     CHECK(mru >= 0, "base registers ru alias");
 
-    // Виклик з рівнем off не потребує файлу; перевіряємо структурний успіх і тип
-    std::u16string off = u"off";
-    std::u16string empty = u"";
-    tVariant args[2]; std::memset(args, 0, sizeof(args));
-    args[0].vt = VTYPE_PWSTR; args[0].pwstrVal = (WCHAR_T*)off.c_str();   args[0].wstrLen = 3;
-    args[1].vt = VTYPE_PWSTR; args[1].pwstrVal = (WCHAR_T*)empty.c_str(); args[1].wstrLen = 0;
-    tVariant ret{}; std::memset(&ret, 0, sizeof(ret)); ret.vt = VTYPE_EMPTY;
-    CHECK(m >= 0 && comp->CallAsFunc(m, &ret, args, 2), "CallAsFunc(EnableLogging off)");
-    CHECK(ret.vt == VTYPE_BOOL, "EnableLogging returns bool");
+    CHECK(EnableLogging(comp, u"off", u""), "EnableLogging(off) returns true without a file");
 
     comp->Done(); delete comp;
 }
@@ -515,10 +550,39 @@ static void TestEventBridgeConcurrency() {
     CHECK(ok, "concurrent PostExternalEvent vs Done: no post after Done, no crash");
 }
 
-// ---- Fallback-sink логера: до EnableLogging репорти не падають і не вимагають файлу ----
-static void TestFallbackLogging() {
-    NEUTRAL_REPORT_WARN("CoreSelftest", "Перевірка fallback-логера до EnableLogging");
-    CHECK(true, "fallback logging does not crash");
+// ---- Без журналу Warn і Error ідуть в OutputDebugString ----
+static std::vector<std::wstring> g_debugLines;
+// OutputDebugStringW доставляє рядок винятком; без зневаджувача його бачить векторний обробник.
+static LONG CALLBACK CatchDebugLine(EXCEPTION_POINTERS* info) {
+    constexpr DWORD kWideText = 0x4001000A;   // DBG_PRINTEXCEPTION_WIDE_C: довжина, текст
+    if (info->ExceptionRecord->ExceptionCode == kWideText)
+        g_debugLines.push_back(reinterpret_cast<const wchar_t*>(info->ExceptionRecord->ExceptionInformation[1]));
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void TestLoggingWithoutJournal() {
+    TempDir dir("no_journal");
+    JournalFirst first;
+    void* const handler = AddVectoredExceptionHandler(1, CatchDebugLine);
+    first.Say();
+    first.Complain();
+    first.Fail();
+    NEUTRAL_REPORT_INFO("CoreSelftest", "нейтральне");
+    NEUTRAL_REPORT_WARN("CoreSelftest", "нейтральне");
+    const std::vector<std::wstring> lines = std::move(g_debugLines);
+    g_debugLines.clear();
+    // Журнал є, але рівень не проходить: попередження не йде нікуди.
+    const bool enabled = EnableLogging(&first, u"error", (dir.path / L"j.log").u16string());
+    first.Complain();
+    RemoveVectoredExceptionHandler(handler);
+
+    CHECK(lines == (std::vector<std::wstring>{
+              L"SimplyAddinConnect [warn] [JournalFirst::Complain] попередження першого\n",
+              L"SimplyAddinConnect [error] [JournalFirst::Fail] Помилка друку: немає паперу\n",
+              L"SimplyAddinConnect [warn] [CoreSelftest::TestLoggingWithoutJournal] нейтральне\n" }),
+          "без журналу: Warn і Error в OutputDebugString, Info - ні");
+    CHECK(enabled && g_debugLines.empty() && ReadEvents(dir.path / L"j.log").size() == 1,
+          "журнал рівня error: Warn ні у файлі, ні в OutputDebugString");
 }
 
 // ==== Межові випадки ядра ====
@@ -756,16 +820,14 @@ int main() {
     TestWideArity();
     TestComponentRegistry();
     TestRegisterComponentMacro();
-    TestShutdownLoggingNoDeadlock();
-    TestReInitLoggingAfterShutdown();
-    TestNeutralReportReachesFile();
-    TestInfoFlushedWithoutShutdown();
+    TestReportErrorText();
+    TestJournalOneFile();
     TestBaseEnableLogging();
     TestParamValidation();
     TestIndexHardening();
     TestEventBridge();
     TestEventBridgeConcurrency();
-    TestFallbackLogging();
+    TestLoggingWithoutJournal();
     TestStringConversionEdges();
     TestCaseInsensitiveLookup();
     TestParamDefaultsAllTypes();

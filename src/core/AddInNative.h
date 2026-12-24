@@ -252,6 +252,8 @@ private:
 			}));
 	}
 protected:
+	// Протокол пристрою для подій object журналу; порожній - поля немає. Кличе CreateObject.
+	virtual std::string JournalProtocol() const { return {}; }
 public:
 	static std::u16string AddComponent(const std::u16string& name, CompFunction creator);
 	// Фабрика компонент за ім'ям. Публічна — потрібна L1-харнесу core_selftest
@@ -422,7 +424,10 @@ private:
 
 public:
 	AddInNative();
-	virtual ~AddInNative() {}
+	virtual ~AddInNative();
+
+	// Номер об'єкта в журналі процесу: єдиний, повторно не видається.
+	unsigned JournalId() const { return journalId_; }
 	
 	// Метод для добавления ошибок компонента
 	// Перенесено из private в public
@@ -466,6 +471,7 @@ private:
 	IAddInDefBase* m_iConnect = nullptr;
 	// Захищає m_iConnect від гонки між фоновими PostExternalEvent/AddError і Done().
 	std::mutex connectMutex_;
+	const unsigned journalId_;
 };
 
 // Явні спеціалізації VariantHelper::Get<T>()/Set<T>() — визначення в AddInNative.cpp.

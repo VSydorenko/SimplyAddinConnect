@@ -10,7 +10,7 @@
 /// Про AddInNative і макроси не знає; ServiceTools і REPORT_* звідси не кликати - рекурсія під замком.
 namespace Journal {
 
-enum class Level { Off, Error, Warn, Info, Debug, Trace };   // числа - як у ServiceTools::LogLevel
+enum class Level { Off, Error, Warn, Info, Debug, Trace };   // числа приймає ИспользоватьЛогирование
 
 /// Назва рівня для поля lvl: "error", "warn", ...
 const char* LevelName(Level level);
