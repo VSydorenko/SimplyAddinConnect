@@ -56,7 +56,7 @@ public:
     /// Сесія є: сокет відкритий або супервізор його перевідкриє. Кликати з потоку, що кличе Connect і Disconnect.
     bool HasSession() const;
 
-    /// «Термінал підтвердив готовність» - саме це бачить 1С у Подключен (ecrprivatjson.md §5.2).
+    /// Термінал відповів на Ping (ecrprivatjson.md §5.2); доки ні, команда дістає RECONNECTING.
     /// Внутрішній IsConnected() лишається «сокет відкритий».
     bool IsReady() const;
 
@@ -67,7 +67,7 @@ public:
     std::string Vendor() const;
     std::string Model() const;
 
-    // Синхронні операції (start+wait). Повертають ResultEnvelope (ok/code/description/payload).
+    // Операції. Викликач чекає відповіді термінала.
     AcquiringReply Execute(const std::string& method, const nlohmann::json& params, int timeoutMs);
 
     /// Розбір результату запиту у конверт (правило успіху й категорії, docs/architecture/ecrprivatjson.md §6.5).
@@ -225,11 +225,11 @@ private:
     /// БЕЗ параметра покоління: намір з'ясовується той, що існує НА МОМЕНТ ГОТОВНОСТІ, а не
     /// на момент старту джоба (джоб міг стартувати з хука up=true ще до OnPending) - див.
     /// коментар у .cpp.
-    ResultEnvelope RecoveryJob();
+    void RecoveryJob();
     /// Крок 0: цикл Ping із backoff, доки термінал не відповість (Response або deviceBusy).
     bool EnsureReady();
     /// Крок 1: полінг статусу до спокою -> MarkSynchronized -> RequestReceiptFacts -> Complete.
-    ResultEnvelope CaptureOutcome(std::uint64_t generation);
+    void CaptureOutcome(std::uint64_t generation);
     /// Bounded очікування знімка в синхронному виклику (ecrprivatjson.md §6.7).
     void WaitOutcomeBounded(std::uint64_t generation);
     /// Сон, перериваний Disconnect-ом: кроками по 100 мс із перевіркою closing_. Голий

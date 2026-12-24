@@ -428,8 +428,8 @@ std::unique_ptr<DeviceSession> EcrPrivatJsonDriver::MakeSession(const EcrConnPar
                                              std::make_unique<EcrPrivatJsonClassifier>());
     // Колбеки — ЛИШЕ до Start() (DeviceSession: після Start — no-op+WARN).
     // deviceBusy без нашого запиту - лише пізній дубль на таймаутнутий запит (протокол §6.1);
-    // інших самостійних нотифікацій протокол не документує. Логуємо, щоб wire-трасування
-    // показувало, що прийшло без запиту. Вмісту не пишемо: у пізній відповіді на оплату - ім'я, строк дії й доріжка картки.
+    // інших самостійних нотифікацій протокол не документує. Журнал каже, що кадр прийшов
+    // без запиту. Вмісту не пишемо: у пізній відповіді на оплату - ім'я, строк дії й доріжка картки.
     s->SetUnsolicitedHandler([](std::vector<uint8_t> frame) {
         std::string method, msgType;
         const bool parsed = EcrJsonCodec::PeekMethod(frame, method, msgType);
@@ -1027,13 +1027,13 @@ void EcrPrivatJsonDriver::EnsureRecoveryRunning() {
     if (!needReady && resolving_.load() == 0) return;
     // Покоління джобу НЕ передаємо: див. коментар у RecoveryJob.
     // false = джоб уже йде; це нормальний, найчастіший результат.
-    recoveryJob_.Start([this] { return RecoveryJob(); });
+    recoveryJob_.Start([this] { RecoveryJob(); });
 }
 
-ResultEnvelope EcrPrivatJsonDriver::RecoveryJob() {
+void EcrPrivatJsonDriver::RecoveryJob() {
     // Крок 0: спершу термінал має підтвердити, що чує нас. Полінг статусу в тишу монополії
     // дав би хибний TERMINAL_BUSY (ecrprivatjson.md §6.6).
-    if (!EnsureReady()) return ResultEnvelope::Fail("ABORTED", "Зв'язок не підтверджено");
+    if (!EnsureReady()) return;   // зв'язок не підтверджено
     // Покоління читаємо ТУТ, а не беремо захоплене на СТАРТІ джоба.
     // Джоб міг стартувати з хука up=true ще ДО того, як потік операції зафіксував
     // намір (OnPending): RAII-join поллера забирає до ~3.5 с, і супервізор встигає
@@ -1041,10 +1041,10 @@ ResultEnvelope EcrPrivatJsonDriver::RecoveryJob() {
     // джоб виходив Ok(), а свіжий Pending лишався без виконавця - рівно той клас, під який
     // самозцілення (ecrprivatjson.md §6.6) мало закрити. З'ясовуємо намір, що існує НА МОМЕНТ ГОТОВНОСТІ.
     const std::uint64_t current = resolving_.load();
-    if (current == 0) return ResultEnvelope::Ok();   // готовність відновлено, питання про долю немає
+    if (current == 0) return;   // готовність відновлено, питання про долю немає
     // Захист від перезапису чужим поколінням лишається: CaptureOutcome звіряє його в циклі полінгу,
     // а клас - на записі фактів (Complete).
-    return CaptureOutcome(current);
+    CaptureOutcome(current);
 }
 
 bool EcrPrivatJsonDriver::EnsureReady() {
@@ -1094,21 +1094,21 @@ bool EcrPrivatJsonDriver::EnsureReady() {
     return IsReady();
 }
 
-ResultEnvelope EcrPrivatJsonDriver::CaptureOutcome(std::uint64_t generation) {
+void EcrPrivatJsonDriver::CaptureOutcome(std::uint64_t generation) {
     NEUTRAL_REPORT_WARN("ECRPrivatJSON", "З'ясування долі операції: полінг статусу термінала");
     bool idle = false;
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(outcomeIdleWaitMs_.load());
     while (std::chrono::steady_clock::now() < deadline) {
-        if (closing_.load()) return ResultEnvelope::Fail("ABORTED", "Відключення");
+        if (closing_.load()) return;
         if (resolving_.load() != generation)
-            return ResultEnvelope::Fail("ABORTED", "Знімок належить іншому поколінню");
+            return;   // знімок належить іншому поколінню
         int code = -1;
         const RequestStatus st = PollStatusOnce(code);
         if (st == RequestStatus::Disconnected || st == RequestStatus::Stopped)
             // Продовжувати на непідтвердженому з'єднанні не можна: наступний up=true
             // приведе сюди знову - через крок 0 (Ping).
-            return ResultEnvelope::Fail("ABORTED", "Зв'язок обірвався під час з'ясування");
+            return;
         if (st == RequestStatus::Response && code == 0) { idle = true; break; }   // термінал у спокої (ecrprivatjson.md §6.2)
         SleepInterruptible(kPollIntervalMs);
     }
@@ -1131,13 +1131,13 @@ ResultEnvelope EcrPrivatJsonDriver::CaptureOutcome(std::uint64_t generation) {
         ? RequestReceiptFacts(std::string{})
         : ResultEnvelope::Fail("TERMINAL_BUSY", "Термінал не звільнився за відведений час");
     if (idle && (facts.code == "DISCONNECTED" || facts.code == "STOPPED"))
-        return ResultEnvelope::Fail("ABORTED", "Зв'язок обірвався під час отримання чека");
+        return;
 
     // Обнулити - лише якщо покоління ще те саме: новий намір міг лягти, поки джоб дописує цей.
     const auto finished = [this](std::uint64_t mine) { resolving_.compare_exchange_strong(mine, 0); };
     if (!op_.Complete(generation, *ResolutionOf(facts, FactsOrigin::Receipt, idle), sameTarget)) {
         finished(generation);
-        return ResultEnvelope::Fail("ABORTED", "Знімок належить іншому поколінню");
+        return;   // знімок належить іншому поколінню
     }
     // Лише після вердикту: чек, показаний касі, стає попереднім для НАСТУПНОЇ операції. Чек іншого термінала
     // цієї операції не з'ясовує, тож для нього останній чек лишається невідомим.
@@ -1172,8 +1172,6 @@ ResultEnvelope EcrPrivatJsonDriver::CaptureOutcome(std::uint64_t generation) {
             + " date=" + fp("date") + " time=" + fp("time"));
     }
     finished(generation);   // після рядка журналу: WaitOutcomeBounded чекає саме цього
-    // Значення НЕ читається: факти вже у знімку класу.
-    return ResultEnvelope::Ok();
 }
 
 void EcrPrivatJsonDriver::WaitOutcomeBounded(std::uint64_t generation) {
