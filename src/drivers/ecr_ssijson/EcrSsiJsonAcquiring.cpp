@@ -204,6 +204,10 @@ bool EcrSsiJsonAcquiring::TryGetOperationResult(AcquiringReply& out) const {
 int EcrSsiJsonAcquiring::LastStatus() const { return drv_.LastStatus(); }
 void EcrSsiJsonAcquiring::CancelOperation() { drv_.CancelOperation(); }
 
+std::string EcrSsiJsonAcquiring::StuckOutcomeAdvice() const {
+    return drv_.LastStatus() == kSsiNeedsZReport
+        ? "Перевірте операцію на терміналі, потім зробіть Z-звіт на терміналі й повторіть звірку" : std::string{};
+}
 AcquiringReply EcrSsiJsonAcquiring::InquireLastOutcome() {
     return Guarded("InquireLastOutcome", [&] { return drv_.InquireLastOutcome(); });
 }

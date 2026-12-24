@@ -592,8 +592,7 @@ std::string SsiGateText(const AcquiringIntent& intent, const AcquiringResolution
 
 std::string SsiReportGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution,
                               int terminalStatus) {
-    constexpr int kNeedsZReport = 6;   // S06
-    if (!resolution && terminalStatus == kNeedsZReport)
+    if (!resolution && terminalStatus == kSsiNeedsZReport)
         return "Доля попередньої операції невідома. Перевірте її на терміналі, "
                "потім зробіть Z-звіт на терміналі й повторіть звірку";
     return GateTextWith(intent, resolution, kReportGate);

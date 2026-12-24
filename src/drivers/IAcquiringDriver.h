@@ -157,6 +157,8 @@ public:
     virtual std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) {
         (void)generation; return std::nullopt;
     }
+    /// Що має зробити касир, коли доля операції в теперішньому стані термінала сама не з'ясується; порожньо - чекати.
+    virtual std::string StuckOutcomeAdvice() const { return {}; }
     /// Correlation id каси (ИдентификаторЗапроса БПО), що має пройти у знімок прозорим рядком. repeated - каса ним
     /// уже позначала операцію, яка могла рухати гроші: команда на дріт не йде (AcquiringOperation::SetRequestId).
     /// Без типової реалізації: драйвер, що мовчки відкинув би repeated, списав би гроші вдруге.

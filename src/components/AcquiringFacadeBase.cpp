@@ -473,7 +473,12 @@ AcquiringReply AcquiringFacadeBase::RunDayTotals() {
     try {
         AcquiringReply env = Driver().DayTotals();
         memory_.Observe(env);
+        const std::string driverText = env.description;
         ExplainHeldReversal(env, "Звірку не виконано", "повторіть звірку");
+        if (env.marks.heldByGate && env.judgement.verdict == AcquiringVerdict::Pending && env.description != driverText) {
+            const std::string advice = Driver().StuckOutcomeAdvice();   // текст драйвера з цією порадою щойно замінено
+            if (!advice.empty()) env.description += ". " + advice;
+        }
         if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
         return env;
     }

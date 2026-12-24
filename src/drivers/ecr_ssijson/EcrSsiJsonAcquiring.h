@@ -35,6 +35,7 @@ public:
     int  LastStatus() const override;
     void CancelOperation() override;
 
+    std::string StuckOutcomeAdvice() const override;
     AcquiringReply InquireLastOutcome() override;
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) override;
     void SetRequestId(const std::string& id, bool repeated) override;
