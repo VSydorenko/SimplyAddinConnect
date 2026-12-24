@@ -177,7 +177,7 @@ std::optional<ParsedNumber> ParseNumber(const std::string& s) {
     std::string whole = s.substr(0, separator);
     std::string fraction = n.hasSeparator ? s.substr(separator + 1) : std::string("0");
     if (!digits(whole) || !digits(fraction)) return std::nullopt;   // зокрема другий роздільник
-    if (fraction.find_first_not_of('0', 2) != std::string::npos) return std::nullopt;
+    if (fraction.size() > 2) return std::nullopt;   // "1.000" - це може бути й тисяча
     whole.erase(0, (std::min)(whole.find_first_not_of('0'), whole.size() - 1));
     if (whole.size() > kMaxDigits) return std::nullopt;
     fraction.resize(2, '0');
@@ -206,12 +206,15 @@ TerminalAmount ReadAmount(const nlohmann::json& params, const std::optional<long
     if (!n || !requested) return a;
     if (n->kopecks == *requested) {
         a.is = AmountIs::Requested;
+    } else if (n->kopecks == *requested * 100) {
+        // Рівно в 100 разів більше - схоже на копійки (формат живого N950 не виміряно, #60). З роздільником це вже
+        // здогад, а «інша сума» скасувала б справжню оплату.
+        if (n->hasSeparator) return a;
+        a.is = AmountIs::RequestedInKopecks;
     } else if (n->hasSeparator) {
         a.is = AmountIs::Other;
-    } else if (n->kopecks == *requested * 100) {   // формат живого N950 не виміряно (#60)
-        a.is = AmountIs::RequestedInKopecks;
     } else {
-        return a;   // ціле може бути і гривнями, і копійками: «інша сума» скасувала б справжню оплату
+        return a;   // ціле може бути і гривнями, і копійками
     }
     a.kopecks = a.is == AmountIs::Other ? n->kopecks : *requested;
     return a;
@@ -488,6 +491,10 @@ bool EcrPrivatJsonDriver::Connect(const std::string& connString) {
         {
             // Після CloseSession, де дочекались старого з'ясування, і до OpenSession, де стартує нове.
             std::lock_guard<std::mutex> lk(receiptMutex_);
+            // Останній чек ІНШОГО термінала невідомий: порівняння з чеком попереднього нічого не доводить, а показаний
+            // чек після повернення на старий термінал виглядав би новим.
+            if (sessionTarget_ != connString && lastReceipt_.state == LastReceipt::State::Known)
+                lastReceipt_ = { LastReceipt::State::Unknown, {}, {} };
             sessionTarget_ = connString;
         }
         // Саме ТУТ, а не після OpenSession: під closing_ хук up=true і EnsureRecoveryRunning виходять одразу,

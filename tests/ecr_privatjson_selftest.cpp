@@ -2436,6 +2436,9 @@ static void TestJudgeAnswer() {
         { "інше ціле", "5000", "100.50", Garbage, 0 },
         { "нуль", "0", "100.50", Garbage, 0 },
         { "три знаки дробу", "100.505", "100.50", Garbage, 0 },
+        { "крапка між тисячами", "1.000", "1000.00", Garbage, 0 },
+        { "копійки з роздільником", "10050.00", "100.50", Garbage, 0 },
+        { "копійки числом JSON", 10050.0, "100.50", Garbage, 0 },
         { "сміття", "100.50 грн", "100.50", Garbage, 0 },
         { "не рядок і не число", true, "100.50", Garbage, 0 },
     };
@@ -2501,6 +2504,7 @@ static void TestJudgeReceipt() {
         { "1: суму не названо", receipt({ { "amount", "" } }), none, Cashier, { "суму чека не названо" } },
         { "1: суму не розібрано", receipt({ { "amount", "5000" } }), none, Cashier, { "не розпізнано: \"5000\"" } },
         { "2: тип", receipt({ { "txnType", "3" } }), none, Cashier, { "тип чека 3" } },
+        { "2: типу немає", receipt({ { "txnType", nullptr } }), none, Cashier, { "тип чека не названо" } },
         { "2: тип оплати для повернення", receipt({}), none, Cashier, { "тип чека 1" }, "Refund" },
         { "3: той самий RRN", receipt({}), known("555000111", "76"), Cashier, { "це чек попередньої оплати" } },
         { "3: той самий номер, RRN різні", receipt({}), known("555000110", "77"), Similar, { "схожий" } },
@@ -2534,6 +2538,11 @@ static void TestJudgeReceipt() {
               && !j.otherAmountConfirmed && !j.amountUnparsed,
               (std::string("Вердикт, чек після обриву: ") + r.name + ": " + j.description).c_str());
     }
+
+    const AcquiringIntent sale = JudgedIntent("Purchase", "100.50");
+    const AcquiringJudgement pending = D::JudgementOf({ AcquiringEvidence::Source::Pending, sale }, "unknown", none);
+    CHECK(pending.verdict == AcquiringVerdict::Pending && !pending.cashierMayConfirm && NoResultFields(pending)
+          && !pending.description.empty(), "Вердикт: доля ще невідома - pending");
 }
 
 // Інваріант 5: чек, уже показаний касі, не стає «схожим» для наступної операції.
@@ -2587,7 +2596,19 @@ static void TestShownReceiptNotReused() {
     const AcquiringJudgement next = interrupt();
     CHECK(cashier(next, "попередню операцію теж не з'ясовано") && NoResultFields(next),
           ("ShownReceipt: чек після нез'ясованої операції - поля порожні: " + next.description).c_str());
+
+    // Оплата на іншому терміналі не робить чек першого «новим».
+    TerminalEmulator other; EmuBase otherState; BaseHandlers(other, otherState);
+    other.OnRequest("Purchase", [](const nlohmann::json&) {
+        return R"({"method":"Purchase","params":{"responseCode":"0000","amount":"100.51","rrn":"900000001","invoiceNumber":"1"},"error":false})";
+    });
+    CHECK(other.Start() && drv.Connect(EmuConn(other)) && drv.Purchase("100.51").ok && drv.Connect(EmuConn(emu)),
+          "ShownReceipt: стан - оплату проведено на другому терміналі, знову підключено перший");
+    const AcquiringJudgement back = interrupt();
+    CHECK(cashier(back, "попередню операцію теж не з'ясовано") && NoResultFields(back),
+          ("ShownReceipt: чек, показаний до зміни термінала, - поля порожні: " + back.description).c_str());
     drv.Disconnect();
+    other.Stop();
     emu.Stop();
 }
 
