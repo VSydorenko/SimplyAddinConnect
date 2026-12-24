@@ -25,6 +25,9 @@ def compare(proto, etalon, new):
     r = Report()
     old_steps, new_steps = split_steps(etalon, proto), split_steps(new, proto)
     links, blind = Links(), unwritten(etalon)
+    states = {}                # усі відповіді на опитування в еталоні: стан, якого крок не має, звіряється з іншим кроком
+    for i in (i for xs in old_steps.values() for x in xs for i in x.items if i["kind"] == "states"):
+        for s, answers in i["answers"].items(): states.setdefault(s, []).extend(answers)
     names = [{x.name for xs in side.values() for x in xs} for side in (old_steps, new_steps)]
     for case in list(dict.fromkeys(list(old_steps) + list(new_steps))):
         a, b = old_steps.get(case, []), new_steps.get(case, [])
@@ -35,7 +38,7 @@ def compare(proto, etalon, new):
             # Скасування різних оплат - різні виконання: пара та, що стосується тієї самої оплати, інакше за порядком.
             j = next((k for k, x in enumerate(a) if y.about and x.about == y.about), min(i, len(a) - 1))
             where = case if len(b) == 1 else "%s №%d" % (case, i + 1)
-            Step(proto, r, links, where, used[j], blind, names).run(*recalled(proto, r, where, a[j], y))
+            Step(proto, r, links, where, used[j], blind, names, states).run(*recalled(proto, r, where, a[j], y))
             used[j] += 1
         if 0 in used: r.skip("крок %s: зайві виконання в еталоні" % case, used.count(0))
     links.report(r)
@@ -166,15 +169,15 @@ class Links:
 
 
 class Step:
-    def __init__(self, proto, r, links, where, ns, blind, names):
-        self.p, self.r, self.links, self.where, self.ns, self.blind, self.names = proto, r, links, where, ns, blind, names
+    def __init__(self, proto, r, links, where, ns, blind, names, known):
+        self.p, self.r, self.links, self.where, self.ns, self.blind, self.names, self.known = proto, r, links, where, ns, blind, names, known
 
     def run(self, a, b):
         for kind, text in (("peer-close", "з'єднання закрив термінал"), ("refused", "невдалі спроби з'єднання")):
             n, m = sum(i["kind"] == kind for i in a), sum(i["kind"] == kind for i in b)
             if n != m: self.r.skip("%s: %s, в еталоні %d, у записі %d" % (self.where, text, n, m))
         self.owners = [next((i["owner"] for i in side), {}) for side in (a, b)]
-        a, b = self._asked(self._settled(a), 0), self._asked(self._settled(b), 1)
+        a, b = self._asked(self._settled(a, False), 0), self._asked(self._settled(b, True), 1)
         ka, kb = [i["key"] for i in a], [i["key"] for i in b]
         for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ka, kb, autojunk=False).get_opcodes():
             if op == "equal":
@@ -187,7 +190,9 @@ class Step:
             if self.p.name == "privat" and set(ka[i1:i2] + kb[j1:j2]) == {"стани"}:
                 one = (a[i1:i2] + b[j1:j2])[0]["seq"]
                 # Один стан: відповідь могла випередити опитування. Кілька станів - це хід операції, якого інший бік не має.
-                if len(one) == 1: self.r.skip("%s: стани опитано лише з одного боку" % self.where)
+                if len(one) == 1:
+                    self.r.skip("%s: стани опитано лише з одного боку" % self.where)
+                    for y in b[j1:j2]: self._answers({}, y["answers"])
                 else: self.r.diff(self.where, "стани операції лише %s: %s" % ("в еталоні" if i1 < i2 else "у записі", ">".join(one)))
                 continue
             for k in ka[i1:i2]: self.r.diff(self.where, "немає на своєму місці: " + k)
@@ -216,14 +221,17 @@ class Step:
         for x in items:
             self.r.missing.append("%s: в еталоні кадр неповний (%s)" % (self.where, x["e"].get("label", "?")))
 
-    def _settled(self, items):
+    def _settled(self, items, new):
         """ПриватБанк: стан після відповіді операції залежить від миті опитування, тож у порівняння не йде."""
         items = [i for i in items if i["kind"] in ("tx", "rx", "states")]
         if self.p.name != "privat": return items
         out, busy = [], 0
         for i in items:
             if i["kind"] in ("tx", "rx") and "ServiceMessage" not in i["key"]: busy = 1 if i["kind"] == "tx" else 0
-            if i["kind"] == "states" and not busy: self.r.skip("%s: стани після відповіді" % self.where, len(i["seq"])); continue
+            if i["kind"] == "states" and not busy:
+                self.r.skip("%s: стани після відповіді" % self.where, len(i["seq"]))
+                if new: self._answers({}, i["answers"])
+                continue
             out.append(i)
         return out
 
@@ -252,9 +260,13 @@ class Step:
             if self._firm(a) == self._firm(b): self.r.skip("%s: короткий стан застало не кожне опитування" % self.where)
             else: self.r.diff(self.where, "порядок станів: %s -> %s" % (">".join(a), ">".join(b)))
         if x["polls"] != y["polls"]: self.r.skip("%s: кількість опитувань стану %d і %d" % (self.where, x["polls"], y["polls"]))
-        for s, answers in y["answers"].items():
-            known = x["answers"].get(s)
-            if not known: continue                      # новий стан уже названо в порядку станів
+        self._answers(x["answers"], y["answers"])
+
+    def _answers(self, own, new):
+        """Вміст відповідей на опитування: проти того самого кроку, а якщо він стану не має - проти іншого кроку еталона."""
+        for s, answers in new.items():
+            known = own.get(s) or self.known.get(s)
+            if not known: self.r.diff(self.where, "стан %s, якого в еталоні немає" % s); continue
             for e in answers:
                 twin = next((k for k in known if k["json"] == e["json"]), known[0])      # та сама відповідь, інакше перша
                 where = "%s / стан %s" % (self.where, s)

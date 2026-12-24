@@ -75,6 +75,15 @@ def compare_cases(tmp):
 
     def more(ev):
         e = next(e for e in ev if e["ev"] == "rx" and e["case"] == "C1" and "repeat" in e); e["repeat"] += 40
+    def extra(code, **top):
+        """Ще одне опитування після відповіді на останню оплату: порядок станів там не порівнюється, а сам стан - так."""
+        def change(ev):
+            e = [e for e in ev if e.get("step") == "C1#2" and "LastStatMsgCode" in ((e.get("json") or {}).get("params") or {})][-1]
+            e["json"].update(top); e["json"]["params"]["LastStatMsgCode"] = code
+        return change
+    red("відомий стан після відповіді: 0", extra("10"), "стани після відповіді", 0)
+    red("вигаданий стан після відповіді: 1", extra("99"), "стан 99, якого в еталоні немає")
+    red("відомий стан з іншим вмістом: 1", extra("10", error=True), "error: false -> true")
     red("станів операції немає зовсім: 1", lambda ev: ev.__setitem__(slice(None), [e for e in ev if not (e.get("case") == "C5" and (e.get("json") or {}).get("params", {}).get("msgType") == "getLastStatMsgCode")]),
         "C5 №1: стани операції лише в еталоні: 3>9>3>10>5")
     red("більше опитувань того самого стану: 0, названо у звіті", more, "кількість опитувань стану", 0)
@@ -209,6 +218,15 @@ def run_of_play(tmp):
     case("S01 між карткою й банком не застали: 0, названо", without("C1", "S01", "S02"), 0, "C1: короткий стан")
     case("S01 після банку зник: 1", without("C1", "S01", "S04"), 1, "C1: порядок станів")
     case("S04 зник: 1", without("C1", "S04", "S01"), 1, "C1: порядок станів")
+    def short(**top):
+        """S01 між карткою й банком у C9: сам еталон стану S01 у цьому кроці не має, але має в інших."""
+        def change(ev):
+            s04 = next(i for i, e in enumerate(ev) if e.get("step") == "C9" and (e.get("json") or {}).get("status") == "S04")
+            e = copy.deepcopy(next(e for e in ev if (e.get("json") or {}).get("status") == "S01"))
+            e.update(run=ev[s04]["run"], case="C9", step="C9"); e["json"].update(top); ev[s04 - 1:s04 - 1] = [copy.deepcopy(ev[s04 - 1]), e]
+        return change
+    case("S01, якого цей крок еталона не застав: 0", short(), 0, "C9: короткий стан")
+    case("той самий S01 з error:true: 1", short(error=True), 1, "C9 / стан S01 / error: false -> true")
     case("новий стан: 1", lambda ev: next(e for e in statuses(ev, "C1") if e["json"]["status"] == "S01")["json"].update(status="S03"), 1, "C1: порядок станів")
     case("без попереднього кроку: 3, результат попередньої операції - поіменно", lambda ev: [e for e in ev if e.get("case") not in ("C10", "C12", "C14")],
          3, "C11: результат попередньої операції - в еталоні C10, у записі C9", "  - C11 /")
