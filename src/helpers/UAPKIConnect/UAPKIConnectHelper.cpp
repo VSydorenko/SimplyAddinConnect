@@ -57,6 +57,14 @@ std::string UAPKIConnectHelper::MethodForText(const std::string& method) {
     return UapkiHiding::IsKnownMethod(method) ? method : ServiceTools::Foreign(method);
 }
 
+std::string UAPKIConnectHelper::RefusalText(const std::string& method, const std::string& responseJson) {
+    const nlohmann::json response = nlohmann::json::parse(responseJson, nullptr, false);
+    const auto code = response.is_object() ? response.find("errorCode") : response.end();
+    const bool hasCode = code != response.end() && code->is_number_integer();
+    return "Отказ UAPKI, метод " + MethodForText(method)
+        + (hasCode ? ", errorCode " + std::to_string(code->get<long long>()) : std::string(", ответ без целого errorCode"));
+}
+
 // Определяет каталог собственной DLL (не хост-процесса 1cv8.exe) и возвращает его в UTF-8
 bool UAPKIConnectHelper::GetOwnModuleDir(std::string& outUtf8Dir) {
 #ifdef _WINDOWS
@@ -362,6 +370,8 @@ bool UAPKIConnectHelper::InjectProviderConfig(nlohmann::json& parameters) {
 // Проверка результата INIT: ноль реально загруженных провайдеров при непустом
 // cmProviders.allowedProviders — ошибка для 1С (502), недобор — лишь WARN.
 bool UAPKIConnectHelper::ProvidersLoadedOrFail(const nlohmann::json& injectedParams, std::string& responseJson) {
+    // Про отказ сообщает AddinUAPKIConnect::CallUapki, поэтому предупреждения здесь - лишь об успешном INIT.
+    const bool succeeded = IsOperationSuccess(responseJson);
     size_t expected = 0;
     std::string dirInfo;
     std::string libInfo;
@@ -397,7 +407,7 @@ bool UAPKIConnectHelper::ProvidersLoadedOrFail(const nlohmann::json& injectedPar
         }
 
         if (loaded < 0) {
-            NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Ответ INIT не содержит result.countCmProviders — невозможно подтвердить загрузку провайдеров; ожидалось: " + std::to_string(expected));
+            if (succeeded) NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Ответ INIT не содержит result.countCmProviders — невозможно подтвердить загрузку провайдеров; ожидалось: " + std::to_string(expected));
             return true;
         }
 
@@ -407,8 +417,6 @@ bool UAPKIConnectHelper::ProvidersLoadedOrFail(const nlohmann::json& injectedPar
             // эта ложь стоила месяца. Ответ библиотеки сохраняем целиком.
             const std::string message = "NO_CM_PROVIDERS_LOADED: requested "
                 + std::to_string(expected) + ", loaded 0; dir: " + dirInfo + ", lib: " + libInfo;
-            NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Провайдеры НКИ не загружены — INIT считается неуспешным, запрошено: " + std::to_string(expected));
-
             nlohmann::json envelope;
             envelope["errorCode"]     = 502;
             envelope["error"]         = message;
@@ -418,17 +426,17 @@ bool UAPKIConnectHelper::ProvidersLoadedOrFail(const nlohmann::json& injectedPar
             return false;
         }
 
-        if (static_cast<size_t>(loaded) < expected) {
+        if (succeeded && static_cast<size_t>(loaded) < expected) {
             NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "UAPKI загрузил меньше провайдеров, чем ожидалось: " + std::to_string(loaded) + " из " + std::to_string(expected));
         }
         return true;
     }
     catch (const std::exception& e) {
-        NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Не удалось проверить число загруженных провайдеров в ответе INIT: " + ServiceTools::Foreign(e.what()));
+        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Не удалось проверить число загруженных провайдеров в ответе INIT: " + ServiceTools::Foreign(e.what()));
         return true;
     }
     catch (...) {
-        NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Неизвестная ошибка при проверке числа загруженных провайдеров в ответе INIT");
+        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Неизвестная ошибка при проверке числа загруженных провайдеров в ответе INIT");
         return true;
     }
 }
@@ -454,7 +462,7 @@ bool UAPKIConnectHelper::HandleAlreadyInitialized(const nlohmann::json& params, 
         const std::string probeStr = probeReq.dump();
         char* probeRaw = ::process(probeStr.c_str());
         if (!probeRaw) {
-            NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Проба PROVIDERS не вернула ответ — INIT остаётся с кодом 4106");
+            NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Проба PROVIDERS не вернула ответ — INIT остаётся с кодом 4106");
             return false;
         }
         const std::string probeResp(probeRaw);
@@ -468,7 +476,7 @@ bool UAPKIConnectHelper::HandleAlreadyInitialized(const nlohmann::json& params, 
         }
 
         if (count < 1) {
-            NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Библиотека уже инициализирована, но провайдеров нет: " + std::to_string(count) + " — INIT остаётся ошибкой");
+            NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Библиотека уже инициализирована, но провайдеров нет: " + std::to_string(count) + " — INIT остаётся ошибкой");
             return false;
         }
 
@@ -493,7 +501,6 @@ bool UAPKIConnectHelper::HandleAlreadyInitialized(const nlohmann::json& params, 
         }
 
         if (!same) {
-            NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Повторный INIT с ДРУГОЙ конфигурацией отклонён, различающихся полей: " + std::to_string(mismatch.size()));
             nlohmann::json err;
             err["errorCode"] = UAPKI_ALREADY_INITIALIZED;
             err["error"]     = "ALREADY_INITIALIZED: библиотека уже инициализирована с другой конфигурацией; сменить её можно только через DEINIT и INIT с skipSelfTest";
@@ -516,11 +523,11 @@ bool UAPKIConnectHelper::HandleAlreadyInitialized(const nlohmann::json& params, 
         return true;
     }
     catch (const std::exception& e) {
-        NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Не удалось обработать повторный INIT: " + ServiceTools::Foreign(e.what()));
+        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Не удалось обработать повторный INIT: " + ServiceTools::Foreign(e.what()));
         return false;
     }
     catch (...) {
-        NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Неизвестная ошибка при обработке повторного INIT");
+        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Неизвестная ошибка при обработке повторного INIT");
         return false;
     }
 }
@@ -534,6 +541,7 @@ bool UAPKIConnectHelper::IsOperationSuccess(const std::string& jsonResponse) {
 }
 
 // Запрос и ответ пишет журнал вызовов (call и ret, правила - UapkiHidingRules): здесь о них не сообщаем.
+// Отказ - любой false - одним сообщением называет AddinUAPKIConnect::CallUapki.
 bool UAPKIConnectHelper::ExecuteUapkiCommand(const std::string& method, const std::string& paramsString, std::string& responseJson) {
 #ifdef WITH_UAPKI
     try {
@@ -646,17 +654,11 @@ bool UAPKIConnectHelper::ExecuteUapkiCommand(const std::string& method, const st
         responseJson = nlohmann::json{ {"errorCode", 500}, {"error", ServiceTools::SplitForeign(ServiceTools::Foreign(e.what())).clean} }
             .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 
-        // Логируем ошибку
-        NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "UAPKI Exception при выполнении метода " + MethodForText(method) + ": " + ServiceTools::Foreign(e.what()));
-
         return false;
     }
     catch (...) {
         // В случае неизвестного исключения формируем JSON с ошибкой
         responseJson = R"({"errorCode":500,"error":"Unknown error"})";
-
-        // Логируем неизвестное исключение
-        NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Неизвестное исключение при выполнении метода UAPKI " + MethodForText(method));
 
         return false;
     }

@@ -258,6 +258,7 @@ add_executable(label_printer_selftest ${CMAKE_SOURCE_DIR}/tests/label_printer_se
 target_sources(label_printer_selftest PRIVATE
     $<TARGET_OBJECTS:bpo_facade_component>             # BpoFacadeBase — база фасаду принтера
     $<TARGET_OBJECTS:label_facade_component>           # БПО-фасад AddinLabelPrinter (смоук через CreateObject)
+    $<TARGET_OBJECTS:hiding_tables_component>          # таблиця правил журналу принтера
     $<TARGET_OBJECTS:driver_label_printer_component>   # LabelRaster/GfEncoder/BarcodeZpl/LabelPrinterDriver
     $<TARGET_OBJECTS:platform_component>               # ResultEnvelope (результат операції драйвера)
     $<TARGET_OBJECTS:transport_component>              # TransportSpoolerRaw (Winspool RAW) + TCP/COM
@@ -352,7 +353,8 @@ set_target_properties(label_native_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_
 target_include_directories(label_native_host PRIVATE
     ${CMAKE_SOURCE_DIR}/include            # SDK 1С: ComponentBase.h, AddInDefBase.h, IMemoryManager.h
     ${CMAKE_SOURCE_DIR}/src                # support/LabelEmulator.h тягне заголовки з src-контексту
-    ${CMAKE_SOURCE_DIR})                   # корінь: "support/LabelEmulator.h"
+    ${CMAKE_SOURCE_DIR}                    # корінь: "support/LabelEmulator.h"
+    ${NLOHMANN_JSON_INCLUDE_DIR})          # розбір рядків журналу
 # _WINDOWS — КРИТИЧНО: types.h саме за ним вмикає WCHAR_T=wchar_t та ADDIN_API=__stdcall;
 # головна DLL зібрана з _WINDOWS, тож ABI (vtable calling convention) мусить збігатися.
 target_compile_definitions(label_native_host PRIVATE _WINDOWS UNICODE _UNICODE

@@ -2,6 +2,7 @@
 
 #include "ServiceTools.h"
 #include "../platform/Journal.h"
+#include "../platform/HidingRules.h"
 
 /**
  * @file ServiceTools_Log.cpp
@@ -187,6 +188,16 @@ ForeignSplit SplitForeign(std::string_view text) {
         at = mark + kForeignBegin.size();
     }
 }
+
+namespace {
+std::string WorkValue(const Hiding::Rule& rule, std::string_view value) {
+    return Hiding::Allows(rule, value) ? std::string(value) : Foreign(value);
+}
+} // namespace
+
+std::string WorkPort(std::string_view port) { return WorkValue(Hiding::Device::ComPort(), port); }
+std::string WorkAddress(std::string_view value) { return WorkValue(Hiding::Device::Address(), value); }
+std::string WorkQueue(std::string_view name) { return WorkValue(Hiding::Device::PrintQueue(), name); }
 
 std::u16string WithoutForeignMarks(std::u16string text) {
     text.erase(std::remove_if(text.begin(), text.end(),

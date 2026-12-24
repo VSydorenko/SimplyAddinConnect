@@ -55,7 +55,7 @@ std::string LabelPrinterDriver::Connect(const DeviceProfile& profile) {
     std::lock_guard<std::mutex> lk(registryMutex_);
     std::string id = std::to_string(nextId_++);
     devices_.emplace(id, std::move(ctx));
-    NEUTRAL_REPORT_INFO(kTag, "Підключено пристрій: " + id);
+    NEUTRAL_REPORT_INFO(kTag, "Підключено пристрій: " + ServiceTools::WorkAddress(id));
     return id;
 }
 
@@ -75,7 +75,7 @@ void LabelPrinterDriver::Disconnect(const std::string& deviceId) {
         std::lock_guard<std::mutex> lk(ctx->m);
         if (ctx->transport->IsOpen()) ctx->transport->Close();
     }
-    NEUTRAL_REPORT_INFO(kTag, "Відключено пристрій: " + deviceId);
+    NEUTRAL_REPORT_INFO(kTag, "Відключено пристрій: " + ServiceTools::WorkAddress(deviceId));
 }
 
 bool LabelPrinterDriver::IsConnected(const std::string& deviceId) const {
@@ -102,39 +102,39 @@ ResultEnvelope LabelPrinterDriver::SendBytes(DeviceContext& ctx, const std::vect
 ResultEnvelope LabelPrinterDriver::Probe(const std::string& deviceId) {
     std::shared_ptr<DeviceContext> ctx = Lookup(deviceId);
     if (!ctx)
-        return ResultEnvelope::Fail("NOT_CONNECTED", "Пристрій не підключено: " + deviceId);
+        return ResultEnvelope::Fail("NOT_CONNECTED", "Пристрій не підключено: " + ServiceTools::WorkAddress(deviceId));
 
     std::lock_guard<std::mutex> lk(ctx->m);
     if (!ctx->transport)
         return ResultEnvelope::Fail("TRANSPORT_ERROR", "Транспорт пристрою не ініціалізовано");
     if (ctx->transport->IsOpen()) {
-        NEUTRAL_REPORT_INFO(kTag, "Канал до пристрою вже відкритий: " + deviceId);
+        NEUTRAL_REPORT_INFO(kTag, "Канал до пристрою вже відкритий: " + ServiceTools::WorkAddress(deviceId));
         return ResultEnvelope::Ok();
     }
     if (!ctx->transport->Open())
         return ResultEnvelope::Fail("TRANSPORT_ERROR", "Не вдалося відкрити канал до принтера");
     ctx->transport->Close();   // повертаємо ліниво-закритий стан
-    NEUTRAL_REPORT_INFO(kTag, "Канал до пристрою доступний: " + deviceId);
+    NEUTRAL_REPORT_INFO(kTag, "Канал до пристрою доступний: " + ServiceTools::WorkAddress(deviceId));
     return ResultEnvelope::Ok();
 }
 
 ResultEnvelope LabelPrinterDriver::InitializePrinter(const std::string& deviceId) {
     std::shared_ptr<DeviceContext> ctx = Lookup(deviceId);
     if (!ctx)
-        return ResultEnvelope::Fail("NOT_CONNECTED", "Пристрій не підключено: " + deviceId);
+        return ResultEnvelope::Fail("NOT_CONNECTED", "Пристрій не підключено: " + ServiceTools::WorkAddress(deviceId));
 
     std::lock_guard<std::mutex> lk(ctx->m);
     try {
         const std::vector<uint8_t> zpl = LabelZplGenerator::BuildInit(ctx->profile);
         ResultEnvelope res = SendBytes(*ctx, zpl);
         if (!res.ok) {
-            NEUTRAL_REPORT_ERROR(kTag, "Помилка ініціалізації принтера " + deviceId + ": " + res.description);
+            NEUTRAL_REPORT_ERROR(kTag, "Помилка ініціалізації принтера " + ServiceTools::WorkAddress(deviceId) + ": " + res.description);
             return res;
         }
-        NEUTRAL_REPORT_INFO(kTag, "Ініціалізовано принтер: " + deviceId);
+        NEUTRAL_REPORT_INFO(kTag, "Ініціалізовано принтер: " + ServiceTools::WorkAddress(deviceId));
         return ResultEnvelope::Ok();
     } catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kTag, "Виняток під час ініціалізації " + deviceId + ": " + ServiceTools::Foreign(e.what()));
+        NEUTRAL_REPORT_ERROR(kTag, "Виняток під час ініціалізації " + ServiceTools::WorkAddress(deviceId) + ": " + ServiceTools::Foreign(e.what()));
         return ResultEnvelope::Fail("EXCEPTION", std::string("Виняток під час ініціалізації: ") + ServiceTools::Foreign(e.what()));
     }
 }
@@ -144,7 +144,7 @@ ResultEnvelope LabelPrinterDriver::PrintLabels(const std::string& deviceId,
                                                const std::string& packageStatus) {
     std::shared_ptr<DeviceContext> ctx = Lookup(deviceId);
     if (!ctx)
-        return ResultEnvelope::Fail("NOT_CONNECTED", "Пристрій не підключено: " + deviceId);
+        return ResultEnvelope::Fail("NOT_CONNECTED", "Пристрій не підключено: " + ServiceTools::WorkAddress(deviceId));
 
     std::lock_guard<std::mutex> lk(ctx->m);
 
@@ -180,7 +180,7 @@ ResultEnvelope LabelPrinterDriver::PrintLabels(const std::string& deviceId,
                 r.description += " (прийнято " + std::to_string(acceptedInstances) + " з " +
                                  std::to_string(batch.labels.size()) + " екземплярів; збій на #" + std::to_string(i) + ")";
                 NEUTRAL_REPORT_ERROR(kTag, "Помилка генерації етикетки #" + std::to_string(i) +
-                                           " на " + deviceId + ": " + gr.errCode + " " + gr.errDesc);
+                                           " на " + ServiceTools::WorkAddress(deviceId) + ": " + gr.errCode + " " + gr.errDesc);
                 return r;
             }
 
@@ -192,7 +192,7 @@ ResultEnvelope LabelPrinterDriver::PrintLabels(const std::string& deviceId,
                 sres.description += " (прийнято " + std::to_string(acceptedInstances) + " з " +
                                     std::to_string(batch.labels.size()) + " екземплярів; збій на #" + std::to_string(i) + ")";
                 NEUTRAL_REPORT_ERROR(kTag, "Помилка відправлення етикетки #" + std::to_string(i) +
-                                           " на " + deviceId + ": " + sres.description);
+                                           " на " + ServiceTools::WorkAddress(deviceId) + ": " + sres.description);
                 return sres;
             }
 
@@ -200,7 +200,7 @@ ResultEnvelope LabelPrinterDriver::PrintLabels(const std::string& deviceId,
             acceptedCopies += (inst.quantity > 0 ? inst.quantity : 1);
         }
     } catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kTag, "Виняток під час друку на " + deviceId + ": " + ServiceTools::Foreign(e.what()));
+        NEUTRAL_REPORT_ERROR(kTag, "Виняток під час друку на " + ServiceTools::WorkAddress(deviceId) + ": " + ServiceTools::Foreign(e.what()));
         return ResultEnvelope::Fail("EXCEPTION", std::string("Виняток під час друку: ") + ServiceTools::Foreign(e.what()));
     }
 
@@ -212,7 +212,7 @@ ResultEnvelope LabelPrinterDriver::PrintLabels(const std::string& deviceId,
     nlohmann::json payload;
     payload["acceptedInstances"] = acceptedInstances;
     payload["acceptedCopies"] = acceptedCopies;
-    NEUTRAL_REPORT_INFO(kTag, "Пакет '" + ServiceTools::Foreign(packageStatus) + "' прийнято на " + deviceId +
+    NEUTRAL_REPORT_INFO(kTag, "Пакет '" + ServiceTools::Foreign(packageStatus) + "' прийнято на " + ServiceTools::WorkAddress(deviceId) +
                               ": екземплярів " + std::to_string(acceptedInstances) +
                               ", копій " + std::to_string(acceptedCopies));
     return ResultEnvelope::Ok(payload);

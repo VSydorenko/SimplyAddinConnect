@@ -15,7 +15,7 @@ from live_run import core, rules_privat, rules_ssi  # noqa: E402
 
 CASES = ROOT / "tests/data/journal/hiding-cases.json"
 PROTOCOLS = {"privat": rules_privat.PROTOCOL, "ssi": rules_ssi.PROTOCOL}      # лише в них є правила git
-TABLES = {"test", "empty", "text", "zpl", "uapki"} | set(PROTOCOLS)
+TABLES = {"test", "empty", "text", "zpl", "uapki", "label", "prro", "testcomponent"} | set(PROTOCOLS)
 PLACES = {"args", "result", "out", "frame", "text"}
 # Загальновідомі тестові номери, зокрема найкоротший і найдовший; інших у прикладах бути не сміє.
 CARDS = {"4111111111111111", "5555555555554444", "4222222222222", "6799990100000000019"}

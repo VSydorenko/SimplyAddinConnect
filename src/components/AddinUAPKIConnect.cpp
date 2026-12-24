@@ -93,8 +93,10 @@ bool AddinUAPKIConnect::CallUapki(const std::string& method, const std::string& 
         // показала бы дубль сообщением на штатных отказах: CERT_INFO на файле ключа
         // (4145), CLOSE без OPEN (4121), неверный пароль в OPEN. AddError остаётся
         // только для исключений C++ ниже и в лямбде RegisterMethods.
-        // Запрос и ответ пишет журнал вызовов (call и ret).
-        return UAPKIConnectHelper::ExecuteUapkiCommand(method, paramsString, jsonResponse);
+        // Запрос и ответ пишет журнал вызовов (call и ret); отказ виден и на уровне Warn, где их нет.
+        const bool success = UAPKIConnectHelper::ExecuteUapkiCommand(method, paramsString, jsonResponse);
+        if (!success) REPORT_WARN(UAPKIConnectHelper::RefusalText(method, jsonResponse));
+        return success;
     }
     catch (const std::exception& e) {
         const std::string errorMessage = ServiceTools::Foreign(e.what());

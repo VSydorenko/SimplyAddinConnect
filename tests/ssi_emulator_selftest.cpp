@@ -470,6 +470,55 @@ static void TestControls() {
     CHECK(closed(), "SetIdleCloseMs: простій закриває з'єднання");
 }
 
+// Два термінали на касі: задані номери термінала, чека й RRN однакові в усіх відповідях свого емулятора.
+static void TestIdentity() {
+    struct Id { const char* terminal; int invoice; long long rrn; const char* number; const char* next; const char* first; const char* second; };
+    bool same = true;
+    for (const Id& id : { Id{ "KASA1", 500, 1234, "000500", "000501", "000000001234", "000000001235" },
+                          Id{ "KASA2", 7000, 555000000000LL, "007000", "007001", "555000000000", "555000000001" } }) {
+        SsiTerminalEmulator t;
+        t.SetTerminalId(id.terminal);
+        t.SetFirstInvoice(id.invoice);
+        t.SetFirstRrn(id.rrn);
+        t.SetMerchants({ "MERCHANT0000001", "MERCHANT0000002" });
+        Client c;
+        if (!t.Start() || !c.Open(t.Port())) { CHECK(false, "Емулятор стартує"); return; }
+        const auto pay = [&](const char* uid, const char* merchant) {
+            Json request = Purchase(uid);
+            request["merchantId"] = merchant;
+            c.Call("Purchase", request);
+            WaitIdle(t);
+            return Params(c.Call("GetLastResult"));
+        };
+        const auto matches = [&](const Json& p, const std::string& terminal, const char* invoice, const char* rrn) {
+            return Str(p, "terminalId") == terminal && Str(p, "invoiceNum") == invoice && Str(p, "rrn") == rrn;
+        };
+        const auto printed = [&](const std::string& terminal, const char* invoice, const char* rrn) {
+            const std::string receipt = Str(Params(c.Call("GetLastReceipt")), "receipt");
+            for (const std::string& part : { " " + terminal + "||", "S/N " + std::string(id.terminal) + "||",
+                                             "||" + std::string(invoice) + "\"", "||" + std::string(rrn) + "\"" })
+                if (receipt.find(part) == std::string::npos) return false;
+            return true;
+        };
+
+        same = same && matches(pay("one", "MERCHANT0000001"), id.terminal, id.number, id.first)
+               && matches(Params(c.Call("GetResultByUid", { { "transactionUid", "one" } })), id.terminal, id.number, id.first)
+               && printed(id.terminal, id.number, id.first);
+        const std::string other = std::string(id.terminal) + "-2";
+        same = same && matches(pay("two", "MERCHANT0000002"), other, id.next, id.second) && printed(other, id.next, id.second);
+
+        c.Call("XReport", { { "merchantId", "MERCHANT0000001" } });
+        const Json rows = Params(c.Call("GetLastReport")).value("transactions", Json::array());
+        same = same && rows.size() == 2 && Str(rows[0], "invoiceNum") == id.number && Str(rows[0], "rrn") == id.first
+               && Str(rows[1], "invoiceNum") == id.next && Str(rows[1], "rrn") == id.second;
+
+        const Json list = Params(c.Call("GetMerchantListDetailed")).value("merchantList", Json::array());
+        same = same && list.size() == 2 && Str(list[0], "terminalId") == id.terminal && Str(list[1], "terminalId") == other
+               && Str(Params(c.Call("GetTerminalInfo")), "terminalSerialNumber") == id.terminal;
+    }
+    CHECK(same, "Два емулятори: задані номер термінала, чека й RRN в усіх відповідях");
+}
+
 // Stop при відкритих з'єднаннях, команді без відповіді й незавершеній операції не зависає.
 static void TestStop() {
     SsiTerminalEmulator t;
@@ -499,6 +548,7 @@ int main() {
     WSAStartup(MAKEWORD(2, 2), &wsa);
     TestLiveRun();
     TestControls();
+    TestIdentity();
     TestStop();
     std::printf("\n=== ssi_emulator_selftest: %s (FAIL: %d) ===\n", g_failed ? "FAIL" : "PASS", g_failed);
     WSACleanup();

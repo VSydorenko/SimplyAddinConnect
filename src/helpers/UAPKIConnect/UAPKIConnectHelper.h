@@ -40,6 +40,9 @@ public:
     /// Имя метода для текста сообщения. Его даёт 1С, поэтому незнакомое протоколу помечается чужим (Foreign).
     static std::string MethodForText(const std::string& method);
 
+    /// Сообщение об отказе: метод и errorCode окончательного ответа. Поле error и текст библиотеки сюда не идут.
+    static std::string RefusalText(const std::string& method, const std::string& responseJson);
+
 private:
     /**
      * @brief Проверяет успешность выполнения операции по JSON-ответу

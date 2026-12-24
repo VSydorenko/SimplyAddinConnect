@@ -10,7 +10,7 @@
 
 # Створюємо спільні налаштування для всіх таргетів
 target_include_directories(base_component PRIVATE include ${NLOHMANN_JSON_INCLUDE_DIR})
-target_include_directories(test_component PRIVATE include src)
+target_include_directories(test_component PRIVATE include src ${NLOHMANN_JSON_INCLUDE_DIR})
 target_include_directories(helpers_component PRIVATE include src ${NLOHMANN_JSON_INCLUDE_DIR})
 
 # Следующие строки закомментированы, так как компоненты пока не существуют

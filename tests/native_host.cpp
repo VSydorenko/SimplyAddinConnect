@@ -427,6 +427,18 @@ static std::vector<JournalCall> uapkiCalls(const std::vector<json>& events) {
     }
     return calls;
 }
+// Тексти повідомлень рівня Warn і Error: відмова ВызватьUAPKI дає рівно одне.
+static std::vector<std::string> troubles(const std::vector<json>& events) {
+    std::vector<std::string> texts;
+    for (const json& event : events) {
+        const std::string level = event.value("ev", "") == "msg" ? event.value("lvl", "") : "";
+        if (level == "warn" || level == "error") texts.push_back(level + ": " + event.value("text", ""));
+    }
+    return texts;
+}
+static std::string refusal(const std::string& method, long code) {
+    return "warn: Отказ UAPKI, метод " + method + ", errorCode " + std::to_string(code);
+}
 static json at(const json& event, const char* pointer) {
     return event.is_object() ? event.value(json::json_pointer(pointer), json()) : json();
 }
@@ -968,6 +980,11 @@ static bool case6_passwordNotLogged(const std::wstring& binDir, const std::wstri
     CHECK(errCode(r, j) == 0, "OPEN (плоский формат) errorCode == 0");
 
     c.call("CLOSE", "");
+
+    json wrong = json::parse(buildOpen(p12));
+    wrong["password"] = "mark-wrong6";
+    const long refused = errCode(c.call("OPEN", wrong.dump()), j);
+    CHECK(refused > 0, "OPEN з хибним паролем відхилено");
     c.call("DEINIT", "");
     c.unload();                              // закрити журнал перед читанням
 
@@ -979,12 +996,12 @@ static bool case6_passwordNotLogged(const std::wstring& binDir, const std::wstri
     int opens = 0;
     for (const JournalCall& one : uapkiCalls(events)) {
         if (at(one.call, "/args/Method") != "OPEN") continue;
-        ++opens;
         CHECK(at(journalParams(one), "/password") == json({ { "~", "str" }, { "empty", false } }), "call OPEN: замість пароля позначка без довжини");
-        CHECK(at(one.ret, "/result/json/errorCode") == 0, "ret OPEN: errorCode 0");
+        CHECK(at(one.ret, "/result/json/errorCode") == (++opens < 3 ? 0 : refused), "ret OPEN: errorCode той, що дістала 1С");
     }
-    CHECK(opens == 2, "у журналі є виклики обох OPEN");
-    CHECK(countLeaks(raw, events, { { "пароль", "testpassword" } }) == 0, "пароль ВІДСУТНІЙ у журналі (обидва OPEN: JSON і плоский формат)");
+    CHECK(opens == 3, "у журналі є виклики всіх OPEN");
+    CHECK(troubles(events) == std::vector<std::string>{ refusal("OPEN", refused) }, "хибний пароль - одне повідомлення Warn; успішні виклики - жодного");
+    CHECK(countLeaks(raw, events, { { "пароль", "testpassword" }, { "хибний пароль", "mark-wrong6" } }) == 0, "пароль ВІДСУТНІЙ у журналі (обидва OPEN: JSON і плоский формат)");
     removeJournal(logPath);
     return true;
 }
@@ -1906,8 +1923,7 @@ static bool case14_zeroProvidersIsError(const std::wstring& binDir) {
     // Позитивний контроль ПЕРЕД перевіркою відсутності: доводить, що кодування журналу й
     // літерала збігаються. Без нього «рядка немає» зеленіло б і тоді, коли пошук
     // просто не вміє знайти кирилицю (testing-rules, правило 2).
-    CHECK(countTexts(texts, "Провайдеры НКИ не загружены") > 0,
-          "у журналі є рядок ProvidersLoadedOrFail (позитивний контроль кодування)");
+    CHECK(troubles(events) == std::vector<std::string>{ refusal("INIT", 502) }, "про відмову одне повідомлення: Warn з кодом 502");
     const std::vector<JournalCall> calls = uapkiCalls(events);
     CHECK(calls.size() == 1, "у журналі рівно один виклик");
     const json answer = journalAnswer(calls[0]);
@@ -1972,6 +1988,7 @@ static bool case15_idempotentInit(const std::wstring& binDir) {
     // просто не вміє знайти кирилицю (testing-rules, правило 2).
     CHECK(countTexts(texts, "Повторный INIT") > 0,
           "у журналі є рядок про повторний INIT (позитивний контроль кодування)");
+    CHECK(troubles(events) == std::vector<std::string>{ refusal("OPEN", ecOpen) }, "Warn лише про відмову OPEN: зведений повторний INIT його не дає");
     std::vector<json> inits;
     for (const JournalCall& one : uapkiCalls(events))
         if (at(one.call, "/args/Method") == "INIT") inits.push_back(journalAnswer(one));
@@ -2024,6 +2041,11 @@ static bool case17_initConfigMismatch(const std::wstring& binDir) {
     const std::wstring dllPath = binDir + L"\\SimplyAddinConnectWin" + ARCH_W + L".dll";
     Component c;
     if (!c.load(dllPath)) return false;
+    wchar_t tmpDir[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmpDir);
+    const std::wstring logPath = std::wstring(tmpDir) + L"sac_case17_" + std::to_wstring(GetCurrentProcessId()) + L".log";
+    removeJournal(logPath);
+    CHECK(c.enableLogging(L"Warn", logPath), "лог увімкнено на рівні Warn");
 
     json a; a["offline"] = true;
     json j;
@@ -2054,7 +2076,14 @@ static bool case17_initConfigMismatch(const std::wstring& binDir) {
     CHECK(!j["result"].contains("alreadyInitialized"), "INIT(B) після DEINIT — справжня ініціалізація");
     CHECK(j["result"]["countCmProviders"].get<long>() == 1, "INIT(B) після DEINIT: countCmProviders == 1");
 
-    c.unload();
+    c.unload();                              // закрити журнал перед читанням
+    std::vector<std::string> texts;
+    std::string raw;
+    std::vector<json> events;
+    CHECK(readJournal(logPath, texts, raw, events), "журнал прочитано, кожен рядок — JSON");
+    CHECK(uapkiCalls(events).empty(), "на рівні Warn викликів у журналі немає");
+    CHECK(troubles(events) == std::vector<std::string>{ refusal("INIT", 4106) }, "відмову на рівні Warn видно: одне повідомлення про INIT(B)");
+    removeJournal(logPath);
     return true;
 }
 
@@ -2303,6 +2332,8 @@ static bool case19_journalHidesValues(const std::wstring& binDir, const std::wst
         return mark;
     };
 
+    check(troubles(events) == std::vector<std::string>{ refusal("[приховано]", 4100), refusal("OPEN", 400) },
+          "відмови - по одному Warn: код незнайомого методу видно, назви немає; успішні виклики - жодного");
     check(at(call("OPEN", 0).call, "/args/Params") == hidden, "битий JSON - одна позначка");
     check(at(call("OPEN", 0).ret, "/result/json/error") == "Invalid JSON parameters", "битий JSON: причину видно");
     check(at(journalParams(call("OPEN", 1)), "/storage") == json({ { "~", "path" }, { "place", at(journalParams(call("INIT")), "/certCache/path/place") }, { "ext", ".p12" } }),
