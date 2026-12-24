@@ -986,6 +986,8 @@ public:
             primaryOnlyRejects_.fetch_add(1);
             return { FrameClass::RejectPrimary, RejectReason::Unsupported };
         }
+        if (frame == B("status"))
+            return { pv.service ? FrameClass::ServiceResponse : FrameClass::Unsolicited, RejectReason::Busy };
         return { pv.primary ? FrameClass::PrimaryResponse : FrameClass::Unsolicited, RejectReason::Busy };
     }
 private:
@@ -1024,6 +1026,71 @@ static void TestLateServiceRejectDoesNotFinishPrimary(bool insideWindow) {
               (tag + "оплату завершила її власна відповідь, а не чужа відмова").c_str());
     else
         CHECK(r.status == RequestStatus::Unsupported, (tag + "відмова завершує primary одразу").c_str());
+    session.Stop();
+}
+
+// Одне опитування лишилось без відповіді, наступні термінал відповідає вчасно (#143). Карантин коштує
+// щонайбільше ще одного опитування, а не всіх до кінця операції. Вікно карантину довше за весь тест:
+// відповіді повертає погашений борг, а не годинник.
+static void TestOneLostPollDoesNotMuteNext() {
+    SessionConfig cfg;
+    cfg.autoReconnect    = false;
+    cfg.serviceTimeoutMs = 10000;
+    std::atomic<int> primaryOnlyRejects{ 0 };
+    auto transport = std::make_unique<LoopbackTransport>();
+    LoopbackTransport* tp = transport.get();
+    DeviceSession session(std::move(transport), std::make_unique<NullTerminatedFramer>(),
+                          std::make_unique<UnnamedRejectClassifier>(primaryOnlyRejects), cfg);
+    CHECK(session.Start(), "LostPoll: Start connects");
+    CHECK(session.RequestService(B("poll"), 50).status == RequestStatus::Timeout, "LostPoll: перше опитування без відповіді");
+    CHECK(tp->WaitForSend(), "LostPoll: перше опитування було на дроті");
+
+    int answered = 0;
+    for (int i = 0; i < 4; ++i) {
+        RequestResult r{};
+        std::thread th([&] { r = session.RequestService(B("poll"), 300); });
+        CHECK(tp->WaitForSend(), "LostPoll: наступне опитування на дроті");
+        tp->InjectRecv(NT("status"));
+        th.join();
+        if (r.status == RequestStatus::Response) ++answered;
+    }
+    CHECK(answered >= 3, ("LostPoll: одне опитування без відповіді коштує щонайбільше ще одного (відповідей "
+                          + std::to_string(answered) + " з 4)").c_str());
+    session.Stop();
+}
+
+// Гроші (#122 разом із #143): термінал не знає опитування і відмовляє щоразу із запізненням. Відмова на перше
+// опитування прийшла за життя другого, друге теж дістало тайм-аут, його відмова приходить уже на оплату.
+// Погашений борг першого не має знімати захисту від другої відмови.
+static void TestSecondLateRejectDoesNotFinishPrimary() {
+    SessionConfig cfg;
+    cfg.autoReconnect    = false;
+    cfg.serviceTimeoutMs = 10000;
+    std::atomic<int> primaryOnlyRejects{ 0 };
+    auto transport = std::make_unique<LoopbackTransport>();
+    LoopbackTransport* tp = transport.get();
+    DeviceSession session(std::move(transport), std::make_unique<NullTerminatedFramer>(),
+                          std::make_unique<UnnamedRejectClassifier>(primaryOnlyRejects), cfg);
+    CHECK(session.Start(), "SecondLateReject: Start connects");
+    CHECK(session.RequestService(B("poll"), 50).status == RequestStatus::Timeout, "SecondLateReject: перше опитування - тайм-аут");
+    CHECK(tp->WaitForSend(), "SecondLateReject: перше опитування було на дроті");
+
+    RequestResult second{};
+    std::thread poll([&] { second = session.RequestService(B("poll"), 300); });
+    CHECK(tp->WaitForSend(), "SecondLateReject: друге опитування на дроті");
+    tp->InjectRecv(NT("notImplemented"));
+    poll.join();
+    CHECK(second.status == RequestStatus::Timeout, "SecondLateReject: відмова на перше опитування другого не завершила");
+
+    RequestResult r{};
+    std::thread th([&] { r = session.RequestPrimary(B("Purchase"), 5000); });
+    CHECK(tp->WaitForSend(), "SecondLateReject: оплата на дроті");
+    tp->InjectRecv(NT("notImplemented"));
+    tp->InjectRecv(NT("approved"));
+    th.join();
+    CHECK(primaryOnlyRejects.load() == 1, "SecondLateReject: друга відмова прийшла, коли зайнята лише primary");
+    CHECK(r.status == RequestStatus::Response && r.frame == B("approved"),
+          "SecondLateReject: оплату завершила її власна відповідь, а не відмова на друге опитування");
     session.Stop();
 }
 
@@ -1778,6 +1845,8 @@ int main(){ std::printf("=== wire_selftest ===\n"); TestNullTerminatedFramer();
     RunGuarded("TestServiceQuarantineExpiresWithoutDuplicate", TestServiceQuarantineExpiresWithoutDuplicate);
     RunGuarded("TestLateServiceReject[вікно]", [] { TestLateServiceRejectDoesNotFinishPrimary(true); });
     RunGuarded("TestLateServiceReject[після вікна]", [] { TestLateServiceRejectDoesNotFinishPrimary(false); });
+    RunGuarded("TestOneLostPollDoesNotMuteNext", TestOneLostPollDoesNotMuteNext);
+    RunGuarded("TestSecondLateRejectDoesNotFinishPrimary", TestSecondLateRejectDoesNotFinishPrimary);
     RunGuarded("TestDisconnectDuringPending", TestDisconnectDuringPending);
     RunGuarded("TestInitialOpenFailure", TestInitialOpenFailure);
     RunGuarded("TestReconnectMaxTries", TestReconnectMaxTries);
