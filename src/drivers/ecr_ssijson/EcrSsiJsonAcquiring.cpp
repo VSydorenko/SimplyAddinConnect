@@ -1,5 +1,6 @@
 #include "../../core/pch.h"
 #include "EcrSsiJsonAcquiring.h"
+#include "../AcquiringFields.h"
 #include "../../helpers/ServiceTools.h"
 
 /**
@@ -13,18 +14,13 @@ constexpr int kDefaultPort = 3000;
 
 /// Рядки 1С бувають доповнені пробілами: пробіл у RRN дав би 17 після вдалого скасування, а номер чека з
 /// самих пробілів обійшов би UNSUPPORTED.
-std::string Trim(const std::string& s) {
-    const auto begin = s.find_first_not_of(" \t\r\n");
-    return begin == std::string::npos ? std::string() : s.substr(begin, s.find_last_not_of(" \t\r\n") - begin + 1);
-}
-
 OriginalRef Trim(const OriginalRef& orig) {
-    return { Trim(orig.rrn), Trim(orig.approvalCode), Trim(orig.invoiceNumber) };
+    return { AcquiringTrim(orig.rrn), AcquiringTrim(orig.approvalCode), AcquiringTrim(orig.invoiceNumber) };
 }
 
 std::string Get(const std::map<std::string, std::string>& params, const char* name) {
     const auto it = params.find(name);
-    return it == params.end() ? std::string() : Trim(it->second);
+    return it == params.end() ? std::string() : AcquiringTrim(it->second);
 }
 
 struct Target {
@@ -184,7 +180,7 @@ AcquiringReply EcrSsiJsonAcquiring::Void(double amount, const OriginalRef& orig)
 }
 AcquiringReply EcrSsiJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) {
     // rrn - слова термінала, порівняють його з ними ж: не обрізаємо.
-    return Guarded("CancelByReceipt", [&] { return drv_.CancelByReceipt(Trim(invoiceNumber), rrn); });
+    return Guarded("CancelByReceipt", [&] { return drv_.CancelByReceipt(AcquiringTrim(invoiceNumber), rrn); });
 }
 AcquiringReply EcrSsiJsonAcquiring::DayTotals() {
     return Guarded("DayTotals", [&] { return drv_.DayTotals(); });

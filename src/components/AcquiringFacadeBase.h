@@ -84,6 +84,7 @@ protected:
     struct SetterRef {
         OriginalRef fields;      ///< окремі ключі - для оплат, проведених до стандарту
         std::string reference;   ///< непрозоре посилання (ADR-0022), як прийшло; придатність судить команда
+        bool unreadable = false; ///< посилання передано, але сеттер JSON не прийняв: команда відмовляє, як за пошкодженим
     };
     /// Забрати реквізити УстановитьРеквизитыИсходнойОперации й ИдентификаторЗапроса. Кличе КОЖЕН фінансовий
     /// метод ПЕРШИМИ рядками, до CheckDeviceId: відбита команда теж спалює значення. Інакше вони дожили б до
@@ -116,7 +117,7 @@ private:
     AcquiringReply ConductPayment(const PaymentCommand& command, const SetterRef& fromSetter,
                                   const std::string& requestId, bool repeated);
     /// Реквізити з посилання; порожнє посилання - порожні. Непорожній рядок - текст відмови касиру, без вмісту посилання.
-    std::string ReadReference(PaymentCommand::Kind kind, const std::string& reference, OriginalRef& out) const;
+    std::string ReadReference(PaymentCommand::Kind kind, const SetterRef& fromSetter, OriginalRef& out) const;
     /// lastError і запис за відповіддю команди; record == nullptr - повтор ідентифікатора, запис належить першій
     /// операції. ЄДИНЕ місце, де відповідь стає Истина чи Ложь.
     bool ConcludePayment(const PaymentCommand& command, const AcquiringReply& reply,

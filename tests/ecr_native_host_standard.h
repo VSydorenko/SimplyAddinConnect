@@ -494,12 +494,14 @@ static bool ByReference(BpoDevice& d, const std::string& requestId, BpoDevice::K
 static void TestReferenceRefusals(BpoDevice& d, const std::string& tag, const std::string& own, const std::string& foreign,
                                   const std::function<int()>& commands) {
     using D = BpoDevice;
-    const struct { const char* what; std::string setter; const char* rrn; const char* text; } rows[] = {
+    const struct { const char* what; std::string setter; const char* rrn; const char* text; bool accepted = true; } rows[] = {
         { "реквізит команди інший", json{ { "reference", own } }.dump(), "R-OTHER", "СсылочныйНомер команди не збігається" },
         { "ключ сеттера інший", json{ { "reference", own }, { "rrn", "R-OTHER" } }.dump(), "", "СсылочныйНомер не збігається з посиланням" },
         { "інший банк", json{ { "reference", foreign } }.dump(), "", "іншого банку" },
         { "обрізане", json{ { "reference", own.substr(0, own.size() - 1) } }.dump(), "", "пошкоджене" },
         { "новіша версія", R"({"reference":"SA2.ssi.r=900000000001.F0C3B220"})", "", "Оновіть компоненту" },
+        { "reference не рядок", R"({"reference":123})", "", "пошкоджене", false },
+        { "сусідній ключ не рядок", json{ { "reference", own }, { "rrn", 555 } }.dump(), "", "пошкоджене", false },
     };
     const auto refused = [&](const std::string& what, const char* text, const std::function<bool()>& command) {
         const int before = commands();
@@ -515,7 +517,7 @@ static void TestReferenceRefusals(BpoDevice& d, const std::string& tag, const st
         for (const auto kind : { D::Refund, D::Void }) {
             const std::string id = "ref-refused-" + std::to_string(++n);
             refused(std::string(row.what) + (kind == D::Refund ? ", повернення" : ", скасування"), row.text, [&] {
-                const bool accepted = d.Call(L"УстановитьРеквизитыИсходнойОперации", { row.setter });
+                const bool accepted = d.Call(L"УстановитьРеквизитыИсходнойОперации", { row.setter }) == row.accepted;
                 d.SetRequestId(id);
                 D::Slots s;
                 s.rrn = row.rrn;
@@ -524,7 +526,7 @@ static void TestReferenceRefusals(BpoDevice& d, const std::string& tag, const st
             CHECK(Str(Summary(d, id), "verdict") == "rejected", (tag + row.what + ": вердикт rejected").c_str());
         }
         refused(std::string(row.what) + ", НачатьВозврат", row.text, [&] {
-            return !d.Call(L"УстановитьРеквизитыИсходнойОперации", { row.setter }) || d.Call(L"StartRefund", { "1.00", row.rrn });
+            return d.Call(L"УстановитьРеквизитыИсходнойОперации", { row.setter }) != row.accepted || d.Call(L"StartRefund", { "1.00", row.rrn });
         });
     }
 }

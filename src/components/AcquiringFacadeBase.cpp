@@ -433,10 +433,11 @@ AcquiringFacadeBase::SetterRef AcquiringFacadeBase::TakeOriginalRef() {
 
 std::string AcquiringFacadeBase::TakeRequestId() { return std::exchange(pendingRequestId_, std::string{}); }
 
-std::string AcquiringFacadeBase::ReadReference(PaymentCommand::Kind kind, const std::string& reference,
+std::string AcquiringFacadeBase::ReadReference(PaymentCommand::Kind kind, const SetterRef& fromSetter,
                                                OriginalRef& out) const {
     using Status = AcquiringDecodedReference::Status;
-    const AcquiringDecodedReference decoded = AcquiringDecodeReference(reference);
+    const AcquiringDecodedReference decoded = fromSetter.unreadable ? AcquiringDecodedReference{}   // пошкоджене
+                                                                    : AcquiringDecodeReference(fromSetter.reference);
     if (decoded.status == Status::Empty) return {};
     if (decoded.status == Status::NewerVersion)
         return "Посилання на вихідну оплату створено новішою версією компоненти. Оновіть компоненту на цій касі";
@@ -461,7 +462,7 @@ std::string AcquiringFacadeBase::ReadReference(PaymentCommand::Kind kind, const 
 bool AcquiringFacadeBase::ResolveOriginalRef(PaymentCommand::Kind kind, const SetterRef& fromSetter,
                                              OriginalRef fromCommand, OriginalRef& out) {
     OriginalRef fromReference;
-    std::string refusal = ReadReference(kind, fromSetter.reference, fromReference);
+    std::string refusal = ReadReference(kind, fromSetter, fromReference);
 
     // Порівняння без крайніх пробілів: доповнений пробілами рядок 1С - не суперечність.
     const auto merge = [&](std::string OriginalRef::* field, const char* name) {
@@ -881,13 +882,17 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
     // код авторизації у команду повернення не кладе. Ложь - JSON не прийнято, попереднє значення теж
     // скинуто: краща відмова драйвера, ніж реквізити чужої операції. lastError НЕ чіпає, як і сеттер вище.
     // Непридатне посилання (ключ reference) - Истина: відмовляє команда, бо каса, що не читає відповіді сеттера, пішла б
-    // на дріт без реквізитів.
+    // на дріт без реквізитів. З тієї ж причини Ложь через ключ не рядком пам'ятає, що посилання було.
     AddFunction(u"SetOriginalRef", u"УстановитьРеквизитыИсходнойОперации",
         Ret([this](VH json) -> bool {
             pendingOriginalRef_ = SetterRef{};
             try {
                 const nlohmann::json j = nlohmann::json::parse(VariantToString(json));
                 if (!j.is_object()) throw std::invalid_argument("очікується об'єкт JSON");
+                const auto given = j.find("reference");
+                const bool blank = given == j.end() || given->is_null()
+                    || (given->is_string() && AcquiringTrim(given->get_ref<const std::string&>()).empty());
+                pendingOriginalRef_.unreadable = !blank;   // знімає лише прийнятий JSON, нижче
                 // Лише рядки: число втратило б провідні нулі.
                 auto field = [&j](const char* key) {
                     const auto it = j.find(key);
