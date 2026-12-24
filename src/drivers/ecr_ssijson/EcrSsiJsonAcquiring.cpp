@@ -217,23 +217,9 @@ ResultEnvelope EcrSsiJsonAcquiring::Audit() {
 
 std::string EcrSsiJsonAcquiring::ReferenceProtocol() const { return "ssi"; }
 
-bool EcrSsiJsonAcquiring::StartPurchase(double amount) { return drv_.StartPurchase(amount); }
-bool EcrSsiJsonAcquiring::StartRefund(double amount, const OriginalRef& orig) {
-    return drv_.StartRefund(amount, Trim(orig));
-}
-int EcrSsiJsonAcquiring::OperationState() const { return static_cast<int>(drv_.OperationState()); }
-bool EcrSsiJsonAcquiring::TryGetOperationResult(AcquiringReply& out) const {
-    return drv_.TryGetOperationResult(out);
-}
-int EcrSsiJsonAcquiring::LastStatus() const { return drv_.LastStatus(); }
-void EcrSsiJsonAcquiring::CancelOperation() { drv_.CancelOperation(); }
-
 std::string EcrSsiJsonAcquiring::StuckOutcomeAdvice() const {
     return drv_.LastStatus() == kSsiNeedsZReport
         ? "Перевірте операцію на терміналі, потім зробіть Z-звіт на терміналі й повторіть звірку" : std::string{};
-}
-AcquiringReply EcrSsiJsonAcquiring::InquireLastOutcome() {
-    return Guarded("InquireLastOutcome", [&] { return drv_.InquireLastOutcome(); });
 }
 std::optional<AcquiringReply> EcrSsiJsonAcquiring::InquireOutcomeOf(std::uint64_t generation) {
     return Guarded("InquireOutcomeOf", [&] { return drv_.InquireOutcomeOf(generation); });

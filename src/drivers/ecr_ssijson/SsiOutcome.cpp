@@ -176,7 +176,6 @@ AcquiringResolution MakeResolution(const SsiResponse& r, const Verdict& v) {
     res.facts["approved"]          = v.success && v.matched;
     res.facts["partial"]           = v.success && !v.matched;
     if (v.protocolViolation) res.facts["protocolViolation"] = true;
-    res.factsOk = true;
     res.factsCode = v.code;
     res.terminalIdle = true;   // запис шукають у S00; після E22 - без GetStatus, S00 бачили перед відправкою
     // Те, чого facts не несуть, а вердикт потребує: форма facts - контракт із 1С.
@@ -486,7 +485,7 @@ AcquiringOutcome SsiOutcomeOf(const AcquiringIntent& intent, const SsiResponse& 
         env.payload["approvedAmount"] = unparsed.empty() ? env.payload["amount"] : nlohmann::json(unparsed);
         env.payload["requestedAmount"] = intent.amount;
     }
-    // Однозначна відмова грошей не рухала: непрочитана, вона нової команди не зупиняє.
+    // Однозначна відмова грошей не рухала, доказів для вердикту вона не потребує.
     if (!v.success && !v.protocolViolation) return AcquiringOutcome::Refused(std::move(env));
     return AcquiringOutcome::Known(std::move(env), MakeResolution(record, v));
 }
@@ -603,10 +602,6 @@ std::string SsiReportGateText(const AcquiringIntent& intent, const AcquiringReso
         return "Доля попередньої операції невідома. Перевірте її на терміналі, "
                "потім зробіть Z-звіт на терміналі й повторіть звірку";
     return GateTextWith(intent, resolution, kReportGate);
-}
-
-bool SsiCanInterrupt(const std::string& status) {
-    return status == "S02" || status == "S03" || status == "S08";
 }
 
 std::string SsiMaskForLog(const std::string& message) {

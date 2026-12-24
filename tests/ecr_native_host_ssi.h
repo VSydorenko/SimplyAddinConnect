@@ -5,7 +5,6 @@
 #include <chrono>
 #include <functional>
 #include <memory>
-#include <set>
 #include <thread>
 #include "support/SsiTerminalEmulator.h"
 
@@ -53,21 +52,6 @@ public:
         p[1].vt = VTYPE_R8; p[1].dblVal = value;
         comp_->CallAsFunc(comp_->FindMethod(L"SetParameter"), &ret, p, 2);
         Take(p[0]);
-    }
-    bool StartPurchase(double amount, As as = As::Number) {
-        tVariant p, ret; tVarInit(&p); tVarInit(&ret);
-        PutAmount(p, amount, as);
-        comp_->CallAsFunc(comp_->FindMethod(L"StartPurchase"), &ret, &p, 1);
-        Take(p);
-        return ret.vt == VTYPE_BOOL && ret.bVal;
-    }
-    bool StartRefund(double amount, const std::string& rrn, As as = As::Number) {
-        tVariant p[2], ret; tVarInit(&p[0]); tVarInit(&p[1]); tVarInit(&ret);
-        PutAmount(p[0], amount, as);
-        Put(p[1], rrn);
-        comp_->CallAsFunc(comp_->FindMethod(L"StartRefund"), &ret, p, 2);
-        Take(p[0]); Take(p[1]);
-        return ret.vt == VTYPE_BOOL && ret.bVal;
     }
     void SetRequestId(const std::string& id) {
         tVariant p; tVarInit(&p); Put(p, id);
@@ -117,15 +101,6 @@ public:
         if (text) *text = out[0];
         return code;
     }
-    /// payload.outcome знімка; порожній об'єкт - знімка немає.
-    json Outcome() {
-        std::string text;
-        Call(L"InquireLastOutcome", {}, nullptr, &text);
-        const json j = json::parse(text, nullptr, false);
-        if (!j.is_object() || !j.contains("payload") || !j["payload"].is_object()) return json::object();
-        const json outcome = j["payload"].value("outcome", json::object());
-        return outcome.is_object() ? outcome : json::object();
-    }
     /// REPORT_ERROR від попереднього питання; порожньо - не було.
     std::string TakeReported() { return std::exchange(conn_.lastReported, {}); }
     long Number(const wchar_t* name) { long n = 0; Call(name, {}, nullptr, nullptr, &n); return n; }
@@ -169,6 +144,16 @@ private:
     HostMemoryManager mem_;
     std::string       id_;
 };
+
+static json Summary(BpoDevice& d, const std::string& requestId) {
+    std::string text;
+    d.Call(L"ИтогОперацииJSON", { requestId }, nullptr, &text);
+    const json j = json::parse(text, nullptr, false);
+    return j.is_object() ? j : json::object();
+}
+static std::string Str(const json& j, const char* key) {
+    return j.contains(key) && j[key].is_string() ? j[key].get<std::string>() : std::string("<немає>");
+}
 
 static bool WaitFor(int limitMs, const std::function<bool()>& ready) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(limitMs);
@@ -282,10 +267,7 @@ static void TestSsiFacade(GetClassObjectPtr create, DestroyObjectPtr destroy, in
         D::Slots s; s.rrn = sale.rrn;
         return d.Command(D::Refund, 5.00, s);
     });
-    refused("НачатьОплату без суми", 12, [&] { return d.Call(L"StartPurchase", { "" }); });
-    refused("НачатьВозврат без суми", 12, [&] { return d.Call(L"StartRefund", { "", "" }); });
     refused("оплата, сума рядком", 12, [&] { D::Slots s; s.amountAs = D::As::Text; return d.Command(D::Pay, 1.00, s); });
-    refused("НачатьОплату, сума рядком", 12, [&] { return d.StartPurchase(1.00, D::As::Text); });
     d.Set("VoidAsRefund", "false");
     refused("скасування зі знятим VoidAsRefund", 3, [&] { D::Slots s; s.rrn = sale.rrn; return d.Command(D::Void, 5.00, s); });
     d.Set("VoidAsRefund", "true");
@@ -315,15 +297,6 @@ static void TestSsiFacade(GetClassObjectPtr create, DestroyObjectPtr destroy, in
           "обрив у S04 -> 0 і результат");
     emu.SetStepMs(60, 60);
 
-    // Результат НачатьОплату не прочитано: перша наступна команда віддає його касі замість другої оплати.
-    before = emu.Count("Purchase");
-    check(d.StartPurchase(8.00) && WaitFor(20000, [&] { return d.Number(L"OperationState") == 3; }),
-          "НачатьОплату завершено");
-    check(!d.Command(D::Pay, 8.00) && d.Error(&text) == 17 && text.find("СХВАЛЕНО") != std::string::npos
-              && emu.Count("Purchase") == before + 1,
-          "результату не прочитано -> наступна оплата 17, у тексті «СХВАЛЕНО», на дріт не пішла");
-    check(d.Command(D::Pay, 8.00) && emu.Count("Purchase") == before + 2, "після віддачі результату оплата проходить");
-
     // Перевірка пристрою й серійний номер.
     std::vector<std::string> out;
     check(d.Call(L"EquipmentTest", { "", "" }, &out) && out[0].find("tcp://127.0.0.1:") != std::string::npos,
@@ -333,29 +306,25 @@ static void TestSsiFacade(GetClassObjectPtr create, DestroyObjectPtr destroy, in
     check(d.Disconnect(), "Отключить");
 }
 
-/// Отключить під час перепідключення мусить закрити драйвер, хоч каналу немає (§5.4.1). Далі - Подключить,
-/// поки термінал ще веде ту саму операцію.
-static void TestSsiDisconnectWhileOffline(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+/// Обрив, доки операцію ще веде банк: після 17 каса відключає й знову підключає пристрій, а термінал її не закінчив
+/// (§5.4.1). Оплата чекає справжню хвилину.
+static void TestSsiReconnectDuringOperation(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     SsiTerminalEmulator emu;
     CHECK(emu.Start(), "L3-ssi-off: емулятор стартував");
-    emu.SetStepMs(100, 25000);   // банк відповідає вже після повторного Подключить
+    emu.SetStepMs(100, 80000);   // банк відповідає вже після повторного Подключить
     const auto device = SsiDevice(create, destroy, 4000, emu.Port());
     CHECK(device->Created() && device->Connect(), "L3-ssi-off: Подключить");
     if (!device->Created()) return;
-    CHECK(device->StartPurchase(3.00), "L3-ssi-off: НачатьОплату");
-    CHECK(WaitFor(10000, [&] { return emu.Status() == "S04"; }), "L3-ssi-off: операція дійшла до банку");
-    emu.SetOnline(false);
-    // Стан перед перевіркою: операція ще йде, а «останній запит дістав відповідь» уже хибне. Останнє стається
-    // лише після першої невдалої спроби з'єднання, до 3 с; раніше тест не відрізнив би IsConnected.
-    Sleep(5000);
-    CHECK(device->Number(L"OperationState") == 1, "L3-ssi-off: операція перепідключається");
-    const auto started = std::chrono::steady_clock::now();
-    const bool closed = device->Disconnect();
-    const auto took = std::chrono::steady_clock::now() - started;
-    const json outcome = device->Outcome();
-    CHECK(closed && took < std::chrono::seconds(15), "L3-ssi-off: Отключить не чекає 60 с");
-    CHECK(outcome.value("state", std::string{}) == "pending" && outcome.value("reason", std::string{}) == "STOPPED",
-          "L3-ssi-off: доля «очікує», причина STOPPED");
+    std::thread cut([&] {
+        WaitFor(10000, [&] { return emu.Status() == "S04"; });
+        emu.SetOnline(false);
+    });
+    device->SetRequestId("off-1");
+    const bool paid = device->Command(BpoDevice::Pay, 3.00);
+    cut.join();
+    CHECK(!paid && device->Error() == 17 && emu.Status() == "S04", "L3-ssi-off: зв'язку немає -> 17, термінал операцію ще веде");
+    const auto verdict = [&] { return Str(Summary(*device, "off-1"), "verdict"); };
+    CHECK(device->Disconnect() && verdict() == "pending", "L3-ssi-off: Отключить, доля «очікує»");
 
     emu.SetOnline(true);
     emu.SetError("GetMerchantListDetailed", "E06");
@@ -364,17 +333,16 @@ static void TestSsiDisconnectWhileOffline(GetClassObjectPtr create, DestroyObjec
     const long code = device->Error(&text);
     CHECK(emu.Status() == "S04" && !reopened && code == 2 && text.find("Термінал зайнятий") != std::string::npos,
           "L3-ssi-off: Подключить під час операції, E06 -> 2, «Термінал зайнятий»");
-    CHECK(device->Outcome().value("state", std::string{}) == "pending", "L3-ssi-off: після відмови доля далі «очікує»");
+    CHECK(verdict() == "pending", "L3-ssi-off: після відмови доля далі «очікує»");
     emu.SetError("GetMerchantListDetailed", "");
-    CHECK(WaitFor(40000, [&] { return emu.Status() == "S00"; }), "L3-ssi-off: операція на терміналі скінчилась");
+    CHECK(WaitFor(60000, [&] { return emu.Status() == "S00"; }), "L3-ssi-off: операція на терміналі скінчилась");
     CHECK(device->Connect(), "L3-ssi-off: наступний Подключить");
-    CHECK(WaitFor(15000, [&] { return device->Outcome().value("state", std::string{}) == "resolved"; })
-              && device->Outcome().value("factsCode", std::string{}) == "OK" && emu.Count("Purchase") == 1,
-          "L3-ssi-off: долю з'ясовано, OK; оплата на дроті одна");
+    CHECK(WaitFor(15000, [&] { return verdict() != "pending"; }) && verdict() == "approved" && emu.Count("Purchase") == 1,
+          "L3-ssi-off: долю з'ясовано, approved; оплата на дроті одна");
 }
 
 /// Термінал зник назавжди -> 17 після 60 с. Час справжній, тож сценарій один на обидва класи.
-static void TestSsiTerminalGone(GetClassObjectPtr create, DestroyObjectPtr destroy, const std::set<std::string>& privatKeys) {
+static void TestSsiTerminalGone(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     SsiTerminalEmulator emu;
     CHECK(emu.Start(), "L3-ssi-gone: емулятор стартував");
     emu.SetOutcome(SsiTerminalEmulator::Outcome::StayInBank);
@@ -392,19 +360,15 @@ static void TestSsiTerminalGone(GetClassObjectPtr create, DestroyObjectPtr destr
     CHECK(!paid && device->Error() == 17, "L3-ssi-gone: термінал зник -> Ложь, 17");
     CHECK(slots.invoice.empty() && slots.rrn.empty() && slots.auth.empty() && slots.slip.empty(),
           "L3-ssi-gone: OUT-параметри порожні");
-    const json outcome = device->Outcome();
-    CHECK(outcome.value("state", std::string{}) == "pending" && outcome.value("reason", std::string{}) == "DISCONNECTED"
-              && outcome.value("intent", json::object()).value("requestId", std::string{}) == "gone-1",
-          "L3-ssi-gone: ИсходПоследнейОперацииJSON - «очікує», DISCONNECTED, наш ідентифікатор");
-    CHECK(device->Error() == 17, "L3-ssi-gone: знімок не чіпає ПолучитьОшибку");
-    bool all = !privatKeys.empty();
-    for (const auto& key : privatKeys)
-        if (!outcome.contains(key)) { all = false; std::printf("  немає ключа знімка: %s\n", key.c_str()); }
-    CHECK(all, "L3-ssi-gone: знімок SSI має всі ключі знімка ПриватБанку");
+    const json s = Summary(*device, "gone-1");
+    CHECK(Str(s, "verdict") == "pending" && Str(s, "requestId") == "gone-1"
+              && Str(s.value("diagnostic", json::object()), "reason") == "DISCONNECTED",
+          ("L3-ssi-gone: підсумок - «очікує», DISCONNECTED, наш ідентифікатор: " + s.dump()).c_str());
+    CHECK(device->Error() == 17, "L3-ssi-gone: підсумок не чіпає ПолучитьОшибку");
 }
 
-/// ПриватБанк: Отключить у паузі перепідключення звільняє термінал для іншої каси (#138). Повертає ключі його знімка.
-static std::set<std::string> TestPrivatDisconnectAfterDrop(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+/// ПриватБанк: Отключить у паузі перепідключення звільняє термінал для іншої каси (#138).
+static void TestPrivatDisconnectAfterDrop(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     std::atomic<bool> busy{ true };   // доки термінал зайнятий, долі не з'ясувати й після перепідключення
     TerminalEmulator emu;
     const auto fixed = [&](const char* method, const char* reply) {
@@ -421,13 +385,18 @@ static std::set<std::string> TestPrivatDisconnectAfterDrop(GetClassObjectPtr cre
                  + std::string(busy ? "10" : "0") + R"("},"error":false})";
         return "";
     });
-    emu.OnRequest("Purchase", [&emu](const json&) -> std::string { emu.DropConnection(); return ""; });
+    std::atomic<int> dropped{ 0 };    // з'єднань було на мить обриву
+    emu.OnRequest("Purchase", [&](const json&) -> std::string {
+        dropped = emu.Connections();
+        emu.DropConnection();
+        return "";
+    });
     CHECK(emu.Start(), "L3-drop: емулятор ПриватБанку стартував");
     const int port = emu.Port();
 
     BpoDevice d(create, destroy, L"ECRPrivatBPO3004", 3004);
     CHECK(d.Created(), "L3-drop: компонента створена");
-    if (!d.Created()) return {};
+    if (!d.Created()) return;
     d.Set("EquipmentType", "ЭквайринговыйТерминал");
     d.Set("TransportKind", "tcp");
     d.Set("Host", "127.0.0.1");
@@ -435,20 +404,16 @@ static std::set<std::string> TestPrivatDisconnectAfterDrop(GetClassObjectPtr cre
     CHECK(d.Connect(), "L3-drop: Подключить");
 
     // Термінал на місці, розірвано лише зв'язок: супервізор повернувся б за секунду. Отключить іде саме в цю паузу.
-    d.SetRequestId("async-1");
-    CHECK(d.StartPurchase(3.00), "L3-drop: НачатьОплату");
-    CHECK(WaitFor(10000, [&] { return d.Outcome().value("state", std::string{}) == "pending"; }),
-          "L3-drop: обрив під час оплати -> «очікує»");
-    // Паузу могли проспати на завантаженій машині: тоді обрив повторюємо, доля лишається «очікує».
-    json before = d.Outcome();
-    for (int i = 0; i < 5 && before.value("channelConnected", true); ++i) {
+    d.SetRequestId("drop-1");
+    CHECK(!d.Command(BpoDevice::Pay, 3.00) && d.Error() == 17, "L3-drop: обрив під час оплати -> 17");
+    // Нового з'єднання після обриву ще немає - це й є пауза. Її могли проспати на завантаженій машині: тоді обрив
+    // повторюємо, доля лишається «очікує».
+    for (int i = 0; i < 5 && emu.Connections() != dropped; ++i) {
+        dropped = emu.Connections();
         emu.DropConnection();
-        WaitFor(500, [&] { before = d.Outcome(); return !before.value("channelConnected", true); });
+        Sleep(200);   // щоб обрив побачила й компонента
     }
-    CHECK(before.value("state", std::string{}) == "pending" && !before.value("channelConnected", true),
-          "L3-drop: пауза перепідключення - каналу немає, доля «очікує»");
-    CHECK(before.value("intent", json::object()).value("requestId", std::string{}) == "async-1",
-          "L3-drop: ідентифікатор асинхронної оплати дійшов до драйвера");
+    CHECK(emu.Connections() == dropped, "L3-drop: стан - пауза перепідключення, каналу немає");
     CHECK(d.Disconnect(), "L3-drop: Отключить");
     const int connections = emu.Connections();
     Sleep(2500);   // перша спроба супервізора - за 1 с
@@ -462,18 +427,16 @@ static std::set<std::string> TestPrivatDisconnectAfterDrop(GetClassObjectPtr cre
     CHECK(other.Connect(), "L3-drop: інша каса з'єднується з терміналом");
     CHECK(other.Disconnect() && other.Disconnect(), "L3-drop: повторний Отключить безпечний");
     busy = false;
-    CHECK(d.Connect() && WaitFor(10000, [&] { return d.Outcome().value("state", std::string{}) == "resolved"; }),
+    const auto verdict = [&] { return Str(Summary(d, "drop-1"), "verdict"); };
+    CHECK(verdict() == "pending" && d.Connect() && WaitFor(10000, [&] { return verdict() == "review"; }),
           "L3-drop: Отключить не загубив операції: після Подключить її долю з'ясовано");
-    std::set<std::string> keys;
-    for (const auto& item : before.items()) keys.insert(item.key());
-    return keys;
 }
 
 static void TestSsiAndDisconnect(GetClassObjectPtr create, DestroyObjectPtr destroy) {
-    const std::set<std::string> privatKeys = TestPrivatDisconnectAfterDrop(create, destroy);
-    // Сценарії не ділять ні емулятора, ні об'єкта; хвилину триває лише один.
-    std::thread gone([&] { TestSsiTerminalGone(create, destroy, privatKeys); });
-    std::thread offline([&] { TestSsiDisconnectWhileOffline(create, destroy); });
+    TestPrivatDisconnectAfterDrop(create, destroy);
+    // Сценарії не ділять ні емулятора, ні об'єкта; хвилину й довше тривають два.
+    std::thread gone([&] { TestSsiTerminalGone(create, destroy); });
+    std::thread offline([&] { TestSsiReconnectDuringOperation(create, destroy); });
     TestSsiFacade(create, destroy, 3004);
     TestSsiFacade(create, destroy, 4000);
     offline.join();

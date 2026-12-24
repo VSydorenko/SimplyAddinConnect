@@ -212,8 +212,7 @@ AcquiringReply AcquiringFacadeBase::RunPurchase(double amount) {
         if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
         // ⚠️ Оплату на іншу суму, хоч яким кодом її схвалено, БПО-фасад успіхом НЕ віддає: штатний БПО фактичну суму до
         // чека не доносить, і «успіх + фактична сума» дав би чек на Y при списаних X (docs/architecture/bpo-contract.md §4.3).
-        // Тому - автоскасування й 22/23/24. JSON-API (НачатьОплату) нічого не скасовує: він віддає ok:false,
-        // PARTIAL_APPROVED (docs/architecture/ecrprivatjson.md §6.8).
+        // Тому - автоскасування й 22/23/24.
         if (AcquiringChargedOtherAmount(env)) return CancelPartialApproval(env, amount);
         return env;
     }
@@ -424,7 +423,7 @@ std::string AcquiringFacadeBase::OperationSummary(const std::string& requestId) 
 void AcquiringFacadeBase::RefreshPending(AcquiringRecord& record) {
     if (record.judgement.verdict != AcquiringVerdict::Pending) return;
     try {
-        // Лише за поколінням: звичайний Inquire віддав би касі чужий незабраний результат і зняв би гейт.
+        // Лише за поколінням: знімок іншої операції касі не віддаємо, інакше її гейт відкрився б.
         const std::optional<AcquiringReply> reply = Driver().InquireOutcomeOf(record.generation);
         if (reply) {
             memory_.Observe(*reply);   // виняток адаптера покоління не має, і запис лишається pending
@@ -773,120 +772,17 @@ void AcquiringFacadeBase::RegisterAcquiringMethods() {
         }),
         std::vector<ParamSpec>{ ParamSpec{ u"DeviceID", u"ИДУстройства", false, {} } });
 
-    RegisterAsyncExtensions();
+    RegisterStandardMethods();
 
     REPORT_INFO("Реєстрація еквайрингових методів БПО-фасаду завершена");
 }
 
-// ==================== асинхронне розширення поверх БПО ====================
+// ==================== методи стандарту поза БПО ====================
 //
-// Штатний обробник БПО цих методів не знає й ніколи не покличе — він працює лише
-// синхронним контрактом. Їх бере РОЗШИРЕННЯ 1С із точки розширення РМК
-// (`МенеджерОборудованияРМККлиентПереопределяемый.НачатьВыполнениеОперацииНа-
-// ЭквайринговомТерминале`), взявши ТОЙ САМИЙ екземпляр через
-// `ПодключенноеУстройство.ОбъектДрайвера`.
-//
-// Чому саме тут, а не в адаптері протоколу: доступ до термінала МОНОПОЛЬНИЙ.
-// Обладнання вже підключене цим об'єктом, тож другий об'єкт до того самого
-// термінала не під'єднається. Один об'єкт — обидва режими.
-//
-// Навіщо взагалі: під час синхронного виклику драйвера клієнтський потік 1С мертвий
-// (зміряно зондом — див. bpo-contract.md §4), тож живий статус можливий лише коли
-// операцію веде розширення: старт → полінг стану й статусу → результат.
-void AcquiringFacadeBase::RegisterAsyncExtensions() {
-
-    AddFunction(u"StartPurchase", u"НачатьОплату",
-        Ret([this](VH amount) -> bool {
-            try {
-                TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
-                const std::string requestId = TakeRequestId();
-                if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
-                const std::optional<double> sum = VariantToNumber(amount);
-                if (!AcceptAmount(sum)) return false;
-                ClearError();
-                RequestIdGuard guard(Driver(), requestId, /*repeated*/false);
-                const bool started = Driver().StartPurchase(*sum);
-                if (started) guard.Release();
-                return started;
-            } catch (const std::exception& e) {
-                SetError(-1, e.what());
-                REPORT_ERROR(std::string("Помилка НачатьОплату: ") + e.what());
-                return false;
-            }
-        }),
-        // Обов'язковість НЕ на ParamSpec: порожній required-параметр ядро відбиває ще до хендлера
-        // (AddInNative::ValidateParams), і значення сеттера реквізитів дожило б до чужої команди.
-        std::vector<ParamSpec>{ ParamSpec{ u"Amount", u"Сумма", false, {} } });
-
-    AddFunction(u"StartRefund", u"НачатьВозврат",
-        Ret([this](VH amount, VH rrn) -> bool {
-            try {
-                const SetterRef fromSetter = TakeOriginalRef();
-                const std::string requestId = TakeRequestId();
-                if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
-                const std::optional<double> sum = VariantToNumber(amount);
-                if (!AcceptAmount(sum)) return false;
-                ClearError();
-                OriginalRef orig;
-                if (!ResolveOriginalRef(PaymentCommand::Kind::Refund, fromSetter,
-                                        OriginalRef{ VariantToString(rrn), {}, {} }, orig)) return false;
-                RequestIdGuard guard(Driver(), requestId, /*repeated*/false);
-                const bool started = Driver().StartRefund(*sum, orig);
-                if (started) guard.Release();
-                return started;
-            } catch (const std::exception& e) {
-                SetError(-1, e.what());
-                REPORT_ERROR(std::string("Помилка НачатьВозврат: ") + e.what());
-                return false;
-            }
-        }),
-        std::vector<ParamSpec>{ ParamSpec{ u"Amount", u"Сумма", false, {} },   // не required - як у НачатьОплату
-                                ParamSpec{ u"RRN", u"СсылочныйНомер", false, {} } });
-
-    // 0 Idle, 1 Running, 2 Interrupting, 3 Done, 4 Error
-    AddFunction(u"OperationState", u"СостояниеОперации",
-        Ret([this]() -> int { return Driver().OperationState(); }));
-
-    AddFunction(u"OperationResult", u"РезультатОперацииJSON",
-        Ret([this]() -> std::string {
-            AcquiringReply out;
-            if (!Driver().TryGetOperationResult(out)) return std::string("{}");
-            memory_.Observe(out);
-            return AcquiringOutwardEnvelope(out).ToJson().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-        }));
-
-    // Онлайн-статус термінала; числа - за протоколом драйвера, -1 - ще не було. Живий ЛИШЕ під час операції; читання дешеве
-    // (атомік), термінала не турбує — тож полінг розширенням безпечний.
-    AddFunction(u"LastStatus", u"СтатусТерминала",
-        Ret([this]() -> int { return Driver().LastStatus(); }));
-
-    AddProcedure(u"CancelOperation", u"ПрерватьОперацию",
-        MethFunction(std::function<void()>([this]() {
-            try { Driver().CancelOperation(); }
-            catch (const std::exception& e) {
-                REPORT_ERROR(std::string("Помилка ПрерватьОперацию: ") + e.what());
-            }
-        })));
-
-    // Доля перерваної операції. Читається у будь-якому стані зв'язку (драйвер із з'єднанням на запит
-    // при цьому робить коротку мережеву спробу з'ясування) - саме
-    // тому доступна одразу після Ложь від платіжного методу, коли потік 1С уже живий.
-    // ІНВАРІАНТ (ecrprivatjson.md §7.0): НЕ чіпає lastError - ні ClearError(), ні SetError(). 1С читає
-    // ПолучитьОшибку() і цей знімок у довільному порядку (integration-1c/ecr-privatjson.md §8); ClearError «за симетрією
-    // з сусідами» тихо дав би 0 замість 17. Перевіряється в ecr_native_host.
-    AddFunction(u"InquireLastOutcome", u"ИсходПоследнейОперацииJSON",
-        Ret([this]() -> std::string {
-            try {
-                const AcquiringReply reply = Driver().InquireLastOutcome();
-                memory_.Observe(reply);
-                return reply.ToJson()
-                           .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-            } catch (const std::exception& e) {
-                REPORT_ERROR(std::string("Помилка ИсходПоследнейОперацииJSON: ") + e.what());
-                return ResultEnvelope::Fail("EXCEPTION", e.what()).ToJson()
-                           .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-            }
-        }));
+// Штатний обробник БПО цих методів не знає: їх кличе РОЗШИРЕННЯ 1С навколо штатної платіжної команди, взявши ТОЙ САМИЙ
+// екземпляр через `ПодключенноеУстройство.ОбъектДрайвера`. Другий об'єкт до того самого термінала не під'єднався б:
+// доступ до нього МОНОПОЛЬНИЙ.
+void AcquiringFacadeBase::RegisterStandardMethods() {
 
     // Підсумок ОПЕРАЦІЇ за її ідентифікатором: вердикт, поля результату й операція, що зупинила команду на гейті
     // (спека стандарту §5.2.2). 1С читає його після кожної платіжної команди, зокрема після Истина. Параметр не

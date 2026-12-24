@@ -85,7 +85,7 @@ protected:
     int LastErrorCode() const { return lastErrorCode_; }
     const std::string& LastErrorText() const { return lastErrorDesc_; }
     /// Поточний lastError рядком JSON {code, name, source, deviceCode, description} (+ машинні
-    /// поля 22/23/24). lastError НЕ чіпає - той самий інваріант, що в ИсходПоследнейОперацииJSON.
+    /// поля 22/23/24). lastError НЕ чіпає.
     std::string LastErrorJson() const;
     /// Хвіст методу: ставить lastError із конверта і повертає значення для 1С.
     bool MapEnvToBool(const ResultEnvelope& env);

@@ -12,8 +12,8 @@
 /// методів додає ревізійний шар (AcquiringBpo3004 / AcquiringBpo4000).
 ///
 /// Тут: методи можливостей (ПараметрыТерминала для ru, ПечатьКвитанцийНаТерминале
-/// для ua), ИтогиДняПоКартам, АварийнаяОтменаОперации, асинхронне розширення
-/// і логіка VoidAsRefund.
+/// для ua), ИтогиДняПоКартам, АварийнаяОтменаОперации, методи стандарту
+/// для розширення 1С і логіка VoidAsRefund.
 class AcquiringFacadeBase : public BpoFacadeBase {
 public:
     ~AcquiringFacadeBase() override;
@@ -65,20 +65,17 @@ protected:
 
     /// ИдентификаторЗапроса живе одну команду (ADR-0007). До драйвера він потрапляє безпосередньо перед нею, а
     /// гасить його КОЖЕН вихід, і тоді, коли драйвер його не забрав, - інакше він прилип би до чужої команди.
-    /// Асинхронний метод після успішного старту кличе Release: драйвер забрав ідентифікатор на вході,
-    /// у потоці викликача.
     class RequestIdGuard {
     public:
-        RequestIdGuard(IAcquiringDriver& driver, const std::string& id, bool repeated) : driver_(&driver) {
+        RequestIdGuard(IAcquiringDriver& driver, const std::string& id, bool repeated) : driver_(driver) {
             driver.SetRequestId(id, repeated);
         }
-        ~RequestIdGuard() { if (driver_) driver_->SetRequestId(std::string(), false); }
+        ~RequestIdGuard() { driver_.SetRequestId(std::string(), false); }
         RequestIdGuard(const RequestIdGuard&) = delete;
         RequestIdGuard& operator=(const RequestIdGuard&) = delete;
-        void Release() { driver_ = nullptr; }
 
     private:
-        IAcquiringDriver* driver_;
+        IAcquiringDriver& driver_;
     };
 
     // ---- значення сеттерів для однієї команди (ADR-0007, ADR-0017) ----
@@ -93,7 +90,7 @@ protected:
     /// чужої команди й скасували б не ту операцію.
     SetterRef TakeOriginalRef();
     std::string TakeRequestId();
-    /// ЄДИНА точка, де повернення й скасування, синхронні й асинхронні, дізнаються вихідну операцію. Зводить посилання,
+    /// ЄДИНА точка, де повернення й скасування дізнаються вихідну операцію. Зводить посилання,
     /// ключі сеттера й параметри команди: порожнє поле береться з іншого джерела, рядок із самих пробілів - порожній.
     /// false і BAD_INPUT у lastError: непорожні різні (каса не знає, на яку операцію посилається) або посилання
     /// непридатне (спека стандарту §5.3.3).
@@ -116,11 +113,12 @@ protected:
     bool RunAction(const std::string& name) override;
 
 private:
-    void RegisterAsyncExtensions();
+    /// Методи стандарту поза БПО: ідентифікатор запиту, реквізити вихідної операції, підсумок.
+    void RegisterStandardMethods();
     /// Відмови до драйвера й сама команда. Запису в пам'яті не чіпає.
     AcquiringReply ConductPayment(const PaymentCommand& command, const SetterRef& fromSetter,
                                   const std::string& requestId, bool repeated);
-    /// Сума без частки копійки; інакше false і BAD_INPUT у lastError. ЄДИНА перевірка для синхронних і асинхронних команд.
+    /// Сума без частки копійки; інакше false і BAD_INPUT у lastError. ЄДИНА перевірка для всіх команд.
     bool AcceptAmount(const std::optional<double>& amount);
     /// Реквізити з посилання; порожнє посилання - порожні. Непорожній рядок - текст відмови касиру, без вмісту посилання.
     std::string ReadReference(PaymentCommand::Kind kind, const SetterRef& fromSetter, OriginalRef& out) const;
@@ -142,7 +140,7 @@ private:
     /// openFailed = true - тимчасовий драйвер не відкрився, повернуто конверт Open.
     ResultEnvelope RunOnTarget(const std::function<ResultEnvelope(IAcquiringDriver&)>& op,
                                bool& openFailed);
-    /// Автоскасування синхронної оплати, проведеної на іншу суму (docs/architecture/bpo-contract.md §4.3):
+    /// Автоскасування оплати, проведеної на іншу суму (docs/architecture/bpo-contract.md §4.3):
     /// одна спроба CancelByReceipt, результат - конверт 22/23/24 з машинними полями й вердикт ОПЛАТИ. generation
     /// відповіді, коли він є, - знімка скасування.
     AcquiringReply CancelPartialApproval(const AcquiringReply& payment, double amount);

@@ -11,7 +11,7 @@ struct ResultEnvelope {
     std::string deviceCode;    ///< сирий код пристрою як прийшов ("0005", "1001"); порожній, коли результат дала компонента
     std::string source;        ///< звідки результат: "bank" / "terminal" / "component"; Ok()/Fail() ставлять "component"
 
-    /// Серіалізація для 1С (РезультатОперацииJSON): {ok, code, description, payload, deviceCode, source}.
+    /// Конверт одним об'єктом: {ok, code, description, payload, deviceCode, source}.
     nlohmann::json ToJson() const;
 
     static ResultEnvelope Ok(nlohmann::json payload = nlohmann::json::object()) {
