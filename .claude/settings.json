@@ -44,8 +44,10 @@
     "ask": [
       "Bash(git push:*)",
       "PowerShell(git push:*)",
-      "Bash(gh release:*)",
-      "PowerShell(gh release:*)"
+      "Bash(gh release delete:*)",
+      "Bash(gh release delete-asset:*)",
+      "PowerShell(gh release delete:*)",
+      "PowerShell(gh release delete-asset:*)"
     ],
     "deny": [
       "Bash(gitsync:*)",
