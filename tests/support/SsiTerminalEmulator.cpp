@@ -93,7 +93,7 @@ Json NewLine() {
 }
 
 // Чек торговця з результату операції (форма елементів - за еталоном прогону, §5.0.8).
-std::string Receipt(const Json& p) {
+std::string Receipt(const Json& p, const std::string& serial) {
     const std::string op = Field(p, "originalTrnName");
     const bool approved = Field(p, "responseCode") == "00";
     Json items = Json::array();
@@ -121,7 +121,7 @@ std::string Receipt(const Json& p) {
         items.push_back(NewLine());
         return items.dump();
     };
-    if (timeout) return version("S/N SN00000001||Версія: 2.2.00.086");
+    if (timeout) return version(("S/N " + serial + "||Версія: 2.2.00.086").c_str());
     if (!Field(p, "authCode").empty())
         items.push_back(TextItem("Код авторизації:||" + Field(p, "authCode"), "string:approval_code,approvalCode"));
     items.push_back(TextItem("Номер чеку:||" + Field(p, "invoiceNum"), "string:invoice_no,invoiceNumber"));
@@ -131,7 +131,7 @@ std::string Receipt(const Json& p) {
                              "transactionResultString", "center"));
     items.push_back(NewLine());
     items.push_back(TextItem("Чек торговця", "receiptType", "center"));
-    return version("S/N SN00000001||Версія 2.2.00.086");
+    return version(("S/N " + serial + "||Версія 2.2.00.086").c_str());
 }
 
 struct Result {
@@ -202,13 +202,29 @@ struct SsiTerminalEmulator::Impl {
     std::set<std::string> voided;              // номери чеків уже скасованих оплат
     std::vector<Json> batch;                   // рядки звіту
     Json report;                               // останній сформований звіт
-    int invoice = 101;
+    std::optional<std::string> terminal;       // заданий номер термінала; без нього - значення, як були
+    int invoiceStart = 101;                    // лічильник чека перед першою операцією
+    long long rrnBase = 900000000000LL;        // RRN = база + sequence
+    int invoice = invoiceStart;
     int sequence = 0;
     int batchNumber = 1;
     std::map<std::string, int> counts;
     std::vector<Json> received;
 
     void Log(const std::string& line) { if (log) log(line); }
+
+    // Заданий номер: перший мерчант - він сам, далі "-2", "-3"... (дефіса в номері немає, тож збігів не буває).
+    std::string MerchantTerminal(size_t index) const {
+        if (!terminal) return "TERM" + Digits(index + 1, 4);
+        return index == 0 ? *terminal : *terminal + "-" + std::to_string(index + 1);
+    }
+    // Номер у записі операції. Без заданого - TERM0001 для будь-якого мерчанта, хоч перелік другому дає TERM0002.
+    std::string RecordTerminal(const std::string& merchant) const {
+        if (!terminal) return "TERM0001";
+        const auto it = std::find(merchants.begin(), merchants.end(), merchant);
+        return MerchantTerminal(it == merchants.end() ? 0 : it - merchants.begin());
+    }
+    std::string Serial() const { return terminal ? *terminal : "SN00000001"; }
 
     void SetStatus(const std::string& value) {
         if (status == value) return;
@@ -252,7 +268,7 @@ struct SsiTerminalEmulator::Impl {
         p["cardHolderName"] = pan == kPan2 ? " " : "";      // друга картка живого прогону віддає пробіл
         p["originalTrnName"] = operation;
         p["bankName"] = kBank;
-        p["terminalId"] = "TERM0001";
+        p["terminalId"] = RecordTerminal(merchant);
         if (operation == "Void") p["mcc"] = "";
         p["invoiceNum"] = Digits(invoice, 6);
         p["transactionResult"] = transactionResult;
@@ -321,7 +337,7 @@ struct SsiTerminalEmulator::Impl {
             r.error = true;
             r.code = code;
             r.params = Record(shape, op.method, result, responseCode, amount, "", "", uid, merchant, pan, details);
-            lastReceipt = shape == Shape::Bank ? Receipt(r.params) : std::string();
+            lastReceipt = shape == Shape::Bank ? Receipt(r.params, Serial()) : std::string();
             last = r;
         };
 
@@ -341,7 +357,7 @@ struct SsiTerminalEmulator::Impl {
         ++invoice;
         ++sequence;
         std::string authCode = "A" + Digits(sequence, 5);
-        std::string rrn = Digits(900000000000LL + sequence, 12);
+        std::string rrn = Digits(rrnBase + sequence, 12);
         std::string responseCode = "00";
         if (op.method == "Void") {
             authCode.clear();
@@ -357,7 +373,7 @@ struct SsiTerminalEmulator::Impl {
                           uid, merchant, pan, "");
         if (op.outcome == Outcome::ErrorButApproved) { r.error = true; r.code = "E21"; }
         last = r;
-        lastReceipt = Receipt(r.params);
+        lastReceipt = Receipt(r.params, Serial());
         if (!r.error && responseCode == "00") {
             if (op.method == "Void") voided.insert(Field(q, "invoiceNum"));
             AddSuccess(r);
@@ -477,7 +493,7 @@ struct SsiTerminalEmulator::Impl {
     }
 
     // Склад ПЗ: імена й версії - як на живому терміналі, чужі програми й час установлення вигадані.
-    static Json TerminalInfo() {
+    static Json TerminalInfo(const std::string& serial) {
         constexpr long long installed = 1700000000000LL;
         const auto app = [](const char* name, const char* package, int code, const char* version, long long time) {
             return Json{ { "firstInstallTime", time }, { "lastUpdateTime", time }, { "name", name }, { "packageName", package },
@@ -490,7 +506,7 @@ struct SsiTerminalEmulator::Impl {
         return Json{ { "terminalModel", "Verifone X990 Pro+" },
             { "serviceApps", Json::array({ app("MiniVFSystemService", "com.vfi.smartpos.system_service", 1000500, "1.3.0", installed),
                                            app("MiniVFService", "com.vfi.smartpos.deviceservice", 2030302, "2.3.3.2", installed) }) },
-            { "rom", part("ROM", "1A.1.10(202604291002 INTL)") }, { "terminalSerialNumber", "SN00000001" },
+            { "rom", part("ROM", "1A.1.10(202604291002 INTL)") }, { "terminalSerialNumber", serial },
             { "thirdPartyApps", Json::array({ app("Тест-1", "test.app.1", 101, "1.0.0-emulator1", installed),
                                               app("Тестова програма2", "test.emulator.app.two.2", 102, "1.0.2", installed) }) },
             { "securityDriver", part("ServiceVer", "V1.0.6.20231019 (H554-I-B-1A.0.2(202512300000) H554-I-P-1A.0.23(202604240100))") },
@@ -525,13 +541,13 @@ struct SsiTerminalEmulator::Impl {
             return r;
         }
         if (method == "GetTerminalInfo")
-            return Ok(method, TerminalInfo());
+            return Ok(method, TerminalInfo(Serial()));
         if (method == "GetMerchantList")
             return Ok(method, { { "merchantCount", merchants.size() }, { "merchantList", merchants } });
         if (method == "GetMerchantListDetailed") {
             Json list = Json::array();
             for (size_t i = 0; i < merchants.size(); ++i)
-                list.push_back({ { "merchantId", merchants[i] }, { "terminalId", terminalNamed ? "TERM" + Digits(i + 1, 4) : std::string() },
+                list.push_back({ { "merchantId", merchants[i] }, { "terminalId", terminalNamed ? MerchantTerminal(i) : std::string() },
                                  { "merchantName", "Тестовий мерчант" } });
             return Ok(method, { { "merchantCount", merchants.size() }, { "merchantList", list } });
         }
@@ -728,6 +744,11 @@ void SsiTerminalEmulator::SetStepMs(int cardMs, int bankMs) { SSI_LOCK; impl_->c
 void SsiTerminalEmulator::SetMerchants(std::vector<std::string> ids) { SSI_LOCK; impl_->merchants = std::move(ids); }
 void SsiTerminalEmulator::SetTerminalNamed(bool on) { SSI_LOCK; impl_->terminalNamed = on; }
 void SsiTerminalEmulator::SetRrnNamed(bool on) { SSI_LOCK; impl_->rrnNamed = on; }
+void SsiTerminalEmulator::SetTerminalId(std::string id) { SSI_LOCK; impl_->terminal = std::move(id); }
+void SsiTerminalEmulator::SetFirstInvoice(int number) {
+    SSI_LOCK; impl_->invoiceStart = impl_->invoice = number - 1;
+}
+void SsiTerminalEmulator::SetFirstRrn(long long number) { SSI_LOCK; impl_->rrnBase = number - 1; }
 void SsiTerminalEmulator::RejectNext(const std::string& method, const std::string& errorCode) {
     SSI_LOCK; impl_->faults.reject[method] = errorCode;
 }
@@ -767,11 +788,11 @@ void SsiTerminalEmulator::ForeignOperation() {
     Result r;
     r.present = true;
     r.params = impl_->Record(Impl::Shape::Success, "Purchase", "APPROVED_ONLINE", "00", "500",
-                             "A" + Digits(impl_->sequence, 5), Digits(900000000000LL + impl_->sequence, 12),
+                             "A" + Digits(impl_->sequence, 5), Digits(impl_->rrnBase + impl_->sequence, 12),
                              "foreign-" + Digits(impl_->sequence, 6), impl_->merchants.empty() ? "" : impl_->merchants[0],
                              kPan, "");
     impl_->last = r;
-    impl_->lastReceipt = Receipt(r.params);
+    impl_->lastReceipt = Receipt(r.params, impl_->Serial());
     impl_->AddSuccess(r);
 }
 
@@ -798,7 +819,7 @@ void SsiTerminalEmulator::Reset() {
     impl_->voided.clear();
     impl_->batch.clear();
     impl_->report = Json();
-    impl_->invoice = 101;
+    impl_->invoice = impl_->invoiceStart;
 }
 
 std::string SsiTerminalEmulator::Status() const { SSI_LOCK; impl_->Tick(); return impl_->status; }

@@ -31,6 +31,11 @@ public:
     void SetMerchants(std::vector<std::string> ids);
     void SetTerminalNamed(bool on);                   // (spec) false: перелік мерчантів без terminalId
     void SetRrnNamed(bool on);                        // (spec) false: запис результату без RRN
+    /// Ототожнення термінала, щоб два емулятори розрізнялись; ставити до першої операції. id - латинські літери
+    /// й цифри: стає terminalId першого мерчанта (далі id-2, id-3...), серійним номером і S/N чека.
+    void SetTerminalId(std::string id);
+    void SetFirstInvoice(int number);                 // номер чека першої операції, далі +1; Reset вертає до нього
+    void SetFirstRrn(long long number);               // RRN першої операції, далі +1; Reset лік не скидає
     void RejectNext(const std::string& method, const std::string& errorCode);   // відмова при прийнятті
     void DropAfter(const std::string& method, bool beforeReply);  // раз: закрити з'єднання, отримавши method; команду ВИКОНАТИ
     void LoseNext(const std::string& method);         // раз: закрити з'єднання, команду НЕ виконати
