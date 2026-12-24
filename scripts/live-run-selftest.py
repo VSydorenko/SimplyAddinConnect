@@ -214,11 +214,14 @@ def run_of_play(tmp):
          1, "C11 / rx GetLastResult / errorCode")
 
     from live_run import core, rules_ssi
-    rows = [{"originalTrnName": "Purchase", "transAmount": "5566"}, {"originalTrnName": "Void", "transAmount": "5566"}]
-    a = core.Anonymizer(rules_ssi.PROTOCOL)
-    out = a.clean({"transactions": rows, "totalSaleAmount": "5566", "totalVoidAmount": "7788", "totalSaleCount": "1"}, "params")
-    check("підсумок лишається, лише коли дорівнює сумі рядків", out["totalSaleAmount"] == "5566" and out["totalSaleCount"] == "1"
-          and out["totalVoidAmount"] == {"~": "str"} and any("totalVoidAmount" in k for k in a.warnings), str(out))
+    def report(amounts, **totals):
+        a = core.Anonymizer(rules_ssi.PROTOCOL)
+        return a, a.clean(dict({"transactions": [{"originalTrnName": "Purchase", "transAmount": x} for x in amounts]}, **totals), "params")
+    a, out = report(["100", "100"], totalSaleAmount="200", totalSaleCount="2", totalVoidAmount="7788")
+    check("підсумок лишається, коли дорівнює сумі рядків", out["totalSaleAmount"] == "200" and out["totalSaleCount"] == "2" and out["totalVoidAmount"] == {"~": "str"}
+          and any("totalVoidAmount" in k for k in a.warnings), str(out))
+    a, out = report(["100", "458790"], totalSaleAmount="458890", totalSaleCount="2")
+    check("чужа сума в рядку: підсумок сховано", out["totalSaleAmount"] == {"~": "str"} and "458790" not in str(out) and not a.known, str(out))
 
 
 def wrapped_name():

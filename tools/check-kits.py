@@ -236,6 +236,43 @@ CUTS = {"track2": '"track2":"%s=2609 %s/1188' % (CUT_PAN, CUT_NAME), "pan": '"pa
         "чек": r'"receipt":"{\"x\":\"%s %s %s' % (CUT_PAN[:4], CUT_PAN[4:8], CUT_PAN[8:11])}
 
 
+# Кадри, з яких на диск не сміє потрапити нічого з MASK_BAD: (назва, текст, чи це цілий правильний JSON).
+MASK_BAD = r"IVAN|TESTE|VANYA|78763|2812|87636"
+MASKS = (
+    ("цілий кадр", '{"params":{"pan":"%s","track2":"%s=2812","cardHolderName":"%s"}}' % (CUT_PAN, CUT_PAN, CUT_NAME), True),
+    ("номер без лапок", '{"params":{"pan":%s,"x":1}}' % CUT_PAN, True),
+    ("ім'я рядком чека", r'{"params":{"receipt":"[{\"type\":\"TextItem\",\"text\":\"%s\",\"infoType\":\"cardHolderName\",\"data\":\"%s\"}]"}}' % (CUT_NAME, CUT_NAME), True),
+    ("ім'я в чеку, відоме з кадру", '{"params":{"cardHolderName":"%s","receipt":"<p>ivan testenko</p>"}}' % CUT_NAME, True),
+    ("обрив у рядку чека", r'{"params":{"receipt":"[{\"type\":\"TextItem\",\"text\":\"IVAN TESTE', False),
+    ("обрив після зворотної риски", r'{"params":{"receipt":"PAN 453957876362\\'[:-1], False),
+    ("хвіст імені", 'N TESTENKO","pan":"453957******1486"}}', False),
+    ("хвіст назви поля", 'Name":"%s","x":"1"}}' % CUT_NAME, False),
+    ("хвіст номера", '78763621486=2812","x":"1"}}', False),
+    ("зайві лапки в імені", '{"params":{"cardHolderName":"IVAN "VANYA" TESTENKO","x":"1"}}', False))
+
+
+def masks(kit, tmp):
+    """Самі функції маски з комплекту, без термінала."""
+    text = (HERE / ("%s-field-test" % kit) / ("%s-test.ps1" % kit)).read_text(encoding="utf-8-sig")
+    body = text[text.index("# ---- Захист даних картки"):text.index("# ---- Кадр")]
+    d = pathlib.Path(tmp) / "masks"; d.mkdir()
+    (d / "in.json").write_text(json.dumps([{"s": s, "clean": c} for _, s, c in MASKS], ensure_ascii=False), encoding="utf-8")
+    (d / "m.ps1").write_text("""$ErrorActionPreference = 'Stop'; $script:exposed = @{}; $script:maskHits = @()
+%s
+$all = [IO.File]::ReadAllText("$PSScriptRoot\\in.json") | ConvertFrom-Json
+[IO.File]::WriteAllText("$PSScriptRoot\\out.txt", (@($all | ForEach-Object { Hide-Card $_.s $_.clean }) -join "`n"))
+""" % body, encoding="utf-8-sig")
+    p = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(d / "m.ps1")], capture_output=True)
+    out = (d / "out.txt").read_text(encoding="utf-8").split("\n") if (d / "out.txt").exists() else []
+    check("маску виконано", p.returncode == 0 and len(out) == len(MASKS), p.stderr.decode("utf-8", "replace"))
+    for (name, src, clean), got in zip(MASKS, out):
+        valid = True
+        if clean:
+            try: json.loads(got)
+            except ValueError: valid = False
+        check("маска, %s" % name, valid and got != src and not re.search(MASK_BAD, got, re.I), got)
+
+
 def cut_frames(kit, tmp):
     """Термінал-заглушка обриває відповідь посеред значення: на диску лишається кадр, але не дані картки."""
     ask, case = {"privat": ("GetReceiptInfo", "A4"), "ssi": ("GetLastResult", "A5")}[kit]
@@ -314,8 +351,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         if "--keep" in sys.argv: tmp = tempfile.mkdtemp(); print("Запис прогону:", tmp, flush=True)
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            broken = pool.submit(cut_frames, kit, tmp)
-            list(pool.map(lambda part: run_part(part, kit, exe, tmp), PARTS[kit])); broken.result()
+            broken = [pool.submit(f, kit, tmp) for f in (cut_frames, masks)]
+            list(pool.map(lambda part: run_part(part, kit, exe, tmp), PARTS[kit]))
+            for x in broken: x.result()
         against_terminal(kit, tmp)
     print("ЗБОЇВ:", fails)
     sys.exit(bool(fails))

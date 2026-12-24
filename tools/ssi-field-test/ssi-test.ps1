@@ -70,17 +70,40 @@ function Hide-Value([string]$k, [string]$v, [bool]$cut) {
         '^(cardholderName|firstName|familyName|parValue|pinBlock|otpCode)$' { $n = $v -replace '[^\s/*]', 'A'; break }
         '^expir(y|e)Date$' { $n = $v -replace '\d', '0'; break }
         '^(merchantId|terminalId|rrn|transactionUid|bankProfileId|invoiceNum)$' { break }
-        default { $n = Hide-CardRuns $v; if ($cut) { $n = [regex]::Replace($n, '\d[\d -]*$', { param($m) $m.Value -replace '\d', '0' }) } }
+        default {
+            $n = Hide-CardRuns (Hide-Names $v $cut)
+            if ($cut) { $n = [regex]::Replace($n, '\d[\d -]*\\?$', { param($m) $m.Value -replace '\d', '0' }) }
+        }
     }
     if ($n -cne $v) { $script:maskHits += $k }
     if ($k -match '^(track\d?|pan)$' -and $v -match '\d{12,}') { $script:exposed[$k] = $true }
     return $n
 }
+function Hide-All([string]$v) { $v -replace '\d', '0' -replace '[^\W\d_]', 'A' }
+# Ім'я власника всередині іншого поля (чек): відоме з cardHolderName того ж кадру або з рядка чека, що так і зветься.
+function Hide-Names([string]$v, [bool]$cut) {
+    $text = '(\\"(?:text|data)\\"\s*:\s*\\")((?:(?!\\").)*)'
+    $hide = { param($m) $m.Groups[1].Value + (Hide-All $m.Groups[2].Value) }
+    $v = [regex]::Replace($v, '\{[^{}]*cardHolderName[^{}]*', { param($m) [regex]::Replace($m.Value, $text, $hide) }, 'IgnoreCase')
+    if ($cut) { $v = [regex]::Replace($v, '\{(?![^{}]*infoType)[^{}]*\z', { param($m) [regex]::Replace($m.Value, $text, $hide) }) }     # назви рядка ще не видно
+    foreach ($w in $script:cardNames) { $v = [regex]::Replace($v, [regex]::Escape($w), { param($m) 'A' * $m.Length }, 'IgnoreCase') }
+    return $v
+}
 function Hide-Card([string]$s, [bool]$clean) {
     $script:maskHits = @(); $pair = '"([A-Za-z0-9_]+)"(\s*:\s*)"((?:[^"\\]|\\.)*'
+    $script:cardNames = @([regex]::Matches($s, '"cardHolderName"\s*:\s*"([^"]*)', 'IgnoreCase') | ForEach-Object { $_.Groups[1].Value -split '[\s/\\*]+' } | Where-Object { $_.Length -gt 1 } | Select-Object -Unique)
+    if (-not $clean) {
+        # Текст не з початку JSON - хвіст чужого значення: ховаємо до першої лапки, а якщо то був кінець назви поля, то й саме значення.
+        if ($s -notmatch '^[^"{]{0,16}\{') { $s = [regex]::Replace($s, '^(?:[^"\\]|\\.)*(?:"\s*:\s*"(?:[^"\\]|\\.)*)?', { param($m) Hide-All $m.Value }) }
+        # Зайві лапки в імені чи track: значення тягнеться до наступного поля.
+        $s = [regex]::Replace($s, '("(?:cardHolderName|firstName|familyName|track\d?)"\s*:\s*")(.*?)(?=",\s*"[A-Za-z0-9_]+"\s*:|"\s*\}|\z)', { param($m) $m.Groups[1].Value + (Hide-All $m.Groups[2].Value) }, 'IgnoreCase, Singleline')
+    }
     $r = [regex]::Replace($s, "$pair)`"", [System.Text.RegularExpressions.MatchEvaluator] {
             param($m) '"' + $m.Groups[1].Value + '"' + $m.Groups[2].Value + '"' + (Hide-Value $m.Groups[1].Value $m.Groups[3].Value $false) + '"'
         })
+    # Номер числом, без лапок: лишаємо перші 6 цифр.
+    $r = [regex]::Replace($r, '("(?:pan|track\d?)"\s*:\s*\d{1,6})(\d+)', { param($m) $script:maskHits += 'pan'; $m.Groups[1].Value + ('0' * $m.Groups[2].Length) }, 'IgnoreCase')
+    $r = [regex]::Replace($r, ':\s*\d{15,19}(?!\d)', { param($m) Hide-CardRuns $m.Value })
     if ($clean) { return $r }
     # Обірваний кадр: останнє значення без закритих лапок.
     $r = [regex]::Replace($r, "$pair\\?)\z", [System.Text.RegularExpressions.MatchEvaluator] {

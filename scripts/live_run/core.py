@@ -343,11 +343,14 @@ class Anonymizer:
         return self.value(UNKNOWN, o, parent)
 
     def _derived(self, o, r):
-        """Підсумок, що дорівнює сумі рядків журналу того самого звіту, нового не каже: рядки вже в еталоні. Інший лишається схованим."""
-        for k, v in self.p.derived(o).items():
+        """Підсумок, що дорівнює сумі рядків журналу того самого звіту, нового не каже, якщо самі рядки лишились як є.
+        Хоч одну суму рядка замінено - підсумок видав би її відніманням, тож лишається схованим."""
+        totals = self.p.derived(o)
+        whole = totals == self.p.derived(r)
+        for k, v in totals.items():
             if not isinstance(r.get(k), dict): continue
-            if o[k] == v: r[k] = v; self.known.add(norm(v))
-            else: self._warn("підсумок, що не дорівнює сумі рядків,", k)
+            if whole and o[k] == v: r[k] = v; self.known.add(norm(v))
+            else: self._warn("підсумок, що не випливає з рядків,", k)
 
     def value(self, rule, v, key):
         """Значення за правилом. Піддерево sealed ховається цілком: чужі програми на терміналі - справа клієнта."""
