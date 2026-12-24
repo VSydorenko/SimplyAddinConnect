@@ -218,7 +218,7 @@ AcquiringReply AcquiringFacadeBase::RunRefund(double amount, const OriginalRef& 
         if (ChargedOtherAmount(env)) {
             const std::string text = "Повернено "
                 + AcquiringAmountsText(env.judgement, AcquiringPrintable(ActualAmount(env)))
-                + " (чек " + PayloadStr(env, "invoiceNumber") + "), розберіть вручну";
+                + " (чек " + PayloadStr(env, "invoiceNumber") + "), розберіть вручну, НЕ повторюйте повернення";
             REPORT_ERROR(text);
             return Composed(env, PartialEnvelope("PARTIAL_NOT_REVERSED", text, env, amount, std::string()));
         }

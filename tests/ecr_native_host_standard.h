@@ -241,8 +241,8 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         { "0010, суму не розібрано", BpoDevice::Pay, "0010", "3000", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
           "на нерозпізнану суму («3000») замість 100.50", "OK" },
         { "скасування відхилено", BpoDevice::Pay, "0000", "60.00", declined, 23, "review", "sale", "на 60.00 замість 100.50", "BANK_DECLINED" },
-        { "повернення на іншу суму", BpoDevice::Refund, "0000", "200.00", declined, 23, "review", "refund", "Повернено 200.00 замість 100.50", nullptr },
-        { "скасування поверненням на іншу суму", BpoDevice::Void, "0000", "60.00", declined, 23, "review", "void", "Повернено 60.00 замість 100.50", nullptr },
+        { "повернення на іншу суму", BpoDevice::Refund, "0000", "200.00", declined, 23, "review", "refund", "Повернено 200.00 замість 100.50 (чек 94), розберіть вручну, НЕ повторюйте повернення", nullptr },
+        { "скасування поверненням на іншу суму", BpoDevice::Void, "0000", "60.00", declined, 23, "review", "void", "Повернено 60.00 замість 100.50 (чек 94), розберіть вручну, НЕ повторюйте повернення", nullptr },
         { "скасування поверненням", BpoDevice::Void, "0000", "100.50", declined, 0, "approved", "void", "", nullptr },
     };
     int n = 0;
