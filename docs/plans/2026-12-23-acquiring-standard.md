@@ -121,8 +121,10 @@ Issue: #118 · Рівень: ризиковий (гроші, контракт і
 | 8b, `TestPrivatOneEntry`, оплата `5000` | 22 і `rejected` (було 23 і `review`); інваріант 2 тримає рядок «успіх без вердикту» в `TestPaymentEntryVerdicts` | те саме |
 | 8b, `TestPrivatOtherAmount`, «0010, суму не розібрано» | зразок `1.000` замість `3000` | те саме |
 | 8b, `TestPrivatSummary`, OUT `СуммаОперации` | зразок `100,50` замість `10050` | те саме |
+| 8c, `ecr_privatjson_selftest`, еталони транскрипту: події `result` повернення 50.00 без суми у відповіді й оплати `0010` | `ok:false`, `PARTIAL_APPROVED` з текстом (було `ok:true`) | §5.2.4 |
+| 7, `ecr_privatjson_selftest`, `HasResultFields` | у `reference` лише RRN; код авторизації, номер чека й термінал порожні | §5.3.2, Р-118-23 |
 
-Літерал `ECR-1` є лише в `OpenDevice` і в документах; тести беруть значення з `Подключить` (`git grep "ECR-1"`).
+Літерал `ECR-1` є лише в `IAcquiringDriver::DeviceIdentity` і в документах; тести беруть значення з `Подключить` (`git grep "ECR-1"`).
 
 ## Інваріанти грошей
 
