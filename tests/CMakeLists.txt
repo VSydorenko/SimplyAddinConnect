@@ -255,7 +255,7 @@ endif()
 # викликає компоненту через IComponentBase (Подключить/Оплата). Термінал —
 # in-process TerminalEmulator. Не залежить від UAPKI — тому ДО гейта нижче.
 # ---------------------------------------------------------------------------
-add_executable(ecr_native_host ecr_native_host.cpp ecr_native_host_ssi.h support/TerminalEmulator.cpp
+add_executable(ecr_native_host ecr_native_host.cpp ecr_native_host_ssi.h ecr_native_host_standard.h support/TerminalEmulator.cpp
     support/SsiTerminalEmulator.cpp support/TestTcpServer.cpp)
 set_target_properties(ecr_native_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     OUTPUT_NAME "ecr_native_host${_TEST_ARCH_SUFFIX}")

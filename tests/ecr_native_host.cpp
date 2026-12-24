@@ -403,8 +403,9 @@ static void TestAsyncResultVisibility(GetClassObjectPtr getClass, DestroyObjectP
 }
 
 #include "ecr_native_host_ssi.h"
+#include "ecr_native_host_standard.h"
 
-int main() {
+int main(int argc, char** argv) {
     // 1) Емулятор термінала в цьому процесі.
     TerminalEmulator emu;
     emu.OnRequest("PingDevice", [](const json&) {
@@ -469,6 +470,12 @@ int main() {
     auto pDestroyObject  = (DestroyObjectPtr)GetProcAddress(h, "DestroyObject");
     CHECK(pGetClassObject != nullptr && pDestroyObject != nullptr, "L3: експорти GetClassObject/DestroyObject знайдено");
     if (!pGetClassObject || !pDestroyObject) { std::printf("\nFAILED\n"); return 1; }
+
+    if (argc > 1 && std::string(argv[1]) == "--standard") {   // лише стандарт стику
+        TestStandard(pGetClassObject, pDestroyObject);
+        std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed.load());
+        return g_failed ? 1 : 0;
+    }
 
     IComponentBase* comp = nullptr; // GetClassObject вимагає *pIntf == nullptr
     pGetClassObject(L"ECRPrivatJSON", &comp);
@@ -659,7 +666,7 @@ int main() {
                 tVariant p[7];
                 for (auto& v : p) tVarInit(&v);
                 setInStr(p[0], u8to16(deviceId));
-                p[2].vt = VTYPE_R8; p[2].dblVal = 1.00;
+                p[2].vt = VTYPE_R8; p[2].dblVal = 100.50;
                 tVariant pret; tVarInit(&pret);
                 bpo->CallAsFunc(idxPayCheck, &pret, p, 7);
                 CHECK(pret.vt == VTYPE_BOOL && pret.bVal,
@@ -711,7 +718,7 @@ int main() {
                 tVariant p[7];
                 for (auto& v : p) tVarInit(&v);
                 setInStr(p[0], u8to16(deviceId));
-                p[2].vt = VTYPE_R8; p[2].dblVal = 1.00;
+                p[2].vt = VTYPE_R8; p[2].dblVal = 100.50;
                 tVariant pret; tVarInit(&pret);
                 bpo->CallAsFunc(idxPayCheck, &pret, p, 7);
                 CHECK(pret.vt == VTYPE_BOOL && pret.bVal,
@@ -1582,7 +1589,11 @@ int main() {
     TestOriginalRef(pGetClassObject, pDestroyObject, emu, 4000);
     TestAsyncResultVisibility(pGetClassObject, pDestroyObject, emu, /*direct=*/true);
     TestAsyncResultVisibility(pGetClassObject, pDestroyObject, emu, /*direct=*/false);
-    TestSsiAndDisconnect(pGetClassObject, pDestroyObject);
+    {
+        std::thread standard([&] { TestStandard(pGetClassObject, pDestroyObject); });   // свої емулятори й об'єкти
+        TestSsiAndDisconnect(pGetClassObject, pDestroyObject);
+        standard.join();
+    }
 
     // 9) Прибирання: знищити об'єкт компоненти й вивантажити DLL.
     pDestroyObject(&comp);

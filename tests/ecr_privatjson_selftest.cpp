@@ -1642,6 +1642,8 @@ struct FakeAcquiringState {
     int voidCalls = 0;
     int refundCalls = 0;
     OriginalRef voidRef, refundRef;      ///< що саме дійшло до драйвера
+    std::function<AcquiringReply()> command;   ///< відповідь оплати, а якщо задано - і скасування
+    int inquiries = 0;
 };
 
 class FakeAcquiring : public IAcquiringDriver {
@@ -1663,6 +1665,7 @@ public:
     AcquiringReply Void(double, const OriginalRef& orig) override {
         ++s_->voidCalls;
         s_->voidRef = orig;
+        if (s_->command) return s_->command();
         return s_->voidResult;
     }
     AcquiringReply Refund(double, const OriginalRef& orig) override {
@@ -1670,6 +1673,8 @@ public:
         s_->refundRef = orig;
         return ResultEnvelope::Ok({ { "rrn", "R-1" } });
     }
+    AcquiringReply Purchase(double) override { return s_->command(); }
+    std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t) override { ++s_->inquiries; return std::nullopt; }
     void SetRequestId(const std::string&, bool) override {}
 private:
     FakeAcquiringState* s_;
@@ -1682,13 +1687,43 @@ public:
     explicit VoidProbeFacade(FakeAcquiringState* s) : s_(s) {}
     using AcquiringFacadeBase::RunVoid;   // відкриваємо protected-методи для тесту
     using AcquiringFacadeBase::ResolveOriginalRef;
+    using AcquiringFacadeBase::RunPayment;
+    using AcquiringFacadeBase::PaymentCommand;
+    using AcquiringFacadeBase::OperationSummary;
+    using AcquiringFacadeBase::LastErrorCode;
+    using AcquiringFacadeBase::DeviceId;
+
+    /// Подключить так, як 1С: без нього вхід платіжної команди відмовить на ИДУстройства.
+    void Connect() {
+        RegisterSystemMethods();
+        RegisterAcquiringMethods();
+        setMemManager(&memory_);
+        tVariant id, ret; tVarInit(&id); tVarInit(&ret);
+        CallAsFunc(FindMethod((const WCHAR_T*)L"Connect"), &ret, &id, 1);
+        memory_.FreeMemory((void**)&id.pwstrVal);
+    }
+    nlohmann::json Summary(const std::string& requestId) { return nlohmann::json::parse(OperationSummary(requestId)); }
+    void SetId(const std::string& requestId) {
+        const std::wstring w(requestId.begin(), requestId.end());   // лише ASCII
+        tVariant id; tVarInit(&id);
+        id.vt = VTYPE_PWSTR; id.wstrLen = (uint32_t)w.size();
+        memory_.AllocMemory((void**)&id.pwstrVal, (unsigned long)((w.size() + 1) * sizeof(wchar_t)));
+        memcpy(id.pwstrVal, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+        CallAsProc(FindMethod((const WCHAR_T*)L"SetRequestId"), &id, 1);
+        memory_.FreeMemory((void**)&id.pwstrVal);
+    }
 protected:
     int InterfaceRevision() const override { return 3004; }
     std::unique_ptr<IAcquiringDriver> MakeDriver() const override {
         return std::make_unique<FakeAcquiring>(s_);
     }
 private:
+    struct Memory : IMemoryManager {
+        bool ADDIN_API AllocMemory(void** p, unsigned long size) override { *p = malloc(size); return *p != nullptr; }
+        void ADDIN_API FreeMemory(void** p) override { free(*p); *p = nullptr; }
+    };
     FakeAcquiringState* s_;
+    Memory memory_;
 };
 
 } // namespace
@@ -1727,6 +1762,48 @@ static void TestVoidFallbackOnlyOnUnsupported() {
             std::string("Void=") + code + " -> відмова без відкату на повернення";
         CHECK(!r.ok && r.code == code && st.refundCalls == 0, name.c_str());
     }
+}
+
+// Вхід платіжної команди (спека стандарту §5.2). Справжні адаптери винятків назовні не дають, а факти в тій самій
+// відповіді 17 через емулятор не відтворити: перепідключення триває довше за завершення команди. Тож драйвер підставний.
+static void TestPaymentEntryVerdicts() {
+    using Command = VoidProbeFacade::PaymentCommand;
+    const auto thrown = []() -> AcquiringReply { throw std::runtime_error("збій"); };
+    const auto caught = []() -> AcquiringReply { return ResultEnvelope::Fail("EXCEPTION", "збій"); };
+    const struct { const char* what; Command::Kind kind; std::function<AcquiringReply()> command; } rows[] = {
+        { "виняток оплати",            Command::Kind::Sale, thrown },
+        { "виняток скасування",        Command::Kind::Void, thrown },
+        { "EXCEPTION адаптера",        Command::Kind::Sale, caught },
+    };
+    for (const auto& row : rows) {
+        FakeAcquiringState st;
+        st.command = row.command;
+        VoidProbeFacade f(&st);
+        f.Connect();
+        f.SetId("id-1");
+        const bool ok = f.RunPayment({ row.kind, f.DeviceId(), 100.50 }, [](const AcquiringReply&) {});
+        const nlohmann::json s = f.Summary("id-1");
+        CHECK(!ok && f.LastErrorCode() == 11 && s.value("verdict", "") == "review" && !s.value("cashierMayConfirm", true),
+              (std::string("вхід: ") + row.what + " -> Ложь, 11, review, а не rejected").c_str());
+    }
+
+    FakeAcquiringState st;
+    st.command = [] {
+        AcquiringReply reply = ResultEnvelope::Fail("UNKNOWN_OUTCOME", "обрив");
+        reply.generation = 7;
+        reply.judgement.cashierMayConfirm = true;
+        reply.judgement.amount = 10050;
+        reply.judgement.rrn = "555000333";
+        return reply;
+    };
+    VoidProbeFacade f(&st);
+    f.Connect();
+    f.SetId("id-2");
+    const bool ok = f.RunPayment({ Command::Kind::Sale, f.DeviceId(), 100.50 }, [](const AcquiringReply&) {});
+    const nlohmann::json s = f.Summary("id-2");
+    CHECK(!ok && f.LastErrorCode() == 17 && st.inquiries == 0 && s.value("verdict", "") == "review"
+              && s.value("cashierMayConfirm", false) && s.value("amount", 0.0) == 100.50 && s.value("rrn", "") == "555000333",
+          "вхід: факти встигли в тій самій відповіді 17 -> підсумок читає їх і драйвера не питає");
 }
 
 // Зведення сеттера з параметрами команди (ADR-0017): порожнє береться з іншого джерела, різні - відмова.
@@ -3246,6 +3323,11 @@ int main(int argc, char** argv) {
         std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed);
         return g_failed ? 1 : 0;
     }
+    if (only == "--entry") {                               // лише вхід платіжної команди фасаду
+        TestPaymentEntryVerdicts();
+        std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed);
+        return g_failed ? 1 : 0;
+    }
     if (only == "--depth") {                               // лише Н9: падіння тут забрало б увесь прогін
         TestDeepJsonFrame();
         std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed);
@@ -3300,6 +3382,7 @@ int main(int argc, char** argv) {
     RUN(TestFacadeSmoke);
     RUN(TestVoidFallbackOnlyOnUnsupported);
     RUN(TestResolveOriginalRef);
+    RUN(TestPaymentEntryVerdicts);
     RUN(TestGateBlocksSecondPurchase);
     RUN(TestGateBeforeReconnecting);
     RUN(TestGateConsumesRequestId);

@@ -1,6 +1,5 @@
 #include "../core/pch.h"
 #include "AcquiringBpo4000.h"
-#include "../platform/MoneyFormat.h"   // TryMoneyFromString — пара до MoneyToString
 #include "../helpers/ServiceTools.h"
 
 AcquiringBpo4000::AcquiringBpo4000() {
@@ -29,7 +28,7 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
 
     // Хвіст результату однаковий у всіх чотирьох методів, різниться лише зсув:
     // у дев'ятці він починається з позиції 4, у десятках — з позиції 5.
-    auto fillTail = [](const ResultEnvelope& env,
+    auto fillTail = [](const AcquiringReply& env,
                        VH cardNo, VH receiptNo, VH rrn, VH authCode, VH slip) {
         // Протокол ПриватБанк називає це поле "pan" (§5.1 успішна відповідь Purchase,
         // §5.30 GetReceiptInfo). "cardPAN" у специфікації НЕ зустрічається ЖОДНОГО разу:
@@ -49,48 +48,38 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
         slip = PayloadStr(env, "receiptText");
     };
 
-    // СуммаОперации читається назад у всіх чотирьох (Параметры[3]) — при частковому
-    // схваленні вона відрізняється від запитаної. Перетираємо лише розбірне значення.
-    auto fillAmount = [](const ResultEnvelope& env, VH amount) {
-        double actual = 0.0;
-        if (TryMoneyFromString(PayloadStr(env, "amount"), actual)) amount = actual;
+    // СуммаОперации читається назад у всіх чотирьох (Параметры[3]). Вона - з вердикту, а не з payload: сирий рядок
+    // термінала може бути й у копійках (Р-118-10).
+    auto fillAmount = [](const AcquiringReply& env, VH amount) {
+        if (env.judgement.amount) amount = static_cast<double>(*env.judgement.amount) / 100.0;
+    };
+
+    using Kind = PaymentCommand::Kind;
+    // Спільне тіло трьох команд. originalAmount - лише скасування: IN-only, назад не пишеться.
+    // НомерМерчанта і РеквизитыКартыQR приймаємо (розкладка цієї ревізії того вимагає), але драйверу не передаємо:
+    // номер мерчанта — налаштування самого термінала, а не параметр виклику; QR доступний лише коли драйвер
+    // задекларував ConsumerPresentedQR (знятий прапорець означає, що 1С його й не надішле).
+    auto run = [this, fillTail, fillAmount](Kind kind, VH deviceId, VH amount, double originalAmount, VH cardNo,
+                                            VH receiptNo, VH rrn, VH authCode, VH slip) -> bool {
+        PaymentCommand command{ kind, VariantToString(deviceId), VariantToDouble(amount) };
+        if (kind != Kind::Sale)
+            command.original = { VariantToString(rrn), VariantToString(authCode), VariantToString(receiptNo) };
+        command.originalAmount = originalAmount;
+        return RunPayment(command, [&](const AcquiringReply& reply) {
+            fillAmount(reply, amount);
+            fillTail(reply, cardNo, receiptNo, rrn, authCode, slip);
+        });
     };
 
     AddFunction(u"PayByPaymentCard", u"ОплатитьПлатежнойКартой",
-        Ret([this, fillTail, fillAmount](VH deviceId, VH, VH, VH amount,
-                                         VH cardNo, VH receiptNo, VH rrn,
-                                         VH authCode, VH slip) -> bool {
-            TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
-            const RequestIdGuard requestId(Driver());
-            if (!CheckDeviceId(VariantToString(deviceId))) return false;
-            // НомерМерчанта і РеквизитыКартыQR приймаємо (розкладка цієї ревізії
-            // того вимагає), але драйверу не передаємо: номер мерчанта — налаштування
-            // самого термінала, а не параметр виклику; QR доступний лише коли драйвер
-            // задекларував ConsumerPresentedQR (знятий прапорець означає, що 1С його
-            // й не надішле).
-            const ResultEnvelope env = RunPurchase(VariantToDouble(amount));
-            if (!MapEnvToBool(env)) return false;
-            fillAmount(env, amount);
-            fillTail(env, cardNo, receiptNo, rrn, authCode, slip);
-            return true;
+        Ret([run](VH deviceId, VH, VH, VH amount, VH cardNo, VH receiptNo, VH rrn, VH authCode, VH slip) -> bool {
+            return run(Kind::Sale, deviceId, amount, 0.0, cardNo, receiptNo, rrn, authCode, slip);
         }),
         nine);
 
     AddFunction(u"ReturnPaymentByPaymentCard", u"ВернутьПлатежПоПлатежнойКарте",
-        Ret([this, fillTail, fillAmount](VH deviceId, VH, VH, VH amount,
-                                         VH cardNo, VH receiptNo, VH rrn,
-                                         VH authCode, VH slip) -> bool {
-            const OriginalRef fromSetter = TakeOriginalRef();
-            const RequestIdGuard requestId(Driver());
-            if (!CheckDeviceId(VariantToString(deviceId))) return false;
-            OriginalRef orig;
-            if (!ResolveOriginalRef(fromSetter, OriginalRef{ VariantToString(rrn), VariantToString(authCode),
-                                                             VariantToString(receiptNo) }, orig)) return false;
-            const ResultEnvelope env = RunRefund(VariantToDouble(amount), orig);
-            if (!MapEnvToBool(env)) return false;
-            fillAmount(env, amount);
-            fillTail(env, cardNo, receiptNo, rrn, authCode, slip);
-            return true;
+        Ret([run](VH deviceId, VH, VH, VH amount, VH cardNo, VH receiptNo, VH rrn, VH authCode, VH slip) -> bool {
+            return run(Kind::Refund, deviceId, amount, 0.0, cardNo, receiptNo, rrn, authCode, slip);
         }),
         nine);
 
@@ -102,30 +91,9 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
     // сусідів-IN/OUT — записане туди зникне без винятку й без сліду. Тому параметр
     // приймаємо, використовуємо для рішення про часткове скасування, і НЕ пишемо.
     AddFunction(u"CancelPaymentByPaymentCard", u"ОтменитьПлатежПоПлатежнойКарте",
-        Ret([this, fillTail, fillAmount](VH deviceId, VH, VH, VH amount,
-                                         VH originalAmount, VH cardNo, VH receiptNo,
-                                         VH rrn, VH authCode, VH slip) -> bool {
-            const OriginalRef fromSetter = TakeOriginalRef();
-            const RequestIdGuard requestId(Driver());
-            if (!CheckDeviceId(VariantToString(deviceId))) return false;
-
-            // Часткове скасування дозволено лише коли драйвер його задекларував.
-            // Конфігурація мала б відсіяти виклик ДО драйвера за прапорцем
-            // PartialCancellation, але якщо він усе-таки дійшов (інша гілка, інша
-            // збірка) — відмовляємо явно, а не мовчки скасовуємо на іншу суму.
-            const double original = VariantToDouble(originalAmount);
-            if (original > 0.0 && !Capabilities().partialCancellation) {
-                return MapEnvToBool(Unsupported("Часткове скасування"));
-            }
-
-            OriginalRef orig;
-            if (!ResolveOriginalRef(fromSetter, OriginalRef{ VariantToString(rrn), VariantToString(authCode),
-                                                             VariantToString(receiptNo) }, orig)) return false;
-            const ResultEnvelope env = RunVoid(VariantToDouble(amount), orig);
-            if (!MapEnvToBool(env)) return false;
-            fillAmount(env, amount);
-            fillTail(env, cardNo, receiptNo, rrn, authCode, slip);
-            return true;
+        Ret([run](VH deviceId, VH, VH, VH amount, VH originalAmount, VH cardNo, VH receiptNo,
+                  VH rrn, VH authCode, VH slip) -> bool {
+            return run(Kind::Void, deviceId, amount, VariantToDouble(originalAmount), cardNo, receiptNo, rrn, authCode, slip);
         }),
         std::vector<ParamSpec>{
             ParamSpec{ u"DeviceID",       u"ИДУстройства",              false, {} },
@@ -143,11 +111,9 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
     // Драйвер операції не має; прапорець CashWithdrawal знято, тож конфігурація
     // відсіє виклик раніше. Метод усе одно зареєстровано — вимога ІТС §1.3.
     AddFunction(u"PayByPaymentCardWithCashWithdrawal", u"ОплатитьПлатежнойКартойCВыдачейНаличных",
-        Ret([this](VH deviceId, VH, VH, VH, VH, VH, VH, VH, VH, VH) -> bool {
-            TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
-            const RequestIdGuard requestId(Driver());
-            if (!CheckDeviceId(VariantToString(deviceId))) return false;
-            return MapEnvToBool(Unsupported("ОплатитьПлатежнойКартойCВыдачейНаличных"));
+        Ret([this](VH deviceId, VH, VH, VH amount, VH, VH, VH, VH, VH, VH) -> bool {
+            return RunPayment({ Kind::SaleWithCash, VariantToString(deviceId), VariantToDouble(amount) },
+                              [](const AcquiringReply&) {});
         }),
         std::vector<ParamSpec>{
             ParamSpec{ u"DeviceID",       u"ИДУстройства",     false, {} },

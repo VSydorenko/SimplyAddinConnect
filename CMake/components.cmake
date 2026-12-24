@@ -400,6 +400,8 @@ add_dependencies(bpo_facade_component base_component spdlog nlohmann_json helper
 ##        тонкі класи (конкретний фасад), не чіпаючи цю ціль.
 add_library(acquiring_facade_component OBJECT
     src/drivers/IAcquiringDriver.h
+    src/components/AcquiringMemory.h
+    src/components/AcquiringMemory.cpp
     src/components/AcquiringFacadeBase.h
     src/components/AcquiringFacadeBase.cpp
     src/components/AcquiringBpo3004.h
