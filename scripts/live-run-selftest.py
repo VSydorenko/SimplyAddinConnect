@@ -88,7 +88,7 @@ def compare_cases(tmp):
 NAME, RRN, MASK, SERIAL = "Вигаданенко", "771234567890", "Z9Q877X1", "ABC123456789"
 
 
-def raw_run(tmp, extra=None, purchase=None, link=None):
+def raw_run(tmp, extra=None, purchase=None, link=None, json_ok=True):
     ev, t = [{"ev": "meta", "tool": "privat-test/1"}], 0
 
     def add(kind, **kw):
@@ -97,7 +97,7 @@ def raw_run(tmp, extra=None, purchase=None, link=None):
         ev.append(dict({"seq": len(ev), "t": t, "wall": "2027-02-05T11:45:%02d.000+02:00" % (t // 1000), "case": "C1", "ev": kind, "conn": 1}, **kw))
 
     def send(o): add("tx", label=o["method"], hex=(json.dumps(o).encode() + b"\0").hex())
-    def got(o): b = json.dumps(o, ensure_ascii=False); add("rx", state="frame", len=len(b.encode()), body=b)
+    def got(o): b = json.dumps(o, ensure_ascii=False); add("rx", state="frame", len=len(b.encode()), jsonOk=json_ok, body=b)
 
     p = {"amount": "1.00", "rrn": RRN, "merchant": MASK, "date": "05.02.2027", "time": "11:45:09", "txnType": "1",
          "cardHolderName": "IVAN " + NAME, "receipt": "ФОП %s\nСума: 1,00\nRRN: %s" % (NAME.upper(), RRN)}
@@ -163,6 +163,18 @@ def anonymizer_cases(tmp):
     rc, o, text = anonymize(bad, tmp); check("битий вхід: 2", rc == 2 and text is None, o)
 
 
+def recorder_fields(tmp):
+    """Еталон N950 зроблено з журналу компоненти: службових полів комплекту в ньому немає."""
+    rc, o = tool("compare-live-run.py", N950, raw_run(tmp))
+    check("запис комплекту проти еталона з журналу: службове поле - не різниця", " кадру: " not in o and "jsonOk: службове поле" in o, o)
+    rc, o = tool("compare-live-run.py", N950, raw_run(tmp, json_ok=False)); check("jsonOk:false у записі - різниця завжди", rc == 1 and "jsonOk кадру" in o, o)
+    base = [json.loads(x) for x in (SSI / "run.jsonl").read_text(encoding="utf-8").splitlines()]
+    for name, change, want in (("еталон поле має, запис ні", lambda e: e.pop("jsonOk"), "jsonOk кадру: True -> None"),
+                               ("зайві байти після кадру", lambda e: e.update(extra=5), "extra кадру: 0 -> 5")):
+        ev = copy.deepcopy(base); change(next(e for e in ev if e["ev"] == "rx" and "jsonOk" in e))
+        rc, o = tool("compare-live-run.py", SSI, write(pathlib.Path(tempfile.mkdtemp(dir=tmp)), ev)); check(name + ": різниця", rc == 1 and want in o, o)
+
+
 def wrapped_name():
     """Ім'я великими літерами, з перенесенням і латинськими двійниками кирилиці - те саме ім'я."""
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -176,7 +188,7 @@ def wrapped_name():
 if __name__ == "__main__":
     for s in (sys.stdout, sys.stderr): s.reconfigure(encoding="utf-8")
     with tempfile.TemporaryDirectory() as tmp:
-        compare_cases(tmp); anonymizer_cases(tmp)
+        compare_cases(tmp); anonymizer_cases(tmp); recorder_fields(tmp)
     wrapped_name()
     print("ЗБОЇВ:", fails)
     sys.exit(bool(fails))
