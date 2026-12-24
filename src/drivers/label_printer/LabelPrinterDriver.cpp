@@ -134,8 +134,8 @@ ResultEnvelope LabelPrinterDriver::InitializePrinter(const std::string& deviceId
         NEUTRAL_REPORT_INFO(kTag, "Ініціалізовано принтер: " + deviceId);
         return ResultEnvelope::Ok();
     } catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kTag, "Виняток під час ініціалізації " + deviceId + ": " + std::string(e.what()));
-        return ResultEnvelope::Fail("EXCEPTION", std::string("Виняток під час ініціалізації: ") + e.what());
+        NEUTRAL_REPORT_ERROR(kTag, "Виняток під час ініціалізації " + deviceId + ": " + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", std::string("Виняток під час ініціалізації: ") + ServiceTools::Foreign(e.what()));
     }
 }
 
@@ -160,7 +160,7 @@ ResultEnvelope LabelPrinterDriver::PrintLabels(const std::string& deviceId,
         // помилка вхідних даних, навіть якщо пакет несе власне форматування.
         if (!ctx->cachedFormatting)
             return ResultEnvelope::Fail("BAD_INPUT",
-                "Пакет '" + packageStatus + "' без активного форматування (немає попереднього 'first')");
+                "Пакет '" + ServiceTools::Foreign(packageStatus) + "' без активного форматування (немає попереднього 'first')");
     }
 
     const LabelFormatting& fmt = ctx->cachedFormatting.value();
@@ -200,8 +200,8 @@ ResultEnvelope LabelPrinterDriver::PrintLabels(const std::string& deviceId,
             acceptedCopies += (inst.quantity > 0 ? inst.quantity : 1);
         }
     } catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kTag, "Виняток під час друку на " + deviceId + ": " + std::string(e.what()));
-        return ResultEnvelope::Fail("EXCEPTION", std::string("Виняток під час друку: ") + e.what());
+        NEUTRAL_REPORT_ERROR(kTag, "Виняток під час друку на " + deviceId + ": " + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", std::string("Виняток під час друку: ") + ServiceTools::Foreign(e.what()));
     }
 
     // "last" завершує пакет — скидаємо кеш формату.
@@ -212,7 +212,7 @@ ResultEnvelope LabelPrinterDriver::PrintLabels(const std::string& deviceId,
     nlohmann::json payload;
     payload["acceptedInstances"] = acceptedInstances;
     payload["acceptedCopies"] = acceptedCopies;
-    NEUTRAL_REPORT_INFO(kTag, "Пакет '" + packageStatus + "' прийнято на " + deviceId +
+    NEUTRAL_REPORT_INFO(kTag, "Пакет '" + ServiceTools::Foreign(packageStatus) + "' прийнято на " + deviceId +
                               ": екземплярів " + std::to_string(acceptedInstances) +
                               ", копій " + std::to_string(acceptedCopies));
     return ResultEnvelope::Ok(payload);

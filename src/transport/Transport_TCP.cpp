@@ -524,7 +524,7 @@ bool TransportTCP::StartReadThread()
     catch (const std::exception& e)
     {
         m_readThreadRunning = false;
-        std::string errorMsg = "Не удалось создать поток чтения: " + std::string(e.what());
+        std::string errorMsg = "Не удалось создать поток чтения: " + ServiceTools::Foreign(e.what());
         NEUTRAL_REPORT_ERROR("TransportTCP", errorMsg);
         
         if (m_errorCallback)

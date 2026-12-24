@@ -172,12 +172,12 @@ Bitmap1 LabelRaster::Render(const LabelFormatting& fmt, const ValueOf& valueOf, 
     // Замість тихого ігнорування — явна помилка рендеру (каже викликачу підняти RENDER_ERROR).
     for (const auto& tf : fmt.texts)
         if (tf.geom.orientation != 0) {
-            NEUTRAL_REPORT_ERROR("LabelRaster", "Орієнтація текстового поля !=0 не підтримується у v1 (растр): поле " + tf.fieldName);
+            NEUTRAL_REPORT_ERROR("LabelRaster", "Орієнтація текстового поля !=0 не підтримується у v1 (растр): поле " + ServiceTools::Foreign(tf.fieldName));
             return out;                                              // ok=false -> RENDER_ERROR
         }
     for (const auto& imf : fmt.images)
         if (imf.geom.orientation != 0) {
-            NEUTRAL_REPORT_ERROR("LabelRaster", "Орієнтація поля-картинки !=0 не підтримується у v1 (растр): поле " + imf.fieldName);
+            NEUTRAL_REPORT_ERROR("LabelRaster", "Орієнтація поля-картинки !=0 не підтримується у v1 (растр): поле " + ServiceTools::Foreign(imf.fieldName));
             return out;                                              // ok=false -> RENDER_ERROR
         }
 
@@ -255,7 +255,7 @@ Bitmap1 LabelRaster::Render(const LabelFormatting& fmt, const ValueOf& valueOf, 
         }
         bmp.UnlockBits(&bd);
     } catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR("LabelRaster", std::string("Виняток під час рендеру растру: ") + e.what());
+        NEUTRAL_REPORT_ERROR("LabelRaster", std::string("Виняток під час рендеру растру: ") + ServiceTools::Foreign(e.what()));
         return Bitmap1{};                                            // ok=false — реальний збій
     } catch (...) {
         NEUTRAL_REPORT_ERROR("LabelRaster", "Невідомий виняток під час рендеру растру");

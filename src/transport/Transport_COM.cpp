@@ -478,7 +478,7 @@ bool TransportCOM::StartReadThread()
     catch (const std::exception& e)
     {
         m_threadRunning = false;
-        std::string errorMsg = "Не удалось создать поток чтения: " + std::string(e.what());
+        std::string errorMsg = "Не удалось создать поток чтения: " + ServiceTools::Foreign(e.what());
         NEUTRAL_REPORT_ERROR("TransportCOM", errorMsg);
         
         if (m_errorCallback)

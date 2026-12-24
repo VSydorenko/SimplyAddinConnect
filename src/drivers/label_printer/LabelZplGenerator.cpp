@@ -70,10 +70,10 @@ GenResult LabelZplGenerator::BuildLabel(const LabelFormatting& fmt, const LabelI
                 // static-штрихкод: §5 каже ValueBase64 — це Base64, тож декодуємо у корисне значення.
                 std::vector<uint8_t> decoded;
                 if (!LabelRaster::DecodeBase64(*bc.staticValueBase64, decoded)) {
-                    NEUTRAL_REPORT_WARN(kTag, "Некоректний Base64 static-штрихкоду поля: " + bc.fieldName);
+                    NEUTRAL_REPORT_WARN(kTag, "Некоректний Base64 static-штрихкоду поля: " + ServiceTools::Foreign(bc.fieldName));
                     r.ok = false;
                     r.errCode = "BAD_INPUT";
-                    r.errDesc = "Некоректний Base64 static-штрихкоду поля: " + bc.fieldName;
+                    r.errDesc = "Некоректний Base64 static-штрихкоду поля: " + ServiceTools::Foreign(bc.fieldName);
                     return r;
                 }
                 data.assign(decoded.begin(), decoded.end());
@@ -100,10 +100,10 @@ GenResult LabelZplGenerator::BuildLabel(const LabelFormatting& fmt, const LabelI
         r.zpl = ToBytes(out);
         return r;
     } catch (const std::exception& ex) {
-        NEUTRAL_REPORT_ERROR(kTag, std::string("Виняток під час генерації етикетки: ") + ex.what());
+        NEUTRAL_REPORT_ERROR(kTag, std::string("Виняток під час генерації етикетки: ") + ServiceTools::Foreign(ex.what()));
         r.ok = false;
         r.errCode = "EXCEPTION";
-        r.errDesc = ex.what();
+        r.errDesc = ServiceTools::Foreign(ex.what());
         return r;
     } catch (...) {
         NEUTRAL_REPORT_ERROR(kTag, "Невідомий виняток під час генерації етикетки");

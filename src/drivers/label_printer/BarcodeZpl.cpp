@@ -1,6 +1,7 @@
 #include "../../core/pch.h"
 #include "BarcodeZpl.h"
 #include "LabelUnits.h"
+#include "../../helpers/ServiceTools.h"
 #include <cstdio>
 #include <cctype>
 namespace labelprinter {
@@ -54,7 +55,7 @@ BarcodeEmit BarcodeZpl::Emit(const BarcodeField& f, const std::string& value, in
     // §6.1: розширення (add-on 2/5) і UPC/EAN extensions відкладені до v2 -> явний UNSUPPORTED.
     if (t.find("Addon") != std::string::npos || t.find("Extension") != std::string::npos) {
         e.ok=false; e.errCode="UNSUPPORTED_BARCODE";
-        e.errDesc="Штрихкод-розширення (add-on/extension) відкладено до v2: "+t; return e;
+        e.errDesc="Штрихкод-розширення (add-on/extension) відкладено до v2: "+ServiceTools::Foreign(t); return e;
     }
 
     if (t=="EAN13") {                       // ^BE приймає 12 цифр
@@ -73,7 +74,7 @@ BarcodeEmit BarcodeZpl::Emit(const BarcodeField& f, const std::string& value, in
     else if (t=="DataMatrix"){ std::snprintf(buf,sizeof(buf),"^BX%c,5,200",ori); cmd=buf; }
     else if (t=="PDF417")  { std::snprintf(buf,sizeof(buf),"^B7%c,5,5",ori); cmd=buf; }
     else if (t=="GS1DataBarExpandedStacked"){ std::snprintf(buf,sizeof(buf),"^BR%c,6,5,2,,%ld",ori,h); cmd=buf; }
-    else { e.ok=false; e.errCode="UNSUPPORTED_BARCODE"; e.errDesc="Тип штрихкоду не підтримується нативно: "+t; return e; }
+    else { e.ok=false; e.errCode="UNSUPPORTED_BARCODE"; e.errDesc="Тип штрихкоду не підтримується нативно: "+ServiceTools::Foreign(t); return e; }
 
     // Ширина модуля ^BY з геометрії поля + перевірка влізання (з quiet-zone) для лінійних символік.
     long moduleW = 2;                             // дефолт, коли ширину поля не задано
@@ -84,7 +85,7 @@ BarcodeEmit BarcodeZpl::Emit(const BarcodeField& f, const std::string& value, in
             moduleW = avail / estM;               // ціла ширина модуля в dots
             if (moduleW < 1) {
                 e.ok=false; e.errCode="BARCODE_TOO_WIDE";
-                e.errDesc="Штрихкод не влазить у задану ширину поля (з quiet-zone): "+t; return e;
+                e.errDesc="Штрихкод не влазить у задану ширину поля (з quiet-zone): "+ServiceTools::Foreign(t); return e;
             }
             if (moduleW > 10) moduleW = 10;       // клампимо 1..10 dots
         }

@@ -19,6 +19,8 @@
             яких compare-live-run.py звіряє з еталоном. Три прогони йдуть одночасно.
         L0.13 — hiding_selftest.exe: приховування даних журналу на прикладах tests/data/journal/hiding-cases.json.
         L0.14 — check-hiding-cases.py: ті самі приклади з боку git (python, ОБОВ'ЯЗКОВИЙ: без нього FAIL).
+        L0.15 — check-report-args.py: кожен нелітеральний фрагмент повідомлень переглянуто
+                (tests/data/journal/report-args.json; python, ОБОВ'ЯЗКОВИЙ: без нього FAIL).
       L2/L3 — native_host.exe: e2e поверх ГОЛОВНОЇ DLL через IComponentBase (кейси 1..4, 6
             і 10 — вибір ключа за сертифікатом у двоключовому контейнері), крос-валідація
             ПРРО (кейс 5) — лише за наявності еталонів, реальні контейнери КНЕДП (кейс 7)
@@ -573,9 +575,10 @@ foreach ($run in $liveStarted) {
 
 # =====================================================================
 # ЕТАП 0.13 (L0.13) і 0.14 (L0.14): приховування даних журналу - один набір прикладів, C++ і Python.
+# ЕТАП 0.15 (L0.15): перелік переглянутих повідомлень - новий нелітеральний аргумент без запису червоніє.
 # Не залежать від UAPKI. Без exe, без python, без файла прикладів чи з порожнім cases - FAIL. Критерій - exit-код 0.
 # =====================================================================
-Section 'ЕТАП 0.13 (L0.13), 0.14 (L0.14): приховування даних журналу'
+Section 'ЕТАП 0.13 (L0.13), 0.14 (L0.14), 0.15 (L0.15): приховування даних журналу'
 
 $hidingPython = (Get-Command python -ErrorAction SilentlyContinue)
 if (-not $hidingPython) { $hidingPython = (Get-Command py -ErrorAction SilentlyContinue) }
@@ -583,7 +586,9 @@ $HidingRuns = @(
     @{ Level = 'L0.13'; Name = 'hiding_selftest'; File = $HidingSelftestExe; Args = @('tests/data/journal/hiding-cases.json')
        Missing = "немає hiding_selftest.exe: $HidingSelftestExe — зберіть з -WithTests (збирається завжди при BUILD_TESTS=ON, без UAPKI)" },
     @{ Level = 'L0.14'; Name = 'check-hiding-cases'; File = "$($hidingPython.Source)"; Args = @('scripts/check-hiding-cases.py')
-       Missing = 'немає python у PATH: приклади приховування з боку git не перевірено. Встановіть Python 3' })
+       Missing = 'немає python у PATH: приклади приховування з боку git не перевірено. Встановіть Python 3' },
+    @{ Level = 'L0.15'; Name = 'check-report-args'; File = "$($hidingPython.Source)"; Args = @('scripts/check-report-args.py')
+       Missing = 'немає python у PATH: перелік переглянутих повідомлень не перевірено. Встановіть Python 3' })
 foreach ($run in $HidingRuns) {
     if (-not $run.File -or -not (Test-Path $run.File)) { Add-Result $run.Level $run.Name 'FAIL' $run.Missing; continue }
     $outF = Join-Path ([System.IO.Path]::GetTempPath()) ('hiding_' + [guid]::NewGuid().ToString('N').Substring(0,6) + '.out')
