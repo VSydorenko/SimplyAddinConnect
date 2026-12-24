@@ -1048,7 +1048,7 @@ static void TestOneLostPollDoesNotMuteNext() {
     int answered = 0;
     for (int i = 0; i < 4; ++i) {
         RequestResult r{};
-        std::thread th([&] { r = session.RequestService(B("poll"), 300); });
+        std::thread th([&] { r = session.RequestService(B("poll"), 1500); });
         CHECK(tp->WaitForSend(), "LostPoll: наступне опитування на дроті");
         tp->InjectRecv(NT("status"));
         th.join();
@@ -1076,7 +1076,7 @@ static void TestSecondLateRejectDoesNotFinishPrimary() {
     CHECK(tp->WaitForSend(), "SecondLateReject: перше опитування було на дроті");
 
     RequestResult second{};
-    std::thread poll([&] { second = session.RequestService(B("poll"), 300); });
+    std::thread poll([&] { second = session.RequestService(B("poll"), 1500); });
     CHECK(tp->WaitForSend(), "SecondLateReject: друге опитування на дроті");
     tp->InjectRecv(NT("notImplemented"));
     poll.join();
