@@ -180,6 +180,7 @@ RequestResult DeviceSession::DoRequest(Pending& pending, bool isPrimary,
         pending.payload = payload;
         pending.epoch   = epoch_;
         pending.result  = {};
+        pending.lateSwallowed = false;
         myEpoch = epoch_;
     }
 
@@ -225,10 +226,12 @@ RequestResult DeviceSession::DoRequest(Pending& pending, bool isPrimary,
             // service — пізній дубль/reject проковтнути, щоб він не завершив новий service.
             // Карантин ОБМЕЖЕНИЙ і scoped: діє лише в межах вікна (~ один serviceTimeout)
             // і лише в поточній генерації; після вікна/зміни epoch кадр — легітимний.
-            ++serviceQuarantine_;
-            serviceQuarantineEpoch_ = epoch_;
-            serviceQuarantineDeadline_ = std::chrono::steady_clock::now() +
-                std::chrono::milliseconds(cfg_.serviceTimeoutMs > 0 ? cfg_.serviceTimeoutMs : 0);
+            //
+            // Відмови: кожен таймаут ставить борг. ⚠️ Гроші (#122): пропущена відмова завершила б primary.
+            // Відповіді: якщо карантин уже проковтнув кадр за життя цього service, то міг бути і його власний,
+            // тож нового боргу немає. Інакше одне опитування без відповіді глушить усі наступні (#143).
+            AddQuarantineLocked(lateRejects_);
+            if (!pending.lateSwallowed) AddQuarantineLocked(lateResponses_);
         }
     }
 
@@ -291,14 +294,18 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
         // проковтнути (щоб не завершив/десинхронізував новий), але ЛИШЕ поки карантин
         // ПЛАУЗИБЕЛЬНО належить таймаутнутому запиту: у межах вікна і тієї ж генерації.
         // Після вікна/зміни epoch — карантин знімаємо, кадр трактуємо як легітимний.
-        auto quarantineSwallowsService = [&]() -> bool {
-            if (serviceQuarantine_ <= 0) return false;
-            const bool plausible =
-                serviceQuarantineEpoch_ == epoch_ &&
-                std::chrono::steady_clock::now() < serviceQuarantineDeadline_;
-            if (plausible) { --serviceQuarantine_; return true; }
-            serviceQuarantine_ = 0;   // вікно минуло / інша генерація → карантин зняти
-            return false;
+        // Проковтнута відмова гасить і борг відповіді: на той service відповіді вже не буде. Навпаки - ні:
+        // відповідь міг дати один service, а відмову ще винен інший (interrupt поруч з опитуванням).
+        auto swallowsLateResponse = [&]() -> bool {
+            if (!TakeQuarantineLocked(lateResponses_)) return false;
+            if (serviceLive) pendingService_.lateSwallowed = true;
+            return true;
+        };
+        auto swallowsLateReject = [&]() -> bool {
+            if (!TakeQuarantineLocked(lateRejects_)) return false;
+            TakeQuarantineLocked(lateResponses_);
+            if (serviceLive) pendingService_.lateSwallowed = true;
+            return true;
         };
 
         switch (cls.cls) {
@@ -311,12 +318,11 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
             break;
         case FrameClass::ServiceResponse:
             // Карантин: пізній дубль timed-out service — проковтнути (bounded).
-            if (quarantineSwallowsService()) break;
+            if (swallowsLateResponse()) break;
             // Доріжка service серіалізована серед service, але паралельна primary.
             if (serviceLive) {
                 pendingService_.result = { RequestStatus::Response, frame };
                 pendingService_.done = true;
-                serviceQuarantine_ = 0;   // новий service завершено — карантин зняти
                 cv_.notify_all();
             }
             break;
@@ -324,7 +330,7 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
             // ⚠️ Гроші: Unsupported не називає відхилений метод. У карантині це може бути пізня відмова
             // на таймаутнутий service, а не на primary, тож ковтаємо: primary дістане свою відповідь або
             // Timeout (доля невідома). Busy стосується лише primary - карантин його не чіпає.
-            if (cls.reason == RejectReason::Unsupported && quarantineSwallowsService()) break;
+            if (cls.reason == RejectReason::Unsupported && swallowsLateReject()) break;
             // Явний reject primary → завершити НЕГАЙНО (без таймауту) з мапінгом reason.
             if (primaryLive) {
                 pendingPrimary_.result = { MapReject(cls.reason), {} };
@@ -334,18 +340,17 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
             break;
         case FrameClass::RejectService:
             // Пізній reject таймаутнутого service не має завершити новий.
-            if (quarantineSwallowsService()) break;
+            if (swallowsLateReject()) break;
             if (serviceLive) {
                 pendingService_.result = { MapReject(cls.reason), {} };
                 pendingService_.done = true;
-                serviceQuarantine_ = 0;   // новий service завершено — карантин зняти
                 cv_.notify_all();
             }
             break;
         case FrameClass::RejectBoth:
             // Пізній reject таймаутнутого service не має ДЕСИНХРОНІЗУВАТИ/завершити
             // новий — якщо карантин плаузибельно ковтає цей кадр, трактуємо як старий (skip).
-            if (quarantineSwallowsService()) break;
+            if (swallowsLateReject()) break;
             // Неоднозначний reject при обох pending: немає причинного ID, який запит
             // відхилено → завершити ОБИДВІ доріжки + перевести сесію в desync.
             if (primaryLive) {
@@ -377,13 +382,27 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
     }
 }
 
+void DeviceSession::AddQuarantineLocked(Quarantine& q) {
+    ++q.count;
+    q.epoch = epoch_;
+    q.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds((std::max)(cfg_.serviceTimeoutMs, 0));
+}
+
+bool DeviceSession::TakeQuarantineLocked(Quarantine& q) {
+    if (q.count <= 0) return false;
+    if (q.epoch == epoch_ && std::chrono::steady_clock::now() < q.deadline) { --q.count; return true; }
+    q.count = 0;   // вікно минуло / інша генерація → карантин зняти
+    return false;
+}
+
 void DeviceSession::OnTransportState(bool up) {
     {
         std::lock_guard<std::mutex> lk(m_);
         connected_ = up;
         if (!up) {
             ++epoch_;                 // нова генерація — guard проти stale-кадрів
-            serviceQuarantine_ = 0;   // карантин діє «до реконекту» — скидаємо
+            lateResponses_.count = 0;   // карантин діє «до реконекту» — скидаємо
+            lateRejects_.count = 0;
             // Обрив трактуємо як запит на реконект, ОКРІМ навмисного Close супервізора
             // (інакше після нашого ж Close залишився б хибний reconnectRequested_ → цикл).
             if (!expectedClose_) {
