@@ -361,6 +361,12 @@ static std::vector<nlohmann::json> ReadEvents(const std::filesystem::path& path)
     return events;
 }
 
+/// Останній рядок журналу або порожній json.
+static nlohmann::json LastEvent(const std::filesystem::path& path) {
+    const std::vector<nlohmann::json> events = ReadEvents(path);
+    return events.empty() ? nlohmann::json() : events.back();
+}
+
 /// Чи тримає хтось файл на запис: журнал відкриває його без спільного запису.
 static bool IsHeld(const std::filesystem::path& path) {
     const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -424,10 +430,10 @@ static void TestJournalOneFile() {
     CHECK(events.size() > 2 && events[2] == object(secondId, "SecondAddIn", "new"),
           "журнал: CreateObject пише object new з іменем, під яким об'єкт створила 1С");
     delete second;
-    CHECK(ReadEvents(path).back() == object(secondId, "SecondAddIn", "done"), "журнал: деструктор пише object done");
+    CHECK(LastEvent(path) == object(secondId, "SecondAddIn", "done"), "журнал: деструктор пише object done");
     CHECK(IsHeld(path), "журнал: другий об'єкт живий, файл відкрито");
     delete first;
-    CHECK(ReadEvents(path).back() == object(firstId, "FirstAddIn", "done"), "журнал: останній рядок - done останнього");
+    CHECK(LastEvent(path) == object(firstId, "FirstAddIn", "done"), "журнал: останній рядок - done останнього");
     CHECK(!IsHeld(path), "журнал: останній об'єкт знищено, файл закрито");
 }
 

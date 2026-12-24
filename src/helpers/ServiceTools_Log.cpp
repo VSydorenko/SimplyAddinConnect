@@ -46,19 +46,80 @@ Journal::Level StringToLogLevel(const std::string& levelStr) {
 }
 
 /**
+ * @brief Получает имя компонента по его указателю
+ * 
+ * @param component Указатель на компонент, не nullptr
+ * @return std::string Имя компонента, готовое для использования в логах
+ */
+std::string GetComponentName(const AddInNative* component) {
+    try {
+        // Получаем имя типа через RTTI
+        const std::type_info& ti = typeid(*component);
+        std::string fullName = ti.name();
+        
+        // Сначала удаляем все декораторы, которые могут быть добавлены компилятором
+        // Например, для MSVC типичным форматом является "class ИмяКласса" или "struct ИмяКласса"
+        static const std::string classPrefix = "class ";
+        static const std::string structPrefix = "struct ";
+        
+        // Удаляем префикс "class " если есть
+        if (fullName.find(classPrefix) == 0) {
+            fullName.erase(0, classPrefix.length());
+        }
+        
+        // Удаляем префикс "struct " если есть
+        if (fullName.find(structPrefix) == 0) {
+            fullName.erase(0, structPrefix.length());
+        }
+        
+        // Находим имя класса без пространства имен (после последнего ::)
+        size_t colonPos = fullName.find_last_of(':');
+        size_t startPos = (colonPos == std::string::npos) ? 0 : colonPos + 1;
+          // Находим позицию пробела после имени класса (если есть)
+        size_t spacePos = fullName.find(' ', startPos);
+        size_t endPos = (spacePos == std::string::npos) ? fullName.length() : spacePos;
+        
+        // Вырезаем имя класса
+        std::string className = fullName.substr(startPos, endPos - startPos);
+        
+        // Удаляем возможные шаблонные параметры и прочие декораторы
+        size_t templatePos = className.find('<');
+        if (templatePos != std::string::npos) {
+            className = className.substr(0, templatePos);
+        }
+        
+        // Если после всех преобразований имя пусто или содержит только пробелы,
+        // вернем информативное имя
+        if (className.empty() || className.find_first_not_of(" \t\n\r") == std::string::npos) {
+            return "Component_" + std::to_string(reinterpret_cast<uintptr_t>(component));
+        }
+        
+        return className;
+    }
+    catch (...) {
+        // В случае ошибки возвращаем уникальный идентификатор на основе адреса компонента
+        return "UnknownComponent_" + std::to_string(reinterpret_cast<uintptr_t>(component));
+    }
+}
+
+/**
  * @brief Единственный выход сообщений: событие msg в журнал, а без журнала Warn и Error - в OutputDebugString
  * 
+ * @param levelStr Уровень, как его понимает StringToLogLevel
  * @param component Компонент; nullptr - нейтральное сообщение, источник - tag
  * @param text Текст без префиксов; байты не UTF-8 заменяются, сообщение остаётся
+ * @return Разобранный уровень; Off, если разобрать не удалось
  */
-void Report(Journal::Level level, const AddInNative* component, const char* tag, const char* fn,
-            const std::string& text) noexcept {
+Journal::Level Report(const char* levelStr, const AddInNative* component, const char* tag, const char* fn,
+                      const std::string& text) noexcept {
     using Journal::Level;
 
-    // Самый низкий уровень открытого журнала - Error, поэтому Enabled(Error) == false значит "журнала нет".
-    const bool toJournal = Journal::Enabled(level);
-    if (!toJournal && (level > Level::Warn || Journal::Enabled(Level::Error))) return;
+    Level level = Level::Off;
     try {
+        level = StringToLogLevel(levelStr);
+        // Самый низкий уровень открытого журнала - Error, поэтому Enabled(Error) == false значит "журнала нет".
+        const bool toJournal = Journal::Enabled(level);
+        if (!toJournal && (level > Level::Warn || Journal::Enabled(Level::Error))) return level;
         const std::string src = component ? GetComponentName(component) : tag;
         if (toJournal) {
             Journal::Write({ level, "msg", component ? component->JournalId() : 0, {
@@ -67,13 +128,14 @@ void Report(Journal::Level level, const AddInNative* component, const char* tag,
                 { "fn", fn },
                 { "text", text },
             } });
-            return;
+            return level;
         }
         const std::string line = std::string("SimplyAddinConnect [") + Journal::LevelName(level) + "] [" + src + "::"
             + fn + "] " + text + "\n";
         OutputDebugStringW(U16StringToWString(SafeMB2WCHAR(line.c_str())).c_str());
     } catch (...) {   // память кончилась: сообщение пропущено
     }
+    return level;
 }
 
 } // namespace
@@ -82,19 +144,14 @@ void ReportComponentEvent(AddInNative* component, const char* level, const char*
                           const std::string& message) noexcept {
     if (!component) return;
     try {
-        const Journal::Level value = StringToLogLevel(level);
-        Report(value, component, nullptr, method, message);
-        if (value == Journal::Level::Error)
+        if (Report(level, component, nullptr, method, message) == Journal::Level::Error)
             component->AddError(SafeMB2WCHAR(("[" + std::string(method) + "] " + message).c_str()), 0);
     } catch (...) {
     }
 }
 
 void NeutralReportImpl(const char* level, const char* method, const char* tag, const std::string& message) noexcept {
-    try {
-        Report(StringToLogLevel(level), nullptr, tag, method, message);
-    } catch (...) {
-    }
+    Report(level, nullptr, tag, method, message);
 }
 
 void NeutralReportImpl(const char* level, const char* method, const std::string& message) noexcept {

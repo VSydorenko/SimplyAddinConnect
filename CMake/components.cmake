@@ -58,7 +58,6 @@ set(SOURCE_FILES
     src/core/AddInNative.cpp
     src/TestComponent.cpp
     src/TestComponent_COM.cpp
-    src/helpers/ServiceTools.cpp
     src/helpers/ServiceTools_Conversion.cpp
     src/helpers/ServiceTools_Errors.cpp
     src/helpers/ServiceTools_Log.cpp
@@ -125,7 +124,6 @@ add_library(helpers_component OBJECT
 #     src/helpers/BPOS1Parser.h
 #     src/helpers/BPOS1Parser.cpp
     src/helpers/ServiceTools.h
-    src/helpers/ServiceTools.cpp
     src/helpers/ServiceTools_Conversion.cpp
     src/helpers/ServiceTools_Errors.cpp
     src/helpers/ServiceTools_Log.cpp
