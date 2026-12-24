@@ -9,15 +9,6 @@ std::string OutcomeText(const AcquiringReply& reply, const nlohmann::json::json_
     if (!reply.payload.contains(path) || !reply.payload.at(path).is_string()) return {};
     return reply.payload.at(path).get<std::string>();
 }
-
-std::string Money(long long kopecks) { return MoneyToString(static_cast<double>(kopecks) / 100.0); }
-}
-
-std::string AcquiringAmountsText(const AcquiringJudgement& judgement) {
-    return (judgement.amount ? Money(*judgement.amount)
-            : judgement.amountText.empty() ? std::string("не названу терміналом суму")
-                                           : "нерозпізнану суму («" + judgement.amountText + "»)")
-        + " замість " + (judgement.requested ? Money(*judgement.requested) : std::string("запитаної"));
 }
 
 void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal) {
@@ -34,7 +25,8 @@ void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict rever
         settled.operation = payment.operation;
         settled.requested = payment.requested;
         settled.diagnostic = payment.diagnostic;
-        settled.diagnostic["reversed"] = { { "amount", payment.amount ? Money(*payment.amount) : std::string() },
+        const std::string amount = payment.amount ? MoneyToString(static_cast<double>(*payment.amount) / 100.0) : std::string();
+        settled.diagnostic["reversed"] = { { "amount", amount },
                                            { "invoiceNumber", payment.invoiceNumber }, { "rrn", payment.rrn } };
         settled.description = what + ", операцію скасовано. Оберіть інший спосіб оплати";
         payment = std::move(settled);

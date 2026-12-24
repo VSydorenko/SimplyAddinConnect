@@ -27,12 +27,6 @@ const char* VerdictName(AcquiringVerdict verdict) {
     }
 }
 
-/// Термінал підтвердив саме цю команду, але не суму, рівну запитаній. Відповідь гейта несе вердикт ПОПЕРЕДНЬОЇ операції:
-/// за ним скасували б чужу оплату.
-bool ChargedOtherAmount(const AcquiringReply& answer) {
-    return !answer.marks.heldByGate && answer.judgement.otherAmountConfirmed;
-}
-
 /// Підсумок операції без previous (спека стандарту §5.2.2). У журнал не писати: тут reference і текст чека.
 nlohmann::json SummaryJson(const AcquiringRecord& record, const std::string& protocol) {
     if (record.repeatRefusal)
@@ -208,8 +202,9 @@ AcquiringReply AcquiringFacadeBase::RunPurchase(double amount) {
         if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
         // ⚠️ Оплату на іншу суму, хоч яким кодом її схвалено, БПО-фасад успіхом НЕ віддає: штатний БПО фактичну суму до
         // чека не доносить, і «успіх + фактична сума» дав би чек на Y при списаних X (docs/architecture/bpo-contract.md §4.3).
-        // Тому - автоскасування й 22/23/24. JSON-API (НачатьОплату) цього не робить: він віддає результат як є (docs/architecture/ecrprivatjson.md §6.8).
-        if (ChargedOtherAmount(env)) return CancelPartialApproval(env, amount);
+        // Тому - автоскасування й 22/23/24. JSON-API (НачатьОплату) нічого не скасовує: він віддає ok:false,
+        // PARTIAL_APPROVED (docs/architecture/ecrprivatjson.md §6.8).
+        if (AcquiringChargedOtherAmount(env)) return CancelPartialApproval(env, amount);
         return env;
     }
     catch (const std::exception& e) {
@@ -225,7 +220,7 @@ AcquiringReply AcquiringFacadeBase::RunRefund(double amount, const OriginalRef& 
         // Повернення на іншу суму скасовувати не можна - 23 (docs/architecture/bpo-contract.md §4.3). Сюди ж
         // приходить відкат «Отмена» -> Refund (RunVoid), тож обидва шляхи покриті однією гілкою, а лямбди
         // ревізійних фасадів не чіпаються.
-        if (ChargedOtherAmount(env)) {
+        if (AcquiringChargedOtherAmount(env)) {
             const std::string invoice = AcquiringTrim(PayloadStr(env, "invoiceNumber"));
             const std::string text = "Повернено " + AcquiringAmountsText(env.judgement)
                 + (invoice.empty() ? std::string{} : " (чек " + invoice + ")") + ", розберіть вручну, НЕ повторюйте повернення";
@@ -843,7 +838,7 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
             AcquiringReply out;
             if (!Driver().TryGetOperationResult(out)) return std::string("{}");
             memory_.Observe(out);
-            return out.ToJson().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+            return AcquiringOutwardEnvelope(out).ToJson().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
         }));
 
     // Онлайн-статус термінала; числа - за протоколом драйвера, -1 - ще не було. Живий ЛИШЕ під час операції; читання дешеве

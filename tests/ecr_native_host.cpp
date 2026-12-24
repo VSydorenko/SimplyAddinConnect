@@ -498,12 +498,12 @@ int main(int argc, char** argv) {
         CHECK(ok && !gotStr && rb, "L3: Подключить → true");
     }
 
-    // 5) Оплата("10.00") → JSON-рядок; звірити responseCode 0000 + invoiceNumber 77.
+    // 5) Оплата("100.50") → JSON-рядок; звірити responseCode 0000 + invoiceNumber 77.
     long idxPurchase = comp->FindMethod(L"Purchase");
     CHECK(idxPurchase >= 0, "L3: метод Purchase/Оплата знайдено");
     if (idxPurchase >= 0) {
         bool rb = false; std::string rs; bool gotStr = false;
-        bool ok = callFunc(comp, idxPurchase, { "10.00" }, rb, rs, gotStr);
+        bool ok = callFunc(comp, idxPurchase, { "100.50" }, rb, rs, gotStr);
         std::printf("  Оплата result: %s\n", rs.c_str());
         CHECK(ok && gotStr && !rs.empty(), "L3: Оплата повернула JSON-рядок");
         if (gotStr && !rs.empty()) {
@@ -1215,7 +1215,7 @@ int main(int argc, char** argv) {
                         { bool rb = false; std::string slip; callVoid("555000111", rb, slip);
                           CHECK(rb && seenOf("Refund") == expected, (tag + " - Отмена (відкат на Refund)").c_str()); }
                         clearSeen();
-                        { tVariant a; tVarInit(&a); a.vt = VTYPE_R8; a.dblVal = 10.0;
+                        { tVariant a; tVarInit(&a); a.vt = VTYPE_R8; a.dblVal = 100.50;   // як у відповіді емулятора: інша сума - ok:false
                           tVariant ret; tVarInit(&ret);
                           bpo->CallAsFunc(bpo->FindMethod(L"StartPurchase"), &ret, &a, 1);
                           const bool started = ret.vt == VTYPE_BOOL && ret.bVal;
@@ -1223,7 +1223,7 @@ int main(int argc, char** argv) {
                           CHECK(done && seenOf("Purchase") == expected, (tag + " - НачатьОплату (StartPurchase)").c_str()); }
                         clearSeen();
                         { tVariant a[2]; tVarInit(&a[0]);
-                          a[0].vt = VTYPE_R8; a[0].dblVal = 10.0;
+                          a[0].vt = VTYPE_R8; a[0].dblVal = 100.50;
                           setInStr(a[1], u8to16("555000111"));
                           tVariant ret; tVarInit(&ret);
                           bpo->CallAsFunc(bpo->FindMethod(L"StartRefund"), &ret, a, 2);

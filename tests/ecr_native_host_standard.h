@@ -375,6 +375,126 @@ static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destro
     }
 }
 
+/// Рядок «сума у відповіді термінала -> конверт для 1С». approved == nullptr - контроль: сума рівна запитаній.
+struct JsonAmountRow { const char* what; const char* code; json amount; const char* approved; const char* text; };
+
+static bool JsonSaysAmount(const json& r, const JsonAmountRow& row, bool sale, const char* requested) {
+    if (!r.is_object() || !r.contains("payload")) return false;
+    const json& p = r["payload"];
+    if (Str(r, "deviceCode") != row.code || Str(r, "source") != "bank" || Str(p, "rrn").empty() || Str(p, "rrn") == "<немає>"
+        || Str(p, "invoiceNumber").empty() || Str(p, "invoiceNumber") == "<немає>") return false;
+    if (!row.approved) return r.value("ok", false) && Str(r, "code") == "OK" && !p.contains("approvedAmount");
+    const std::string text = Str(r, "description");
+    return !r.value("ok", true) && Str(r, "code") == "PARTIAL_APPROVED" && Str(p, "approvedAmount") == row.approved
+        && Str(p, "requestedAmount") == requested && text.find(row.text) != std::string::npos
+        && text.find(sale ? "НЕ повторюйте оплату" : "НЕ повторюйте повернення") != std::string::npos;
+}
+static bool WaitDone(BpoDevice& d) { return WaitFor(20000, [&] { return d.Number(L"OperationState") == 3; }); }
+static json JsonResult(BpoDevice& d) {
+    std::string text;
+    d.Call(L"РезультатОперацииJSON", {}, nullptr, &text);
+    return json::parse(text, nullptr, false);
+}
+
+/// Результат JSON каже правду про суму (§5.2.4): прямий клас, синхронно й асинхронно, і асинхронна пара фасаду.
+/// Скасування тут немає ніколи. Під гейтом вердикт чужий: лишається UNKNOWN_OUTCOME.
+static void TestPrivatJsonAmount(GetClassObjectPtr create, DestroyObjectPtr destroy, bool direct) {
+    const std::string tag = direct ? "L3-std-json(прямий): " : "L3-std-json(БПО): ";
+    const auto check = [&](bool ok, const std::string& what) { CHECK(ok, (tag + what).c_str()); };
+    PrivatTerminal t;
+    check(t.emu.Start(), "емулятор стартував");
+    const auto device = direct ? std::make_unique<BpoDevice>(create, destroy, L"ECRPrivatJSON", 0)
+                               : PrivatDevice(create, destroy, 3004, t.emu.Port());
+    check(device->Created() && (direct ? device->Call(L"Connect", { "tcp://127.0.0.1:" + std::to_string(t.emu.Port()) }) : device->Connect()),
+          "Подключить");
+    if (!device->Created()) return;
+    BpoDevice& d = *device;
+    const std::vector<std::string> args[] = { { "100.50", "555000111" }, { "100.50" } };   // [sale]
+    const auto start = [&](bool sale) {
+        const bool started = direct ? d.Call(sale ? L"НачатьОплату" : L"НачатьВозврат", args[sale])
+                                    : sale ? d.StartPurchase(100.50) : d.StartRefund(100.50, "555000111");
+        return started && WaitDone(d);
+    };
+
+    const JsonAmountRow rows[] = {
+        { "інша сума", "0000", "200.00", "200.00", "200.00 замість 100.50" },
+        { "0010", "0010", "60.00", "60.00", "60.00 замість 100.50" },
+        { "суму не названо", "0000", "", "", "не названу терміналом суму замість 100.50" },
+        { "суму не розібрано", "0000", 100.504, "100.504", "нерозпізнану суму («100.504») замість 100.50" },
+        { "рівна сума", "0000", "100.50", nullptr, "" },
+    };
+    for (const JsonAmountRow& row : rows) for (const bool sale : { true, false }) {
+        const std::string what = std::string(sale ? "оплата, " : "повернення, ") + row.what;
+        {
+            std::lock_guard<std::mutex> lk(t.m);
+            (sale ? t.purchase : t.refund) =
+                PrivatTerminal::Answer(row.code, row.amount, "555000888", "94", sale ? "Purchase" : "Refund");
+        }
+        const int sent = t.purchases + t.refunds;
+        const bool done = start(sale);
+        const json async = JsonResult(d);
+        check(done && JsonSaysAmount(async, row, sale, "100.50") && t.purchases + t.refunds == sent + 1, what + ", асинхронно: " + async.dump());
+        if (!direct) continue;
+        std::string text;
+        d.Call(sale ? L"Оплата" : L"Возврат", args[sale], nullptr, &text);
+        const json sync = json::parse(text, nullptr, false);
+        check(JsonSaysAmount(sync, row, sale, "100.50") && JsonResult(d) == sync, what + ", синхронно й повторним читанням: " + sync.dump());
+    }
+
+    // Незабраний результат на іншу суму тримає гейт: далі йде відповідь про ПОПЕРЕДНЮ операцію.
+    t.SetPurchase(PrivatTerminal::Answer("0000", "200.00", "555000888", "95"));
+    const int sent = t.purchases;
+    const auto held = [&](const json& r) {
+        return r.is_object() && !r.value("ok", true) && Str(r, "code") == "UNKNOWN_OUTCOME" && r["payload"].contains("outcome")
+            && !r["payload"].contains("approvedAmount") && t.purchases == sent + 1;
+    };
+    json r;
+    if (start(true) && start(true)) r = JsonResult(d);
+    check(held(r), "друга НачатьОплату під гейтом -> UNKNOWN_OUTCOME: " + r.dump());
+    if (direct) {
+        t.SetPurchase(PrivatTerminal::Answer("0000", "200.00", "555000888", "96"));
+        std::string text;
+        if (start(true)) d.Call(L"Оплата", args[1], nullptr, &text);
+        r = json::parse(text, nullptr, false);
+        check(r.is_object() && Str(r, "code") == "UNKNOWN_OUTCOME" && r["payload"].contains("outcome") && t.purchases == sent + 2,
+              "Оплата під гейтом -> UNKNOWN_OUTCOME: " + r.dump());
+    }
+    check(t.withdrawals == 0, "Withdrawal на дроті немає");
+}
+
+static void TestSsiJsonAmount(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-json(SSI): " + what).c_str()); };
+    SsiTerminalEmulator emu;
+    check(emu.Start(), "емулятор стартував");
+    const auto device = SsiDevice(create, destroy, 3004, emu.Port());
+    check(device->Created() && device->Connect(), "Подключить");
+    if (!device->Created()) return;
+    BpoDevice& d = *device;
+    BpoDevice::Slots paid;
+    check(d.Command(BpoDevice::Pay, 9.00, paid), "оплата, яку повертатимуть, проходить");
+    const JsonAmountRow rows[] = {   // SSI називає суму копійками
+        { "інша сума", "00", "1800", "18.00", "18.00 замість 9.00" },
+        { "суму не названо", "00", "", "", "не названу терміналом суму замість 9.00" },
+        { "суму не розібрано", "00", "4,50", "4,50", "нерозпізнану суму («4,50») замість 9.00" },
+        { "рівна сума", "00", "900", nullptr, "" },
+    };
+    for (const JsonAmountRow& row : rows) for (const bool sale : { true, false }) {
+        emu.SetRecordAmount(row.amount.get<std::string>());
+        if (!sale) d.Call(L"SetOriginalRef", { json{ { "rrn", paid.rrn }, { "approvalCode", paid.auth } }.dump() });
+        const bool done = (sale ? d.StartPurchase(9.00) : d.StartRefund(9.00, paid.rrn)) && WaitDone(d);
+        const json r = JsonResult(d);
+        check(done && JsonSaysAmount(r, row, sale, "9.00"), std::string(sale ? "оплата, " : "повернення, ") + row.what + ": " + r.dump());
+    }
+    emu.SetRecordAmount("1800");
+    const int sent = emu.Count("Purchase");
+    json r;
+    if (d.StartPurchase(9.00) && WaitDone(d) && d.StartPurchase(9.00) && WaitDone(d)) r = JsonResult(d);
+    check(r.is_object() && !r.value("ok", true) && Str(r, "code") == "UNKNOWN_OUTCOME" && r["payload"].contains("outcome")
+              && emu.Count("Purchase") == sent + 1,
+          "друга НачатьОплату під гейтом -> UNKNOWN_OUTCOME: " + r.dump());
+    check(emu.Count("Void") == 0, "Void на дроті немає");
+}
+
 /// Сценарії 6, 7, 8 однакові для обох банків і ревізій.
 /// commands - скільки запитів термінал узагалі отримав.
 static void TestSummaryCommon(BpoDevice& d, int rev, const std::string& tag, const std::function<int()>& commands) {
@@ -899,6 +1019,8 @@ static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     all.emplace_back([=] { TestPrivatOneEntry(create, destroy); });
     all.emplace_back([=] { TestPrivatOtherAmount(create, destroy); });
     all.emplace_back([=] { TestSsiOtherAmount(create, destroy); });
+    for (const bool direct : { true, false }) all.emplace_back([=] { TestPrivatJsonAmount(create, destroy, direct); });
+    all.emplace_back([=] { TestSsiJsonAmount(create, destroy); });
     all.emplace_back([=] { TestSsiHeldByApproved(create, destroy); });
     using Outcome = SsiTerminalEmulator::Outcome;
     for (const Outcome reversal : { Outcome::Approve, Outcome::Decline, Outcome::WrongRrn })

@@ -242,6 +242,7 @@ add_library(acquiring_operation_component OBJECT
     src/drivers/AcquiringFields.h
     src/drivers/AcquiringFields.cpp
     src/drivers/AcquiringJudgement.h
+    src/drivers/AcquiringJudgement.cpp
     src/drivers/AcquiringOperation.h
     src/drivers/AcquiringOperation.cpp
     src/drivers/AcquiringReference.h

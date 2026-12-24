@@ -81,3 +81,14 @@ struct AcquiringReply : ResultEnvelope {
     std::uint64_t      generation = 0;
     AcquiringJudgement judgement;
 };
+
+/// «X замість Y» для тексту касиру.
+std::string AcquiringAmountsText(const AcquiringJudgement& judgement);
+
+/// Термінал підтвердив саме цю команду, але не суму, рівну запитаній. Відповідь гейта несе вердикт ПОПЕРЕДНЬОЇ операції:
+/// за ним скасували б чужу оплату або приписали б новій команді чужі гроші.
+bool AcquiringChargedOtherAmount(const AcquiringReply& reply);
+
+/// Конверт для JSON-методів 1С: гроші рухались, але не на запитану суму - ok:false, PARTIAL_APPROVED (спека §5.2.4).
+/// Лише на самому виході до 1С: на ok:true драйвера стоять автоскасування й запобіжники фасаду.
+ResultEnvelope AcquiringOutwardEnvelope(const AcquiringReply& reply);

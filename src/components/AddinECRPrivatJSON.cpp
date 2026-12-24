@@ -70,14 +70,17 @@ void AddinECRPrivatJSON::RegisterMethods() {
 
     AddFunction(u"Purchase", u"Оплата",
         [this, runSync](VH amount) {
-            try { runSync("Оплата", driver_.Purchase(static_cast<std::string>(amount))); }
+            try { runSync("Оплата", AcquiringOutwardEnvelope(driver_.Purchase(static_cast<std::string>(amount)))); }
             catch (const std::exception& e) { runSync("Оплата", ResultEnvelope::Fail("EXCEPTION", e.what())); }
         },
         std::vector<ParamSpec>{ ParamSpec{ u"amount", u"Сумма", true, {} } });
 
     AddFunction(u"Refund", u"Возврат",
         [this, runSync](VH amount, VH rrn) {
-            try { runSync("Возврат", driver_.Refund(static_cast<std::string>(amount), static_cast<std::string>(rrn))); }
+            try {
+                runSync("Возврат", AcquiringOutwardEnvelope(
+                    driver_.Refund(static_cast<std::string>(amount), static_cast<std::string>(rrn))));
+            }
             catch (const std::exception& e) { runSync("Возврат", ResultEnvelope::Fail("EXCEPTION", e.what())); }
         },
         std::vector<ParamSpec>{ ParamSpec{ u"amount", u"Сумма", true, {} }, ParamSpec{ u"rrn", u"RRN", true, {} } });
@@ -130,7 +133,7 @@ void AddinECRPrivatJSON::RegisterMethods() {
             const JobState state = driver_.OperationState();
             AcquiringReply out;
             if (driver_.TryGetOperationResult(out))
-                return out.ToJson().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                return AcquiringOutwardEnvelope(out).ToJson().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
             // Поки операція йде, результату немає: попередній каса прочитала б як відповідь на неї.
             if (state == JobState::Running || state == JobState::Interrupting) return std::string("{}");
             return lastResultJson_;
