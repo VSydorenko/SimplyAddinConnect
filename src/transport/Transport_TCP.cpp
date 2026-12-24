@@ -16,14 +16,14 @@ TransportTCP::TransportTCP(const std::string& host, int port, int connectTimeout
       m_upDelivered(false),
       m_sendFn([](SOCKET s, const char* buf, int len) { return ::send(s, buf, len, 0); })
 {
-    NEUTRAL_REPORT_DEBUG("TransportTCP", "Создан объект TCP-клиента: " + m_host + ":" + std::to_string(m_port));
+    NEUTRAL_REPORT_DEBUG("TransportTCP", "Создан объект TCP-клиента: " + ServiceTools::WorkAddress(m_host) + ":" + std::to_string(m_port));
     InitializeWinsock();
 }
 
 TransportTCP::~TransportTCP()
 {
     NEUTRAL_REPORT_DEBUG("TransportTCP",
-                       "Уничтожение объекта TCP-клиента: " + m_host + ":" + std::to_string(m_port));
+                       "Уничтожение объекта TCP-клиента: " + ServiceTools::WorkAddress(m_host) + ":" + std::to_string(m_port));
     Close();
     WSACleanup();
 }
@@ -135,7 +135,7 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
             WaitForSingleObject(overlapped.hEvent, INFINITE);   // дождаться завершения отмены
             GetAddrInfoExOverlappedResult(&overlapped);
             NEUTRAL_REPORT_ERROR("TransportTCP",
-                                 "DNS-резолв превысил дедлайн или прерван для: " + m_host);
+                                 "DNS-резолв превысил дедлайн или прерван для: " + ServiceTools::WorkAddress(m_host));
         }
     }
 
@@ -156,7 +156,7 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
 
     if (out.empty())
     {
-        std::string errorMsg = "Не удалось получить адрес для: " + m_host + ":" + portStr;
+        std::string errorMsg = "Не удалось получить адрес для: " + ServiceTools::WorkAddress(m_host) + ":" + portStr;
         NEUTRAL_REPORT_ERROR("TransportTCP", errorMsg);
         if (m_errorCallback) m_errorCallback(errorMsg, WSAGetLastError());
         return false;
@@ -167,7 +167,7 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
 bool TransportTCP::ConnectAsClient()
 {
     std::string portStr = std::to_string(m_port);
-    NEUTRAL_REPORT_INFO("TransportTCP", "Подключение к " + m_host + ":" + portStr);
+    NEUTRAL_REPORT_INFO("TransportTCP", "Подключение к " + ServiceTools::WorkAddress(m_host) + ":" + portStr);
 
     std::vector<ResolvedAddr> addrs;
     if (!ResolveWithDeadline(addrs))
@@ -242,7 +242,7 @@ bool TransportTCP::ConnectAsClient()
 
     if (sock == INVALID_SOCKET)
     {
-        std::string errorMsg = "Не удалось подключиться к: " + m_host + ":" + portStr;
+        std::string errorMsg = "Не удалось подключиться к: " + ServiceTools::WorkAddress(m_host) + ":" + portStr;
         NEUTRAL_REPORT_ERROR("TransportTCP", errorMsg);
         if (m_errorCallback) m_errorCallback(errorMsg, WSAGetLastError());
         return false;
@@ -290,7 +290,7 @@ bool TransportTCP::ConnectAsClient()
         return false;
     }
 
-    NEUTRAL_REPORT_INFO("TransportTCP", "Успешно подключено к: " + m_host + ":" + portStr);
+    NEUTRAL_REPORT_INFO("TransportTCP", "Успешно подключено к: " + ServiceTools::WorkAddress(m_host) + ":" + portStr);
 
     // Уведомляем о изменении состояния соединения. Помечаем «up доставлен»
     // РОВНО перед доставкой state(true), чтобы EmitStateDown эмитил парный state(false)
@@ -322,7 +322,7 @@ bool TransportTCP::Close()
     }
     if (sock != INVALID_SOCKET)
     {
-        NEUTRAL_REPORT_INFO("TransportTCP", "Закрытие TCP-соединения: " + m_host + ":" + std::to_string(m_port));
+        NEUTRAL_REPORT_INFO("TransportTCP", "Закрытие TCP-соединения: " + ServiceTools::WorkAddress(m_host) + ":" + std::to_string(m_port));
         if (m_abortiveClose)
         {
             // Без shutdown: він надіслав би FIN, і другий бік побачив би звичайне закриття.

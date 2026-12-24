@@ -36,7 +36,7 @@ std::vector<std::u16string> TestComponent::GetAvailablePorts() {
                 std::u16string portNameU16 = ServiceTools::SafeMB2WCHAR(portName.c_str());
                 availablePorts.push_back(portNameU16);
                 
-                REPORT_DEBUG("Найден доступный порт: " + portName);
+                REPORT_DEBUG("Найден доступный порт: " + ServiceTools::WorkPort(portName));
             }
         }
     }
@@ -49,7 +49,7 @@ std::vector<std::u16string> TestComponent::GetAvailablePorts() {
 bool TestComponent::CheckPortExists(const std::u16string &portName) {
     std::string portNameMB = ServiceTools::SafeWCHAR2MB(portName);
     
-    REPORT_DEBUG("Проверка существования порта: " + portNameMB);
+    REPORT_DEBUG("Проверка существования порта: " + ServiceTools::WorkPort(portNameMB));
     
     // Создаем временный объект TransportCOM для проверки порта
     std::unique_ptr<TransportCOM> tempTransport = std::make_unique<TransportCOM>(portNameMB);
@@ -74,13 +74,13 @@ bool TestComponent::CheckPortExists(const std::u16string &portName) {
     
     if (exists) {
         CloseHandle(portHandle);
-        REPORT_INFO("Порт " + portNameMB + " существует");
+        REPORT_INFO("Порт " + ServiceTools::WorkPort(portNameMB) + " существует");
     } else {
         DWORD error = GetLastError();
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
-            REPORT_INFO("Порт " + portNameMB + " не существует");
+            REPORT_INFO("Порт " + ServiceTools::WorkPort(portNameMB) + " не существует");
         } else {
-            REPORT_INFO("Порт " + portNameMB + " существует, но не доступен. Ошибка: " + std::to_string(error));
+            REPORT_INFO("Порт " + ServiceTools::WorkPort(portNameMB) + " существует, но не доступен. Ошибка: " + std::to_string(error));
             // Порт существует, но не может быть открыт по другой причине
             exists = true;
         }
@@ -93,13 +93,13 @@ bool TestComponent::CheckPortExists(const std::u16string &portName) {
 bool TestComponent::IsPortAvailable(const std::u16string &portName) {
     std::string portNameMB = ServiceTools::SafeWCHAR2MB(portName);
     
-    REPORT_DEBUG("Проверка доступности порта: " + portNameMB);
+    REPORT_DEBUG("Проверка доступности порта: " + ServiceTools::WorkPort(portNameMB));
     
     // Проверяем, не открыт ли уже порт в нашем компоненте
     if (comTransport && comTransport->IsOpen()) {
         std::string currentPort = comTransport->GetPortName();
         if (currentPort == portNameMB) {
-            REPORT_INFO("Порт " + portNameMB + " уже открыт в текущем компоненте");
+            REPORT_INFO("Порт " + ServiceTools::WorkPort(portNameMB) + " уже открыт в текущем компоненте");
             return false;
         }
     }
@@ -117,9 +117,9 @@ bool TestComponent::IsPortAvailable(const std::u16string &portName) {
     // Если удалось открыть, закрываем
     if (available) {
         tempTransport->Close();
-        REPORT_INFO("Порт " + portNameMB + " доступен");
+        REPORT_INFO("Порт " + ServiceTools::WorkPort(portNameMB) + " доступен");
     } else {
-        REPORT_WARN("Порт " + portNameMB + " недоступен");
+        REPORT_WARN("Порт " + ServiceTools::WorkPort(portNameMB) + " недоступен");
     }
     
     return available;
@@ -140,12 +140,12 @@ bool TestComponent::OpenPort(const std::u16string &portName, const std::u16strin
         REPORT_WARN(errorMsg);
     }
     
-    REPORT_DEBUG("Открытие порта: " + portNameMB + " на скорости: " + std::to_string(baudRateInt));
+    REPORT_DEBUG("Открытие порта: " + ServiceTools::WorkPort(portNameMB) + " на скорости: " + std::to_string(baudRateInt));
     
     // Если порт уже открыт, закрываем его
     if (comTransport && comTransport->IsOpen()) {
         std::string currentPort = comTransport->GetPortName();
-        REPORT_WARN("Порт " + currentPort + " уже был открыт. Закрытие текущего соединения");
+        REPORT_WARN("Порт " + ServiceTools::WorkPort(currentPort) + " уже был открыт. Закрытие текущего соединения");
         comTransport->Close();
     }
     
@@ -195,9 +195,9 @@ bool TestComponent::OpenPort(const std::u16string &portName, const std::u16strin
     isPortOpen = result;
     
     if (result) {
-        REPORT_INFO("COM-порт " + portNameMB + " успешно открыт");
+        REPORT_INFO("COM-порт " + ServiceTools::WorkPort(portNameMB) + " успешно открыт");
     } else {
-        REPORT_ERROR("Не удалось открыть COM-порт " + portNameMB);
+        REPORT_ERROR("Не удалось открыть COM-порт " + ServiceTools::WorkPort(portNameMB));
     }
     
     return result;
@@ -207,7 +207,7 @@ bool TestComponent::OpenPort(const std::u16string &portName, const std::u16strin
 bool TestComponent::ClosePort(const std::u16string &portName) {
     std::string portNameMB = ServiceTools::SafeWCHAR2MB(portName);
     
-    REPORT_DEBUG("Закрытие порта: " + portNameMB);
+    REPORT_DEBUG("Закрытие порта: " + ServiceTools::WorkPort(portNameMB));
     
     if (!comTransport) {
         REPORT_WARN("Невозможно закрыть порт: транспортный объект не создан");
@@ -216,13 +216,13 @@ bool TestComponent::ClosePort(const std::u16string &portName) {
     
     std::string currentPort = comTransport->GetPortName();
     if (currentPort != portNameMB) {
-        REPORT_WARN("Попытка закрыть порт " + portNameMB + 
-                   ", но текущий открытый порт - " + currentPort);
+        REPORT_WARN("Попытка закрыть порт " + ServiceTools::WorkPort(portNameMB) + 
+                   ", но текущий открытый порт - " + ServiceTools::WorkPort(currentPort));
         return false;
     }
     
     if (!comTransport->IsOpen()) {
-        REPORT_WARN("Порт " + portNameMB + " уже закрыт или не был открыт");
+        REPORT_WARN("Порт " + ServiceTools::WorkPort(portNameMB) + " уже закрыт или не был открыт");
         return false;
     }
     
@@ -231,9 +231,9 @@ bool TestComponent::ClosePort(const std::u16string &portName) {
     isPortOpen = false;
     
     if (result) {
-        REPORT_INFO("COM-порт " + portNameMB + " успешно закрыт");
+        REPORT_INFO("COM-порт " + ServiceTools::WorkPort(portNameMB) + " успешно закрыт");
     } else {
-        REPORT_ERROR("Не удалось закрыть COM-порт " + portNameMB);
+        REPORT_ERROR("Не удалось закрыть COM-порт " + ServiceTools::WorkPort(portNameMB));
     }
     
     return result;

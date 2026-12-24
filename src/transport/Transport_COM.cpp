@@ -21,12 +21,12 @@ TransportCOM::TransportCOM(
       m_writeFn([](HANDLE h, const void* buf, DWORD n, DWORD* written)
                 { return WriteFile(h, buf, n, written, NULL); })
 {
-    NEUTRAL_REPORT_DEBUG("TransportCOM", "Создан объект COM-порта: " + m_portName);
+    NEUTRAL_REPORT_DEBUG("TransportCOM", "Создан объект COM-порта: " + ServiceTools::WorkPort(m_portName));
 }
 
 TransportCOM::~TransportCOM()
 {
-    NEUTRAL_REPORT_DEBUG("TransportCOM", "Уничтожение объекта COM-порта: " + m_portName);
+    NEUTRAL_REPORT_DEBUG("TransportCOM", "Уничтожение объекта COM-порта: " + ServiceTools::WorkPort(m_portName));
     Close();
 }
 
@@ -34,7 +34,7 @@ bool TransportCOM::Open()
 {
     if (m_isOpen)
     {
-        NEUTRAL_REPORT_WARN("TransportCOM", "Попытка открыть уже открытый порт: " + m_portName);
+        NEUTRAL_REPORT_WARN("TransportCOM", "Попытка открыть уже открытый порт: " + ServiceTools::WorkPort(m_portName));
         return true;
     }
 
@@ -42,7 +42,7 @@ bool TransportCOM::Open()
     // побайтово в широкую строку для CreateFileW (без кодировочных проблем).
     std::string fullPortName = "\\\\.\\" + m_portName;
     std::wstring widePortName(fullPortName.begin(), fullPortName.end());
-    NEUTRAL_REPORT_INFO("TransportCOM", "Открытие порта: " + m_portName);
+    NEUTRAL_REPORT_INFO("TransportCOM", "Открытие порта: " + ServiceTools::WorkPort(m_portName));
 
     HANDLE handle = CreateFileW(
         widePortName.c_str(),
@@ -58,7 +58,7 @@ bool TransportCOM::Open()
     if (handle == INVALID_HANDLE_VALUE)
     {
         DWORD error = GetLastError();
-        std::string errorMsg = "Не удалось открыть порт: " + m_portName + 
+        std::string errorMsg = "Не удалось открыть порт: " + ServiceTools::WorkPort(m_portName) + 
                                ". Ошибка: " + std::to_string(error);
         NEUTRAL_REPORT_ERROR("TransportCOM", errorMsg);
         
@@ -103,12 +103,12 @@ bool TransportCOM::Open()
     // Запускаем поток чтения
     if (!StartReadThread())
     {
-        NEUTRAL_REPORT_ERROR("TransportCOM", "Не удалось запустить поток чтения для порта: " + m_portName);
+        NEUTRAL_REPORT_ERROR("TransportCOM", "Не удалось запустить поток чтения для порта: " + ServiceTools::WorkPort(m_portName));
         Close();
         return false;
     }
 
-    NEUTRAL_REPORT_INFO("TransportCOM", "Порт успешно открыт: " + m_portName);
+    NEUTRAL_REPORT_INFO("TransportCOM", "Порт успешно открыт: " + ServiceTools::WorkPort(m_portName));
 
     // Уведомляем о изменении состояния соединения. Помечаем «up доставлен»
     // РОВНО перед доставкой state(true), чтобы EmitStateDown эмитил парный state(false)
@@ -140,7 +140,7 @@ bool TransportCOM::Close()
 
     if (handle != INVALID_HANDLE_VALUE)
     {
-        NEUTRAL_REPORT_INFO("TransportCOM", "Закрытие порта: " + m_portName);
+        NEUTRAL_REPORT_INFO("TransportCOM", "Закрытие порта: " + ServiceTools::WorkPort(m_portName));
         // CancelIoEx разблокирует блокирующий ReadFile в reader ДО join.
         CancelIoEx(handle, NULL);
     }
@@ -154,7 +154,7 @@ bool TransportCOM::Close()
         if (!CloseHandle(handle))
         {
             DWORD error = GetLastError();
-            std::string errorMsg = "Ошибка при закрытии порта: " + m_portName +
+            std::string errorMsg = "Ошибка при закрытии порта: " + ServiceTools::WorkPort(m_portName) +
                                    ". Ошибка: " + std::to_string(error);
             NEUTRAL_REPORT_ERROR("TransportCOM", errorMsg);
 
@@ -169,7 +169,7 @@ bool TransportCOM::Close()
     //    здесь no-op; после возврата Close колбеков больше нет (§3.1 п.4).
     EmitStateDown();
 
-    NEUTRAL_REPORT_INFO("TransportCOM", "Порт закрыт: " + m_portName);
+    NEUTRAL_REPORT_INFO("TransportCOM", "Порт закрыт: " + ServiceTools::WorkPort(m_portName));
     return true;
 }
 
@@ -224,7 +224,7 @@ bool TransportCOM::ConfigurePort(int baudRate, int dataBits, char parity, float 
     if (!GetCommState(m_portHandle, &dcb))
     {
         DWORD error = GetLastError();
-        std::string errorMsg = "Не удалось получить настройки порта: " + m_portName + 
+        std::string errorMsg = "Не удалось получить настройки порта: " + ServiceTools::WorkPort(m_portName) + 
                               ". Ошибка: " + std::to_string(error);
         NEUTRAL_REPORT_ERROR("TransportCOM", errorMsg);
         
@@ -297,7 +297,7 @@ bool TransportCOM::ConfigurePort(int baudRate, int dataBits, char parity, float 
     if (!SetCommState(m_portHandle, &dcb))
     {
         DWORD error = GetLastError();
-        std::string errorMsg = "Не удалось применить настройки порта: " + m_portName + 
+        std::string errorMsg = "Не удалось применить настройки порта: " + ServiceTools::WorkPort(m_portName) + 
                               ". Ошибка: " + std::to_string(error);
         NEUTRAL_REPORT_ERROR("TransportCOM", errorMsg);
         
@@ -314,7 +314,7 @@ bool TransportCOM::ConfigurePort(int baudRate, int dataBits, char parity, float 
     m_parity = parity;
     m_stopBits = stopBits;
 
-    NEUTRAL_REPORT_INFO("TransportCOM", "Настройки порта применены: " + m_portName + 
+    NEUTRAL_REPORT_INFO("TransportCOM", "Настройки порта применены: " + ServiceTools::WorkPort(m_portName) + 
                        ", BaudRate=" + std::to_string(baudRate) + 
                        ", DataBits=" + std::to_string(dataBits) + 
                        ", Parity=" + parity + 
@@ -346,7 +346,7 @@ bool TransportCOM::SetTimeouts(
     if (!SetCommTimeouts(m_portHandle, &timeouts))
     {
         DWORD error = GetLastError();
-        std::string errorMsg = "Не удалось установить таймауты для порта: " + m_portName + 
+        std::string errorMsg = "Не удалось установить таймауты для порта: " + ServiceTools::WorkPort(m_portName) + 
                               ". Ошибка: " + std::to_string(error);
         NEUTRAL_REPORT_ERROR("TransportCOM", errorMsg);
         
@@ -357,7 +357,7 @@ bool TransportCOM::SetTimeouts(
         return false;
     }
 
-    NEUTRAL_REPORT_DEBUG("TransportCOM", "Таймауты порта установлены: " + m_portName);
+    NEUTRAL_REPORT_DEBUG("TransportCOM", "Таймауты порта установлены: " + ServiceTools::WorkPort(m_portName));
     return true;
 }
 
@@ -386,7 +386,7 @@ int TransportCOM::Send(const std::vector<uint8_t>& data)
         HANDLE handle = m_portHandle.load();
         if (!m_isOpen || handle == INVALID_HANDLE_VALUE)
         {
-            cbErrorMsg = "Попытка отправить данные в закрытый порт: " + m_portName;
+            cbErrorMsg = "Попытка отправить данные в закрытый порт: " + ServiceTools::WorkPort(m_portName);
             NEUTRAL_REPORT_ERROR("TransportCOM", cbErrorMsg);
             needErrorCb = true;
             cbErrorCode = -1;
@@ -406,7 +406,7 @@ int TransportCOM::Send(const std::vector<uint8_t>& data)
                 if (!m_writeFn(handle, buf + written, static_cast<DWORD>(total - written), &chunk))
                 {
                     DWORD error = GetLastError();
-                    cbErrorMsg = "Ошибка при отправке данных в порт: " + m_portName +
+                    cbErrorMsg = "Ошибка при отправке данных в порт: " + ServiceTools::WorkPort(m_portName) +
                                  ". Ошибка: " + std::to_string(error);
                     NEUTRAL_REPORT_ERROR("TransportCOM", cbErrorMsg);
                     needErrorCb = true;
@@ -418,7 +418,7 @@ int TransportCOM::Send(const std::vector<uint8_t>& data)
                 if (chunk == 0)
                 {
                     // Ноль записанных байт при непустом остатке — обрыв/ошибка порта.
-                    cbErrorMsg = "Запись 0 байт в порт: " + m_portName + " (обрыв?)";
+                    cbErrorMsg = "Запись 0 байт в порт: " + ServiceTools::WorkPort(m_portName) + " (обрыв?)";
                     NEUTRAL_REPORT_ERROR("TransportCOM", cbErrorMsg);
                     needErrorCb = true;
                     cbErrorCode = -1;
@@ -472,7 +472,7 @@ bool TransportCOM::StartReadThread()
     try
     {
         m_readThread = std::thread(&TransportCOM::ReadThreadFunction, this);
-        NEUTRAL_REPORT_DEBUG("TransportCOM", "Поток чтения запущен для порта: " + m_portName);
+        NEUTRAL_REPORT_DEBUG("TransportCOM", "Поток чтения запущен для порта: " + ServiceTools::WorkPort(m_portName));
         return true;
     }
     catch (const std::exception& e)
@@ -504,7 +504,7 @@ void TransportCOM::StopReadThread()
         m_readThread.join();
     }
     
-    NEUTRAL_REPORT_DEBUG("TransportCOM", "Поток чтения остановлен для порта: " + m_portName);
+    NEUTRAL_REPORT_DEBUG("TransportCOM", "Поток чтения остановлен для порта: " + ServiceTools::WorkPort(m_portName));
 }
 
 void TransportCOM::ReadThreadFunction()
@@ -543,7 +543,7 @@ void TransportCOM::ReadThreadFunction()
 
             // Неустранимая ошибка/обрыв порта: сообщаем и завершаем reader.
             // Выход из цикла → state(false) ниже разбудит супервизор ровно один раз.
-            std::string errorMsg = "Ошибка чтения из порта: " + m_portName +
+            std::string errorMsg = "Ошибка чтения из порта: " + ServiceTools::WorkPort(m_portName) +
                                   ". Ошибка: " + std::to_string(error);
             NEUTRAL_REPORT_ERROR("TransportCOM", errorMsg);
 
@@ -574,5 +574,5 @@ void TransportCOM::ReadThreadFunction()
     m_isOpen = false;
     EmitStateDown();
 
-    NEUTRAL_REPORT_DEBUG("TransportCOM", "Поток чтения завершен для порта: " + m_portName);
+    NEUTRAL_REPORT_DEBUG("TransportCOM", "Поток чтения завершен для порта: " + ServiceTools::WorkPort(m_portName));
 }

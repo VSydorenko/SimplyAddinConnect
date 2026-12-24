@@ -314,6 +314,16 @@ bool LooksLikeName(std::string_view name) {
         && std::all_of(name.begin(), name.end(), [](char c) { return IsLetter(c) || c == '_'; });
 }
 
+bool IsQueueName(const std::string& text, size_t maxChars) {
+    if (CharCount(text) > maxChars || text.find('@') != std::string::npos || text.find("://") != std::string::npos)
+        return false;
+    const std::wstring wide = Wide(text);
+    std::vector<WORD> types(wide.size());
+    if (!wide.empty() && !GetStringTypeW(CT_CTYPE1, wide.data(), static_cast<int>(wide.size()), types.data())) return false;
+    if (std::any_of(types.begin(), types.end(), [](WORD type) { return (type & C1_CNTRL) != 0; })) return false;
+    return CleanDeviceText(text, maxChars) == text;      // картка, доріжка, понад 19 цифр
+}
+
 // ---- Розбір рядка з полями ----
 
 /// Поле, яке ще можна додати до об'єкта. Зайве не додається, але одне понад межу лишається: за ним обхід бачить,
@@ -527,6 +537,25 @@ public:
         return value.is_structured() ? Refuse(value) : Field(path, value, siblings);
     }
 
+    /// Чи пишеться скаляр таким, яким є. Одне рішення для обходу й для Allows.
+    static bool ShownAsIs(const Rule& rule, const Json& value) {
+        using Kind = Rule::Kind;
+        const std::string text = Text(value);
+        if (Contains(rule.words, text)) return true;
+        switch (rule.kind) {
+        case Kind::Flag:
+            return value.is_boolean() || (value.is_string() && (Lower(text) == "true" || Lower(text) == "false"));
+        case Kind::Integer: case Kind::Decimal:   // дійсне число обхід пише заокругленим (PlainDouble)
+            return !value.is_boolean() && !value.is_number_float()
+                && IsPlainNumber(text, kMaxNumberDigits, rule.kind == Kind::Decimal);
+        case Kind::Number:    return !value.is_boolean() && IsWorkNumber(text, rule.limit);
+        case Kind::QueueName: return value.is_string() && IsQueueName(text, rule.limit);
+        case Kind::Pan:       return value.is_string() && IsMaskedPan(text);
+        case Kind::Pattern:   return text.size() <= kMaxPatternText && std::regex_match(text, *rule.pattern);
+        default:              return false;
+        }
+    }
+
     /// Рядок чи виклик, якого не розібрано: одна позначка замість усього.
     Json Refuse(const Json& value) const { return Mark(value, place != Place::Args); }
 
@@ -624,28 +653,11 @@ private:
         if (value.is_binary())
             return rule.kind == Kind::Document ? MarkBytes("bytes", value.get_binary(), true) : Mark(value, true);
         const std::string text = Text(value);
-        if (Contains(rule.words, text)) return value;
-
-        bool allowed = false;
-        switch (rule.kind) {
-        case Kind::Flag:
-            allowed = value.is_boolean() || (value.is_string() && (Lower(text) == "true" || Lower(text) == "false"));
-            break;
-        case Kind::Integer: case Kind::Decimal: {
-            const bool fraction = rule.kind == Kind::Decimal;
-            if (value.is_number_float()) {
-                const std::optional<double> plain = PlainDouble(value.get<double>(), fraction);
-                return plain ? Json(*plain) : Mark(value, true);
-            }
-            allowed = !value.is_boolean() && IsPlainNumber(text, kMaxNumberDigits, fraction);
-            break;
+        if (ShownAsIs(rule, value)) return value;
+        if (value.is_number_float() && (rule.kind == Kind::Integer || rule.kind == Kind::Decimal)) {
+            const std::optional<double> plain = PlainDouble(value.get<double>(), rule.kind == Kind::Decimal);
+            return plain ? Json(*plain) : Mark(value, true);
         }
-        case Kind::Number:  allowed = !value.is_boolean() && IsWorkNumber(text, rule.limit); break;
-        case Kind::Pan:     allowed = value.is_string() && IsMaskedPan(text); break;
-        case Kind::Pattern: allowed = text.size() <= kMaxPatternText && std::regex_match(text, *rule.pattern); break;
-        default: break;
-        }
-        if (allowed) return value;
         if (!value.is_string()) return Mark(value, true);
 
         switch (rule.kind) {
@@ -688,6 +700,7 @@ Rule Rule::Flag() { return Rule(Kind::Flag); }
 Rule Rule::Integer() { return Rule(Kind::Integer); }
 Rule Rule::Decimal() { return Rule(Kind::Decimal); }
 Rule Rule::Number(size_t maxLength) { return Rule(Kind::Number, {}, maxLength); }
+Rule Rule::QueueName(size_t maxChars) { return Rule(Kind::QueueName, {}, maxChars); }
 Rule Rule::Pan() { return Rule(Kind::Pan); }
 Rule Rule::Path(std::vector<std::string> words) { return Rule(Kind::Path, std::move(words)); }
 Rule Rule::Secret() { return Rule(Kind::Secret); }
@@ -699,6 +712,25 @@ Rule Rule::ErrorCode(std::vector<std::string> phrases) { return Rule(Kind::Error
 Rule Rule::JsonText() { return Rule(Kind::JsonText); }
 Rule Rule::XmlText() { return Rule(Kind::XmlText); }
 Rule Rule::JsonOrPairs() { return Rule(Kind::JsonOrPairs); }
+
+bool Allows(const Rule& rule, std::string_view value) {
+    return value.empty() || Walker::ShownAsIs(rule, Json(std::string(value)));
+}
+
+namespace Device {
+const Rule& ComPort() {
+    static const Rule rule = Rule::Pattern("COM[0-9]{1,3}");
+    return rule;
+}
+const Rule& Address() {
+    static const Rule rule = Rule::Number();
+    return rule;
+}
+const Rule& PrintQueue() {
+    static const Rule rule = Rule::QueueName();
+    return rule;
+}
+} // namespace Device
 
 std::string MethodKey(const Table& table, const std::string& method, const Json& args) {
     const MethodByArgument* one = FindByArgument(table, method);

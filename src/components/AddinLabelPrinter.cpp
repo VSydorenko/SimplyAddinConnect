@@ -14,10 +14,11 @@ namespace {
 
 /// Людський опис цілі підключення для РезультатТеста — адміністратор має бачити,
 /// що саме перевірялось, а не просто «помилка».
+/// Рядок має позначки чужого тексту (Work*): у приймач - як є, в OUT - SplitForeign(...).clean.
 std::string DescribeTarget(const DeviceProfile& p) {
     if (p.transport == DeviceProfile::Transport::Tcp)
-        return "tcp://" + p.host + ":" + std::to_string(p.port);
-    return "черга Windows \"" + p.printerName + "\"";
+        return "tcp://" + ServiceTools::WorkAddress(p.host) + ":" + std::to_string(p.port);
+    return "черга Windows \"" + ServiceTools::WorkQueue(p.printerName) + "\"";
 }
 
 /// Обов'язкові для обраного транспорту поля профілю.
@@ -208,14 +209,15 @@ bool AddinLabelPrinter::ProbeDevice(std::string& resultOut, bool& demoOut) {
     if (!reuseActive) driver_.Disconnect(probeId);   // знімаємо ЛИШЕ свій тимчасовий пристрій
 
     const std::string target = DescribeTarget(profile);
+    const std::string shownTarget = ServiceTools::SplitForeign(target).clean;
     if (!env.ok) {
         const std::string description = env.foreign ? ServiceTools::Foreign(env.description) : env.description;
         SetError(CodeToInt(env.code), description);
         REPORT_ERROR("Принтер недоступний (" + target + "): " + description);
-        resultOut = target + " — недоступно: " + env.description;
+        resultOut = shownTarget + " — недоступно: " + env.description;
         return false;
     }
-    resultOut = target + " — доступно";
+    resultOut = shownTarget + " — доступно";
     ClearError();
     return true;
 }

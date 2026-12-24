@@ -59,6 +59,12 @@ ForeignSplit SplitForeign(std::string_view text);
 /// Текст для 1С в UTF-16: без служебных символов.
 std::u16string WithoutForeignMarks(std::u16string text);
 
+/// Рабочий номер устройства в тексте сообщения. Вид тот же, что разрешён в args (Hiding::Device): значение такого вида
+/// остаётся как есть, иного - Foreign(значение). Только с ними причина «робочий номер» в report-args.json.
+std::string WorkPort(std::string_view port);       ///< COM-порт
+std::string WorkAddress(std::string_view value);   ///< хост, идентификатор устройства
+std::string WorkQueue(std::string_view name);      ///< имя очереди печати
+
 //=================================================================================================
 // Паспорт драйвера
 //=================================================================================================

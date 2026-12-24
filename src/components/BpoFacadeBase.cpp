@@ -121,7 +121,8 @@ void BpoFacadeBase::SetErrorFromEnv(const ResultEnvelope& env) {
     if (env.payload.is_object() && env.payload.value("protocolViolation", false)) machine["protocolViolation"] = true;
     SetError(code, text, env.source, env.deviceCode, machine);
     // Ознака конверта ховає в журналі весь текст, а не лише позначений фрагмент.
-    if (env.foreign) CallErrorSet(CodeName(code), text, true);
+    // lastErrorName_, а не CodeName(code): для категорії поза таблицею це UNKNOWN.
+    if (env.foreign) CallErrorSet(lastErrorName_, text, true);
 }
 
 bool BpoFacadeBase::MapEnvToBool(const ResultEnvelope& env) {

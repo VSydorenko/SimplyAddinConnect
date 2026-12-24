@@ -38,7 +38,9 @@ int main() {
 #include <thread>
 #include <chrono>
 #include <fstream>
+#include <tuple>
 #include <iterator>
+#include <sstream>
 #include <nlohmann/json.hpp>
 
 // SDK 1С (include/). types.h визначає WCHAR_T=wchar_t та ADDIN_API=__stdcall
@@ -206,6 +208,27 @@ static bool Marked(const json& j, const char* pointer) {
     return v.is_object() && v.contains("~");
 }
 
+/// Чи є text у якомусь рядку чи назві поля розібраної події.
+static bool HasText(const json& node, const std::string& text) {
+    if (node.is_string()) return node.get_ref<const std::string&>().find(text) != std::string::npos;
+    for (const auto& item : node.items()) {
+        if (node.is_object() && item.key().find(text) != std::string::npos) return true;
+        if (node.is_structured() && HasText(item.value(), text)) return true;
+    }
+    return false;
+}
+
+/// text немає ні в сирих байтах журналу, ні в розібраних подіях (там екранування знято).
+static bool Absent(const std::string& raw, const std::string& text) {
+    if (raw.find(text) != std::string::npos) return false;
+    std::istringstream lines(raw);
+    for (std::string line; std::getline(lines, line);) {
+        const json j = json::parse(line, nullptr, false);
+        if (!j.is_discarded() && HasText(j, text)) return false;
+    }
+    return true;
+}
+
 /// Текст для 1С без службових символів, якими позначають чужий фрагмент (U+FDD0, U+FDD1).
 static bool NoMarks(const std::string& text) {
     return text.find("\xEF\xB7\x90") == std::string::npos && text.find("\xEF\xB7\x91") == std::string::npos;
@@ -347,6 +370,32 @@ static void TestJournal(GetClassObjectPtr create, DestroyObjectPtr destroy, Host
     CHECK(At(call, "/args/0") == "COM250" && At(call, "/args/1") == "9600"
           && At(Last(file, "ret", "OpenPort", "AddInNative"), "/result") == false, "журнал: порт, швидкість і результат видно");
 
+    // ---- Робочий номер іншого вигляду: ні в args, ні в тексті повідомлень; 1С дістає його цілим ----
+    for (const wchar_t* method : { L"ПроверитьСуществованиеПорта", L"ДоступенПорт", L"ЗакрытьПорт" })
+        Invoke(test, method, { "MARK-port Іваненко" });
+    Invoke(test, L"ОткрытьПорт", { "MARK-port Іваненко", "9600" });
+    Invoke(test, L"ОткрытьПорт", { "4111 1111 1111 1111", "9600" });
+    Invoke(test, L"ОткрытьПорт", { "COM251", "9600" });
+    CHECK(conn.errors.find("MARK-port Іваненко") != std::string::npos
+          && conn.errors.find("4111 1111 1111 1111") != std::string::npos, "журнал: порт у тексті помилки для 1С - цілий");
+    IComponentBase* odd = make(L"LabelPrinter");
+    CHECK(odd != nullptr, "журнал: другий принтер створено");
+    if (odd) {
+        set(odd, "EquipmentType", "ПринтерЭтикеток");
+        for (const auto& [transport, name, value] : { std::tuple<const char*, const char*, const char*>
+                 { "tcp", "Host", "MARK-host@x" }, { "tcp", "Host", "4111111111111111" },
+                 { "spooler", "PrinterName", "MARK-queue@srv" }, { "spooler", "PrinterName", "5555 5555 5555 4444" },
+                 { "spooler", "PrinterName", "Нема такої черги 77" } }) {
+            set(odd, "TransportKind", transport);
+            set(odd, name, value);
+            const Reply test_ = Invoke(odd, L"ТестУстройства", { "", "" });
+            const Reply why = Invoke(odd, L"ПолучитьОшибку", { "" });
+            CHECK(!test_.ok && test_.texts[0].find(value) != std::string::npos && NoMarks(test_.texts[0])
+                  && NoMarks(why.texts[0]), "журнал: РезультатТеста несе адресу цілою й без службових символів");
+        }
+        destroy(&odd);
+    }
+
     // ---- SimplyPRRODriverInfo ----
     set(prro, "DriverVersion", "9.8.7.6");
     CHECK(At(Last(file, "call", "SetParameter", "SimplyPRRODriverInfo"), "/args/Value") == "9.8.7.6",
@@ -386,8 +435,14 @@ static void TestJournal(GetClassObjectPtr create, DestroyObjectPtr destroy, Host
     destroy(&prro);
     destroy(&terminal);
     const std::string all = ReadFile(file);
-    CHECK(!all.empty() && all.find("MARK-") == std::string::npos && all.find("482000123456") == std::string::npos
-          && all.find(png.substr(0, 24)) == std::string::npos, "журнал: міток, штрихкоду й картинки у файлі немає");
+    CHECK(!all.empty() && Absent(all, "MARK-") && Absent(all, "482000123456") && Absent(all, png.substr(0, 24)),
+          "журнал: міток, штрихкоду й картинки у файлі немає");
+    CHECK(all.find("COM251") != std::string::npos && all.find("127.0.0.1:") != std::string::npos,
+          "журнал: порт і адреса дозволеного вигляду в тексті повідомлень видно");
+    CHECK(all.find("Не вдалося відкрити принтер: Нема такої черги 77, код помилки") != std::string::npos,
+          "журнал: черга дозволеного вигляду в тексті повідомлення видно");
+    for (const char* hidden : { "Іваненко", "4111 1111 1111 1111", "4111111111111111", "5555 5555 5555 4444" })
+        CHECK(Absent(all, hidden), (std::string("журнал: у файлі немає ") + hidden).c_str());
     CHECK(NoMarks(all) && NoMarks(conn.errors) && !conn.errors.empty(),
           "журнал: службових символів немає ні у файлі, ні в AddError");
     if (g_failed) std::printf("  журнал лишено для розбору: %s\n", path.c_str());

@@ -33,6 +33,9 @@ public:
     static Rule Decimal();                           ///< сума чи розмір: до 12 цифр разом із дробом, зокрема рядком
     // ---- Робочі номери ----
     static Rule Number(size_t maxLength = 64);       ///< UUID, IPv4 з портом або A-Z a-z 0-9 - _ . : / без номера картки й понад 19 цифр поспіль
+    /// Ім'я черги друку: будь-які знаки, крім керівних, без "@" і "://", без номера картки, доріжки й понад 19 цифр
+    /// поспіль. Довше за межу - позначка, а не обрізок.
+    static Rule QueueName(size_t maxChars = 120);
     static Rule Pan();                               ///< лише вже маскований 6+4
     static Rule Path(std::vector<std::string> words = {});   ///< вид місця й розширення; words - сталі замість шляху
     // ---- Чуже ----
@@ -50,7 +53,7 @@ public:
 
 private:
     friend class Walker;
-    enum class Kind { Words, Pattern, Flag, Integer, Decimal, Number, Pan, Path, Secret, Data, Base64, Document,
+    enum class Kind { Words, Pattern, Flag, Integer, Decimal, Number, QueueName, Pan, Path, Secret, Data, Base64, Document,
                       DeviceText, ErrorCode, JsonText, XmlText, JsonOrPairs };
     explicit Rule(Kind kind, std::vector<std::string> words = {}, size_t limit = 0)
         : kind(kind), words(std::move(words)), limit(limit) {}
@@ -60,6 +63,17 @@ private:
     size_t limit;
     std::shared_ptr<const std::regex> pattern;
 };
+
+/// Чи пише правило цей рядок як є - те саме рішення, що й в обході. Правило, що значення перетворює (шлях, текст
+/// термінала, розбір), дозволу не дає. Порожній рядок - так.
+bool Allows(const Rule& rule, std::string_view value);
+
+/// Вигляд робочих значень пристрою: один і той самий в args (таблиці) і в тексті повідомлень (ServiceTools::Work*).
+namespace Device {
+const Rule& ComPort();        ///< "COM" і до трьох цифр
+const Rule& Address();        ///< хост і ідентифікатор пристрою
+const Rule& PrintQueue();     ///< ім'я черги друку Windows
+} // namespace Device
 
 /// Умова на сусіднє поле того самого об'єкта. Поля немає чи воно не скаляр - умова не виконана.
 struct Condition {

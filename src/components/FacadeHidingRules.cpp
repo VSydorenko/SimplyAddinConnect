@@ -68,26 +68,35 @@ Hiding::Table BuildLabelPrinter() {
         rules.push_back({ std::string("SetParameter/") + name, Place::Args, "Value", rule });
     };
     setting("TransportKind", Rule::Words({ "spooler", "tcp", "Spooler", "Tcp", "SPOOLER", "TCP" }));
-    setting("PrinterName", Rule::DeviceText(120));      // ім'я черги з пробілами й кирилицею; номер картки ховається
-    setting("Host", Rule::Number());
+    setting("PrinterName", Hiding::Device::PrintQueue());
+    setting("Host", Hiding::Device::Address());
     for (const char* name : { "Port", "DotsPerMm", "Darkness", "Speed" }) setting(name, Rule::Integer());
     setting("LabelWidthMm", Rule::Decimal());
     setting("LabelHeightMm", Rule::Decimal());
 
     // ---- Друк ----
-    rules.push_back({ "InitializePrinter", Place::Args, "DeviceID", Rule::Number() });
-    rules.push_back({ "PrintLabels", Place::Args, "DeviceID", Rule::Number() });
+    rules.push_back({ "InitializePrinter", Place::Args, "DeviceID", Hiding::Device::Address() });
+    rules.push_back({ "PrintLabels", Place::Args, "DeviceID", Hiding::Device::Address() });
     rules.push_back({ "PrintLabels", Place::Args, "PackageStatus", Rule::Words({ "first", "regular", "last" }) });
     rules.push_back({ "PrintLabels", Place::Args, "LabelsTable", Rule::XmlText() });
 
-    // Розмітка, розміри й кількості видно; тексти, штрихкоди, картинки й дані користувача - позначки (LabelXml.cpp).
+    // Розмітка, розміри й кількості видно; тексти, штрихкоди, картинки й дані користувача - позначки. Правило має
+    // лише атрибут, який LabelXml.cpp читає з цього елемента.
     const std::string formatting = "LabelsTable.Data.Formatting";
     const auto field = [&](const std::string& path, const Rule& rule) {
         rules.push_back({ "PrintLabels", Place::Args, path, rule });
     };
     const Rule fieldName = FieldName();
-    const Rule word = Rule::Pattern("[A-Za-z, ]{0,40}");     // рамка: LabelRaster розрізняє лише "None"
-    const Rule fontStyle = Rule::Pattern("((Regular|Bold|Italic|Underline|StrikeOut)[, ]{0,2}){1,4}");
+    const Rule border = Rule::Pattern("((None|none|Left|Top|Right|Bottom)[, ]{0,2}){1,4}");
+    const auto geometry = [&](const std::string& at) {
+        for (const char* size : { "Left", "Top", "Width", "Height" }) field(at + size, Rule::Decimal());
+        field(at + "Orientation", Rule::Integer());
+    };
+    const auto frame = [&](const std::string& at) {
+        field(at + "Border", border);
+        field(at + "BorderWidth", Rule::Integer());
+        field(at + "BorderStyle", Rule::Words({ "None", "Solid" }));
+    };
     field(formatting + ".@Width", Rule::Decimal());
     field(formatting + ".@Height", Rule::Decimal());
     for (const char* element : { "Text", "Barcode", "Image", "UserData" }) {
@@ -95,24 +104,28 @@ Hiding::Table BuildLabelPrinter() {
         field(at + "FieldName", fieldName);
         field(at + "Static", Rule::Flag());
         field(at + "Value", Rule::Data());
-        for (const char* size : { "Left", "Top", "Width", "Height" }) field(at + size, Rule::Decimal());
-        field(at + "Orientation", Rule::Integer());
-        field(at + "FontSize", Rule::Integer());
-        field(at + "BorderWidth", Rule::Integer());
-        field(at + "Align", Rule::Words({ "Left", "Center", "Right" }));           // значення, які знає LabelRaster
-        field(at + "VAlign", Rule::Words({ "Top", "Center", "Bottom" }));
-        field(at + "FontStyle", fontStyle);
-        field(at + "Border", word);
-        field(at + "BorderStyle", word);
     }
-    field(formatting + ".Text.@FontName", Rule::Pattern("[A-Za-z]+([ -][A-Za-z]+){0,5}( ?[0-9]{1,2})?"));
-    field(formatting + ".Text.@Multiline", Rule::Flag());
-    field(formatting + ".Barcode.@Type", Rule::Words({                    // типи, які знає BarcodeZpl
+    const std::string text = formatting + ".Text.@";
+    geometry(text);
+    frame(text);
+    field(text + "FontName", Rule::Pattern("[A-Za-z]+([ -][A-Za-z]+){0,5}( ?[0-9]{1,2})?"));
+    field(text + "FontSize", Rule::Integer());
+    field(text + "FontStyle", Rule::Pattern("((Regular|Bold|Italic|Underline|StrikeOut)[, ]{0,2}){1,4}"));
+    field(text + "Align", Rule::Words({ "Left", "Center", "Right" }));           // значення, які знає LabelRaster
+    field(text + "VAlign", Rule::Words({ "Top", "Center", "Bottom" }));
+    field(text + "Multiline", Rule::Flag());
+    const std::string barcode = formatting + ".Barcode.@";
+    geometry(barcode);
+    field(barcode + "FontSize", Rule::Integer());
+    field(barcode + "Type", Rule::Words({                                       // типи, які знає BarcodeZpl
         "EAN13", "EAN8", "Code128", "EAN128", "Code39", "Code93", "ITF14", "QRCode", "DataMatrix", "PDF417",
         "GS1DataBarExpandedStacked" }));
-    field(formatting + ".Barcode.@PrintHRI", Rule::Flag());
-    field(formatting + ".Barcode.@CheckSymbol", Rule::Flag());
-    field(formatting + ".Barcode.@ValueBase64", Rule::Data());
+    field(barcode + "PrintHRI", Rule::Flag());
+    field(barcode + "CheckSymbol", Rule::Flag());
+    field(barcode + "ValueBase64", Rule::Data());
+    const std::string image = formatting + ".Image.@";
+    geometry(image);
+    frame(image);
     field("LabelsTable.Data.Labels.Label.@Quantity", Rule::Integer());
     field("LabelsTable.Data.Labels.Label.Record.@FieldName", fieldName);
     field("LabelsTable.Data.Labels.Label.Record.@Value", Rule::Data());
@@ -144,7 +157,7 @@ Hiding::Table BuildPrroDriverInfo() {
 }
 
 Hiding::Table BuildTestComponent() {
-    const Rule port = Rule::Number(16);
+    const Rule& port = Hiding::Device::ComPort();
     Entries rules;
     for (const char* method : { "CheckPortExists", "IsPortAvailable", "OpenPort", "ClosePort" })
         rules.push_back({ method, Place::Args, "0", port });
@@ -166,9 +179,9 @@ Hiding::Table BpoTable(std::vector<std::string> settings, Entries own) {
                       Rule::Words({ "ПринтерЭтикеток", "LabelPrinter", "ЭквайринговыйТерминал" }) });
     rules.push_back({ "SetParameter/LogPath", Place::Args, "Value", Rule::Path() });
     rules.push_back({ "SetParameter/LogLevel", Place::Args, "Value", Rule::Words(LogLevels()) });
-    rules.push_back({ "Connect", Place::Args, "DeviceID", Rule::Number() });   // журнал відкрив сам виклик
-    rules.push_back({ "Connect", Place::Out, "DeviceID", Rule::Number() });
-    rules.push_back({ "Disconnect", Place::Args, "DeviceID", Rule::Number() });
+    rules.push_back({ "Connect", Place::Args, "DeviceID", Hiding::Device::Address() });   // журнал відкрив сам виклик
+    rules.push_back({ "Connect", Place::Out, "DeviceID", Hiding::Device::Address() });
+    rules.push_back({ "Disconnect", Place::Args, "DeviceID", Hiding::Device::Address() });
     rules.push_back({ "EquipmentTest", Place::Out, "TestResult", Rule::Data() });
     rules.push_back({ "EquipmentTest", Place::Out, "DemoMode", Rule::Flag() });
     rules.push_back({ "*", Place::Result, "", Rule::Flag() });
