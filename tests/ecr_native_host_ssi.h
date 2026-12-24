@@ -120,6 +120,8 @@ public:
         const json outcome = j["payload"].value("outcome", json::object());
         return outcome.is_object() ? outcome : json::object();
     }
+    /// REPORT_ERROR від попереднього питання; порожньо - не було.
+    std::string TakeReported() { return std::exchange(conn_.lastReported, {}); }
     long Number(const wchar_t* name) { long n = 0; Call(name, {}, nullptr, nullptr, &n); return n; }
 
 private:

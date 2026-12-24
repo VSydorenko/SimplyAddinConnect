@@ -168,8 +168,8 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
         const std::string why = cancel.deviceCode.empty() ? cancel.code : cancel.deviceCode;
         const bool silent = invoice.empty() && !payment.judgement.amount && payment.judgement.amountText.empty();
         const std::string text = silent
-            ? std::string("Термінал не підтвердив суми й номера чека. Перевірте операцію на терміналі, НЕ повторюйте оплату "
-                          "карткою. Термінал має надсилати касі повні дані, це налаштовує банк")
+            ? what + ", номера чека немає. Перевірте операцію на терміналі, НЕ повторюйте оплату карткою. "
+                     "Термінал має надсилати касі повні дані, це налаштовує банк"
             : what + ", скасувати не вдалося (чек " + invoice + ", код " + why
                 + "). Розберіть операцію вручну, НЕ повторюйте оплату карткою";
         REPORT_ERROR(text);

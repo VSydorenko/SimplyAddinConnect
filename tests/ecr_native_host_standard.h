@@ -252,6 +252,11 @@ static void TestPrivatOneEntry(GetClassObjectPtr create, DestroyObjectPtr destro
           "гейт тримає оплата на іншу суму -> 17, автоскасування немає: " + s.dump());
 }
 
+/// 23 через не названу суму шукають у журналі за цим рядком, хоч який банк і команда; за інших 23 його немає.
+static bool LogNamesCause(const std::string& reported, bool unnamed) {
+    return !reported.empty() && (reported.find("не названу терміналом суму") != std::string::npos) == unnamed;
+}
+
 /// Сценарій 9 і скасування поверненням (§5.2.4).
 static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-amount: " + what).c_str()); };
@@ -285,8 +290,10 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         { "суму не названо", BpoDevice::Pay, "0000", "", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
           "на не названу терміналом суму замість 100.50", "OK" },
         { "не названо ні суми, ні номера чека", BpoDevice::Pay, "0000", "", PrivatTerminal::kWithdrawn, 23, "review", "sale",
-          "Термінал не підтвердив суми й номера чека. Перевірте операцію на терміналі, НЕ повторюйте оплату карткою. "
-          "Термінал має надсилати касі повні дані, це налаштовує банк", "BAD_INPUT", nullptr, true, "" },
+          "Банк провів оплату на не названу терміналом суму замість 100.50, номера чека немає. Перевірте операцію на терміналі, "
+          "НЕ повторюйте оплату карткою. Термінал має надсилати касі повні дані, це налаштовує банк", "BAD_INPUT", nullptr, true, "" },
+        { "суму не названо, скасування відхилено", BpoDevice::Pay, "0000", "", declined, 23, "review", "sale",
+          "на не названу терміналом суму замість 100.50", "BANK_DECLINED", nullptr, true },
         { "номер чека із самих пробілів", BpoDevice::Pay, "0000", "60.00", PrivatTerminal::kWithdrawn, 23, "review", "sale",
           "на 60.00 замість 100.50", "BAD_INPUT", nullptr, false, "   " },
         { "число з часткою копійки", BpoDevice::Pay, "0000", "100.504", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
@@ -317,7 +324,10 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         BpoDevice::Slots slots;
         if (!sale) slots.rrn = "555000111";
         d.SetRequestId(id);
+        d.TakeReported();
         const bool ok = d.Command(row.kind, 100.50, slots);
+        const std::string reported = d.TakeReported();
+        if (row.number == 23) check(LogNamesCause(reported, !*row.amount), std::string(row.what) + ", журнал: " + reported);
         std::string text, machine;
         const long number = d.Error(&text);
         d.Call(L"ПоследняяОшибкаJSON", {}, nullptr, &machine);
@@ -356,14 +366,20 @@ static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destro
         { "суму не розібрано", D::Pay, "4,50", 22, "rejected", "на нерозпізнану суму («4,50») замість 9.00" },
         { "суму не названо", D::Pay, "", 22, "rejected", "на не названу терміналом суму замість 9.00" },
         { "повернення, суму не розібрано", D::Refund, "4,50", 23, "review", "Повернено нерозпізнану суму («4,50») замість 9.00" },
+        { "повернення, суму не названо", D::Refund, "", 23, "review", "Повернено не названу терміналом суму замість 9.00" },
+        { "суму не названо, скасування відхилено", D::Pay, "", 23, "review", "на не названу терміналом суму замість 9.00" },
     };
     for (const auto& row : rows) {
         emu.SetRecordAmount(row.amount);
         const int before = emu.Count("Void");
         D::Slots slots;
         if (row.kind == D::Refund) { slots.rrn = sale.rrn; slots.auth = sale.auth; }
+        if (row.kind == D::Pay && row.number == 23) emu.RejectNext("Void", "E07");
         d.SetRequestId(row.what);
+        d.TakeReported();
         const bool ok = d.Command(row.kind, 9.00, slots);
+        const std::string reported = d.TakeReported();
+        if (row.number == 23) check(LogNamesCause(reported, !*row.amount), std::string(row.what) + ", журнал: " + reported);
         std::string text, machine;
         const long number = d.Error(&text);
         d.Call(L"ПоследняяОшибкаJSON", {}, nullptr, &machine);

@@ -102,8 +102,10 @@ public:
                             const WCHAR_T* descr, long scode) override {
         printf("  [AddError] wcode=%u scode=%ld src=%s descr=%s\n",
                (unsigned)wcode, scode, wz2u8(source).c_str(), wz2u8(descr).c_str());
+        lastReported = wz2u8(descr);
         return true;
     }
+    std::string lastReported;   ///< останній REPORT_ERROR: той самий рядок іде в журнал
     bool ADDIN_API Read(WCHAR_T* /*wszPropName*/, tVariant* /*pVal*/,
                         long* /*pErrCode*/, WCHAR_T** /*errDescriptor*/) override { return false; }
     bool ADDIN_API Write(WCHAR_T* /*wszPropName*/, tVariant* /*pVar*/) override { return true; }
