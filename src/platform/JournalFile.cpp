@@ -10,6 +10,9 @@
 
 namespace {
 
+using Handle = std::unique_ptr<void, JournalHandleCloser>;
+enum class Kind { Missing, Busy, Unread, Own, Old, Foreign };   // Unread - перший рядок не прочитано, чий - невідомо
+
 constexpr int kPlaces = 8;           // <шлях>, .s2 ... .s8
 constexpr int kParts = 3;            // .1 ... .3
 constexpr int kOldParts = 5;         // стільки частин тримав spdlog
@@ -36,7 +39,8 @@ bool IsOwnLine(const std::string& line) {
 
 bool IsOldLine(const std::string& line) {
     // Шаблон spdlog "[%Y-%m-%d %H:%M:%S.%e] [%n] [%l] %v"; типовий, тому без імені він нічого не доводить.
-    static const std::regex pattern(
+    // Не static: журнал пише й тоді, коли статики процесу вже руйнуються.
+    const std::regex pattern(
         R"(^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}\] \[([A-Za-z0-9]+)\] \[[a-z]+\] )");
     std::smatch match;
     const std::string head = line.substr(0, 128);
@@ -67,9 +71,51 @@ bool Seek(HANDLE file, uint64_t position) {
     return SetFilePointerEx(file, target, nullptr, FILE_BEGIN) != 0;
 }
 
+Handle OpenFile(const std::wstring& path, DWORD access, DWORD share, DWORD disposition) {
+    const HANDLE file = CreateFileW(path.c_str(), access, share, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    return Handle(file == INVALID_HANDLE_VALUE ? nullptr : file);
+}
+
+/// Один записувач: спільного запису немає. Доступу DELETE не просимо: з ним файл не відкрили б звичайні читачі.
+Handle OpenForWrite(const std::wstring& path, DWORD disposition) {
+    return OpenFile(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, disposition);
+}
+
+/// Чий файл - за першим рядком. Порожній - свій.
+Kind KindOf(HANDLE file) {
+    std::string line(kHeadSize, '\0');
+    DWORD read = 0;
+    if (!Seek(file, 0) || !ReadFile(file, line.data(), kHeadSize, &read, nullptr)) return Kind::Unread;
+    line.resize(read);
+    line.resize((std::min)(line.size(), line.find('\n')));
+    if (read == 0 || IsOwnLine(line)) return Kind::Own;
+    return IsOldLine(line) ? Kind::Old : Kind::Foreign;
+}
+
+Kind KindOf(const std::wstring& path) {
+    const Handle file = OpenFile(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 OPEN_EXISTING);
+    if (file) return KindOf(file.get());
+    const DWORD error = GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND) return Kind::Missing;
+    return error == ERROR_SHARING_VIOLATION ? Kind::Busy : Kind::Unread;
+}
+
+bool MayBeForeign(Kind kind) { return kind == Kind::Foreign || kind == Kind::Unread; }
+
+/// Видаляє через той самий дескриптор, яким перевірено перший рядок.
+bool DeleteOurs(const std::wstring& path, bool oldOnly) {
+    const Handle file = OpenFile(path, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, OPEN_EXISTING);
+    if (!file) return false;
+    const Kind kind = KindOf(file.get());
+    if (kind != Kind::Old && (oldOnly || kind != Kind::Own)) return false;
+    FILE_DISPOSITION_INFO disposition{ TRUE };
+    return SetFileInformationByHandle(file.get(), FileDispositionInfo, &disposition, sizeof(disposition)) != 0;
+}
+
 } // namespace
 
-void JournalFile::HandleCloser::operator()(void* handle) const { CloseHandle(handle); }
+void JournalHandleCloser::operator()(void* handle) const { CloseHandle(handle); }
 
 JournalFile::JournalFile(FirstLines firstLines, JournalFileParams params)
     : firstLines_(std::move(firstLines)), params_(std::move(params)) {}
@@ -97,8 +143,7 @@ bool JournalFile::Write(const std::string& line) {
             return false;
         }
         const bool fits = size_ + line.size() + 1 <= params_.partSize;
-        // Файл лише з перших рядків не зсуваємо: новий був би такий самий.
-        if (!fits && size_ > firstLinesEnd_ && !NextPart()) return false;
+        if (!fits && !NextPart()) return false;
         return Append(line);
     });
 }
@@ -122,47 +167,6 @@ bool JournalFile::Guarded(const std::function<bool()>& action) {
 bool JournalFile::Fail(const std::string& what, uint32_t error) {
     reason_ = what + ": " + std::filesystem::path(place_).u8string() + ", код " + std::to_string(error);
     return false;
-}
-
-JournalFile::Handle JournalFile::OpenFile(const std::wstring& path, uint32_t access, uint32_t share,
-                                          uint32_t disposition) {
-    const HANDLE file = CreateFileW(path.c_str(), access, share, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
-    return Handle(file == INVALID_HANDLE_VALUE ? nullptr : file);
-}
-
-/// Один записувач: спільного запису немає. Доступу DELETE не просимо: з ним файл не відкрили б звичайні читачі.
-JournalFile::Handle JournalFile::OpenForWrite(const std::wstring& path, uint32_t disposition) {
-    return OpenFile(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, disposition);
-}
-
-/// Чий файл - за першим рядком. Порожній - свій; не прочитали - чужий.
-JournalFile::Kind JournalFile::KindOf(void* file) {
-    std::string line(kHeadSize, '\0');
-    DWORD read = 0;
-    if (!Seek(file, 0) || !ReadFile(file, line.data(), kHeadSize, &read, nullptr)) return Kind::Foreign;
-    line.resize(read);
-    line.resize((std::min)(line.size(), line.find('\n')));
-    if (read == 0 || IsOwnLine(line)) return Kind::Own;
-    return IsOldLine(line) ? Kind::Old : Kind::Foreign;
-}
-
-JournalFile::Kind JournalFile::KindOf(const std::wstring& path) {
-    const Handle file = OpenFile(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                 OPEN_EXISTING);
-    if (file) return KindOf(file.get());
-    const DWORD error = GetLastError();
-    if (error == ERROR_FILE_NOT_FOUND) return Kind::Missing;
-    return error == ERROR_SHARING_VIOLATION ? Kind::Busy : Kind::Foreign;
-}
-
-/// Видаляє через той самий дескриптор, яким перевірено перший рядок.
-bool JournalFile::DeleteOurs(const std::wstring& path, bool oldOnly) {
-    const Handle file = OpenFile(path, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, OPEN_EXISTING);
-    if (!file) return false;
-    const Kind kind = KindOf(file.get());
-    if (kind != Kind::Old && (oldOnly || kind != Kind::Own)) return false;
-    FILE_DISPOSITION_INFO disposition{ TRUE };
-    return SetFileInformationByHandle(file.get(), FileDispositionInfo, &disposition, sizeof(disposition)) != 0;
 }
 
 bool JournalFile::TakePlace() {
@@ -198,8 +202,8 @@ JournalFile::Place JournalFile::TryPlace() {
         Fail("файл не на локальному диску", 0);
     } else {
         const Kind kind = KindOf(file_.get());
-        bool foreign = kind == Kind::Foreign;
-        for (int number = 1; number <= kParts; ++number) foreign = foreign || KindOf(Part(number)) == Kind::Foreign;
+        bool foreign = MayBeForeign(kind);
+        for (int number = 1; number <= kParts; ++number) foreign = foreign || MayBeForeign(KindOf(Part(number)));
         if (foreign) {
             Fail("на місці журналу чужий файл", 0);
             if (place_ != base_) result = Place::Next;
@@ -211,7 +215,7 @@ JournalFile::Place JournalFile::TryPlace() {
         }
     }
     file_.reset();
-    if (created) DeleteFileW(place_.c_str());
+    if (created) DeleteOurs(place_, false);
     return result;
 }
 
@@ -223,11 +227,13 @@ void JournalFile::DeleteOldParts() const {
         DeleteOurs(stem + L"." + std::to_wstring(number) + base.extension().wstring(), true);
 }
 
-/// Починає нову частину. Зсув не вдався - true, запис триває в поточний файл; false - файла немає.
+/// Починає нову частину. Зсув не вдався - true, запис триває в поточний файл; false - журналу немає.
 bool JournalFile::NextPart() {
     const uint64_t now = GetTickCount64();
     if (now < nextShift_) return true;
-    if (!Shift()) {
+    const Shifted shifted = Shift();
+    if (shifted == Shifted::Foreign) return Fail("на місці частини журналу чужий файл", 0);
+    if (shifted == Shifted::Later) {
         nextShift_ = now + kShiftRetryMs;
         return true;
     }
@@ -241,24 +247,26 @@ bool JournalFile::NextPart() {
     return WriteFirstLines();
 }
 
-/// Звільняє ім'я поточного файла, не закриваючи його. Чужу частину не чіпає: тоді зсуву немає.
-bool JournalFile::Shift() const {
+/// Звільняє ім'я поточного файла, не закриваючи його. Рухає лише свої й старі частини.
+JournalFile::Shifted JournalFile::Shift() const {
     // Файл перейменувала чи видалила стороння програма: під його ім'ям нічого або вже чуже.
-    if (RealPath(file_.get()) != realPath_) return true;
+    if (RealPath(file_.get()) != realPath_) return Shifted::Done;
 
     int vacant = 1;
     for (; vacant <= kParts; ++vacant) {
         const Kind kind = KindOf(Part(vacant));
         if (kind == Kind::Missing) break;
-        if (kind == Kind::Foreign) return false;
+        if (kind == Kind::Foreign) return Shifted::Foreign;
+        // Першого рядка не прочитано: може бути чужа або наша, вже видалена, яку ще тримає читач (код 5).
+        if (kind == Kind::Busy || kind == Kind::Unread) return Shifted::Later;
     }
     if (vacant > kParts) {
         vacant = kParts;
-        if (!DeleteOurs(Part(vacant), false)) return false;
+        if (!DeleteOurs(Part(vacant), false)) return Shifted::Later;
     }
     for (; vacant > 1; --vacant)
-        if (!MoveFileExW(Part(vacant - 1).c_str(), Part(vacant).c_str(), 0)) return false;
-    return MoveFileExW(place_.c_str(), Part(1).c_str(), 0) != 0;
+        if (!MoveFileExW(Part(vacant - 1).c_str(), Part(vacant).c_str(), 0)) return Shifted::Later;
+    return MoveFileExW(place_.c_str(), Part(1).c_str(), 0) ? Shifted::Done : Shifted::Later;
 }
 
 bool JournalFile::WriteFirstLines() {
@@ -275,7 +283,6 @@ bool JournalFile::WriteFirstLines() {
         // Обірвана meta робила б власний файл чужим назавжди.
         if (i == 0 && start == 0) FlushFileBuffers(file_.get());
     }
-    firstLinesEnd_ = start == 0 ? size_ : 0;
     return true;
 }
 

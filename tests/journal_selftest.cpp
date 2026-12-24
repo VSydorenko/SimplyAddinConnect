@@ -299,13 +299,13 @@ static void TestForeignFileKept() {
               && ReadAll(path.wstring() + L".s2") == kOtherAppText,
           "чужий на .s2: журнал у .s3, чужий файл той самий побайтово");
 
-    // Чужий файл з'явився на місці частини вже під час роботи: зсув його не видаляє.
+    // Чужий файл з'явився на місці частини вже під час роботи: журнал закривається, як і під час відкриття.
     for (const wchar_t* part : { L".1", L".2" }) WriteAll(path.wstring() + part, Meta(1)[0] + "\n");
     WriteAll(path.wstring() + L".3", kOtherAppText);
     const std::string event = R"({"ev":"msg","text":")" + std::string(100, 'x') + "\"}";
-    CHECK(first.Write(event) && first.Write(event)
-              && ReadAll(path) == Meta(1)[0] + "\n" + event + "\n" + event + "\n",
-          "чужий на .3 під час зсуву: запис триває в поточний файл");
+    CHECK(first.Write(event), "чужий на .3 під час зсуву: поки зсув не потрібен, запис триває");
+    CHECK(!first.Write(event) && !first.IsOpen() && Contains(first.Reason(), "чужий файл"),
+          "чужий на .3 під час зсуву: журнал закрито, причину названо");
     CHECK(ReadAll(path.wstring() + L".3") == kOtherAppText, "чужий на .3 під час зсуву: файл той самий побайтово");
 }
 
@@ -315,12 +315,18 @@ int wmain(int argc, wchar_t** argv) {
 
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("=== journal_selftest ===\n");
-    TestCyrillicPath();
-    TestDeniedDirectory();
-    TestNetworkPath();
-    TestSecondProcess();
-    TestOldJournalRemoved();
-    TestForeignFileKept();
+    // Неперехоплений виняток не розгортає стек: лишились би мережевий диск, заборона ACL і тимчасова тека.
+    try {
+        TestCyrillicPath();
+        TestDeniedDirectory();
+        TestNetworkPath();
+        TestSecondProcess();
+        TestOldJournalRemoved();
+        TestForeignFileKept();
+    } catch (const std::exception& e) {
+        std::printf("[FAIL] виняток у тесті: %s\n", e.what());
+        ++g_failed;
+    }
     std::printf("=== %s (failed: %d) ===\n", g_failed ? "FAIL" : "OK", g_failed);
     return g_failed ? 1 : 0;
 }

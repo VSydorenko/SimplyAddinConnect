@@ -11,6 +11,8 @@ struct JournalFileParams {
     std::function<void()> beforeWrite;     ///< кличеться перед кожним записом у файл
 };
 
+struct JournalHandleCloser { void operator()(void* handle) const; };
+
 /// Файл журналу на диску: вибір місця (<шлях>, .s2 ... .s8), частини (.1 ... .3), розпізнавання свого, старого й
 /// чужого файла. Про події, об'єкти й рівні не знає. Замків немає: кличеться під замком Journal.
 /// Винятків назовні немає. Open чи Write повернули false - файл закрито, причина в Reason().
@@ -32,16 +34,8 @@ public:
     const std::string& Reason() const { return reason_; }  ///< UTF-8
 
 private:
-    struct HandleCloser { void operator()(void* handle) const; };
-    using Handle = std::unique_ptr<void, HandleCloser>;
-    enum class Kind { Missing, Busy, Own, Old, Foreign };
     enum class Place { Taken, Next, Refused };
-
-    static Handle OpenFile(const std::wstring& path, uint32_t access, uint32_t share, uint32_t disposition);
-    static Handle OpenForWrite(const std::wstring& path, uint32_t disposition);
-    static Kind KindOf(void* file);
-    static Kind KindOf(const std::wstring& path);
-    static bool DeleteOurs(const std::wstring& path, bool oldOnly);
+    enum class Shifted { Done, Later, Foreign };
 
     bool Guarded(const std::function<bool()>& action);
     bool Fail(const std::string& what, uint32_t error);
@@ -50,20 +44,19 @@ private:
     Place TryPlace();
     void DeleteOldParts() const;
     bool NextPart();
-    bool Shift() const;
+    Shifted Shift() const;
     bool WriteFirstLines();
     bool Append(const std::string& line);
     bool Truncate(uint64_t size);
 
     const FirstLines firstLines_;
     const JournalFileParams params_;
-    Handle file_;
+    std::unique_ptr<void, JournalHandleCloser> file_;
     std::wstring base_;          // заданий шлях, повний
     std::wstring place_;         // <шлях> або <шлях>.sN
     std::wstring realPath_;      // справжній шлях відкритого файла
     std::string reason_;
     uint64_t size_ = 0;
-    uint64_t firstLinesEnd_ = 0; // кінець перших рядків, коли крім них у файлі нічого немає; інакше 0
-    uint64_t nextShift_ = 0;     // GetTickCount64, раніше якого зсув не повторюємо
+    uint64_t nextShift_ = 0; // GetTickCount64, раніше якого зсув не повторюємо
     int part_ = 0;
 };
