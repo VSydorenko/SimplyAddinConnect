@@ -1459,10 +1459,12 @@ static void TestTargets() {
     const bool started = second.Start() && rig.driver.StartPurchase(1.0) && rig.AwaitStatus("S04");
     rig.emulator.SetOnline(false);
     const bool lost = WaitFor([&] { return !rig.driver.IsReady(); });
-    const bool silent = !rig.driver.Open(kHost, Listener::FreePort()).ok;   // завершує вже ця спроба
+    const bool silent = !rig.driver.Open(kHost, Listener::FreePort()).ok;
+    CHECK(silent && IsResolved(rig.driver.InquireLastOutcome(), "TARGET_CHANGED"),
+          "О34: нова адреса не відповіла - «очікує» однаково завершено");
     const bool opened = rig.driver.Open(kHost, second.Port()).ok;
     AcquiringReply env;
-    CHECK(started && lost && silent && opened && rig.driver.TryGetOperationResult(env) && IsPending(env, "STOPPED"),
+    CHECK(started && lost && opened && rig.driver.TryGetOperationResult(env) && IsPending(env, "STOPPED"),
           "О34: Open на іншу ціль під час перепідключення - «очікує», STOPPED");
     CHECK(rig.driver.Purchase(1.0).ok && second.Count("Purchase") == 1, "О34: гейт знято, оплата йде на новий термінал");
     env = rig.driver.InquireLastOutcome();
