@@ -1,0 +1,276 @@
+"""Порівняння очищеного прогону з еталоном. Одне ядро для обох протоколів: протокол дає лише таблицю правил.
+
+Кожне правило поля з core.py має тут спосіб порівняння; поле без правила порівнюється точно. Змінні значення
+(номери) порівнюються за виглядом і за зв'язками: де в еталоні те саме значення, там і в новому записі те саме.
+"""
+import difflib
+import re
+from collections import Counter
+
+from .core import MARK, dump, shape
+
+
+class Report:
+    def __init__(self):
+        self.diffs, self.skipped, self.missing = [], {}, []
+
+    def diff(self, where, text): self.diffs.append("%s: %s" % (where, text))
+    def skip(self, what, n=1): self.skipped[what] = self.skipped.get(what, 0) + n
+
+    @property
+    def code(self): return 1 if self.diffs else 3 if self.missing else 0
+
+
+def compare(proto, etalon, new):
+    r = Report()
+    old_steps, new_steps = split_steps(etalon, proto), split_steps(new, proto)
+    links = Links()
+    for case in list(dict.fromkeys(list(old_steps) + list(new_steps))):
+        a, b = old_steps.get(case, []), new_steps.get(case, [])
+        if not a: r.missing.append("крок %s: немає в еталоні (у записі %d)" % (case, len(b))); continue
+        if not b: r.missing.append("крок %s: є в еталоні, немає в записі" % case); continue
+        for i, step in enumerate(b):
+            j = min(i, len(a) - 1)
+            where = case if len(b) == 1 else "%s №%d" % (case, i + 1)
+            Step(proto, r, links, where, i - j).run(a[j], step)
+        if len(a) > len(b): r.skip("крок %s: зайві виконання в еталоні" % case, len(a) - len(b))
+    links.report(r)
+    return r
+
+
+def split_steps(events, proto):
+    """Крок сценарію -> його виконання; виконання - список елементів tx / rx / states."""
+    runs = {}
+    for e in events:
+        if e["ev"] in ("connect", "close", "tx", "rx"): runs.setdefault((e["run"], e["case"], e.get("link", 0)), []).append(e)
+    out = {}
+    for (_, case, _), es in runs.items():
+        items = to_items(es, proto)
+        if any(i["kind"] == "rx" for i in items): out.setdefault(case, []).append(items)
+    return out
+
+
+def to_items(events, proto):
+    """Опитування стану поспіль - один елемент: порядок РІЗНИХ станів. Скільки разів опитували, залежить від людини."""
+    items, polls = [], None
+    for e in events:
+        if e["ev"] in ("connect", "close"):
+            if e["ev"] == "close" and e.get("by") == "peer": items.append({"kind": "peer-close"})
+            elif e.get("error"): items.append({"kind": "refused"})
+            continue
+        state = proto.poll(e.get("json"))
+        if state is None:
+            polls = None
+            items.append({"kind": e["ev"], "e": e, "key": key_of(e)})
+            continue
+        if polls is None:
+            polls = {"kind": "states", "seq": [], "answers": {}, "polls": 0, "key": "стани"}
+            items.append(polls)
+        if e["ev"] == "tx": continue
+        polls["polls"] += e.get("repeat", 1)
+        if not polls["seq"] or polls["seq"][-1] != state: polls["seq"].append(state)
+        same = polls["answers"].setdefault(state, [])
+        if not any(x["json"] == e["json"] and facts_of(x) == facts_of(e) for x in same): same.append(e)
+    # Опитування без жодної відповіді станів не має.
+    return [i for i in items if i["kind"] != "states" or i["seq"]]
+
+
+def facts_of(e): return {k: e.get(k) for k in ("state", "lead0", "term0", "ver", "lrcOk", "jsonOk", "extra", "skipped")}
+
+
+def key_of(e):
+    j = e.get("json")
+    if not isinstance(j, dict): return "%s %s" % (e["ev"], e.get("label") or e.get("state") or "не JSON")
+    p = j.get("params")
+    kind = p.get("msgType") if isinstance(p, dict) else None
+    return " ".join(str(x) for x in (e["ev"], j.get("method"), kind) if x)
+
+
+class Links:
+    """Зв'язки: те саме значення в еталоні <-> те саме значення в записі. ns розводить зайві виконання кроку."""
+
+    def __init__(self): self.fwd, self.back, self.bad = {}, {}, {}
+
+    def add(self, ns, where, a, b):
+        if len(a) < 4 or len(b) < 4: return
+        for side, x, y in ((self.fwd, a, b), (self.back, b, a)):
+            first = side.setdefault((ns, x), (y, where))
+            if first[0] != y:
+                text = "в еталоні те саме значення, що в «%s», тут інше" if side is self.fwd else \
+                       "тут те саме значення, що в «%s», в еталоні різні"
+                self.bad.setdefault((where, first[1]), text % first[1])
+
+    def report(self, r):
+        for (where, _), text in self.bad.items(): r.diff(where, "зв'язок порушено: " + text)
+
+
+class Step:
+    def __init__(self, proto, r, links, where, ns):
+        self.p, self.r, self.links, self.where, self.ns = proto, r, links, where, ns
+
+    def run(self, a, b):
+        for kind, text in (("peer-close", "з'єднання закрив термінал"), ("refused", "невдалі спроби з'єднання")):
+            n, m = sum(i["kind"] == kind for i in a), sum(i["kind"] == kind for i in b)
+            if n != m: self.r.skip("%s: %s, в еталоні %d, у записі %d" % (self.where, text, n, m))
+        a, b = self._settled(a), self._settled(b)
+        ka, kb = [i["key"] for i in a], [i["key"] for i in b]
+        for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ka, kb, autojunk=False).get_opcodes():
+            if op == "equal":
+                for x, y in zip(a[i1:i2], b[j1:j2]): self._item(x, y)
+                continue
+            if any("incomplete" in str(x.get("e", {}).get("state")) for x in a[i1:i2]):
+                self._uncovered(a[i1:i2])
+                for k in kb[j1:j2]: self.r.missing.append("%s: немає з чим порівняти %s" % (self.where, k))
+                continue
+            if self.p.name == "privat" and set(ka[i1:i2] + kb[j1:j2]) == {"стани"}:      # відповідь прийшла раніше за опитування
+                self.r.skip("%s: стани опитано лише з одного боку" % self.where); continue
+            for k in ka[i1:i2]: self.r.diff(self.where, "немає на своєму місці: " + k)
+            for k in kb[j1:j2]: self.r.diff(self.where, "зайве на цьому місці: " + k)
+
+    def _uncovered(self, items):
+        for x in items:
+            self.r.missing.append("%s: в еталоні кадр неповний (%s)" % (self.where, x["e"].get("label", "?")))
+
+    def _settled(self, items):
+        """ПриватБанк: стан після відповіді операції залежить від миті опитування, тож у порівняння не йде."""
+        items = [i for i in items if i["kind"] in ("tx", "rx", "states")]
+        if self.p.name != "privat": return items
+        out, busy = [], 0
+        for i in items:
+            if i["kind"] in ("tx", "rx") and "ServiceMessage" not in i["key"]: busy = 1 if i["kind"] == "tx" else 0
+            if i["kind"] == "states" and not busy: self.r.skip("%s: стани після відповіді" % self.where, len(i["seq"])); continue
+            out.append(i)
+        return out
+
+    def _item(self, x, y):
+        if x["kind"] == "states": return self._states(x, y)
+        ex, ey = x["e"], y["e"]
+        where = "%s / %s" % (self.where, x["key"])
+        if ex.get("state") == "incomplete" or ey.get("state") == "incomplete":
+            self.r.skip("%s: неповний кадр" % where)
+            if ey.get("state") != "incomplete": self._uncovered([x])
+            elif ex.get("state") != "incomplete": self.r.missing.append("%s: у записі кадр неповний" % where)
+            return
+        self._facts(where, ex, ey)
+        self._value(where, "", "", ex.get("json"), ey.get("json"))
+
+    def _facts(self, where, ex, ey):
+        a, b = facts_of(ex), facts_of(ey)
+        for k in a:
+            if a[k] != b[k]: self.r.diff(where, "%s кадру: %s -> %s" % (k, a[k], b[k]))
+
+    def _states(self, x, y):
+        a, b = x["seq"], y["seq"]
+        if a != b: self.r.diff(self.where, "порядок станів: %s -> %s" % (">".join(a), ">".join(b)))
+        if x["polls"] != y["polls"]: self.r.skip("%s: кількість опитувань стану %d і %d" % (self.where, x["polls"], y["polls"]))
+        for s, answers in y["answers"].items():
+            known = x["answers"].get(s)
+            if not known: continue                      # новий стан уже названо в порядку станів
+            for e in answers:
+                if any(k["json"] == e["json"] and facts_of(k) == facts_of(e) for k in known): continue
+                where = "%s / стан %s" % (self.where, s)
+                self._facts(where, known[0], e); self._value(where, "", "", known[0]["json"], e["json"])
+
+    # -- значення --
+    def _value(self, where, parent, key, a, b):
+        at = "%s / %s" % (where, key) if key else where
+        marks = isinstance(a, dict) and MARK in a, isinstance(b, dict) and MARK in b
+        if isinstance(a, dict) and isinstance(b, dict) and not any(marks):
+            for k in a:
+                if k not in b: self.r.diff(where, "зникло поле %s" % k)
+                else: self._value(where, key, k, a[k], b[k])
+            for k in b:
+                if k not in a: self.r.diff(where, "нове поле %s" % k)
+            return
+        rule = self.p.rule(parent, key)
+        if isinstance(a, list) and isinstance(b, list):
+            if key == "transactions":       # журнал зміни: скільки в ньому операцій, залежить від дня
+                if len(a) != len(b): self.r.skip("%s: рядків журналу %d і %d" % (at, len(a), len(b)))
+            elif len(a) != len(b): self.r.diff(at, "елементів %d -> %d" % (len(a), len(b)))
+            for x, y in zip(a, b): self._value(where, parent, key, x, y)
+            return
+        if a == "" or b == "" or a is None or b is None:
+            if a != b or type(a) is not type(b): self.r.diff(at, "%s -> %s" % (self._show(a), self._show(b)))
+            return
+        ta, tb = _kind(a), _kind(b)
+        if ta != tb: self.r.diff(at, "інший тип: %s -> %s" % (ta, tb)); return
+        getattr(self, "_" + rule.kind)(at, rule, a, b)
+
+    @staticmethod
+    def _show(v): return dump(v) if len(dump(v)) <= 120 else dump(v)[:117] + "..."
+
+    def _exact(self, at, a, b):
+        if a != b: self.r.diff(at, "%s -> %s" % (self._show(a), self._show(b)))
+        elif isinstance(a, dict): self.r.skip("%s: значення сховано, звірено лише тип і довжину" % at.split(" / ")[-1])
+
+    def _keep(self, at, rule, a, b): self._exact(at, a, b)
+
+    def _unknown(self, at, rule, a, b): self._exact(at, a, b)
+
+    def _text(self, at, rule, a, b):
+        if isinstance(a, str) and isinstance(b, str):
+            for t in rule.templates:
+                m, n = t.fullmatch(a), t.fullmatch(b)
+                if m and n:
+                    for i, (x, y) in enumerate(zip(m.groups(), n.groups()), 1): self._link("%s [%d]" % (at, i), rule, x, y)
+                    return
+        self._exact(at, a, b)
+
+    def _link(self, at, rule, a, b):
+        if isinstance(a, dict) or isinstance(b, dict): return self._exact(at, a, b)
+        same = len(a) == len(b) if rule.loose else shape(a) == shape(b)
+        if not same: self.r.diff(at, "інший вигляд: %s -> %s" % (shape(a), shape(b)))
+        self.r.skip("%s: номер, звірено вигляд і зв'язки" % at.split(" / ")[-1])
+        self.links.add(self.ns, at, a, b)
+
+    def _amount(self, at, rule, a, b):
+        if a == b: return
+        if a in rule.vocab or b in rule.vocab or shape(str(a)) != shape(str(b)): self._exact(at, a, b)
+        else: self.r.skip("%s: чужа сума" % at.split(" / ")[-1])
+
+    def _date(self, at, rule, a, b):
+        if isinstance(a, dict) or isinstance(b, dict): return self._exact(at, a, b)
+        if shape(a) != shape(b): self.r.diff(at, "інший запис: %s -> %s" % (shape(a), shape(b)))
+        self.r.skip("%s: звірено лише запис" % at.split(" / ")[-1])
+
+    _time = _date
+
+    def _hidden(self, at, rule, a, b):
+        self.r.skip("%s: звірено лише тип і порожність" % at.split(" / ")[-1])
+
+    _varies = _hidden
+
+    def _secret(self, at, rule, a, b):
+        if a.get("blank") != b.get("blank"): self.r.diff(at, "%s -> %s" % (self._show(a), self._show(b)))
+        self._hidden(at, rule, a, b)
+
+    def _cause(self, at, rule, a, b): self.r.skip("%s: внутрішня діагностика" % at.split(" / ")[-1])
+
+    def _version(self, at, rule, a, b):
+        if isinstance(a, dict) or isinstance(b, dict): return self._exact(at, a, b)
+        (x, m), (y, n) = a.split(" ", 1), b.split(" ", 1)
+        if x != y: self.r.diff(at, "версія ПЗ: %s -> %s" % (x, y))
+        self._link(at, rule, m, n)
+
+    def _ad(self, at, rule, a, b):
+        if isinstance(a, dict) and isinstance(b, dict) and "json" in a and "json" in b: self._value(at, "", "", a["json"], b["json"])
+        else: self._exact(at, a, b)
+
+    def _receipt(self, at, rule, a, b):
+        if not (isinstance(a, dict) and isinstance(b, dict)): return self._exact(at, a, b)
+        for k in ("form", "labels"):
+            if a[k] != b[k]: self.r.diff(at, "чек, %s: %s -> %s" % (k, a[k], b[k]))
+        self.r.skip("%s: звірено рядки-мітки, текст і довжину - ні" % at.split(" / ")[-1])
+
+
+def _kind(v):
+    if isinstance(v, dict): v = v.get(MARK, "dict"); return {"receipt": "str", "json": "str"}.get(v, v)
+    return type(v).__name__
+
+
+def render(r, etalon_name):
+    out = ["Еталон: " + etalon_name, "", "Різниці: %d" % len(r.diffs)]
+    out += ["  - %s%s" % (x, " (%d)" % n if n > 1 else "") for x, n in Counter(r.diffs).items()]
+    out += ["", "Немає з чим порівняти: %d" % len(r.missing)] + ["  - " + x for x in r.missing]
+    out += ["", "Не порівнювалось:"] + ["  - %s%s" % (k, " (%d)" % n if n > 1 else "") for k, n in sorted(r.skipped.items())]
+    return "\n".join(out)

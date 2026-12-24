@@ -5,7 +5,6 @@
 /build32
 /build
 /build_tests
-/tools
 /bin
 /.vc
 /.vs
@@ -30,3 +29,4 @@ tests/data/local-keys.json
 .agents/private/
 .agents/briefs/
 .agents/kit.profile.local.json
+__pycache__/
