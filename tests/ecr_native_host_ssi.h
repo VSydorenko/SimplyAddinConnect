@@ -416,18 +416,20 @@ static void TestSsiTerminalGone(GetClassObjectPtr create, DestroyObjectPtr destr
 
 /// ПриватБанк: Отключить у паузі перепідключення звільняє термінал для іншої каси (#138). Повертає ключі його знімка.
 static std::set<std::string> TestPrivatDisconnectAfterDrop(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    std::atomic<bool> busy{ true };   // доки термінал зайнятий, долі не з'ясувати й після перепідключення
     TerminalEmulator emu;
     const auto fixed = [&](const char* method, const char* reply) {
         emu.OnRequest(method, [reply](const json&) { return std::string(reply); });
     };
     fixed("PingDevice", R"({"method":"PingDevice","params":{"responseCode":"0000"},"error":false})");
     fixed("GetReceiptInfo", R"({"method":"GetReceiptInfo","params":{"responseCode":"0000","invoiceNumber":"88","rrn":"555999000","amount":"3.00"},"error":false})");
-    emu.OnRequest("ServiceMessage", [](const json& q) -> std::string {
+    emu.OnRequest("ServiceMessage", [&busy](const json& q) -> std::string {
         const std::string type = q.contains("params") ? q["params"].value("msgType", std::string{}) : std::string{};
         if (type == "identify")
             return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
         if (type == "getLastStatMsgCode")
-            return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":"0"},"error":false})";
+            return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":")"
+                 + std::string(busy ? "10" : "0") + R"("},"error":false})";
         return "";
     });
     emu.OnRequest("Purchase", [&emu](const json&) -> std::string { emu.DropConnection(); return ""; });
@@ -448,7 +450,12 @@ static std::set<std::string> TestPrivatDisconnectAfterDrop(GetClassObjectPtr cre
     CHECK(d.StartPurchase(3.00), "L3-drop: НачатьОплату");
     CHECK(WaitFor(10000, [&] { return d.Outcome().value("state", std::string{}) == "pending"; }),
           "L3-drop: обрив під час оплати -> «очікує»");
-    const json before = d.Outcome();
+    // Паузу могли проспати на завантаженій машині: тоді обрив повторюємо, доля лишається «очікує».
+    json before = d.Outcome();
+    for (int i = 0; i < 5 && before.value("channelConnected", true); ++i) {
+        emu.DropConnection();
+        WaitFor(500, [&] { before = d.Outcome(); return !before.value("channelConnected", true); });
+    }
     CHECK(before.value("state", std::string{}) == "pending" && !before.value("channelConnected", true),
           "L3-drop: пауза перепідключення - каналу немає, доля «очікує»");
     CHECK(before.value("intent", json::object()).value("requestId", std::string{}) == "async-1",
@@ -465,6 +472,7 @@ static std::set<std::string> TestPrivatDisconnectAfterDrop(GetClassObjectPtr cre
     other.SetNumber("Port", port);
     CHECK(other.Connect(), "L3-drop: інша каса з'єднується з терміналом");
     CHECK(other.Disconnect() && other.Disconnect(), "L3-drop: повторний Отключить безпечний");
+    busy = false;
     CHECK(d.Connect() && WaitFor(10000, [&] { return d.Outcome().value("state", std::string{}) == "resolved"; }),
           "L3-drop: Отключить не загубив операції: після Подключить її долю з'ясовано");
     std::set<std::string> keys;
