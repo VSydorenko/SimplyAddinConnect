@@ -379,6 +379,12 @@ AddinLabelPrinter)`, тримає `LabelPrinterDriver driver_`. **Системн
   `driver_.Disconnect(DeviceId())`; з журналу компоненти об'єкт прибирає деструктор `AddInNative`.
   `Version` — property, не метод.
 
+**Що видно в журналі.** Таблиця — `FacadeHiding::LabelPrinter` (`src/components/FacadeHidingRules.cpp`), правила й
+позначки — [journal.md](journal.md) §8. У `LabelsTable` видно розмітку, розміри, кількості, `FieldName` і `PackageStatus`;
+значення полів, картинки й дані користувача (`Value`, `ValueBase64`) — позначки. З форми налаштувань видно транспорт, чергу,
+адресу, порт, роздільність, темність, швидкість і розмір етикетки. Помилка драйвера з чужим текстом (`what()`, опис
+pugixml) у `ret` — позначка. Нове поле макета приховане, доки його не додано в таблицю ([journal.md](journal.md) §10).
+
 **XML-адаптер `LabelXml`** (pugixml): толерантний, з дефолтами; **невідомі параметри/атрибути
 ігноруються** (вимога БПО); `OptAttr` реалізує «відсутній атрибут ≠ порожній рядок»
 (`std::optional`). Корінь `LabelsTable` — `<Data>` (`Formatting` присутнє лише при `first`; далі
