@@ -96,7 +96,6 @@ ResultEnvelope PlainFailure(const SsiAskResult& reply) {
     if (verdict.ack != SsiAck::Duplicate) return BadReply();
     // E22 на команді без номера операції протокол не передбачає: це звичайна відмова термінала.
     ResultEnvelope refused = ResultEnvelope::Fail("TERMINAL_ERROR", "Термінал не прийняв команду");
-    refused.source = "terminal";
     refused.deviceCode = reply.response.errorCode;
     return refused;
 }
@@ -118,7 +117,6 @@ ResultEnvelope ZReportUnknown(ResultEnvelope cause) {
 ResultEnvelope ReportFailed(const SsiResponse& report) {
     ResultEnvelope failed = ResultEnvelope::Fail("TERMINAL_ERROR", report.errorDescription.empty()
         ? std::string("Термінал не сформував звіт") : report.errorDescription);
-    failed.source = "terminal";
     failed.deviceCode = report.errorCode.empty() ? Text(report.params, "responseCode") : report.errorCode;
     return failed;
 }
@@ -248,7 +246,6 @@ AcquiringOutcome EcrSsiJsonDriver::Perform(AcquiringIntent& intent, AcquiringCon
     if (status.empty()) return AcquiringOutcome::Known(NotConnected());
     if (status != kIdle) {
         ResultEnvelope busy = ResultEnvelope::Fail("DEVICE_BUSY", "Термінал зайнятий іншою операцією (стан " + status + ")");
-        busy.source = "terminal";
         return AcquiringOutcome::Known(std::move(busy));
     }
 
@@ -669,7 +666,6 @@ std::optional<ResultEnvelope> EcrSsiJsonDriver::RefuseReport() {
     NoteStatus(status);
     if (ReadyForReport(status)) return std::nullopt;
     ResultEnvelope busy = ResultEnvelope::Fail("DEVICE_BUSY", "Термінал зайнятий іншою операцією (стан " + status + ")");
-    busy.source = "terminal";
     return busy;
 }
 

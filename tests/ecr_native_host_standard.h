@@ -422,48 +422,59 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
 
     const char* const declined =
         R"({"method":"Withdrawal","params":{"responseCode":"0005"},"error":true,"errorDescription":"Declined"})";
+    // Повні тексти ПолучитьОшибку: заміна однієї із сум чи номера чека валить рядок.
+    const std::string charged = "Банк провів оплату на ";
+    const std::string reversed = ", операцію скасовано. Оберіть інший спосіб оплати";
+    const std::string kept = ", скасувати не вдалося (чек 94, код 0005). Розберіть операцію вручну, НЕ повторюйте оплату карткою";
+    const std::string full = " (банк повідомив про часткове схвалення, хоч назвав повну суму)";
+    const std::string backed = " (чек 94), розберіть вручну, НЕ повторюйте повернення";
     const struct {
         const char* what; BpoDevice::Kind kind; const char* code; const char* amount; const char* withdrawal;
-        long number; const char* verdict; const char* operation; const char* text; const char* cancelCode;
-        const char* named = nullptr;    // approvedAmount, коли не дорівнює amount
+        long number; const char* verdict; const char* operation; std::string text; const char* cancelCode;
         bool nullAmount = false;        // amount підсумку - null
         const char* invoice = "94";
         bool asNumber = false;          // сума - числом JSON
     } rows[] = {
-        { "менша сума", BpoDevice::Pay, "0000", "60.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale", "на 60.00 замість 100.50", "OK" },
-        { "більша сума", BpoDevice::Pay, "0000", "200.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale", "на 200.00 замість 100.50", "OK" },
+        { "менша сума", BpoDevice::Pay, "0000", "60.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
+          charged + "60.00 замість 100.50" + reversed, "OK" },
+        { "більша сума", BpoDevice::Pay, "0000", "200.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
+          charged + "200.00 замість 100.50" + reversed, "OK" },
         { "0010, сума рівна", BpoDevice::Pay, "0010", "100.50", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
-          "Банк провів оплату на 100.50 (банк повідомив про часткове схвалення, хоч назвав повну суму), операцію скасовано", "OK" },
+          charged + "100.50" + full + reversed, "OK" },
         { "0010, сума рівна, повернення", BpoDevice::Refund, "0010", "100.50", declined, 23, "review", "refund",
-          "Повернено 100.50 (банк повідомив про часткове схвалення, хоч назвав повну суму) (чек 94), розберіть вручну", nullptr },
+          "Повернено 100.50" + full + backed, nullptr },
         { "0010, суму не розібрано", BpoDevice::Pay, "0010", "1.000", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
-          "на нерозпізнану суму («1.000») замість 100.50", "OK" },
+          charged + "нерозпізнану суму («1.000») замість 100.50" + reversed, "OK" },
         { "копійки без роздільника", BpoDevice::Pay, "0000", "10050", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
-          "на 10050.00 замість 100.50", "OK", "10050.00" },
+          charged + "10050.00 замість 100.50" + reversed, "OK" },
         { "суму не розібрано", BpoDevice::Pay, "0000", "сміття", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
-          "на нерозпізнану суму («сміття») замість 100.50", "OK" },
+          charged + "нерозпізнану суму («сміття») замість 100.50" + reversed, "OK" },
         { "суму не розібрано, скасування відхилено", BpoDevice::Pay, "0000", "сміття", declined, 23, "review", "sale",
-          "на нерозпізнану суму («сміття») замість 100.50", "BANK_DECLINED", nullptr, true },
+          charged + "нерозпізнану суму («сміття») замість 100.50" + kept, "BANK_DECLINED", true },
         { "суму не названо", BpoDevice::Pay, "0000", "", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
-          "на не названу терміналом суму замість 100.50", "OK" },
+          charged + "не названу терміналом суму замість 100.50" + reversed, "OK" },
         { "не названо ні суми, ні номера чека", BpoDevice::Pay, "0000", "", PrivatTerminal::kWithdrawn, 23, "review", "sale",
-          "Банк провів оплату на не названу терміналом суму замість 100.50, номера чека немає. Перевірте операцію на терміналі, "
-          "НЕ повторюйте оплату карткою. Термінал має надсилати касі повні дані, це налаштовує банк", "BAD_INPUT", nullptr, true, "" },
+          charged + "не названу терміналом суму замість 100.50, номера чека немає. Перевірте операцію на терміналі, "
+          "НЕ повторюйте оплату карткою. Термінал має надсилати касі повні дані, це налаштовує банк", "BAD_INPUT", true, "" },
         { "суму не названо, скасування відхилено", BpoDevice::Pay, "0000", "", declined, 23, "review", "sale",
-          "на не названу терміналом суму замість 100.50", "BANK_DECLINED", nullptr, true },
+          charged + "не названу терміналом суму замість 100.50" + kept, "BANK_DECLINED", true },
         { "номер чека із самих пробілів", BpoDevice::Pay, "0000", "60.00", PrivatTerminal::kWithdrawn, 23, "review", "sale",
-          "на 60.00 замість 100.50", "BAD_INPUT", nullptr, false, "   " },
+          charged + "60.00 замість 100.50, скасувати не вдалося (чек , код BAD_INPUT). "
+          "Розберіть операцію вручну, НЕ повторюйте оплату карткою", "BAD_INPUT", false, "   " },
         { "число з часткою копійки", BpoDevice::Pay, "0000", "100.504", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
-          "на нерозпізнану суму («100.504») замість 100.50", "OK", nullptr, true, "94", true },
+          charged + "нерозпізнану суму («100.504») замість 100.50" + reversed, "OK", true, "94", true },
         { "0010, число з часткою копійки", BpoDevice::Pay, "0010", "100.504", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
-          "на нерозпізнану суму («100.504») замість 100.50", "OK", nullptr, true, "94", true },
+          charged + "нерозпізнану суму («100.504») замість 100.50" + reversed, "OK", true, "94", true },
         { "повернення, суму не розібрано", BpoDevice::Refund, "0000", "сміття", declined, 23, "review", "refund",
-          "Повернено нерозпізнану суму («сміття») замість 100.50 (чек 94), розберіть вручну, НЕ повторюйте повернення", nullptr, nullptr, true },
+          "Повернено нерозпізнану суму («сміття») замість 100.50" + backed, nullptr, true },
         { "повернення, суму не названо", BpoDevice::Refund, "0000", "", declined, 23, "review", "refund",
-          "Повернено не названу терміналом суму замість 100.50 (чек 94), розберіть вручну, НЕ повторюйте повернення", nullptr, nullptr, true },
-        { "скасування відхилено", BpoDevice::Pay, "0000", "60.00", declined, 23, "review", "sale", "на 60.00 замість 100.50", "BANK_DECLINED" },
-        { "повернення на іншу суму", BpoDevice::Refund, "0000", "200.00", declined, 23, "review", "refund", "Повернено 200.00 замість 100.50 (чек 94), розберіть вручну, НЕ повторюйте повернення", nullptr },
-        { "скасування поверненням на іншу суму", BpoDevice::Void, "0000", "60.00", declined, 23, "review", "void", "Повернено 60.00 замість 100.50 (чек 94), розберіть вручну, НЕ повторюйте повернення", nullptr },
+          "Повернено не названу терміналом суму замість 100.50" + backed, nullptr, true },
+        { "скасування відхилено", BpoDevice::Pay, "0000", "60.00", declined, 23, "review", "sale",
+          charged + "60.00 замість 100.50" + kept, "BANK_DECLINED" },
+        { "повернення на іншу суму", BpoDevice::Refund, "0000", "200.00", declined, 23, "review", "refund",
+          "Повернено 200.00 замість 100.50" + backed, nullptr },
+        { "скасування поверненням на іншу суму", BpoDevice::Void, "0000", "60.00", declined, 23, "review", "void",
+          "Повернено 60.00 замість 100.50" + backed, nullptr },
         { "скасування поверненням", BpoDevice::Void, "0000", "100.50", declined, 0, "approved", "void", "", nullptr },
     };
     int n = 0;
@@ -485,10 +496,8 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         const bool ok = d.Command(row.kind, 100.50, slots);
         const std::string reported = d.TakeReported();
         if (row.number == 23) check(LogNamesCause(reported, !*row.amount), std::string(row.what) + ", журнал: " + reported);
-        std::string text, machine;
+        std::string text;
         const long number = d.Error(&text);
-        d.Call(L"ПоследняяОшибкаJSON", {}, nullptr, &machine);
-        const json error = json::parse(machine, nullptr, false);
         const json s = Summary(d, id);
         check(ok == (row.number == 0) && number == row.number && Str(s, "verdict") == row.verdict
                   && Str(s, "operation") == row.operation && !s.value("cashierMayConfirm", true)
@@ -499,11 +508,9 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         check(t.withdrawals == before + (cancels ? 1 : 0) && t.cancelledInvoice == (cancels ? row.invoice : ""),
               std::string(row.what) + ": Withdrawal " + (cancels ? "рівно один, за чеком оплати" : "немає"));
         if (row.number != 0)
-            check(text.find(row.text) != std::string::npos && text.find("лише") == std::string::npos
-                      && Str(error, "approvedAmount") == (row.named ? row.named : row.amount) && Str(error, "requestedAmount") == "100.50"
-                      && Str(error, "deviceCode") == row.code
+            check(text == row.text && Str(s["diagnostic"], "deviceCode") == row.code
                       && Str(s["diagnostic"], "cancelCode") == (row.cancelCode ? row.cancelCode : "<немає>"),
-                  std::string(row.what) + ": обидві суми в тексті й машинних полях: " + text);
+                  std::string(row.what) + ": текст помилки й підсумок: " + text + " " + s.dump());
     }
 }
 
@@ -520,17 +527,28 @@ static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destro
     D& d = *device;
     D::Slots sale;
     check(d.Command(D::Pay, 9.00, sale), "звичайна оплата проходить");
-    const struct { const char* what; D::Kind kind; const char* amount; long number; const char* verdict; const char* text;
-                   double sum = 9.00; bool rrn = true; } rows[] = {
-        { "суму не розібрано", D::Pay, "4,50", 22, "rejected", "на нерозпізнану суму («4,50») замість 9.00" },
-        { "суму не названо", D::Pay, "", 22, "rejected", "на не названу терміналом суму замість 9.00" },
-        { "повернення, суму не розібрано", D::Refund, "4,50", 23, "review", "Повернено нерозпізнану суму («4,50») замість 9.00" },
-        { "повернення, суму не названо", D::Refund, "", 23, "review", "Повернено не названу терміналом суму замість 9.00" },
-        { "суму не названо, скасування відхилено", D::Pay, "", 23, "review", "на не названу терміналом суму замість 9.00" },
-        { "оплата без RRN", D::Pay, "4,50", 22, "rejected", "на нерозпізнану суму («4,50») замість 9.00", 9.00, false },
-        { "скасування на меншу суму", D::Void, "9.00", 23, "review", "Скасовано 9.00 замість 4.00 (чек ", 4.00 },
+    const std::string charged = "Банк провів оплату на ";
+    const std::string reversed = ", операцію скасовано. Оберіть інший спосіб оплати";
+    const std::string refunded = "), розберіть вручну, НЕ повторюйте повернення";
+    const struct { const char* what; D::Kind kind; const char* amount; long number; const char* verdict; std::string text;
+                   const char* cancelCode = nullptr; double sum = 9.00; bool rrn = true; } rows[] = {
+        { "суму не розібрано", D::Pay, "4,50", 22, "rejected",
+          charged + "нерозпізнану суму («4,50») замість 9.00" + reversed, "OK" },
+        { "суму не названо", D::Pay, "", 22, "rejected",
+          charged + "не названу терміналом суму замість 9.00" + reversed, "OK" },
+        { "повернення, суму не розібрано", D::Refund, "4,50", 23, "review",
+          "Повернено нерозпізнану суму («4,50») замість 9.00 (чек 000107" + refunded },
+        { "повернення, суму не названо", D::Refund, "", 23, "review",
+          "Повернено не названу терміналом суму замість 9.00 (чек 000108" + refunded },
+        { "суму не названо, скасування відхилено", D::Pay, "", 23, "review",
+          charged + "не названу терміналом суму замість 9.00, скасувати не вдалося (чек 000109, код E07). "
+          "Розберіть операцію вручну, НЕ повторюйте оплату карткою", "BAD_INPUT" },
+        { "оплата без RRN", D::Pay, "4,50", 22, "rejected",
+          charged + "нерозпізнану суму («4,50») замість 9.00" + reversed, "OK", 9.00, false },
+        { "скасування на меншу суму", D::Void, "9.00", 23, "review",
+          "Скасовано 9.00 замість 4.00 (чек 000113), розберіть вручну, НЕ повторюйте скасування", nullptr, 4.00 },
         { "скасування в точну суму", D::Void, "9.00", 0, "approved", "" },
-        { "скасування без RRN оплати", D::Void, "", 12, "rejected", "Оформіть повернення", 9.00, false },
+        { "скасування без RRN оплати", D::Void, "", 12, "rejected", "Оформіть повернення", nullptr, 9.00, false },
     };
     for (const auto& row : rows) {
         D::Slots slots;
@@ -550,14 +568,14 @@ static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destro
         const bool ok = d.Command(row.kind, row.sum, slots);
         const std::string reported = d.TakeReported();
         if (row.number == 23) check(LogNamesCause(reported, !*row.amount), std::string(row.what) + ", журнал: " + reported);
-        std::string text, machine;
+        std::string text;
         const long number = d.Error(&text);
-        d.Call(L"ПоследняяОшибкаJSON", {}, nullptr, &machine);
         const json s = Summary(d, row.what);
         const bool sent = row.number != 12, voided = row.kind == D::Void && sent;
         check(ok == (row.number == 0) && number == row.number && Str(s, "verdict") == row.verdict
-                  && (voided ? s["amount"] == 9.00 : s["amount"].is_null()) && text.find(row.text) != std::string::npos
-                  && (row.number < 22 || Str(json::parse(machine, nullptr, false), "approvedAmount") == row.amount)
+                  && (voided ? s["amount"] == 9.00 : s["amount"].is_null())
+                  && (row.number < 22 ? text.find(row.text) != std::string::npos
+                      : text == row.text && Str(s["diagnostic"], "cancelCode") == (row.cancelCode ? row.cancelCode : "<немає>"))
                   && emu.Count("Void") == before + (row.kind != D::Refund && sent ? 1 : 0),
               std::string(row.what) + " -> " + std::to_string(row.number) + ": " + text + " " + s.dump());
     }

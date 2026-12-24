@@ -27,6 +27,12 @@ static std::string g_port;   // який порт під перевіркою - 
 #define CHECK(c,n) do{ const std::string nm_ = g_port + std::string(n); \
     if(c){std::printf("[PASS] %s\n",nm_.c_str());} else {std::printf("[FAIL] %s\n",nm_.c_str());++g_failed;} }while(0)
 
+/// Усі поля конверта одним рядком.
+static std::string Dump(const ResultEnvelope& env) {
+    return Json{ { "ok", env.ok }, { "code", env.code }, { "description", env.description },
+                 { "payload", env.payload }, { "deviceCode", env.deviceCode } }.dump();
+}
+
 static bool WaitFor(const std::function<bool()>& ready, std::chrono::milliseconds limit = 5000ms) {
     const auto deadline = std::chrono::steady_clock::now() + limit;
     while (!ready()) {
@@ -686,7 +692,7 @@ static void TestPortDataAndText(bool background) {
     const ResultEnvelope lost = op.Run(intent);
     const ResultEnvelope gate = op.Run(Payment());
     CHECK(port.performData == intent.portData && port.gateData == intent.portData
-          && lost.ToJson().dump().find("port-only") == std::string::npos && OutcomeOf(lost)["intent"].size() == 5,
+          && Dump(lost).find("port-only") == std::string::npos && OutcomeOf(lost)["intent"].size() == 5,
           "Дані порту: доходять до Perform і живуть із наміром, у знімок не виходять");
     CHECK(lost.description == "порт:TIMEOUT:?" && gate.description.rfind("гейт:", 0) == 0,
           "Текст 17: результат команди - текст порту, на гейті - текст гейта");

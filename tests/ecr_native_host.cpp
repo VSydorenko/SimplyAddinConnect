@@ -752,7 +752,6 @@ int main(int argc, char** argv) {
                 long idxLastErr = bpo->FindMethod(L"GetLastError");
                 const long idxBpoConnM = bpo->FindMethod(L"Connect");
                 const long idxBpoDiscM = bpo->FindMethod(L"Disconnect");
-                long idxLastErrJson = bpo->FindMethod(L"ПоследняяОшибкаJSON");   // кириличне ім'я: /utf-8 під контролем
                 long idxRefund = bpo->FindMethod(L"ReturnPaymentByPaymentCard");
                 auto pay = [&](double amount) -> bool {
                     tVariant p[7];
@@ -777,6 +776,7 @@ int main(int argc, char** argv) {
                         if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
                     return ret.vt == VTYPE_BOOL && ret.bVal;
                 };
+                std::string lastText;
                 auto lastErr = [&]() -> long {
                     tVariant ep, eret; tVarInit(&ep); tVarInit(&eret);
                     bpo->CallAsFunc(idxLastErr, &eret, &ep, 1);
@@ -787,29 +787,36 @@ int main(int argc, char** argv) {
                     }
                     const long code = (eret.vt == VTYPE_I4) ? eret.lVal : -100;
                     std::printf("  bpo ПолучитьОшибку: %ld %s\n", code, desc.c_str());
+                    lastText = desc;
                     return code;
                 };
-                auto lastErrJson = [&]() -> json {
-                    bool rb = false; std::string rs; bool gs = false;
-                    callFunc(bpo, idxLastErrJson, {}, rb, rs, gs);
-                    std::printf("  bpo ПоследняяОшибкаJSON: %s\n", rs.c_str());
-                    json j = json::parse(rs, nullptr, false);
-                    return j.is_object() ? j : json::object();
+                auto setId = [&](const wchar_t* requestId) {
+                    tVariant id; tVarInit(&id); setInStr(id, requestId);
+                    bpo->CallAsProc(bpo->FindMethod(L"SetRequestId"), &id, 1);
+                    if (id.vt == VTYPE_PWSTR && id.pwstrVal) free(id.pwstrVal);
                 };
-                CHECK(idxLastErr >= 0 && idxLastErrJson >= 0 && idxRefund >= 0,
-                      "L3-bpo: ПолучитьОшибку/ПоследняяОшибкаJSON/Возврат знайдено");
+                auto summaryOf = [&](const std::string& requestId) -> json {
+                    bool rb = false; std::string rs; bool gs = false;
+                    callFunc(bpo, bpo->FindMethod(L"ИтогОперацииJSON"), { requestId }, rb, rs, gs);
+                    json j = json::parse(rs, nullptr, false);
+                    if (!j.is_object()) j = json::object();
+                    if (!j.contains("diagnostic")) j["diagnostic"] = json::object();
+                    return j;
+                };
+                CHECK(idxLastErr >= 0 && idxRefund >= 0, "L3-bpo: ПолучитьОшибку/Возврат знайдено");
 
-                // Відмова банку за протоколом (error:true) -> 19, код пристрою - у JSON.
+                // Відмова банку за протоколом (error:true) -> 19, код пристрою - у підсумку.
                 emu.OnRequest("Purchase", [](const json&) {
                     return std::string(R"({"method":"Purchase","params":{"responseCode":"0005","invoiceNumber":"90"},"error":true,"errorDescription":"Declined"})");
                 });
                 {
+                    setId(L"declined");
                     const bool rb = pay(100.50);
                     const long code = lastErr();
-                    const json j = lastErrJson();
-                    CHECK(!rb && code == 19 && j.value("deviceCode", std::string{}) == "0005",
-                          "L3-bpo: відмова 0005 -> Ложь, 19, deviceCode 0005 у ПоследняяОшибкаJSON");
-                    CHECK(!j.contains("protocolViolation"), "L3-bpo: звичайна відмова protocolViolation не несе");
+                    const json s = summaryOf("declined");
+                    CHECK(!rb && code == 19 && s["diagnostic"].value("deviceCode", std::string{}) == "0005",
+                          "L3-bpo: відмова 0005 -> Ложь, 19, deviceCode 0005 у підсумку");
+                    CHECK(s.value("verdict", std::string{}) == "rejected", "L3-bpo: звичайна відмова -> rejected");
                 }
                 // Колізія: відмова банку з кодом 0017 не стає 17 (UNKNOWN_OUTCOME).
                 emu.OnRequest("Purchase", [](const json&) {
@@ -824,10 +831,11 @@ int main(int argc, char** argv) {
                     return std::string(R"({"method":"Purchase","params":{"responseCode":"05"},"error":false})");
                 });
                 {
+                    setId(L"violation");
                     const bool rb = pay(100.50);
                     CHECK(!rb && lastErr() == 19, "L3-bpo: error:false + 05 -> Ложь, 19");
-                    CHECK(lastErrJson().value("protocolViolation", false),
-                          "L3-bpo: error:false + 05 -> protocolViolation у ПоследняяОшибкаJSON");
+                    CHECK(summaryOf("violation").value("verdict", std::string{}) == "review",
+                          "L3-bpo: error:false + 05 -> review у підсумку");
                 }
 
                 // Часткове схвалення: 30.00 з 100.50, чек 91.
@@ -848,12 +856,8 @@ int main(int argc, char** argv) {
                 {
                     const bool rb = pay(100.50);
                     const long first = lastErr();
-                    const json j = lastErrJson();
-                    const long second = lastErr();
-                    CHECK(!rb && first == 23 && j.value("invoiceNumber", std::string{}) == "91",
-                          "L3-bpo: часткове + Withdrawal error:true 0005 -> 23, invoiceNumber у ПоследняяОшибкаJSON");
-                    CHECK(second == first && j.value("code", -1) == first,
-                          "L3-bpo: ПолучитьОшибку ПІСЛЯ ПоследняяОшибкаJSON - те саме число");
+                    CHECK(!rb && first == 23 && lastText.find("(чек 91, код 0005)") != std::string::npos,
+                          "L3-bpo: часткове + Withdrawal error:true 0005 -> 23, номер чека в тексті");
                 }
                 emu.OnRequest("Withdrawal", [](const json&) {
                     return std::string(R"({"method":"Withdrawal","params":{"responseCode":"05","invoiceNumber":"91"},"error":false})");
@@ -875,19 +879,14 @@ int main(int argc, char** argv) {
                     return "";
                 });
                 {
-                    tVariant id; tVarInit(&id); setInStr(id, L"withdraw-cut");
-                    bpo->CallAsProc(bpo->FindMethod(L"SetRequestId"), &id, 1);
-                    if (id.vt == VTYPE_PWSTR && id.pwstrVal) free(id.pwstrVal);
+                    setId(L"withdraw-cut");
                     const bool rb = pay(100.50);
                     const long code = lastErr();
-                    const json j = lastErrJson();
-                    bool sb = false; std::string summary; bool sg = false;
-                    callFunc(bpo, bpo->FindMethod(L"ИтогОперацииJSON"), { "withdraw-cut" }, sb, summary, sg);
-                    const json s = json::parse(summary, nullptr, false);
-                    CHECK(s.is_object() && s.value("verdict", std::string{}) == "review" && !s.value("cashierMayConfirm", true)
+                    const json s = summaryOf("withdraw-cut");
+                    CHECK(s.value("verdict", std::string{}) == "review" && !s.value("cashierMayConfirm", true)
                           && s["amount"] == 30.00 && s["rrn"] == "555000333",
-                          ("L3-bpo: часткове + обрив на Withdrawal -> review, оператор: " + summary).c_str());
-                    CHECK(!rb && code == 24 && j.value("cancelCode", std::string{}) == "DISCONNECTED",
+                          ("L3-bpo: часткове + обрив на Withdrawal -> review, оператор: " + s.dump()).c_str());
+                    CHECK(!rb && code == 24 && s["diagnostic"].value("cancelCode", std::string{}) == "DISCONNECTED",
                           "L3-bpo: часткове + обрив на Withdrawal -> 24, cancelCode DISCONNECTED");
                 }
                 emu.OnRequest("Purchase", [](const json&) {

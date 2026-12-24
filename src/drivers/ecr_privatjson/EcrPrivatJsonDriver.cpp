@@ -639,7 +639,6 @@ ResultEnvelope EcrPrivatJsonDriver::MapResult(const RequestResult& r, const std:
     // Загальна таблиця тут не діє, rc лишається лише в payload.responseCode.
     if (method == "GetReceiptInfo") {
         env.ok = !pr.error;
-        env.source = "terminal";
         if (env.ok) {
             env.code = "OK";
         } else {
@@ -655,19 +654,17 @@ ResultEnvelope EcrPrivatJsonDriver::MapResult(const RequestResult& r, const std:
     // Рядки таблиці правила успіху (ecrprivatjson.md §6.5) перевіряються згори вниз.
     env.deviceCode = rc;
     if (pr.error == false && (rc.empty() || (rcNumeric && rcNum == 0))) {
-        env.ok = true; env.code = "OK"; env.source = rc.empty() ? "terminal" : "bank";
+        env.ok = true; env.code = "OK";
     } else if (pr.error == false && rcNumeric && rcNum == 10) {
-        env.ok = true; env.code = "PARTIAL_APPROVED"; env.source = "bank";
-        env.payload["partial"] = true;
-        env.payload["approvedAmount"] = pr.params.contains("amount") ? pr.params["amount"] : nlohmann::json("");
+        env.ok = true; env.code = "PARTIAL_APPROVED";
     } else if (rcNumeric && rcNum == 1001) {
-        env.ok = false; env.code = "CANCELLED_ON_TERMINAL"; env.source = "terminal";
+        env.ok = false; env.code = "CANCELLED_ON_TERMINAL";
         if (env.description.empty()) env.description = "Операцію скасовано на терміналі" + rcText;
     } else if (rcNumeric && rcNum >= 1000) {
-        env.ok = false; env.code = "TERMINAL_ERROR"; env.source = "terminal";
+        env.ok = false; env.code = "TERMINAL_ERROR";
         if (env.description.empty()) env.description = "Помилка термінала" + rcText;
     } else if (rcNumeric && rcNum >= 1) {
-        env.ok = false; env.code = "BANK_DECLINED"; env.source = "bank";
+        env.ok = false; env.code = "BANK_DECLINED";
         if (env.description.empty()) env.description = "Банк відхилив операцію" + rcText;
         if (!pr.error) {
             // Термінал порушив протокол: відмова з error:false. Прапорця error конверт не несе,
@@ -678,11 +675,11 @@ ResultEnvelope EcrPrivatJsonDriver::MapResult(const RequestResult& r, const std:
         }
     } else if (!pr.error) {
         // rc непорожній і нечисловий при error:false
-        env.ok = false; env.code = "BAD_RESPONSE"; env.source = "component"; env.deviceCode.clear();
+        env.ok = false; env.code = "BAD_RESPONSE"; env.deviceCode.clear();
         if (env.description.empty()) env.description = "Невалідний код відповіді термінала: " + rc;
     } else {
         // error:true, rc порожній, нечисловий або 0
-        env.ok = false; env.code = "TERMINAL_ERROR"; env.source = "terminal";
+        env.ok = false; env.code = "TERMINAL_ERROR";
         if (env.description.empty()) env.description = "Помилка термінала" + rcText;
     }
     return env;
@@ -1306,10 +1303,7 @@ AcquiringReply EcrPrivatJsonDriver::Purchase(const std::string& amount, const nl
     nlohmann::json p = extra.is_object() ? extra : nlohmann::json::object();
     p["amount"] = amount;
     FillPaymentDefaults(p, /*withFacepay=*/true);
-    AcquiringReply env = Execute("Purchase", p, kOperationTimeoutMs);
-    // Суми запиту MapResult не бачить (RequestResult має лише status і frame) - дописуємо тут (docs/architecture/ecrprivatjson.md §6.8).
-    if (env.code == "PARTIAL_APPROVED" && env.payload.is_object()) env.payload["requestedAmount"] = amount;
-    return env;
+    return Execute("Purchase", p, kOperationTimeoutMs);
 }
 
 AcquiringReply EcrPrivatJsonDriver::Refund(const std::string& amount, const std::string& rrn, const nlohmann::json& extra) {

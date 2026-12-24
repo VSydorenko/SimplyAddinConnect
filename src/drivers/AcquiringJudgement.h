@@ -67,7 +67,7 @@ struct AcquiringMarks {
     bool Any() const { return heldByGate || moneyUntouched || repeatRefused; }
 };
 
-/// Конверт разом із вердиктом. ToJson успадковано без змін.
+/// Конверт разом із вердиктом.
 /// Копія через ResultEnvelope губить вердикт мовчки: змінну, повернення й гілки ?: на шляху від класу операції
 /// до фасаду оголошувати саме цим типом.
 struct AcquiringReply : ResultEnvelope {

@@ -141,14 +141,12 @@ private:
     ResultEnvelope RunOnTarget(const std::function<ResultEnvelope(IAcquiringDriver&)>& op,
                                bool& openFailed);
     /// Автоскасування оплати, проведеної на іншу суму (docs/architecture/bpo-contract.md §4.3):
-    /// одна спроба CancelByReceipt, результат - конверт 22/23/24 з машинними полями й вердикт ОПЛАТИ. generation
+    /// одна спроба CancelByReceipt, результат - конверт 22/23/24 і вердикт ОПЛАТИ. generation
     /// відповіді, коли він є, - знімка скасування.
-    AcquiringReply CancelPartialApproval(const AcquiringReply& payment, double amount);
+    AcquiringReply CancelPartialApproval(const AcquiringReply& payment);
     /// Повернення чи власне скасування, проведене на іншу суму: 23 без зворотної команди (docs/architecture/bpo-contract.md §4.3).
-    AcquiringReply NotReversible(const AcquiringReply& answer, double amount);
-    static ResultEnvelope PartialEnvelope(const char* category, const std::string& text, const AcquiringReply& answer,
-                                          double amount, const std::string& cancelCode);
-    static std::string ActualAmount(const AcquiringReply& answer);
+    AcquiringReply NotReversible(const AcquiringReply& answer);
+    static ResultEnvelope PartialEnvelope(const char* category, const std::string& text, const AcquiringReply& answer);
     bool VoidAsRefundEnabled() const { return ParamBool("VoidAsRefund", true); }
 
     mutable std::unique_ptr<IAcquiringDriver> driver_;   ///< лінива ініціалізація, див. Driver()

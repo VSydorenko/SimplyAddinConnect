@@ -35,15 +35,19 @@ static int g_failed = 0;
 
 static std::vector<uint8_t> Bytes(const std::string& s){ return {s.begin(), s.end()}; }
 
+/// Конверт одним рядком - для повідомлень і транскрипту.
+static std::string Dump(const ResultEnvelope& env) {
+    return nlohmann::json{ { "ok", env.ok }, { "code", env.code }, { "description", env.description },
+                           { "payload", env.payload }, { "deviceCode", env.deviceCode } }.dump();
+}
+
 static void TestResultEnvelope() {
     auto ok = ResultEnvelope::Ok({{"invoiceNumber", "42"}});
-    auto j = ok.ToJson();
-    CHECK(j["ok"] == true && j["code"] == "OK" && j["payload"]["invoiceNumber"] == "42",
+    CHECK(ok.ok && ok.code == "OK" && ok.payload["invoiceNumber"] == "42",
           "ResultEnvelope::Ok → {ok:true, code:OK, payload}");
 
     auto fail = ResultEnvelope::Fail("TIMEOUT", "Немає відповіді термінала");
-    auto jf = fail.ToJson();
-    CHECK(jf["ok"] == false && jf["code"] == "TIMEOUT" && jf["description"] == "Немає відповіді термінала",
+    CHECK(!fail.ok && fail.code == "TIMEOUT" && fail.description == "Немає відповіді термінала",
           "ResultEnvelope::Fail → {ok:false, code, description}");
 }
 
@@ -1792,26 +1796,26 @@ static RequestResult Frame(const std::string& rc, bool error, const std::string&
 static void TestMapResultMatrix() {
     // 1. rc 0 / порожній, error:false -> OK (bank / terminal); "00" == "0000"
     auto r = EcrPrivatJsonDriver::MapResult(Frame("0000", false), "Purchase");
-    CHECK(r.ok && r.code == "OK" && r.source == "bank" && r.deviceCode == "0000", "MapResult р.1: 0000 -> OK/bank");
+    CHECK(r.ok && r.code == "OK" && r.deviceCode == "0000", "MapResult р.1: 0000 -> OK");
     r = EcrPrivatJsonDriver::MapResult(Frame("00", false), "Purchase");
     CHECK(r.ok && r.code == "OK", "MapResult р.1: нормалізація 00 == 0000");
     r = EcrPrivatJsonDriver::MapResult(Frame("", false, "", false), "Purchase");
-    CHECK(r.ok && r.code == "OK" && r.source == "terminal" && r.deviceCode.empty(), "MapResult р.1: без rc -> OK/terminal");
-    // 2. rc 10, error:false -> PARTIAL_APPROVED + partial/approvedAmount
+    CHECK(r.ok && r.code == "OK" && r.deviceCode.empty(), "MapResult р.1: без rc -> OK");
+    // 2. rc 10, error:false -> PARTIAL_APPROVED із сумою термінала
     r = EcrPrivatJsonDriver::MapResult(Frame("0010", false), "Purchase");
-    CHECK(r.ok && r.code == "PARTIAL_APPROVED" && r.source == "bank" && r.payload.value("partial", false)
-          && r.payload.value("approvedAmount", std::string{}) == "7.00", "MapResult р.2: 0010 -> PARTIAL_APPROVED, partial, approvedAmount");
+    CHECK(r.ok && r.code == "PARTIAL_APPROVED" && r.payload.value("amount", std::string{}) == "7.00",
+          "MapResult р.2: 0010 -> PARTIAL_APPROVED, сума термінала");
     // 3. rc 1001 -> CANCELLED_ON_TERMINAL
     r = EcrPrivatJsonDriver::MapResult(Frame("1001", true, "Cancelled"), "Purchase");
-    CHECK(!r.ok && r.code == "CANCELLED_ON_TERMINAL" && r.source == "terminal" && r.deviceCode == "1001",
+    CHECK(!r.ok && r.code == "CANCELLED_ON_TERMINAL" && r.deviceCode == "1001",
           "MapResult р.3: 1001 -> CANCELLED_ON_TERMINAL");
     // 4. rc >= 1000 -> TERMINAL_ERROR
     r = EcrPrivatJsonDriver::MapResult(Frame("1004", true), "Purchase");
-    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.source == "terminal" && r.deviceCode == "1004"
+    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.deviceCode == "1004"
           && r.description == "Помилка термінала (код 1004)", "MapResult р.4: 1004 -> TERMINAL_ERROR, текст компонента");
     // 5. rc 1..999 -> BANK_DECLINED; 10 при error:true теж; "05" == "0005"
     r = EcrPrivatJsonDriver::MapResult(Frame("05", true), "Purchase");
-    CHECK(!r.ok && r.code == "BANK_DECLINED" && r.source == "bank" && r.deviceCode == "05"
+    CHECK(!r.ok && r.code == "BANK_DECLINED" && r.deviceCode == "05"
           && !r.payload.contains("protocolViolation") && r.description == "Банк відхилив операцію (код 05)",
           "MapResult р.5: 05 + error:true -> BANK_DECLINED без protocolViolation");
     r = EcrPrivatJsonDriver::MapResult(Frame("0010", true), "Purchase");
@@ -1822,11 +1826,11 @@ static void TestMapResultMatrix() {
           "MapResult р.5б: 0005 + error:false -> !ok, BANK_DECLINED, protocolViolation:true");
     // 6. rc нечисловий, error:false -> BAD_RESPONSE / component
     r = EcrPrivatJsonDriver::MapResult(Frame("ABCD", false), "Purchase");
-    CHECK(!r.ok && r.code == "BAD_RESPONSE" && r.source == "component" && r.deviceCode.empty(),
-          "MapResult р.6: нечисловий rc + error:false -> BAD_RESPONSE/component");
+    CHECK(!r.ok && r.code == "BAD_RESPONSE" && r.deviceCode.empty(),
+          "MapResult р.6: нечисловий rc + error:false -> BAD_RESPONSE");
     // 7. error:true, rc порожній / нечисловий / 0 -> TERMINAL_ERROR
     r = EcrPrivatJsonDriver::MapResult(Frame("", true, "", false), "Purchase");
-    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.source == "terminal", "MapResult р.7: error:true без rc -> TERMINAL_ERROR");
+    CHECK(!r.ok && r.code == "TERMINAL_ERROR", "MapResult р.7: error:true без rc -> TERMINAL_ERROR");
     r = EcrPrivatJsonDriver::MapResult(Frame("0000", true), "Purchase");
     CHECK(!r.ok && r.code == "TERMINAL_ERROR", "MapResult р.7: error:true + rc 0 -> TERMINAL_ERROR (не OK)");
     r = EcrPrivatJsonDriver::MapResult(Frame("ABCD", true), "Purchase");
@@ -1840,13 +1844,13 @@ static void TestMapResultMatrix() {
     CHECK(r.ok && r.code == "OK" && r.deviceCode.empty() && r.payload.value("responseCode", std::string{}) == "0005",
           "GetReceiptInfo ok: rc старої відмови -> OK, rc лише в payload");
     r = EcrPrivatJsonDriver::MapResult(Frame("0005", true), "GetReceiptInfo");
-    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.deviceCode.empty() && r.source == "terminal",
+    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.deviceCode.empty(),
           "GetReceiptInfo !ok, rc 1..999 -> TERMINAL_ERROR без deviceCode (не BANK_DECLINED)");
     r = EcrPrivatJsonDriver::MapResult(Frame("1004", true), "GetReceiptInfo");
     CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.deviceCode == "1004", "GetReceiptInfo !ok, rc >= 1000 -> deviceCode = rc");
 }
 
-// requestedAmount дописує Purchase після Execute (суми запиту MapResult не бачить)
+// Запитану суму Purchase віддає у вердикті (суми запиту MapResult не бачить)
 static void TestPurchasePartialRequestedAmount() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     emu.OnRequest("Purchase", [](const nlohmann::json&) {
@@ -1856,9 +1860,9 @@ static void TestPurchasePartialRequestedAmount() {
     EcrPrivatJsonDriver drv;
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "PartialAmount: Connect");
     auto pr = drv.Purchase("10.00");
-    CHECK(pr.ok && pr.code == "PARTIAL_APPROVED" && pr.payload.value("approvedAmount", std::string{}) == "3.00"
-          && pr.payload.value("requestedAmount", std::string{}) == "10.00",
-          "PartialAmount: Purchase віддає approvedAmount 3.00 і requestedAmount 10.00");
+    CHECK(pr.ok && pr.code == "PARTIAL_APPROVED" && pr.payload.value("amount", std::string{}) == "3.00"
+          && pr.judgement.requested == 1000,
+          "PartialAmount: Purchase віддає суму 3.00 і запитану 10.00");
     drv.Disconnect();
     emu.Stop();
 }
@@ -2541,7 +2545,7 @@ static void TestFractionalAmount() {
         for (const auto& r : rows)
             CHECK(!r.reply.ok && r.reply.code == "BAD_INPUT" && r.reply.judgement.verdict == AcquiringVerdict::Rejected
                   && r.reply.description.find(text) != std::string::npos,
-                  ("Fractional: " + amount + ", " + r.what + " -> BAD_INPUT: " + r.reply.ToJson().dump()).c_str());
+                  ("Fractional: " + amount + ", " + r.what + " -> BAD_INPUT: " + Dump(r.reply)).c_str());
     }
     CHECK(commands.load() == 0, "Fractional: на дроті нічого");
     int passed = 0;
@@ -2683,7 +2687,7 @@ struct Transcript {
     }
 
     void Returned(const char* what, const ResultEnvelope& env) {
-        const std::string line = std::string("R ") + what + " " + Stable(env.ToJson().dump());
+        const std::string line = std::string("R ") + what + " " + Stable(Dump(env));
         std::lock_guard<std::mutex> lk(m);
         lastPoll.clear();
         lines.push_back(line);
@@ -2759,28 +2763,28 @@ const char* const kPayRefund = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
 W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-R Purchase {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"amount":"100.51","invoiceNumber":"42","responseCode":"0000","rrn":"123456"},"source":"bank"}
+R Purchase {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"amount":"100.51","invoiceNumber":"42","responseCode":"0000","rrn":"123456"}}
 W c3 {"method":"Refund","params":{"amount":"50.00","discount":"","merchantId":"0","rrn":"123456"},"step":0}\0
-R Refund {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"invoiceNumber":"43","responseCode":"0000","rrn":"123457"},"source":"bank"}
+R Refund {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"invoiceNumber":"43","responseCode":"0000","rrn":"123457"}}
 )T";
 const char* const kPartialDeclined = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 W c3 {"method":"Purchase","params":{"amount":"10.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-R Purchase {"code":"PARTIAL_APPROVED","description":"","deviceCode":"0010","ok":true,"payload":{"amount":"3.00","approvedAmount":"3.00","invoiceNumber":"44","partial":true,"requestedAmount":"10.00","responseCode":"0010"},"source":"bank"}
+R Purchase {"code":"PARTIAL_APPROVED","description":"","deviceCode":"0010","ok":true,"payload":{"amount":"3.00","invoiceNumber":"44","responseCode":"0010"}}
 W c3 {"method":"Purchase","params":{"amount":"11.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-R Purchase {"code":"BANK_DECLINED","description":"Відмова банку","deviceCode":"0005","ok":false,"payload":{"responseCode":"0005"},"source":"bank"}
+R Purchase {"code":"BANK_DECLINED","description":"Відмова банку","deviceCode":"0005","ok":false,"payload":{"responseCode":"0005"}}
 )T";
 const char* const kSendFailed = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 W c3 {"method":"GetReceiptInfo","params":{"invoiceNumber":""},"step":0}\0
-R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"SEND_FAILED","state":"resolved","terminalIdle":true}},"source":"component"}
+R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"SEND_FAILED","state":"resolved","terminalIdle":true}}}
 )T";
 const char* const kTimeout = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
 W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}},"source":"component"}
+R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}}}
 W c4 \0{"method":"PingDevice","step":0}\0
 W c4 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 W c4 {"method":"GetReceiptInfo","params":{"invoiceNumber":""},"step":0}\0
@@ -2788,7 +2792,7 @@ W c4 {"method":"GetReceiptInfo","params":{"invoiceNumber":""},"step":0}\0
 const char* const kDrop = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"req-drop","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"DISCONNECTED","state":"pending","terminalIdle":false}},"source":"component"}
+R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"req-drop","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"DISCONNECTED","state":"pending","terminalIdle":false}}}
 W c4 \0{"method":"PingDevice","step":0}\0
 W c4 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 W c4 {"method":"GetReceiptInfo","params":{"invoiceNumber":""},"step":0}\0
@@ -2797,24 +2801,24 @@ const char* const kWithdrawal = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 W c3 {"method":"Withdrawal","params":{"invoiceNumber":"77"},"step":0}\0
 W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-R Withdrawal {"code":"DESYNC","description":"Потрібне відновлення зв'язку; доля скасування невідома","deviceCode":"","ok":false,"payload":{},"source":"component"}
+R Withdrawal {"code":"DESYNC","description":"Потрібне відновлення зв'язку; доля скасування невідома","deviceCode":"","ok":false,"payload":{}}
 W c4 \0{"method":"PingDevice","step":0}\0
 )T";
 const char* const kAuditTimeout = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 W c3 {"method":"Audit","params":{"merchantId":"0"},"step":0}\0
 W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-R Audit {"code":"TIMEOUT","description":"Немає відповіді термінала","deviceCode":"","ok":false,"payload":{},"source":"component"}
+R Audit {"code":"TIMEOUT","description":"Немає відповіді термінала","deviceCode":"","ok":false,"payload":{}}
 W c4 \0{"method":"PingDevice","step":0}\0
 )T";
 const char* const kBusyLimit = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
 W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}},"source":"component"}
+R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}}}
 W c4 \0{"method":"PingDevice","step":0}\0
 W c4 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-R Inquire {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":true,"facts":{},"factsCode":"TERMINAL_BUSY","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"TIMEOUT","state":"resolved","terminalIdle":false}},"source":"component"}
+R Inquire {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":true,"facts":{},"factsCode":"TERMINAL_BUSY","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"TIMEOUT","state":"resolved","terminalIdle":false}}}
 )T";
 } // namespace wire
 

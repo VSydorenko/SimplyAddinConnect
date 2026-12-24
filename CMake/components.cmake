@@ -186,11 +186,10 @@ target_compile_definitions(wire_component PRIVATE _WINDOWS UNICODE _UNICODE)
 add_dependencies(wire_component base_component)
 
 ## @var platform_component
-## @brief Платформа-каркас драйверів обладнання (ResultEnvelope — єдиний JSON-конверт результату операції).
+## @brief Платформа-каркас драйверів обладнання (ResultEnvelope — єдиний конверт результату операції).
 ## @note Основа для драйверів; входить у фінальну DLL.
 add_library(platform_component OBJECT
     src/platform/ResultEnvelope.h
-    src/platform/ResultEnvelope.cpp
     src/platform/JobEngine.h
     src/platform/JobEngine.cpp
     src/platform/MoneyFormat.h

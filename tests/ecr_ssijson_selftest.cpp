@@ -324,7 +324,7 @@ static void TestAck(const LiveRun& run) {
     };
     const auto rejected = [](const SsiAckVerdict& v, const char* code, const char* deviceCode) {
         return v.ack == SsiAck::Rejected && !v.envelope.ok && v.envelope.code == code
-            && v.envelope.deviceCode == deviceCode && v.envelope.source == "terminal";
+            && v.envelope.deviceCode == deviceCode;
     };
     CHECK(ack(Got(run, "C1", "Purchase")).ack == SsiAck::Accepted, "8. Команду прийнято");
     CHECK(SsiClassifyAck(kSilence).ack == SsiAck::Unknown && SsiClassifyAck(kBadResponse).ack == SsiAck::Unknown,
@@ -545,8 +545,7 @@ static void TestResultCategories(const LiveRun& run) {
           "11. Скасування з іншим RRN - UNKNOWN_OUTCOME, partial");
 
     const nlohmann::json part = SsiOutcomeOf(paid, Changed(okJson, { { "transAmount", "50" } }), SsiAck::Accepted, "").envelope.payload;
-    CHECK(part["partial"] == true && part["approvedAmount"] == "0.50" && part["requestedAmount"] == "1.00"
-          && part["invoiceNumber"] == value("invoiceNum"), "11. Конверт PARTIAL_APPROVED");
+    CHECK(part["amount"] == "0.50" && part["invoiceNumber"] == value("invoiceNum"), "11. Конверт PARTIAL_APPROVED");
     for (const bool error : { false, true }) {
         const SsiResponse declined = Changed(okJson, { { "error", error }, { "transactionResult", "DECLINED_ONLINE" },
                                                        { "responseCode", "05" } });
@@ -1299,8 +1298,8 @@ static void TestPartial() {
     Rig rig;
     rig.emulator.SetOutcome(Outcome::Partial);
     const ResultEnvelope part = rig.driver.Purchase(2.0);
-    CHECK(part.ok && part.code == "PARTIAL_APPROVED" && part.payload["approvedAmount"] == "1.00"
-          && part.payload["requestedAmount"] == "2.00" && HasNoOutcome(rig.driver), "О15: часткове схвалення знімка не міняє");
+    CHECK(part.ok && part.code == "PARTIAL_APPROVED" && part.payload["amount"] == "1.00"
+          && HasNoOutcome(rig.driver), "О15: часткове схвалення знімка не міняє");
 
     rig.emulator.SetOutcome(Outcome::Approve);
     rig.driver.SetRequestId("stale", false);
