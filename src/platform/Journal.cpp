@@ -318,10 +318,8 @@ bool Enable(unsigned object, Level level, const std::wstring& path) noexcept {
         process.opened = std::move(next);
         ExchangeEnabledJournal(object, true);
         return true;
-    } catch (const std::exception& e) {
-        return Refuse(e.what());
     } catch (...) {
-        return false;
+        return Refuse("виняток під час ввімкнення");   // без e.what(): там може бути шлях
     }
 }
 

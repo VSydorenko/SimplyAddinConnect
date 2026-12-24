@@ -13,6 +13,16 @@
 namespace ServiceTools {
 namespace {
 
+// U+FDD0 и U+FDD1 - "несимволы" Юникода для внутренних нужд программы: в настоящем тексте их нет.
+constexpr std::string_view kForeignBegin = "\xEF\xB7\x90";
+constexpr std::string_view kForeignEnd = "\xEF\xB7\x91";
+constexpr char16_t kForeignBegin16 = 0xFDD0, kForeignEnd16 = 0xFDD1;
+constexpr const char* kHiddenPart = "[приховано]";
+
+bool EndsWith(const std::string& text, std::string_view tail) {
+    return text.size() >= tail.size() && text.compare(text.size() - tail.size(), tail.size(), tail) == 0;
+}
+
 /**
  * @brief Преобразует строку уровня логирования в уровень журнала
  * 
@@ -107,11 +117,11 @@ std::string GetComponentName(const AddInNative* component) {
  * 
  * @param levelStr Уровень, как его понимает StringToLogLevel
  * @param component Компонент; nullptr - нейтральное сообщение, источник - tag
- * @param text Текст без префиксов; байты не UTF-8 заменяются, сообщение остаётся
+ * @param message Текст без префиксов, может иметь отметки Foreign; байты не UTF-8 заменяются, сообщение остаётся
  * @return Разобранный уровень; Off, если разобрать не удалось
  */
 Journal::Level Report(const char* levelStr, const AddInNative* component, const char* tag, const char* fn,
-                      const std::string& text) noexcept {
+                      const std::string& message) noexcept {
     using Journal::Level;
 
     Level level = Level::Off;
@@ -121,6 +131,7 @@ Journal::Level Report(const char* levelStr, const AddInNative* component, const 
         const bool toJournal = Journal::Enabled(level);
         if (!toJournal && (level > Level::Warn || Journal::Enabled(Level::Error))) return level;
         const std::string src = component ? GetComponentName(component) : tag;
+        const std::string text = SplitForeign(message).journal;   // до развилки: оба выхода без чужого
         if (toJournal) {
             Journal::Write({ level, "msg", component ? component->JournalId() : 0, {
                 { "lvl", Journal::LevelName(level) },
@@ -140,10 +151,54 @@ Journal::Level Report(const char* levelStr, const AddInNative* component, const 
 
 } // namespace
 
+std::string Foreign(std::string_view text) {
+    std::string out(kForeignBegin);
+    for (const char c : text) {
+        out += c;   // удаление отметки может сложить новую из соседних байтов, поэтому проверяется каждый хвост
+        if (EndsWith(out, kForeignBegin) || EndsWith(out, kForeignEnd)) out.resize(out.size() - kForeignBegin.size());
+    }
+    return out.append(kForeignEnd);
+}
+
+ForeignSplit SplitForeign(std::string_view text) {
+    ForeignSplit out;
+    bool inside = false, broken = false;
+    size_t known = 0;   // длина journal до конца последнего фрагмента
+    for (size_t at = 0;;) {
+        const size_t begin = text.find(kForeignBegin, at);
+        const size_t mark = (std::min)(begin, text.find(kForeignEnd, at));
+        const std::string_view piece = text.substr(at, mark == std::string_view::npos ? mark : mark - at);
+        out.clean += piece;
+        if (!inside) out.journal += piece;
+        if (mark == std::string_view::npos) return out;
+        out.foreign = true;
+        if (mark == begin) {
+            if (inside) broken = true;   // конец предыдущего потерян: до конца строки всё чужое
+            else out.journal += kHiddenPart;
+            inside = true;
+        } else {
+            if (!inside) {               // потеряно начало: чужим мог быть весь кусок
+                out.journal.resize(known);
+                out.journal += kHiddenPart;
+            }
+            inside = broken;
+            known = out.journal.size();
+        }
+        at = mark + kForeignBegin.size();
+    }
+}
+
+std::u16string WithoutForeignMarks(std::u16string text) {
+    text.erase(std::remove_if(text.begin(), text.end(),
+                              [](char16_t c) { return c == kForeignBegin16 || c == kForeignEnd16; }), text.end());
+    return text;
+}
+
 void ReportComponentEvent(AddInNative* component, const char* level, const char* method,
                           const std::string& message) noexcept {
     if (!component) return;
     try {
+        // Отметки Foreign остаются в тексте: AddError сам отдаст 1С чистый, а ошибке вызова в журнале они нужны.
         if (Report(level, component, nullptr, method, message) == Journal::Level::Error)
             component->AddError(SafeMB2WCHAR(("[" + std::string(method) + "] " + message).c_str()), 0);
     } catch (...) {

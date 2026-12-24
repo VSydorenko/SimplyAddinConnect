@@ -1,5 +1,6 @@
 #include "../core/pch.h"
 #include "JournalFile.h"
+#include "HidingRules.h"
 
 #include <filesystem>
 #include <iterator>
@@ -53,6 +54,10 @@ std::wstring RealPath(HANDLE file) {
     std::wstring path(GetFinalPathNameByHandleW(file, nullptr, 0, VOLUME_NAME_DOS), L'\0');
     path.resize(GetFinalPathNameByHandleW(file, path.data(), static_cast<DWORD>(path.size()), VOLUME_NAME_DOS));
     return path;
+}
+
+std::string HiddenPath(const std::wstring& path) {
+    return Hiding::HidePath(std::filesystem::path(path).u8string()).dump();
 }
 
 bool Seek(HANDLE file, uint64_t position) {
@@ -124,7 +129,7 @@ bool JournalFile::Open(const std::wstring& path) {
     return Guarded([&] {
         base_ = JournalLocalPath(path);
         if (base_.empty()) {
-            reason_ = "потрібен шлях на локальному диску: " + std::filesystem::path(path).u8string();
+            reason_ = "потрібен шлях на локальному диску: " + HiddenPath(path);
             return false;
         }
         std::error_code ignored;   // не створилась - причину назве відкриття файла
@@ -155,17 +160,21 @@ void JournalFile::Close() {
 bool JournalFile::Guarded(const std::function<bool()>& action) {
     try {
         if (action()) return true;
-    } catch (const std::exception& e) {
-        try { reason_ = e.what(); } catch (...) {}
     } catch (...) {
+        try { reason_ = "виняток під час роботи з файлом"; } catch (...) {}   // без e.what(): там може бути шлях
     }
     Close();
     return false;
 }
 
 bool JournalFile::Fail(const std::string& what, uint32_t error) {
-    reason_ = what + ": " + std::filesystem::path(place_).u8string() + ", код " + std::to_string(error);
+    reason_ = what + ": " + HiddenPlace() + ", код " + std::to_string(error);
     return false;
+}
+
+/// Вид заданого шляху і номер місця: {"~":"path",...} або {"~":"path",...}.s2
+std::string JournalFile::HiddenPlace() const {
+    return HiddenPath(base_) + std::filesystem::path(place_.substr(base_.size())).u8string();
 }
 
 bool JournalFile::TakePlace() {

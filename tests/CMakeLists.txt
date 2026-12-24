@@ -26,6 +26,7 @@ endif()
 # Лінкує OBJECT-бібліотеки ядра напряму; платформа 1С емулюється моками.
 # ---------------------------------------------------------------------------
 add_executable(core_selftest core_selftest.cpp
+    $<TARGET_OBJECTS:platform_component>   # ResultEnvelope::Fail - приймач чужого тексту
     $<TARGET_OBJECTS:base_component>
     $<TARGET_OBJECTS:helpers_component>
 )
