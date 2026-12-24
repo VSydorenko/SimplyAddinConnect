@@ -252,6 +252,35 @@ static void TestPrivatOneEntry(GetClassObjectPtr create, DestroyObjectPtr destro
           "гейт тримає оплата на іншу суму -> 17, автоскасування немає: " + s.dump());
 }
 
+/// Кадр без запиту може бути пізньою відповіддю на оплату: у журналі - лише method і розмір. Дані вигадані.
+static void TestPrivatStrayFrameLog(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-stray: " + what).c_str()); };
+    PrivatTerminal t;
+    const std::string late = R"({"method":"Refund","params":{"cardHolderName":"STRAY HOLDER","pan":"4999990000000019"}})";
+    const std::string cut = R"({"method":"Refund","params":{"cardHolderName":"STRAY HOLDER","pan":"4999990000000019")";
+    t.SetPurchase(late + '\0' + cut + '\0' + PrivatTerminal::Answer("0000", "100.50", "555000111", "77"));
+    check(t.emu.Start(), "емулятор стартував");
+    const char* const temp = std::getenv("TEMP");
+    const std::string path = std::string(temp ? temp : ".") + "\\ecr_native_host_stray.log";
+    std::remove(path.c_str());
+    const auto device = PrivatDevice(create, destroy, 3004, t.emu.Port());
+    if (!device->Created()) { check(false, "об'єкт створено"); return; }
+    device->Set("LogLevel", "Debug");
+    device->Set("LogPath", path);
+    check(device->Connect() && PayAs(*device, "stray"), "оплата проходить повз чужі кадри");
+    std::string log;
+    // Рядок рівня Debug лежить у буфері до найближчого Info: його дає перепідключення.
+    const bool logged = WaitFor(10000, [&] {
+        device->Connect();
+        std::ifstream file(path, std::ios::binary);
+        log.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        return log.find("Кадр без запиту: method Refund, байтів " + std::to_string(late.size())) != std::string::npos
+            && log.find("Кадр без запиту: method не розібрано, байтів " + std::to_string(cut.size())) != std::string::npos;
+    });
+    check(logged && log.find("STRAY HOLDER") == std::string::npos && log.find("4999990000000019") == std::string::npos,
+          "у журналі method і розмір, без імені й номера картки");
+}
+
 /// 23 через не названу суму шукають у журналі за цим рядком, хоч який банк і команда; за інших 23 його немає.
 static bool LogNamesCause(const std::string& reported, bool unnamed) {
     return !reported.empty() && (reported.find("не названу терміналом суму") != std::string::npos) == unnamed;
@@ -1091,6 +1120,7 @@ static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     }
     all.emplace_back([=] { TestPrivatLostPayment(create, destroy); });
     all.emplace_back([=] { TestPrivatRepeatAtGate(create, destroy); });
+    all.emplace_back([=] { TestPrivatStrayFrameLog(create, destroy); });
     all.emplace_back([=] { TestPrivatOneEntry(create, destroy); });
     all.emplace_back([=] { TestPrivatOtherAmount(create, destroy); });
     all.emplace_back([=] { TestSsiOtherAmount(create, destroy); });

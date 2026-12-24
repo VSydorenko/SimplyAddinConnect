@@ -27,6 +27,8 @@ int main() {
 #include <cstdlib>
 #include <cwchar>
 #include <atomic>
+#include <fstream>
+#include <iterator>
 #include <functional>
 #include <map>
 #include <mutex>

@@ -430,10 +430,12 @@ std::unique_ptr<DeviceSession> EcrPrivatJsonDriver::MakeSession(const EcrConnPar
     // Колбеки — ЛИШЕ до Start() (DeviceSession: після Start — no-op+WARN).
     // deviceBusy без нашого запиту - лише пізній дубль на таймаутнутий запит (протокол §6.1);
     // інших самостійних нотифікацій протокол не документує. Логуємо, щоб wire-трасування
-    // показувало, що прийшло без запиту.
+    // показувало, що прийшло без запиту. Вмісту не пишемо: у пізній відповіді на оплату - ім'я, строк дії й доріжка картки.
     s->SetUnsolicitedHandler([](std::vector<uint8_t> frame) {
-        NEUTRAL_REPORT_DEBUG("ECRPrivatJSON",
-            "Кадр без запиту: " + std::string(frame.begin(), frame.end()));
+        std::string method, msgType;
+        const bool parsed = EcrJsonCodec::PeekMethod(frame, method, msgType);
+        NEUTRAL_REPORT_DEBUG("ECRPrivatJSON", "Кадр без запиту: method " + (parsed ? AcquiringPrintable(method) : "не розібрано")
+            + ", байтів " + std::to_string(frame.size()));
     });
     // Стан зв'язку слухає ЛИШЕ персистентна сесія - хук їй ставить Connect() (крок 3).
     // Короткоживучі hs/id його не мають: на момент їх створення session_ уже обнулено.
