@@ -1503,31 +1503,6 @@ static void TestComRoundtripSkip() {
     std::printf("[SKIP] ComRoundtrip: потрібна пара com0com + ехо-заглушка (ручний смоук)\n");
 }
 
-// Вільний ефемерний порт: bind(0)+getsockname сирим Winsock, потім звільняємо.
-// Використовується TCP-тестами (напр. «мертвий» порт, який ніхто не слухає).
-static int ProbeFreePort() {
-    WSADATA w;
-    if (WSAStartup(MAKEWORD(2, 2), &w) != 0) return 0;
-    int port = 0;
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s != INVALID_SOCKET) {
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        a.sin_port = 0;
-        if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) {
-            int len = sizeof(a);
-            if (getsockname(s, reinterpret_cast<sockaddr*>(&a), &len) == 0) {
-                port = ntohs(a.sin_port);
-            }
-        }
-        closesocket(s);
-    }
-    WSACleanup();
-    return port;
-}
-
-
 // === Регресії TransportTCP ================
 
 // Колбек помилки Send викликається ПОЗА m_sendMutex. Реентрантний Close із
@@ -1638,7 +1613,8 @@ static void TestTcpCleanCloseNoPhantomError() {
 // попереднього state(true). До фіксу наступний Close/деструктор емітив фантомний
 // state(false) (m_stateDownEmitted стартував false). Тепер гейтить m_upDelivered.
 static void TestTcpStateUpGate() {
-    int deadPort = ProbeFreePort();   // порт звільнено — ніхто не слухає
+    const DeadPort dead;
+    const int deadPort = dead.Port();
     if (deadPort == 0) {
         std::printf("[SKIP] TcpStateUpGate: не вдалося отримати вільний порт\n");
         return;
@@ -1666,7 +1642,8 @@ static void TestTcpStopCancelsConnect() {
     };
     SessionConfig config;
     config.reconnectDelayMs = 1;
-    DeviceSession session(std::make_unique<TransportTCP>("127.0.0.1", ProbeFreePort()), std::make_unique<NullTerminatedFramer>(),
+    const DeadPort dead;   // раніше за session: супервізор повторює спроби на цей порт
+    DeviceSession session(std::make_unique<TransportTCP>("127.0.0.1", dead.Port()), std::make_unique<NullTerminatedFramer>(),
                           std::make_unique<EchoClassifier>(), config);
     auto t = Clock::now();
     CHECK(!session.Start(), "TcpStopCancelsConnect: слухача немає");
