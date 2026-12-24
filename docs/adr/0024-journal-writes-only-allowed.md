@@ -1,6 +1,6 @@
 # ADR-0024: Журнал, польовий запис і еталон мають один формат; у файл іде лише дозволене
 
-Status: proposed
+Status: accepted 2026-12-24
 Decided by: owner (один формат, без окремого текстового журналу, 2026-12-24); architect (перелік дозволеного)
 Spec: docs/specs/2026-12-24-component-journal-design.md §5.1.2, §5.2.2
 

@@ -1,6 +1,6 @@
 # ADR-0025: Журнал один на процес і пишеться лише за заданим шляхом
 
-Status: proposed
+Status: accepted 2026-12-24
 Decided by: owner (умова ввімкнення, 2026-12-24); architect (один файл на процес)
 Spec: docs/specs/2026-12-24-component-journal-design.md §5.1
 
