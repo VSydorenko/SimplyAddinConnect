@@ -4,7 +4,8 @@
     python tools/check-kits.py <privat|ssi> <exe емулятора> [-v] [--keep]
 
 Доводить: комплект проходить усі кроки, запобіжники тримають, запис придатний для anonymize-live-run.py.
-Не доводить поведінки справжнього термінала: емулятор відтворює наші припущення.
+Звіряє емулятор з еталоном живого прогону: різниця поза переліком KNOWN або новий пропуск у звірці - провал.
+Емулятор відтворює лише те, що є в еталоні; решта його поведінки - наші припущення.
 Емулятор запускається власний, на вільному порту; чужих процесів скрипт не чіпає.
 """
 import concurrent.futures
@@ -21,6 +22,11 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import live_run
+from live_run import compare
+
+ETALON = {"privat": "tests/data/ecr_privat/live-n950-20260829", "ssi": "tests/data/ssi/live-20261218"}
 V = "-v" in sys.argv
 fails = 0
 
@@ -95,8 +101,8 @@ def privat_basic(b):
     n = len(b.ledger())
     b.step("людина натиснула Ні", "не підтвердила", "C1", code=4, answer="No"); b.step("Ні на звірку", "не підтвердила", "C16", code=4, answer="No")
     check("після «Ні» нічого не надіслано", len(b.ledger()) == n)
-    b.step("переривання", ["interruptTransmitted", "НЕ проведена"], "B3")
-    b.step("оплата", ["9 -> 1 -> 6 -> 3 -> 10", "УСПІШНА"], "C1")
+    b.tell("wait 4500"); b.step("переривання", ["interruptTransmitted", "НЕ проведена"], "B3"); b.tell("wait 2400")
+    b.step("оплата", ["9 -> 3 -> 10 -> 5", "УСПІШНА"], "C1")
     b.step("чек за номером", "txnType='1'", "C12")
     b.step("повернення за rrn", "УСПІШНА", "C5")
     b.step("чужа адреса з -SelfTest", "лише для 127.0.0.1", "A1", "-Ip", "192.0.2.1", code=7)
@@ -138,7 +144,7 @@ def privat_rest(b):
 
 
 def read_ssi(b, step="step 1500 1200"):
-    b.tell(step); b.step("читання", "Мерчант", "A1", "-Ip", "127.0.0.1", "-Port", b.port)
+    b.tell(step); b.tell("merchants AA0000000000001"); b.step("читання", "Мерчант", "A1", "-Ip", "127.0.0.1", "-Port", b.port)
 
 
 def ssi_basic(b):
@@ -152,54 +158,76 @@ def ssi_basic(b):
 def ssi_nocard(b):
     read_ssi(b)
     b.tell("cardtimeout"); b.tell("step 1500 1200"); b.step("без картки", "НЕ проведена", "B2")
+    b.tell("approve"); b.tell("step 6000 1200"); b.step("перервано", "НЕ проведена", "B3")
     b.tell("cancel"); b.tell("step 1500 1200"); b.step("скасування на терміналі", "НЕ проведена", "B4")
     b.tell("approve"); b.tell("step 6000 1200")
-    for c in ("B3", "B5", "B6", "B7"): b.step("перервано", "НЕ проведена", c)
+    for c in ("B5", "B6", "B7"): b.step("перервано", "НЕ проведена", c)
 
 
 def ssi_money(b):
     read_ssi(b, "step 1500 1500")
     b.step("оплата", "УСПІШНА", "C1"); b.step("повтор uid", "E22", "C2"); b.step("скасування", "УСПІШНА", "C3")
-    b.step("оплата, uid - GUID", "УСПІШНА", "C4"); b.step("повернення за RRN", "C5", "C5")
+    b.tell("card 2"); b.step("оплата, uid - GUID", "УСПІШНА", "C4"); b.step("повернення за RRN", "C5", "C5")
     if [x for x in b.ledger().values() if x["case"] == "C4"][-1].get("compensated") is not True:
         b.step("повернення за кодом авторизації", "УСПІШНА", "Refund", "-By", "auth")
-    b.tell("decline"); b.tell("step 1500 1200"); b.step("відмова банку", "ДОЛЯ операції", "C6")
+    b.tell("card 1"); b.tell("decline"); b.tell("step 1500 1200"); b.step("відмова банку", "ДОЛЯ операції", "C6")
     for n, x in b.ledger().items():
         if x["fate"] == "unknown": b.step("свідчення людини", "notpaid", "Witness", "-Op", n, "-Fate", "notpaid")
 
 
 def ssi_breaks(b):
-    read_ssi(b, "step 1500 2500")
+    read_ssi(b)
     b.step("розрив на старті", "УСПІШНА", "C7"); b.step("розрив після картки", "УСПІШНА", "C8")
     b.step("аварія з кодом 9", "Аварія", "C9", code=9); b.step("нова оплата заблокована", "невідома", "C11", code=5)
-    b.step("доля після аварії", "УСПІШНА", "Recover")
+    time.sleep(2); b.step("доля після аварії", "УСПІШНА", "Recover")
 
 
 def ssi_rest(b):
     read_ssi(b)
     b.tell("nobank"); b.tell("step 1500 1200"); b.step("без інтернету", "НЕ проведена", "C10")
     b.tell("approve"); b.tell("step 1500 1200"); b.step("після збою", "УСПІШНА", "C11"); b.step("вимкнення", "УСПІШНА", "C15")
-    b.step("старі операції", "uid операції", "C12"); b.step("Echo", "Echo", "C13")
+    b.step("старі операції", "uid операції", "C12"); b.step("Echo", "Echo", "C13"); b.refund_all()
     b.step("X-звіт", "XReport", "C14"); b.step("Z-звіт", "ZReport", "C16")
 
 
-# Чим емулятор ПриватБанку відрізняється від N950 сьогодні. Різниця поза переліком - дефект комплекту чи порівняння.
-_LESS = ("adv adv2p approvalCode bankAcquirer captureReference cardExpiryDate cardHolderName discount hstFld63Sf89 issuerName merchant "
-         "paymentSystem posConditionCode posEntryMode processingCode receipt rrnExt signVerif terminalId track1 trnStatus txnType")
-KNOWN_PRIVAT = [re.compile(x) for x in (
-    r"rx (Purchase|Refund|GetReceiptInfo): зникло поле (%s)$" % _LESS.replace(" ", "|"), r"rx GetReceiptInfo: нове поле trnStatus$",
-    r"(Purchase|Refund|GetReceiptInfo) / (pan|merchant|invoiceNumber): інший вигляд", r"rx Refund / (rrn|pan): зв'язок порушено",
-    r"identify / (vendor|model|result): ", r"GetTerminalInfo / version: ", r"rx CheckConnection: зникло поле code$",
-    r"^(C1|B3)( №\d+)?: порядок станів", r"^B3 / .*errorDescription: ")]
+# ---- Емулятор проти живого термінала ------------------------------------------
+# Свідомі відмінності: (різниця, причина). Різниця поза переліком - дефект емулятора; рядок, що не спрацював, - зайвий.
+KNOWN = {
+    "privat": (
+        (r"identify / (vendor|model): ", "приклад протоколу; його називають інструкція для 1С і тести"),
+        (r"GetTerminalInfo / version: ", "приклад протоколу: на ньому стоять перевірки серійного номера"),
+        (r" / (merchant|terminalId): інший вигляд: A9A999A9 -> AAA99999", "EMU0000<індекс>: видно, який мерчант дійшов із 1С")),
+    "ssi": (
+        (r" / terminalId: інший вигляд: AA999999 -> AAAA9999", "TERM0001: вигаданий номер, довжина та сама"),
+        (r"^A3: немає на своєму місці: (tx|rx) PingDevice", "у гейті простій обмежено 2 с, на живому терміналі - до розриву"))}
+# Пропуски, що залежать від миті опитування: можуть бути, а можуть і ні.
+TIMING = re.compile(r": (кількість опитувань стану|короткий стан застало не кожне опитування|стани після відповіді|стани опитано лише з одного боку)")
+SKIPS = HERE / "check-kits-skips.json"      # решта «не порівнювалось» - поіменно: новий пропуск означає, що звірка звузилась
 
 
-def against_n950(b):
-    p = subprocess.run([sys.executable, str(ROOT / "scripts/compare-live-run.py"), str(ROOT / "tests/data/ecr_privat/live-n950-20260829"), str(b.dir)], capture_output=True)
-    o = p.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
-    diffs = re.findall(r"^  - (.*?)(?: \(\d+\))?$", o.split("Немає з чим порівняти")[0], re.M)
-    odd = [d for d in diffs if not any(k.search(d) for k in KNOWN_PRIVAT)]
-    check("проти еталона N950: лише відомі відмінності емулятора", p.returncode == 1 and diffs and not odd, "\n".join(odd) or o)
-    if V: print(o)
+def against_terminal(kit, tmp):
+    """Усі частини проти еталона живого прогону. Кроку без еталона - рядок у звіті, не провал."""
+    proto, etalon = live_run.load_clean(ROOT / ETALON[kit])
+    diffs, skipped, walked, extra = [], set(), set(), set()
+    for part in PARTS[kit]:
+        lines, _ = live_run.anonymize(pathlib.Path(tmp) / part.__name__ / ("%s-session" % kit))
+        clean = [json.loads(x) for x in lines[1:]]
+        r = compare.compare(proto, etalon, clean)
+        diffs += ["%s: %s" % (part.__name__, x) for x in r.diffs]
+        skipped |= {re.sub(r"^Link №\d+", "Link", x) for x in r.skipped if not TIMING.search(x)}
+        walked |= {e["case"] for e in clean}
+        extra |= {x.split(" (у записі")[0] for x in r.missing if "немає в еталоні" in x}
+        skipped |= {x for x in r.missing if "немає в" not in x}
+    skipped |= {"крок %s: жодна частина гейта не проходить" % c for c in dict.fromkeys(e["case"] for e in etalon) if c not in walked}
+    known = [(re.compile(x), why) for x, why in KNOWN[kit]]
+    odd = [d for d in diffs if not any(k.search(d.split(": ", 1)[1]) for k, _ in known)]
+    check("проти живого термінала: лише свідомі відмінності емулятора", diffs and not odd, "\n".join(odd))
+    idle = [k.pattern for k, _ in known if not any(k.search(d.split(": ", 1)[1]) for d in diffs)]
+    check("перелік свідомих відмінностей без зайвих рядків", not idle, idle)
+    want = set(json.loads(SKIPS.read_text(encoding="utf-8")).get(kit, []))
+    check("«не порівнювалось» - рівно закріплений перелік", skipped == want, json.dumps({"нові": sorted(skipped - want), "зникли": sorted(want - skipped)}, ensure_ascii=False, indent=1))
+    print("Немає еталона, лише у звіті: " + "; ".join(sorted(extra)), flush=True)
+    for k, why in KNOWN[kit]: print("Свідома відмінність: %s - %s" % (k, why), flush=True)
 
 
 # ---- Обірваний кадр ---------------------------------------------------------
@@ -268,7 +296,6 @@ def run_part(part, kit, exe, tmp):
         part(b); b.refund_all()
         if part is privat_basic: b.step("чеки всіх операцій", "Refund", "C13")
         b.record()
-        if part is privat_basic: against_n950(b)
     except Exception as e: check(part.__name__, False, repr(e))
     finally: b.close()
 
@@ -289,5 +316,6 @@ if __name__ == "__main__":
         with concurrent.futures.ThreadPoolExecutor() as pool:
             broken = pool.submit(cut_frames, kit, tmp)
             list(pool.map(lambda part: run_part(part, kit, exe, tmp), PARTS[kit])); broken.result()
+        against_terminal(kit, tmp)
     print("ЗБОЇВ:", fails)
     sys.exit(bool(fails))

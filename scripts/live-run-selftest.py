@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
 N950 = ROOT / "tests/data/ecr_privat/live-n950-20260829"
 SSI = ROOT / "tests/data/ssi/live-20261218"
 fails = 0
@@ -184,9 +185,44 @@ def recorder_fields(tmp):
         rc, o = tool("compare-live-run.py", SSI, write(pathlib.Path(tempfile.mkdtemp(dir=tmp)), ev)); check(name + ": різниця", rc == 1 and want in o, o)
 
 
+def run_of_play(tmp):
+    """Короткі стани, попередня операція й підсумки: де інший хід прогону, а де інший термінал."""
+    base = [json.loads(x) for x in (SSI / "run.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def case(name, change, code, want, no=None):
+        ev = copy.deepcopy(base); ev = change(ev) or ev
+        rc, o = tool("compare-live-run.py", SSI, write(pathlib.Path(tempfile.mkdtemp(dir=tmp)), ev))
+        check(name, rc == code and want in o and not (no and no in o), o)
+
+    def statuses(ev, step): return [e for e in ev if e.get("step") == step and e["ev"] == "rx" and "status" in (e.get("json") or {})]
+    def without(step, status, after):
+        """Відповіді зі станом status, що йдуть одразу за станом after, зникли разом зі своїм запитом."""
+        def change(ev):
+            st = statuses(ev, step); gone = []
+            for a, b in zip(st, st[1:]):
+                if b["json"]["status"] == status and (a["json"]["status"] == after or any(a is g for g in gone)): gone.append(b)
+            assert gone; return [e for i, e in enumerate(ev) if not any(e is g for g in gone) and not (i + 1 < len(ev) and any(ev[i + 1] is g for g in gone))]
+        return change
+
+    case("S01 між карткою й банком не застали: 0, названо", without("C1", "S01", "S02"), 0, "C1: короткий стан")
+    case("S01 після банку зник: 1", without("C1", "S01", "S04"), 1, "C1: порядок станів")
+    case("S04 зник: 1", without("C1", "S04", "S01"), 1, "C1: порядок станів")
+    case("новий стан: 1", lambda ev: next(e for e in statuses(ev, "C1") if e["json"]["status"] == "S01")["json"].update(status="S03"), 1, "C1: порядок станів")
+    case("без попереднього кроку: 3, результат попередньої операції - поіменно", lambda ev: [e for e in ev if e.get("case") not in ("C10", "C12", "C14")],
+         3, "C11: результат попередньої операції - в еталоні C10, у записі C9", "  - C11 /")
+    case("та сама попередня операція, інший результат: 1", lambda ev: [e for e in ev if e.get("step") == "C11" and (e.get("json") or {}).get("errorCode")][0]["json"].update(errorCode="E12"),
+         1, "C11 / rx GetLastResult / errorCode")
+
+    from live_run import core, rules_ssi
+    rows = [{"originalTrnName": "Purchase", "transAmount": "5566"}, {"originalTrnName": "Void", "transAmount": "5566"}]
+    a = core.Anonymizer(rules_ssi.PROTOCOL)
+    out = a.clean({"transactions": rows, "totalSaleAmount": "5566", "totalVoidAmount": "7788", "totalSaleCount": "1"}, "params")
+    check("підсумок лишається, лише коли дорівнює сумі рядків", out["totalSaleAmount"] == "5566" and out["totalSaleCount"] == "1"
+          and out["totalVoidAmount"] == {"~": "str"} and any("totalVoidAmount" in k for k in a.warnings), str(out))
+
+
 def wrapped_name():
     """Ім'я великими літерами, з перенесенням і латинськими двійниками кирилиці - те саме ім'я."""
-    sys.path.insert(0, str(ROOT / "scripts"))
     from live_run import core, rules_privat
     a = core.Anonymizer(rules_privat.PROTOCOL); a._secret(NAME)
     try: a.check([core.dump({"ev": "rx", "json": {"x": "ВИГА-  ДАHEHKO"}})]); ok = False
@@ -197,7 +233,7 @@ def wrapped_name():
 if __name__ == "__main__":
     for s in (sys.stdout, sys.stderr): s.reconfigure(encoding="utf-8")
     with tempfile.TemporaryDirectory() as tmp:
-        compare_cases(tmp); anonymizer_cases(tmp); recorder_fields(tmp)
+        compare_cases(tmp); anonymizer_cases(tmp); recorder_fields(tmp); run_of_play(tmp)
     wrapped_name()
     print("ЗБОЇВ:", fails)
     sys.exit(bool(fails))

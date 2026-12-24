@@ -1,5 +1,5 @@
-// ecr_ssijson_selftest - кадрувальник, кодек, класифікатор, суми, чек і вердикт SSI JSON на фікстурах
-// tests/data/ssi, зв'язок SsiLink на loopback і хід операції EcrSsiJsonDriver проти емулятора, без 1С і
+// ecr_ssijson_selftest - кадрувальник, кодек, класифікатор, суми, чек і вердикт SSI JSON на еталоні живого
+// прогону (tests/data/ssi/live-*), зв'язок SsiLink на loopback і хід операції EcrSsiJsonDriver проти емулятора, без 1С і
 // без термінала. pch тут НЕ підключаємо.
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -17,6 +17,7 @@
 #include "../src/drivers/ecr_ssijson/SsiLink.h"
 #include "../src/drivers/ecr_ssijson/EcrSsiJsonDriver.h"
 #include "../src/drivers/AcquiringFields.h"
+#include "support/LiveRun.h"
 #include "support/SsiTerminalEmulator.h"
 #include "support/TestTcpServer.h"
 
@@ -50,25 +51,19 @@ static Bytes FromHex(const std::string& hex) {
     return out;
 }
 
-struct Fixture {
-    std::string name;
-    Json steps;
-};
-
-static std::vector<Fixture> LoadFixtures() {
-    std::vector<Fixture> out;
-    std::error_code ec;
-    for (const auto& e : std::filesystem::directory_iterator(std::filesystem::u8path(SSI_FIXTURES_DIR), ec)) {
-        if (e.path().extension() != ".json") continue;
-        std::ifstream in(e.path(), std::ios::binary);
-        Json j = Json::parse(in, nullptr, false);
-        const bool ok = !j.is_discarded() && j.contains("steps");
-        if (!ok) CHECK(false, "Фікстура читається: " + e.path().filename().u8string());
-        else out.push_back({ e.path().filename().u8string(), j["steps"] });
-    }
-    std::sort(out.begin(), out.end(), [](const Fixture& a, const Fixture& b) { return a.name < b.name; });
-    return out;
+/// Повідомлення еталона за іменем: крок, метод, котра відповідь. Немає - провал і порожній об'єкт, з якого вийде valid=false.
+static Json Checked(Json message, const std::string& name) {
+    if (message.is_object()) return message;
+    CHECK(false, "Повідомлення еталона є: " + name);
+    return Json::object();
 }
+static Json Sent(const LiveRun& run, const std::string& step, const std::string& method) {
+    return Checked(run.Sent(step, method), step + ", запит " + method);
+}
+static Json Got(const LiveRun& run, const std::string& step, const std::string& method, const std::string& which = LiveRun::kFirst) {
+    return Checked(run.Got(step, method, which), step + ", відповідь " + method + ", " + which);
+}
+static std::string Text(const Json& message, const char* key) { return message["params"].value(key, ""); }
 
 // Дані кадру за розкладкою §5.0.1; порожньо, якщо кадр коротший за обгортку.
 static Bytes DataOf(const Bytes& frame) {
@@ -96,16 +91,16 @@ static bool FrameRoundTrips(const Bytes& frame) {
     return framer.Wrap(data) == frame && FeedAll(framer, frame) == Frames{ data };
 }
 
-// Вердикт п. 1 по кроках однієї фікстури.
+// Вердикт п. 1 по кадрах одного кроку.
 struct FrameCheck {
     bool ok = true;
     int frames = 0;
     int broken = 0;
 };
 
-static FrameCheck CheckStepFrames(const Json& steps) {
+static FrameCheck CheckStepFrames(const std::vector<Json>& events) {
     FrameCheck r;
-    for (const auto& step : steps) {
+    for (const auto& step : events) {
         if (!step.contains("hex")) continue;
         const Bytes frame = FromHex(step["hex"].get<std::string>());
         if (IsBrokenFrame(frame)) {
@@ -120,23 +115,23 @@ static FrameCheck CheckStepFrames(const Json& steps) {
     return r;
 }
 
-static void TestFixtureFrames(const std::vector<Fixture>& fixtures) {
+static void TestRunFrames(const LiveRun& run) {
     int frames = 0, broken = 0;
-    for (const auto& f : fixtures) {
-        const FrameCheck r = CheckStepFrames(f.steps);
+    for (const auto& s : run.Steps()) {
+        const FrameCheck r = CheckStepFrames(s.events);
         frames += r.frames;
         broken += r.broken;
-        CHECK(r.ok, "1. Кадри фікстури: " + f.name);
+        CHECK(r.ok, "1. Кадри кроку: " + s.name);
     }
     CHECK(frames > 0, "1. Опрацьовано кадрів: " + std::to_string(frames));
     CHECK(broken == 2, "1. Навмисно битих кадрів (не віддаються): " + std::to_string(broken));
 }
 
-static void TestFixtureRequests(const std::vector<Fixture>& fixtures) {
+static void TestRunRequests(const LiveRun& run) {
     int requests = 0, broken = 0;
-    for (const auto& f : fixtures) {
+    for (const auto& s : run.Steps()) {
         bool ok = true;
-        for (const auto& step : f.steps) {
+        for (const auto& step : s.events) {
             if (step.value("ev", "") != "tx" || !step.contains("json") || !step.contains("hex")) continue;
             const Bytes frame = FromHex(step["hex"].get<std::string>());
             if (IsBrokenFrame(frame)) { ++broken; continue; }
@@ -146,7 +141,7 @@ static void TestFixtureRequests(const std::vector<Fixture>& fixtures) {
             ok = ok && framer.Wrap(SsiCodec::Request(q["method"].get<std::string>(), params)) == frame;
             ++requests;
         }
-        CHECK(ok, "2. Запити фікстури: " + f.name);
+        CHECK(ok, "2. Запити кроку: " + s.name);
     }
     CHECK(requests > 0, "2. Відтворено запитів: " + std::to_string(requests));
     CHECK(broken == 2, "2. Винятків (хибний LRC, версія): " + std::to_string(broken));
@@ -228,17 +223,10 @@ static void TestMoney() {
         CHECK(IsWholeKopecks(s.amount) == s.whole, "4. Ціле число копійок: " + std::to_string(s.amount));
 }
 
-static void TestReceipt(const std::vector<Fixture>& fixtures) {
-    std::string receipt;
-    for (const auto& f : fixtures) {
-        if (f.name != "purchase_ok.json") continue;
-        for (const auto& step : f.steps) {
-            if (step.value("ev", "") != "rx" || !step.contains("json")) continue;
-            const SsiResponse r = SsiCodec::Parse(FromString(step["json"].dump()));
-            if (r.valid && r.method == "GetLastReceipt" && r.params.contains("receipt"))
-                receipt = r.params["receipt"].get<std::string>();
-        }
-    }
+static void TestReceipt(const LiveRun& run) {
+    const Json paid = Got(run, "C1", "GetLastResult", LiveRun::kAfter);
+    const std::string receipt = Text(Got(run, "C1", "GetLastReceipt"), "receipt");
+    const auto value = [&](const char* key) { return Text(paid, key); };
     const std::string expected =
         "        ТЕСТОВИЙ МЕРЧАНТ\n"
         "             МІСТО\n"
@@ -249,19 +237,19 @@ static void TestReceipt(const std::vector<Fixture>& fixtures) {
         "\n"
         "Заг. сума:                 1.00₴\n"
         "VISA CREDIT\n"
-        "Номер картки:   400000******0001\n"
+        "Номер картки:   " + value("pan") + "\n"
         "     Безконтактна операція\n"
         "A0000000031010\n"
         "Термінал №:         Торговець №:\n"
-        " TERM0001        MERCHANT0000001\n"
-        "        18/12/2026 16:31\n"
-        "Код авторизації:          A00001\n"
-        "Номер чеку:               000102\n"
-        "Номер операції:     900000000001\n"
+        " " + value("terminalId") + "        " + value("merchantId") + "\n"
+        "        " + value("date") + " " + value("time").substr(0, 5) + "\n"
+        "Код авторизації:          " + value("authCode") + "\n"
+        "Номер чеку:               " + value("invoiceNum") + "\n"
+        "Номер операції:     " + value("rrn") + "\n"
         "       ОПЕРАЦІЮ СХВАЛЕНО\n"
         "\n"
         "          Чек торговця\n"
-        "S/N SN00000001 Версія 2.2.00.086\n";
+        "S/N " + Text(Got(run, "A1", "GetTerminalInfo"), "terminalSerialNumber") + " Версія 2.2.00.086\n";
     CHECK(SsiReceiptToText(receipt) == expected, "5. Чек purchase_ok - точний текст");
     const std::string xml = "<slip><line>1.00</line></slip>";
     CHECK(SsiReceiptToText(xml) == xml, "5. Не JSON - як є");
@@ -280,10 +268,9 @@ static void TestClassifier() {
           "6. Без запиту -> Unsolicited");
 }
 
-static void TestNegativeControl(const std::vector<Fixture>& fixtures) {
-    Json steps = Json::array();
-    for (const auto& f : fixtures)
-        if (f.name == "purchase_ok.json") steps = f.steps;
+static void TestNegativeControl(const LiveRun& run) {
+    const LiveRun::Step* c1 = run.Find("C1");
+    std::vector<Json> steps = c1 ? c1->events : std::vector<Json>();
 
     const FrameCheck good = CheckStepFrames(steps);
 
@@ -302,15 +289,6 @@ static void TestNegativeControl(const std::vector<Fixture>& fixtures) {
 
 // ---- 8-15. Вердикт за відповідями термінала (SsiOutcome) ----
 
-/// Повідомлення кроку фікстури; немає - порожній об'єкт, з якого вийде valid=false.
-static Json StepJson(const std::vector<Fixture>& fixtures, const std::string& name, std::size_t step) {
-    for (const auto& f : fixtures)
-        if (f.name == name + ".json" && step < f.steps.size() && f.steps[step].contains("json"))
-            return f.steps[step]["json"];
-    CHECK(false, "Крок фікстури є: " + name + " " + std::to_string(step));
-    return Json::object();
-}
-
 static SsiResponse Response(const Json& message) { return SsiCodec::Parse(FromString(message.dump())); }
 
 /// Те, що віддав би SsiLink: придатна відповідь.
@@ -318,14 +296,14 @@ static SsiAskResult Answer(const SsiResponse& r) { return { SsiAskStatus::Answer
 static const SsiAskResult kSilence{ SsiAskStatus::NoAnswer, {} };
 static const SsiAskResult kBadResponse{ SsiAskStatus::BadResponse, {} };
 
-/// intent за запитом фікстури; для скасування rrn вихідної оплати задає сам тест.
+/// intent за запитом каси; для скасування rrn вихідної оплати задає сам тест.
 static AcquiringIntent IntentOf(const Json& request) {
     AcquiringIntent intent;
     intent.method = request["method"].get<std::string>();
     TrySsiAmountFromWire(request["params"].value("transAmount", ""), intent.amount);
     intent.fields = { { "transactionUid", request["params"]["transactionUid"].get<std::string>() },
                       { "rrn", "" }, { "approvalCode", "" }, { "invoiceNumber", "" },
-                      { "merchantId", "MERCHANT0000001" }, { "merchantIndex", "" } };
+                      { "merchantId", request["params"]["merchantId"].get<std::string>() }, { "merchantIndex", "" } };
     return intent;
 }
 
@@ -340,53 +318,53 @@ static bool NoRequisites(const nlohmann::json& j) {
     return j["invoiceNumber"] == "" && j["rrn"] == "" && j["approvalCode"] == "";
 }
 
-static void TestAck(const std::vector<Fixture>& fixtures) {
-    const auto ack = [&](const char* name, std::size_t step) {
-        return SsiClassifyAck(Answer(Response(StepJson(fixtures, name, step))));
+static void TestAck(const LiveRun& run) {
+    const auto ack = [&](const Json& message) {
+        return SsiClassifyAck(Answer(Response(message)));
     };
     const auto rejected = [](const SsiAckVerdict& v, const char* code, const char* deviceCode) {
         return v.ack == SsiAck::Rejected && !v.envelope.ok && v.envelope.code == code
             && v.envelope.deviceCode == deviceCode && v.envelope.source == "terminal";
     };
-    CHECK(ack("purchase_ok", 6).ack == SsiAck::Accepted, "8. Команду прийнято");
+    CHECK(ack(Got(run, "C1", "Purchase")).ack == SsiAck::Accepted, "8. Команду прийнято");
     CHECK(SsiClassifyAck(kSilence).ack == SsiAck::Unknown && SsiClassifyAck(kBadResponse).ack == SsiAck::Unknown,
           "8. Відповіді на команду немає або вона непридатна - доля невідома");
-    CHECK(ack("duplicate_uid", 6).ack == SsiAck::Duplicate, "8. E22 - не відмова");
+    CHECK(ack(Got(run, "C2", "Purchase", "E22")).ack == SsiAck::Duplicate, "8. E22 - не відмова");
     const SsiAckVerdict tooLarge = SsiClassifyAck({ SsiAskStatus::TooLarge, {} });
     CHECK(tooLarge.ack == SsiAck::Rejected && tooLarge.envelope.code == "BAD_INPUT",
           "8. Запит не вміщується в кадр - не надіслано, BAD_INPUT");
-    CHECK(rejected(ack("void_ok_and_rejected", 26), "TERMINAL_ERROR", "E21"), "8. E21 на скасування - TERMINAL_ERROR");
-    CHECK(rejected(ack("purchase_rejected", 6), "BAD_INPUT", "E07"), "8. E07 - BAD_INPUT");
-    Json refusal = StepJson(fixtures, "purchase_rejected", 6);
+    CHECK(rejected(ack(Got(run, "C3", "Void", "E21")), "TERMINAL_ERROR", "E21"), "8. E21 на скасування - TERMINAL_ERROR");
+    CHECK(rejected(ack(Got(run, "B1", "Purchase", "E07")), "BAD_INPUT", "E07"), "8. E07 - BAD_INPUT");
+    Json refusal = Got(run, "B1", "Purchase", "E07");
     refusal["errorCode"] = "E19";
     CHECK(rejected(SsiClassifyAck(Answer(Response(refusal))), "BAD_INPUT", "E19"), "8. E19 - BAD_INPUT");
     refusal["errorCode"] = "E06";
     CHECK(rejected(SsiClassifyAck(Answer(Response(refusal))), "DEVICE_BUSY", "E06"), "8. E06 - DEVICE_BUSY");
 }
 
-static void TestLookup(const std::vector<Fixture>& fixtures) {
-    const AcquiringIntent paid = IntentOf(StepJson(fixtures, "purchase_ok", 5));
-    const auto look = [&](const AcquiringIntent& intent, const char* name, std::size_t step) {
-        return SsiClassifyLookup(intent, Answer(Response(StepJson(fixtures, name, step)))).kind;
+static void TestLookup(const LiveRun& run) {
+    const AcquiringIntent paid = IntentOf(Sent(run, "C1", "Purchase"));
+    const auto look = [&](const AcquiringIntent& intent, const Json& message) {
+        return SsiClassifyLookup(intent, Answer(Response(message))).kind;
     };
-    CHECK(look(paid, "purchase_ok", 18) == SsiLookup::Own, "9. Свій запис");
-    CHECK(look(paid, "purchase_ok", 4) == SsiLookup::None, "9. Чужий номер з E12 - запису немає");
-    CHECK(look(IntentOf(StepJson(fixtures, "card_timeout", 5)), "card_timeout", 16) == SsiLookup::Own,
+    CHECK(look(paid, Got(run, "C1", "GetLastResult", LiveRun::kAfter)) == SsiLookup::Own, "9. Свій запис");
+    CHECK(look(paid, Got(run, "C1", "GetLastResult")) == SsiLookup::None, "9. Чужий номер з E12 - запису немає");
+    CHECK(look(IntentOf(Sent(run, "B2", "Purchase")), Got(run, "B2", "GetResultByUid")) == SsiLookup::Own,
           "9. E21 із нашим номером - свій запис");
-    CHECK(look(paid, "find_by_uid", 2) == SsiLookup::None && look(paid, "read_only", 16) == SsiLookup::None,
+    CHECK(look(paid, Got(run, "C12", "GetResultByUid", "E21")) == SsiLookup::None && look(paid, Got(run, "A1", "GetLastResult")) == SsiLookup::None,
           "9. E21 без запису й E20 - запису немає");
 
     AcquiringIntent noUid = paid;
     noUid.method = "Echo";
     noUid.fields["transactionUid"] = "";
-    CHECK(look(paid, "echo_overwrites", 14) == SsiLookup::None && look(noUid, "echo_overwrites", 14) == SsiLookup::None,
+    CHECK(look(paid, Got(run, "C13", "GetLastResult", LiveRun::kAfter)) == SsiLookup::None && look(noUid, Got(run, "C13", "GetLastResult", LiveRun::kAfter)) == SsiLookup::None,
           "9. Запис Echo без номера - ніколи не свій");
 
     AcquiringIntent otherMethod = paid;
     otherMethod.method = "Void";
-    CHECK(look(otherMethod, "purchase_ok", 18) == SsiLookup::UidTaken, "9. Наш номер, інший метод - не свій");
+    CHECK(look(otherMethod, Got(run, "C1", "GetLastResult", LiveRun::kAfter)) == SsiLookup::UidTaken, "9. Наш номер, інший метод - не свій");
 
-    Json error = StepJson(fixtures, "find_by_uid", 2);
+    Json error = Got(run, "C12", "GetResultByUid", "E21");
     error["errorCode"] = "E05";
     const auto unusable = [&](const SsiAskResult& reply, const char* code) {
         const SsiLookupVerdict v = SsiClassifyLookup(paid, reply);
@@ -394,7 +372,7 @@ static void TestLookup(const std::vector<Fixture>& fixtures) {
     };
     CHECK(unusable(Answer(Response(error)), "E05"), "9. Інший код - ні «є», ні «немає»");
     CHECK(unusable(kBadResponse, "BAD_RESPONSE")
-          && unusable(Answer(Response(StepJson(fixtures, "purchase_ok", 6))), "BAD_RESPONSE"),
+          && unusable(Answer(Response(Got(run, "C1", "Purchase"))), "BAD_RESPONSE"),
           "9. Не розібрано; ні запису, ні коду - BAD_RESPONSE");
     bool ownForm = true;
     for (const char* code : { "OK", "BANK_DECLINED", "E5", "E055", "e05", "E0x" }) {
@@ -403,26 +381,26 @@ static void TestLookup(const std::vector<Fixture>& fixtures) {
         ownForm = ownForm && unusable(Answer(Response(odd)), "BAD_RESPONSE");
     }
     CHECK(ownForm, "9. Код чужої форми - BAD_RESPONSE, а не наша категорія");
-    CHECK(unusable(Answer(Changed(StepJson(fixtures, "purchase_ok", 18), { { "originalTrnName", nullptr } })), "BAD_RESPONSE")
-          && unusable(Answer(Changed(error, { { "transactionUid", "uid-000000000012" } })), "E05"),
+    CHECK(unusable(Answer(Changed(Got(run, "C1", "GetLastResult", LiveRun::kAfter), { { "originalTrnName", nullptr } })), "BAD_RESPONSE")
+          && unusable(Answer(Changed(error, { { "transactionUid", paid.fields.at("transactionUid") } })), "E05"),
           "9. Наш номер без методу - не «немає»");
     const Json uidTypes = { { "число", 12 }, { "null", nullptr } };
     for (const auto& type : uidTypes.items())
-        CHECK(unusable(Answer(Changed(StepJson(fixtures, "purchase_ok", 18), { { "transactionUid", type.value() } })),
+        CHECK(unusable(Answer(Changed(Got(run, "C1", "GetLastResult", LiveRun::kAfter), { { "transactionUid", type.value() } })),
                        "BAD_RESPONSE"), "9. transactionUid - " + type.key() + ": не «немає»");
     error["errorCode"] = "E06";
     CHECK(SsiClassifyLookup(paid, Answer(Response(error))).kind == SsiLookup::NoAnswer
           && SsiClassifyLookup(paid, kSilence).kind == SsiLookup::NoAnswer, "9. E06 і тиша - без відповіді");
 }
 
-static void TestSearch(const std::vector<Fixture>& fixtures) {
-    const AcquiringIntent paid = IntentOf(StepJson(fixtures, "purchase_ok", 5));
-    const Json ownJson = StepJson(fixtures, "purchase_ok", 18);
+static void TestSearch(const LiveRun& run) {
+    const AcquiringIntent paid = IntentOf(Sent(run, "C1", "Purchase"));
+    const Json ownJson = Got(run, "C1", "GetLastResult", LiveRun::kAfter);
     const SsiAskResult own = Answer(Response(ownJson));
-    const SsiAskResult foreign = Answer(Response(StepJson(fixtures, "echo_overwrites", 14)));
-    const SsiAskResult absent = Answer(Response(StepJson(fixtures, "find_by_uid", 2)));
+    const SsiAskResult foreign = Answer(Response(Got(run, "C13", "GetLastResult", LiveRun::kAfter)));
+    const SsiAskResult absent = Answer(Response(Got(run, "C12", "GetResultByUid", "E21")));
     const SsiAskResult failed = Answer(Changed(ownJson, { { "error", true }, { "transactionResult", "FAILED" }, { "responseCode", "" } }));
-    Json errorJson = StepJson(fixtures, "find_by_uid", 2);
+    Json errorJson = Got(run, "C12", "GetResultByUid", "E21");
     errorJson["errorCode"] = "E05";
     const SsiAskResult error = Answer(Response(errorJson));
 
@@ -496,38 +474,39 @@ static bool HasCategory(const AcquiringIntent& intent, const SsiResponse& r, con
         && (o.envelope.ok || NoRequisites(o.envelope.payload));
 }
 
-static void TestResultCategories(const std::vector<Fixture>& fixtures) {
-    const Json okJson = StepJson(fixtures, "purchase_ok", 18);
-    const AcquiringIntent paid = IntentOf(StepJson(fixtures, "purchase_ok", 5));
-    AcquiringIntent cancel = IntentOf(StepJson(fixtures, "void_ok_and_rejected", 5));
-    cancel.fields["rrn"] = "900000000001";
-    const Json cancelJson = StepJson(fixtures, "void_ok_and_rejected", 16);
+static void TestResultCategories(const LiveRun& run) {
+    const Json okJson = Got(run, "C1", "GetLastResult", LiveRun::kAfter);
+    const AcquiringIntent paid = IntentOf(Sent(run, "C1", "Purchase"));
+    AcquiringIntent cancel = IntentOf(Sent(run, "C3", "Void"));
+    cancel.fields["rrn"] = Text(Got(run, "C1", "GetLastResult", LiveRun::kAfter), "rrn");   // RRN вихідної оплати
+    const Json cancelJson = Got(run, "C3", "GetLastResult", LiveRun::kAfter);
 
     CHECK(HasCategory(paid, Response(okJson), "OK", "00"), "11. purchase_ok - OK");
     CHECK(HasCategory(cancel, Response(cancelJson), "OK", "00"), "11. void_ok - OK");
-    CHECK(HasCategory(IntentOf(StepJson(fixtures, "refund_by_auth_ok", 5)),
-                      Response(StepJson(fixtures, "refund_by_auth_ok", 16)), "OK", "00"), "11. refund_by_auth_ok - OK");
-    CHECK(HasCategory(IntentOf(StepJson(fixtures, "duplicate_uid", 5)),
-                      Response(StepJson(fixtures, "duplicate_uid", 8)), "OK", "00", SsiAck::Duplicate), "11. duplicate_uid - OK після E22");
-    CHECK(HasCategory(IntentOf(StepJson(fixtures, "card_timeout", 5)),
-                      Response(StepJson(fixtures, "card_timeout", 16)), "TERMINAL_ERROR", "E21"),
+    CHECK(HasCategory(IntentOf(Sent(run, "Refund", "Refund")),
+                      Response(Got(run, "Refund", "GetLastResult", LiveRun::kAfter)), "OK", "00"), "11. refund_by_auth_ok - OK");
+    CHECK(HasCategory(IntentOf(Sent(run, "C2", "Purchase")),
+                      Response(Got(run, "C2", "GetLastResult", LiveRun::kAfter)), "OK", "00", SsiAck::Duplicate), "11. duplicate_uid - OK після E22");
+    CHECK(HasCategory(IntentOf(Sent(run, "B2", "Purchase")),
+                      Response(Got(run, "B2", "GetResultByUid")), "TERMINAL_ERROR", "E21"),
           "11. card_timeout - TERMINAL_ERROR, чужого чека немає");
-    CHECK(HasCategory(IntentOf(StepJson(fixtures, "interrupt", 5)),
-                      Response(StepJson(fixtures, "interrupt", 16)), "CANCELLED_ON_TERMINAL", "E12"), "11. interrupt - CANCELLED_ON_TERMINAL");
-    CHECK(HasCategory(IntentOf(StepJson(fixtures, "no_internet", 5)),
-                      Response(StepJson(fixtures, "no_internet", 18)), "TERMINAL_ERROR", "E10"), "11. no_internet - TERMINAL_ERROR");
+    CHECK(HasCategory(IntentOf(Sent(run, "B3", "Purchase")),
+                      Response(Got(run, "B3", "GetLastResult", LiveRun::kAfter)), "CANCELLED_ON_TERMINAL", "E12"), "11. interrupt - CANCELLED_ON_TERMINAL");
+    CHECK(HasCategory(IntentOf(Sent(run, "C10", "Purchase")),
+                      Response(Got(run, "C10", "GetLastResult", LiveRun::kAfter)), "TERMINAL_ERROR", "E10"), "11. no_internet - TERMINAL_ERROR");
 
     const nlohmann::json ok = SsiOutcomeOf(paid, Response(okJson), SsiAck::Accepted, "чек").envelope.payload;
-    CHECK(ok == nlohmann::json({ { "amount", "1.00" }, { "rrn", "900000000001" }, { "approvalCode", "A00001" },
-                                 { "invoiceNumber", "000102" }, { "responseCode", "00" }, { "operation", "Purchase" },
-                                 { "transactionUid", "uid-000000000012" }, { "pan", "400000******0001" },
+    const auto value = [&](const char* key) { return Text(okJson, key); };
+    CHECK(ok == nlohmann::json({ { "amount", "1.00" }, { "rrn", value("rrn") }, { "approvalCode", value("authCode") },
+                                 { "invoiceNumber", value("invoiceNum") }, { "responseCode", "00" }, { "operation", "Purchase" },
+                                 { "transactionUid", value("transactionUid") }, { "pan", value("pan") },
                                  { "receiptText", "чек" } }), "11. Конверт успіху");
     CHECK(SsiResolutionOf(paid, Response(okJson), SsiAck::Accepted).facts
-          == nlohmann::json({ { "amount", "1.00" }, { "rrn", "900000000001" }, { "approvalCode", "A00001" },
-                              { "invoiceNumber", "000102" }, { "date", "18/12/2026" }, { "time", "16:31:02" },
+          == nlohmann::json({ { "amount", "1.00" }, { "rrn", value("rrn") }, { "approvalCode", value("authCode") },
+                              { "invoiceNumber", value("invoiceNum") }, { "date", value("date") }, { "time", value("time") },
                               { "responseCode", "00" }, { "transactionResult", "APPROVED_ONLINE" }, { "approved", true },
-                              { "partial", false }, { "operation", "Purchase" }, { "transactionUid", "uid-000000000012" },
-                              { "merchant", "MERCHANT0000001" }, { "pan", "400000******0001" } }), "11. facts успіху");
+                              { "partial", false }, { "operation", "Purchase" }, { "transactionUid", value("transactionUid") },
+                              { "merchant", value("merchantId") }, { "pan", value("pan") } }), "11. facts успіху");
 
     // Рядки §5.3.7, яких у записі немає, - на зміненій копії.
     struct Row { const char* name; Json changes; const char* code; const char* deviceCode; SsiAck ack = SsiAck::Accepted; };
@@ -567,7 +546,7 @@ static void TestResultCategories(const std::vector<Fixture>& fixtures) {
 
     const nlohmann::json part = SsiOutcomeOf(paid, Changed(okJson, { { "transAmount", "50" } }), SsiAck::Accepted, "").envelope.payload;
     CHECK(part["partial"] == true && part["approvedAmount"] == "0.50" && part["requestedAmount"] == "1.00"
-          && part["invoiceNumber"] == "000102", "11. Конверт PARTIAL_APPROVED");
+          && part["invoiceNumber"] == value("invoiceNum"), "11. Конверт PARTIAL_APPROVED");
     for (const bool error : { false, true }) {
         const SsiResponse declined = Changed(okJson, { { "error", error }, { "transactionResult", "DECLINED_ONLINE" },
                                                        { "responseCode", "05" } });
@@ -615,18 +594,20 @@ static bool NoFields(const AcquiringJudgement& j) {
 }
 
 /// Таблиці §5.1.2 і §5.1.3 спеки стандарту для SSI.
-static void TestJudgement(const std::vector<Fixture>& fixtures) {
+static void TestJudgement(const LiveRun& run) {
     constexpr auto Approved = AcquiringVerdict::Approved;
     constexpr auto Rejected = AcquiringVerdict::Rejected;
     constexpr auto Review = AcquiringVerdict::Review;
     struct Command { AcquiringIntent intent; Json record; std::string dateTime; };
-    const Command sale{ IntentOf(StepJson(fixtures, "purchase_ok", 5)), StepJson(fixtures, "purchase_ok", 18),
-                        "2026-12-18T16:31:02" };
-    const Command refund{ IntentOf(StepJson(fixtures, "refund_by_auth_ok", 5)),
-                          StepJson(fixtures, "refund_by_auth_ok", 16), "2026-12-18T16:52:55" };
-    Command cancel{ IntentOf(StepJson(fixtures, "void_ok_and_rejected", 5)),
-                    StepJson(fixtures, "void_ok_and_rejected", 16), "2026-12-18T16:33:51" };
-    cancel.intent.fields["rrn"] = "900000000001";
+    // Очікувана дата - із запису (дд/мм/рррр), власним розбором тесту.
+    const auto command = [](const Json& request, const Json& record) {
+        const std::string date = Text(record, "date");
+        return Command{ IntentOf(request), record, date.substr(6, 4) + "-" + date.substr(3, 2) + "-" + date.substr(0, 2) + "T" + Text(record, "time") };
+    };
+    const Command sale = command(Sent(run, "C1", "Purchase"), Got(run, "C1", "GetLastResult", LiveRun::kAfter));
+    const Command refund = command(Sent(run, "Refund", "Refund"), Got(run, "Refund", "GetLastResult", LiveRun::kAfter));
+    Command cancel = command(Sent(run, "C3", "Void"), Got(run, "C3", "GetLastResult", LiveRun::kAfter));
+    cancel.intent.fields["rrn"] = Text(Got(run, "C1", "GetLastResult", LiveRun::kAfter), "rrn");   // RRN вихідної оплати
 
     const Json less{ { "transAmount", "50" } }, more{ { "transAmount", "200" } };
     const Json declined{ { "transactionResult", "DECLINED_ONLINE" }, { "responseCode", "05" } };
@@ -698,7 +679,7 @@ static void TestJudgement(const std::vector<Fixture>& fixtures) {
         const bool fields = row.amount == 0 ? NoFields(j)
             : (row.amount == kNoAmount ? !j.amount : j.amount == row.amount) && j.rrn == p["rrn"] && j.invoiceNumber == p["invoiceNum"]
                 && j.approvalCode == p["authCode"] && j.pan == p["pan"] && j.dateTime == row.command.dateTime
-                && j.terminalId == "TERM0001" && j.merchantId == "MERCHANT0000001"
+                && j.terminalId == p["terminalId"] && j.merchantId == p["merchantId"]
                 && j.receiptText == (row.path == Answer ? "чек" : "")
                 && j.reference.rrn == (isSale ? j.rrn : "") && j.reference.approvalCode == (isSale ? j.approvalCode : "")
                 && j.reference.invoiceNumber == (isSale ? j.invoiceNumber : "")
@@ -726,7 +707,7 @@ static void TestJudgement(const std::vector<Fixture>& fixtures) {
               && u.j.description.find(u.text) != std::string::npos, std::string("13. Вердикт: ") + u.name + " - review");
 
     // Повторне скасування того самого чека термінал відхиляє одразу.
-    const SsiAckVerdict again = SsiClassifyAck(::Answer(Response(StepJson(fixtures, "void_ok_and_rejected", 26))));
+    const SsiAckVerdict again = SsiClassifyAck(::Answer(Response(Got(run, "C3", "Void", "E21"))));
     const AcquiringJudgement repeated = Judged(cancel.intent, AcquiringOutcome::Refused(again.envelope));
     CHECK(repeated.verdict == Rejected && NoFields(repeated)
           && repeated.description == "Номер чеку не знайдено (можливо, цей чек скасували раніше)"
@@ -738,7 +719,7 @@ static void TestJudgement(const std::vector<Fixture>& fixtures) {
         { { "pan", "4000001234560002" }, { "rrn", std::string(101, '1') }, { "invoiceNum", "12345678901" },
           { "date", "31.02.2026" } }), ok, ""));
     CHECK(odd.verdict == Review && !odd.amount && odd.pan == "400000******0002" && odd.rrn.empty()
-          && odd.invoiceNumber.empty() && odd.dateTime.empty() && odd.approvalCode == "A00001"
+          && odd.invoiceNumber.empty() && odd.dateTime.empty() && odd.approvalCode == Text(sale.record, "authCode")
           && odd.reference.approvalCode.empty(), "13. Єдині поля: маска, задовгі реквізити, неможлива дата, суми немає");
     const struct { const char* pan; const char* masked; } pans[] = {
         { "400000******0001", "400000******0001" }, { "40000012****0001", "400000******0001" },
@@ -750,15 +731,15 @@ static void TestJudgement(const std::vector<Fixture>& fixtures) {
           "13. Дата й час: дві форми, межі");
 }
 
-static void TestGateText(const std::vector<Fixture>& fixtures) {
+static void TestGateText(const LiveRun& run) {
     const auto has = [](const std::string& s, const char* part) { return s.find(part) != std::string::npos; };
-    AcquiringIntent intent = IntentOf(StepJson(fixtures, "purchase_ok", 5));
-    const Json okJson = StepJson(fixtures, "purchase_ok", 18);
+    AcquiringIntent intent = IntentOf(Sent(run, "C1", "Purchase"));
+    const Json okJson = Got(run, "C1", "GetLastResult", LiveRun::kAfter);
 
     CHECK(has(SsiGateText(intent, nullptr), "ще з'ясовується"), "12. Гейт: ще невідомо");
     AcquiringResolution r = SsiResolutionOf(intent, Response(okJson), SsiAck::Accepted);
     const std::string approved = SsiGateText(intent, &r);
-    CHECK(has(approved, "СХВАЛЕНО") && has(approved, "1.00") && has(approved, "000102") && !has(approved, "овтор"),
+    CHECK(has(approved, "СХВАЛЕНО") && has(approved, "1.00") && has(approved, Text(okJson, "invoiceNum").c_str()) && !has(approved, "овтор"),
           "12. Гейт: схвалено - сума, чек, без «повторіть»");
 
     r = SsiResolutionOf(intent, Changed(okJson, { { "error", true }, { "transactionResult", "FAILED" }, { "responseCode", "" } }), SsiAck::Accepted);
@@ -799,11 +780,13 @@ static void TestGateText(const std::vector<Fixture>& fixtures) {
               std::string("12. Гейт звірки: повторити звірку - ") + facts[i]);
 }
 
-static void TestMaskAndTotals(const std::vector<Fixture>& fixtures) {
-    const Json report = StepJson(fixtures, "x_report", 8);
+static void TestMaskAndTotals(const LiveRun& run) {
+    const Json report = Got(run, "C14", "GetLastReport");
     const std::string masked = SsiMaskForLog(report.dump());
-    CHECK(report.dump().find("400000******0001") != std::string::npos && masked.find("******") == std::string::npos
-          && masked.find("4000000000000001") != std::string::npos, "13. x_report: pan у transactions[] замасковано");
+    const std::string pan = Text(Got(run, "C1", "GetLastResult", LiveRun::kAfter), "pan");
+    const std::string hidden = pan.substr(0, 6) + std::string(pan.size() - 10, '0') + pan.substr(pan.size() - 4);
+    CHECK(report.dump().find(pan) != std::string::npos && masked.find("******") == std::string::npos
+          && masked.find(hidden) != std::string::npos, "13. x_report: pan у transactions[] замасковано");
 
     const std::string own = R"({"method":"M","params":{"pan":"4000001234560001","list":[[{"pan":4000001234560001,)"
         R"("track2":"4000001234560001=2512","cardHolderName":"IVAN П'ЯТИЙ","firstName":"Іван","familyName":["Ko"]}]],)"
@@ -1835,21 +1818,22 @@ static void CheckSlow(std::future<SlowResult> offline, std::future<SlowResult> s
 }
 
 int main() {
-    const std::vector<Fixture> fixtures = LoadFixtures();
-    TestFixtureFrames(fixtures);
-    TestFixtureRequests(fixtures);
+    LiveRun run;
+    CHECK(run.Load(SSI_LIVE_RUN_DIR), "Еталон прогону читається");
+    TestRunFrames(run);
+    TestRunRequests(run);
     TestFramer();
     TestMoney();
-    TestReceipt(fixtures);
+    TestReceipt(run);
     TestClassifier();
-    TestNegativeControl(fixtures);
-    TestAck(fixtures);
-    TestLookup(fixtures);
-    TestSearch(fixtures);
-    TestResultCategories(fixtures);
-    TestJudgement(fixtures);
-    TestGateText(fixtures);
-    TestMaskAndTotals(fixtures);
+    TestNegativeControl(run);
+    TestAck(run);
+    TestLookup(run);
+    TestSearch(run);
+    TestResultCategories(run);
+    TestJudgement(run);
+    TestGateText(run);
+    TestMaskAndTotals(run);
     TestInterruptStates();
     TestDeepNesting();
     TestLinkThreads();

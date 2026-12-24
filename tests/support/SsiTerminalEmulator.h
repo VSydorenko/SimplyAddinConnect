@@ -8,7 +8,7 @@
 
 // Емулятор термінала SSI JSON на 127.0.0.1 (лише тести; спека SSI §5.5).
 // Кадрування - власне, НЕ SsiFramer драйвера: спільна помилка інакше була б невидима.
-// Форми відповідей - за фікстурами tests/data/ssi; звіряє їх ssi_emulator_selftest.
+// Форми відповідей - за еталоном живого прогону tests/data/ssi/live-*: звіряють їх ssi_emulator_selftest і tools/check-kits.py.
 // Приймає кілька з'єднань; фінансова операція триває і після обриву з'єднання.
 class SsiTerminalEmulator {
 public:
@@ -27,6 +27,7 @@ public:
 
     void SetOutcome(Outcome o);                       // діє до наступної зміни
     void SetStepMs(int cardMs, int bankMs);           // тривалість S02 і S04; дефолт для тестів - десятки мс
+    void SetCard(int number);                         // якою карткою платять: 1 чи 2
     void SetMerchants(std::vector<std::string> ids);
     void SetTerminalNamed(bool on);                   // (spec) false: перелік мерчантів без terminalId
     void SetRrnNamed(bool on);                        // (spec) false: запис результату без RRN
