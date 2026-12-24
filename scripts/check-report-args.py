@@ -1,14 +1,16 @@
 """Перелік переглянутих повідомлень: кожен нелітеральний фрагмент тексту, що йде в журнал чи 1С, має запис.
 
-Приймачі: REPORT_*, NEUTRAL_REPORT_*, SetError, AddError, Fail, m_errorCallback і пересилачі ExceptionEnvelope та
-logFailure. Пересилач, чиє тіло ставить Foreign на свій перший параметр, позначає сам: його викликачів не
-перевіряють і what() у них дозволено. Інакше його виклик - приймач, як решта. Текст повідомлення ділиться
+Приймачі: REPORT_*, NEUTRAL_REPORT_*, прямі ReportComponentEvent і NeutralReportImpl, SetError, CallErrorSet,
+AddError, Fail, m_errorCallback і пересилачі ExceptionEnvelope та logFailure. Пересилач, чиє тіло ставить Foreign на
+КОЖНЕ вживання свого першого параметра, позначає сам: перший аргумент його викликів не перевіряють і what() у ньому
+дозволено. Решта аргументів, а в інших пересилачів усі, - текст повідомлення. Приймач у тілі #define поза ServiceTools.h - FAIL: такий виклик скрипт не
+бачить. Текст повідомлення ділиться
 на доданки верхнього рівня; кожен доданок, що не є літералом, мусить мати в tests/data/journal/report-args.json
 запис [файл, функція, вираз, кількість, причина]. Причини:
     число, сталий текст, робочий номер, системний текст Windows
     чуже                - доданок стоїть у Foreign(...)
     складено в <місце>  - змінна; Foreign ставлять там, де рядок складають
-    пересилання         - параметр пересилача; перевіряються його викликачі
+    пересилання         - лише параметр пересилача (перелік PASSES_ON), чиїх викликачів перевіряють
 Крім того, кожен what() і description() (текст pugixml) у src/ мусить стояти у Foreign(...).
 
 Ключ "waiting": {задача: [файл або "файл::функція"]} - місця, які перевірить пізніша задача; усе в них
@@ -32,6 +34,8 @@ REGISTRY = ROOT / "tests" / "data" / "journal" / "report-args.json"
 REASONS = {"число", "сталий текст", "робочий номер", "системний текст Windows", "чуже", "пересилання"}
 PLACE_REASON = "складено в "
 WAITING_TASKS = {"4", "5", "7"}
+SUFFIXES = (".cpp", ".h", ".cc", ".hpp", ".inl")
+MACRO_HOME = "src/helpers/ServiceTools.h"
 # Fail не конверта: текст - перший аргумент.
 MESSAGE_FIRST = {("src/platform/JournalFile.cpp", "Fail")}
 
@@ -42,17 +46,25 @@ MASKED = re.compile(f"(?P<comment>{COMMENT})|{LITERAL}", re.S)
 TOKEN = re.compile(f"(?P<skip>{COMMENT}|\\s+)|(?P<literal>{LITERAL})|(?P<word>[A-Za-z_]\\w*|\\d[\\w.']*)"
                    r"|(?P<punct>::|->|\+\+|\+=|--|&&|\|\||<<|==|!=|<=|>=|.)", re.S)
 FORWARDERS = ("ExceptionEnvelope", "logFailure")
-RECEIVER = re.compile(r"(?<![A-Za-z0-9_])((?:NEUTRAL_)?REPORT_(?:TRACE|DEBUG|INFO|WARN|ERROR)"
-                      r"|SetError|AddError|Fail|m_errorCallback|" + "|".join(FORWARDERS) + r")\s*\(")
+# Функції, чиїх викликачів перевіряють (OnTransportError кличе m_errorCallback): лише їхнім параметрам можна
+# "пересилання".
+PASSES_ON = ("ReportComponentEvent", "NeutralReportImpl", "SetError", "CallErrorSet", "AddError", "Fail",
+             "OnTransportError", *FORWARDERS)
+NAMES = (r"(?<![A-Za-z0-9_])((?:NEUTRAL_)?REPORT_(?:TRACE|DEBUG|INFO|WARN|ERROR)|ReportComponentEvent|NeutralReportImpl"
+         r"|SetError|CallErrorSet|AddError|Fail|m_errorCallback|" + "|".join(FORWARDERS) + r")")
+RECEIVER = re.compile(NAMES + r"\s*\(")
+MACRO = re.compile(r"(?m)^[ \t]*#[ \t]*define[ \t]+\w+(?:\([^)\n]*\))?((?:\\\r?\n|[^\n])*)")
 FOREIGN_TEXT = re.compile(r"(?<![A-Za-z0-9_])(?:what|description)\s*\(\s*\)")
 FOREIGN_CALL = re.compile(r"(?<![A-Za-z0-9_])Foreign\s*\(")
 NOT_A_FUNCTION = {"if", "for", "while", "switch", "catch"}
 
 
+def spaces(m):
+    return re.sub(r"[^\n]", " ", m.group(0))
+
+
 def mask(text):
     """Коментарі, літерали й препроцесор - пробілами тієї самої довжини: дужки й імена в них не рахуються."""
-    def spaces(m):
-        return re.sub(r"[^\n]", " ", m.group(0))
     return re.sub(r"(?m)^[ \t]*#(?:\\\r?\n|[^\n])*", spaces, MASKED.sub(spaces, text))
 
 
@@ -136,7 +148,7 @@ def is_literal(expr):
 
 
 def operands(text, code, start, end):
-    """Нелітеральні доданки виразу code[start:end] як (вираз, чи стоїть цілком у Foreign)."""
+    """Нелітеральні доданки виразу code[start:end] як (вираз, чи стоїть цілком у Foreign, позиція)."""
     while start < end and text[start].isspace():
         start += 1
     while end > start and text[end - 1].isspace():
@@ -152,11 +164,15 @@ def operands(text, code, start, end):
     if is_literal(expr):
         return []
     foreign = re.compile(r"(?:ServiceTools::)?Foreign\s*\(").match(code, start, end)
-    return [(expr, bool(foreign) and closing(code, foreign.end() - 1) == end - 1)]
+    return [(expr, bool(foreign) and closing(code, foreign.end() - 1) == end - 1, start)]
 
 
 def message_spans(path, name, spans, text):
     """Аргументи приймача, що є текстом повідомлення."""
+    if name == "ReportComponentEvent":
+        return spans[-1:]
+    if name == "NeutralReportImpl":   # (рівень, метод, [тег,] повідомлення)
+        name, spans = "NEUTRAL_", spans[2:]
     if name.startswith("NEUTRAL_"):
         if len(spans) == 1:
             return spans
@@ -169,6 +185,8 @@ def message_spans(path, name, spans, text):
         index = 2
     elif name == "SetError":   # SetError(код, текст, ...) фасаду; SetError(byFacade, код, текст, ...) ядра
         index = 2 if normalize(text[slice(*spans[0])]) in ("true", "false") else 1
+    elif name == "CallErrorSet":
+        index = 1
     elif name == "Fail" and (path, name) not in MESSAGE_FIRST:
         index = 1
     return [spans[min(index, len(spans) - 1)]]
@@ -181,45 +199,78 @@ def is_declaration(code, at):
     return bool(re.search(r"\b(?!(?:return|else|do|co_return|throw)\b)[A-Za-z_]\w*(?:<[^()]*>)?\s+$", line))
 
 
-def marks_itself(name, code):
-    """Тіло пересилача (функції чи лямбди з цього файла) ставить Foreign на свій перший параметр."""
-    m = re.search(rf"\b{name}\s*(?:=\s*\[[^\]]*\]\s*)?\(([^()]*)\)\s*\{{", code)
-    param = m and re.search(r"(\w+)\s*(?:=[^,]*)?(?:,|$)", m.group(1))
-    if not param:
-        return False
-    depth, end = 0, m.end() - 1
-    for end in range(m.end() - 1, len(code)):
-        depth += {"{": 1, "}": -1}.get(code[end], 0)
-        if not depth:
-            break
-    return bool(re.search(rf"\bForeign\s*\(\s*{param.group(1)}\b", code[m.end():end]))
+def definitions(name, code):
+    """Тіла функцій і лямбд із цим іменем у файлі: [(початок, кінець, імена параметрів)]."""
+    out = []
+    for m in re.finditer(rf"\b{name}\s*(=\s*\[[^\]]*\]\s*)?\(([^()]*)\)[^;{{}}()=]*\{{", code):
+        if not m.group(1) and not is_declaration(code, m.start()):
+            continue
+        depth, end = 0, m.end() - 1
+        for end in range(m.end() - 1, len(code)):
+            depth += {"{": 1, "}": -1}.get(code[end], 0)
+            if not depth:
+                break
+        params = [re.search(r"(\w+)\s*(?:=.*)?$", part.strip()) for part in m.group(2).split(",")]
+        out.append((m.end(), end, [p.group(1) for p in params if p]))
+    return out
+
+
+def inside(at, spans):
+    return any(a < at < b for a, b in spans)
+
+
+def marks_itself(name, code, foreign):
+    """КОЖНЕ вживання першого параметра в тілі пересилача стоїть у Foreign."""
+    bodies = definitions(name, code)
+    for start, end, params in bodies:
+        if not params:
+            return False
+        uses = [start + m.start() for m in re.finditer(rf"(?<![\w.])(?<!->)(?<!::){params[0]}\b", code[start:end])]
+        if not uses or not all(inside(at, foreign) for at in uses):
+            return False
+    return bool(bodies)
+
+
+def passes_on(expr, at, bodies):
+    """Усі змінні виразу - параметри пересилача, у тілі якого стоїть виклик."""
+    names = {m.group(0) for m in re.finditer(r"(?<![\w.])(?<!->)(?<!::)[A-Za-z_]\w*(?!\w|\s*\(|::)",
+                                             MASKED.sub(spaces, expr))}
+    return bool(names) and any(start <= at < end and names <= set(params) for start, end, params in bodies)
 
 
 def scan(path, text):
-    """Нелітеральні доданки [(функція, вираз, у Foreign)], голі what()/description() [(функція, рядок)],
-    кількість викликів приймачів."""
+    """Нелітеральні доданки [(функція, вираз, у Foreign, пересилає параметр)], голі what()/description()
+    [(функція, рядок)], рядки #define з приймачем, кількість викликів приймачів."""
     code = mask(text)
     marks = functions(code)
 
     def function_at(at):
         return [name for i, name in marks if i < at][-1] or "-"
 
-    found, calls, marking = [], 0, {name for name in FORWARDERS if marks_itself(name, code)}
     covered = [(m.end() - 1, closing(code, m.end() - 1)) for m in FOREIGN_CALL.finditer(code)]
+    marking = {name for name in FORWARDERS if marks_itself(name, code, covered)}
+    bodies = [body for name in PASSES_ON for body in definitions(name, code)]
+    found, calls = [], 0
     for m in RECEIVER.finditer(code):
         if is_declaration(code, m.start()):
             continue
         calls += 1
         end = closing(code, m.end() - 1)
-        if m.group(1) in marking:
-            covered.append((m.end() - 1, end))
-            continue
         spans = split_top(code, m.end(), end, ",")
-        for span in message_spans(path, m.group(1), spans, text):
-            found += [(function_at(m.start()), expr, foreign) for expr, foreign in operands(text, code, *span)]
+        if m.group(1) not in FORWARDERS:
+            spans = message_spans(path, m.group(1), spans, text)
+        elif m.group(1) in marking:   # позначає лише перший параметр: what() у його аргументі дозволено
+            covered.append((m.end() - 1, spans[0][1]))
+            spans = spans[1:]
+        for span in spans:
+            found += [(function_at(m.start()), expr, foreign, passes_on(expr, at, bodies))
+                      for expr, foreign, at in operands(text, code, *span)]
     bare = [(function_at(m.start()), text.count("\n", 0, m.start()) + 1) for m in FOREIGN_TEXT.finditer(code)
-            if not any(a < m.start() < b for a, b in covered)]
-    return found, bare, calls
+            if not inside(m.start(), covered)]
+    macros = [] if path == MACRO_HOME else [
+        text.count("\n", 0, m.start()) + 1 for m in MACRO.finditer(MASKED.sub(spaces, text))
+        if re.search(NAMES + r"\b", m.group(1))]
+    return found, bare, macros, calls
 
 
 def row(values):
@@ -242,11 +293,12 @@ def check(sources, registry):
         return bool(hits)
 
     for path in sorted(sources):
-        operand_list, bare_list, count = scan(path, sources[path])
+        operand_list, bare_list, macros, count = scan(path, sources[path])
         calls += count
-        for function, expr, foreign in operand_list:
+        for function, expr, foreign, passed in operand_list:
             if not waits(path, function):
-                found.setdefault((path, function, expr), []).append(foreign)
+                found.setdefault((path, function, expr), []).append((foreign, passed))
+        errors += [f"приймач у #define: {path}:{line}" for line in macros if not waits(path, "-")]
         bare += [f"{path}:{line} ({function})" for function, line in bare_list if not waits(path, function)]
     if not sources or not calls:
         errors.append("порожній набір: жодного файла чи виклику приймача")
@@ -272,8 +324,10 @@ def check(sources, registry):
             errors.append(f"входжень {len(flags)}, у записі {count}: {row(entries[key])}")
         if reason not in REASONS and not (reason.startswith(PLACE_REASON) and reason[len(PLACE_REASON):].strip()):
             errors.append(f"невідома причина: {row(entries[key])}")
-        elif any((reason == "чуже") != foreign for foreign in flags):
+        elif any((reason == "чуже") != foreign for foreign, _ in flags):
             errors.append(f"причина \"чуже\" й Foreign(...) ідуть лише разом: {row(entries[key])}")
+        elif reason == "пересилання" and not all(passed for _, passed in flags):
+            errors.append(f"пересилання - лише параметр пересилача: {row(entries[key])}")
     errors += [f"зайвий запис: {row(entries[key])}" for key in sorted(entries) if key not in found]
     return errors, calls, sum(len(flags) for flags in found.values())
 
@@ -300,15 +354,39 @@ SAMPLE_ENTRIES = [[SAMPLE_PATH, "Driver::Print", "Foreign(e.what())", 1, "чуж
                   [SAMPLE_PATH, "Driver::Print", 'std::to_string(Size(Pick(1, 2), ")"))', 1, "число"]]
 
 
-def self_test():
-    """Кожен дефект мусить дати помилку з названим шматком, а чистий зразок - жодної."""
+def self_cases():
+    """[(назва, файли, перелік, шматок очікуваної помилки або None для чистого)]."""
     def with_line(line):
         return {SAMPLE_PATH: SAMPLE.replace("    SetError(", f"    {line}\n    SetError(")}
 
     clean = {SAMPLE_PATH: SAMPLE}
     good = {"entries": SAMPLE_ENTRIES}
     reason = [*SAMPLE_ENTRIES[1][:4]]
-    cases = [
+
+    def forwarder(body, params="const S& what", call="e.what()"):
+        """Зразок із пересилачем ExceptionEnvelope і його викликом."""
+        sample = with_line(f"return ExceptionEnvelope({call});")[SAMPLE_PATH]
+        return {SAMPLE_PATH: f"R ExceptionEnvelope({params}) {{ {body} }}\n" + sample}
+
+    def forwarded(*inner, entries=SAMPLE_ENTRIES):
+        """Перелік із записами тіла пересилача: (вираз, кількість, причина)."""
+        return {"entries": entries + [[SAMPLE_PATH, "ExceptionEnvelope", *entry] for entry in inner]}
+
+    half = forwarded(("Foreign(what)", 1, "чуже"), ("what", 1, "пересилання"))
+    two = "const S& what, const S& method"
+
+    log_marked, fail_marked = "NEUTRAL_REPORT_ERROR(kTag, Foreign(what)); ", "return Fail(\"X\", Foreign(what));"
+    log_bare, fail_bare = "NEUTRAL_REPORT_ERROR(kTag, what); ", "return Fail(\"X\", what);"
+
+    def passing(line, expr, extra=()):
+        """Зразок із пересилачем AddError(descr) і записом "пересилання" на вираз у ньому."""
+        body = f"void Driver::AddError(const S& descr) {{ const S text = Clean(descr); {line} }}\n"
+        return ({SAMPLE_PATH: SAMPLE + body},
+                {"entries": SAMPLE_ENTRIES + [[SAMPLE_PATH, "Driver::AddError", expr, 1, "пересилання"], *extra]})
+
+    other = [(f"суфікс {suffix}", {**clean, **sources_of([f"src/x{suffix}"], lambda _: "void F() { AddError(s); }")},
+              good, f'"src/x{suffix}"') for suffix in (".cc", ".hpp", ".inl")]
+    return other + [
         ("чистий зразок", clean, good, None),
         ("підкладений виклик", with_line("ok = ok && AddError(secret);"), good,
          'нема запису: ["src/sample.cpp", "Driver::Print", "secret", 1, ""]'),
@@ -337,8 +415,31 @@ def self_test():
         ("файл чекає задачі", clean, {"waiting": {"5": [SAMPLE_PATH]}, "entries": []}, None),
         ("функція чекає задачі", clean, {"waiting": {"5": [f"{SAMPLE_PATH}::Driver::Print"]}, "entries": []}, None),
         ("спорожнений рядок чекає", clean, {"waiting": {"5": []}, "entries": []}, "нема запису"),
+        ("напівпозначений пересилач, голий Fail", forwarder(log_marked + fail_bare), half, "поза Foreign"),
+        ("напівпозначений пересилач, голий REPORT", forwarder(log_bare + fail_marked), half, "поза Foreign"),
+        ("другий аргумент пересилача, що позначає сам",
+         forwarder("NEUTRAL_REPORT_ERROR(kTag, method + Foreign(what)); " + fail_marked, two, "e.what(), secret"),
+         forwarded(("Foreign(what)", 2, "чуже"), ("method", 1, "пересилання")), '"secret", 1'),
+        ("другий аргумент звичайного пересилача",
+         forwarder("NEUTRAL_REPORT_ERROR(kTag, method); " + fail_bare, two, "Foreign(e.what()), secret"),
+         forwarded(("method", 1, "пересилання"), ("what", 1, "пересилання"),
+                   entries=[[*SAMPLE_ENTRIES[0][:3], 2, "чуже"], *SAMPLE_ENTRIES[1:]]), '"secret", 1'),
+        ("прямий ReportComponentEvent", with_line('ServiceTools::ReportComponentEvent(this, "info", "m", secret);'),
+         good, '"secret", 1'),
+        ("прямий NeutralReportImpl", with_line('ServiceTools::NeutralReportImpl("info", "m", "T", secret);'),
+         good, '"secret", 1'),
+        ("приймач у #define", with_line("#define LOG(x) \\\n        REPORT_ERROR(x)"), good, "приймач у #define"),
+        ("прямий CallErrorSet", with_line('CallErrorSet("TIMEOUT", secret);'), good, '"secret", 1'),
+        ("пересилання параметра пересилача", *passing("SetError(false, 0, Utf8(descr), false);", "Utf8(descr)"), None),
+        ("пересилання не параметра", *passing("SetError(false, 0, text, false);", "text"), "лише параметр"),
+        ("пересилання поза пересилачем", clean,
+         {"entries": [SAMPLE_ENTRIES[0], reason + ["пересилання"], SAMPLE_ENTRIES[2]]}, "лише параметр"),
     ]
-    failed = []
+
+
+def self_test():
+    """Кожен дефект мусить дати помилку з названим шматком, а чистий зразок - жодної."""
+    failed, cases = [], self_cases()
     for name, sources, registry, expected in cases:
         errors = check(sources, registry)[0]
         ok = not errors if expected is None else any(expected in error for error in errors)
@@ -347,11 +448,15 @@ def self_test():
     return failed, len(cases)
 
 
+def sources_of(paths, read):
+    return {path: read(path) for path in paths if pathlib.PurePosixPath(path).suffix in SUFFIXES}
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     failed, cases = self_test()
-    sources = {p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8-sig")
-               for p in (ROOT / "src").rglob("*") if p.suffix in (".cpp", ".h")}
+    sources = sources_of([p.relative_to(ROOT).as_posix() for p in (ROOT / "src").rglob("*")],
+                         lambda path: (ROOT / path).read_text(encoding="utf-8-sig"))
     registry = json.loads(REGISTRY.read_text(encoding="utf-8")) if REGISTRY.is_file() else {}
     errors, calls, reviewed = check(sources, registry)
     for error in failed + errors:
