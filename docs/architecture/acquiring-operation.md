@@ -98,7 +98,8 @@
 | `terminalIdle` | чи термінал вийшов із «зайнятий»; значуще лише при `resolved` |
 | `channelConnected`, `linkState`, `merchantCheck` | дає порт (`Describe`): сокет, стан зв'язку (`ready`, `connecting`, `disconnected`), мерчант (`match`, `mismatch`, `unknown`) |
 
-Пам'ять фасаду читає звідси `reason`, `factsCode` та `intent.requestId` (§5). Інші поля читача не мають.
+Пам'ять фасаду читає звідси `reason`, `factsCode` та `intent.requestId` (§5). Драйвер ПриватБанку бере з `PeekOutcome`
+намір і причину для рядка журналу про з'ясовану долю.
 
 `InquireOf` віддає `UNKNOWN_OUTCOME` зі знімком, вердиктом і поколінням, зокрема коли факти кажуть «схвалено».
 `PeekOutcome` віддає знімок тільки на читання: нічого не з'ясовує, слота не бере і «віддано» не ставить.
