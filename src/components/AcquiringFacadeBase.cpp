@@ -710,6 +710,11 @@ void AcquiringFacadeBase::RegisterAcquiringMethods() {
     AddFunction(u"PrintSlipOnTerminal", u"ПечатьКвитанцийНаТерминале",
         Ret([this]() -> bool { ClearError(); return Capabilities().printSlipOnTerminal; }));
 
+    // Метод вмикає стандарт на касі: без нього розширення фінансових команд не шле. Число піднімати лише за
+    // §5.3.5 спеки стандарту. Підключення не потребує, lastError не чіпає.
+    AddFunction(u"AcquiringContractVersion", u"ВерсияКонтрактаЭквайринга",
+        Ret([]() -> int { return 1; }));
+
     // ---- Серійний номер термінала для налаштування пристрою (не БПО; кличе розширення 1С) ----
     //
     // Ідентифікатор платіжного пристрою для чека ПРРО: розширення 1С пише його в параметри

@@ -1037,6 +1037,34 @@ static void TestSsiSameTerminal(GetClassObjectPtr create, DestroyObjectPtr destr
           "наступна оплата йде на підключений термінал, а не на перевірений");
 }
 
+/// Версія контракту (§5.3.5): на БПО-фасадах без підключення й без сліду в ПолучитьОшибку; у прямого класу методу немає.
+static void TestContractVersion(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    const struct { const wchar_t* cls; int rev; bool has; } rows[] = {
+        { L"ECRPrivatBPO3004", 3004, true }, { L"ECRPrivatBPO4000", 4000, true },
+        { L"ECRSSIBPO3004", 3004, true },    { L"ECRSSIBPO4000", 4000, true },
+        { L"ECRPrivatJSON", 0, false },
+    };
+    for (const auto& row : rows) {
+        const auto check = [&](bool ok, const std::string& what) {
+            CHECK(ok, ("L3-std-version " + u16to8(row.cls, static_cast<uint32_t>(wcslen(row.cls))) + ": " + what).c_str());
+        };
+        BpoDevice d(create, destroy, row.cls, row.rev);
+        if (!d.Created()) { check(false, "об'єкт створено"); continue; }
+        const bool en = d.Has(L"AcquiringContractVersion"), ru = d.Has(L"ВерсияКонтрактаЭквайринга");
+        if (!row.has) { check(!en && !ru, "методу немає"); continue; }
+        const auto one = [&] {
+            return en && ru && d.Number(L"AcquiringContractVersion") == 1 && d.Number(L"ВерсияКонтрактаЭквайринга") == 1;
+        };
+        std::string was, now;
+        long before = d.Error(&was);
+        const bool fresh = one() && d.Error(&now) == before && now == was;
+        d.Command(BpoDevice::Pay, 1.00);   // без зв'язку: лишає ненульову помилку
+        before = d.Error(&was);
+        const bool failed = one() && before != 0 && d.Error(&now) == before && now == was;
+        check(fresh && failed, "1 за обома іменами без Подключить, ПолучитьОшибку не змінено");
+    }
+}
+
 static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     std::vector<std::thread> all;
     for (const int rev : { 3004, 4000 }) {
@@ -1060,5 +1088,6 @@ static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     all.emplace_back([=] { TestSsiDeviceIdentity(create, destroy); });
     for (const bool reversal : { false, true }) all.emplace_back([=] { TestSsiSwitchTerminal(create, destroy, reversal); });
     all.emplace_back([=] { TestSsiSameTerminal(create, destroy); });
+    all.emplace_back([=] { TestContractVersion(create, destroy); });
     for (auto& thread : all) thread.join();
 }
