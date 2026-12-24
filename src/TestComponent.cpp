@@ -1,6 +1,7 @@
 ﻿#include "core/pch.h"
 
 #include "TestComponent.h"
+#include "components/FacadeHidingRules.h"
 
 std::vector<std::u16string> TestComponent::names = {
 	AddComponent(u"AddInNative", []() { return new TestComponent; }),
@@ -9,6 +10,8 @@ std::vector<std::u16string> TestComponent::names = {
 };
 // Анти-стрип: не даємо лінкеру відкинути список імен разом з реєстрацією
 namespace { [[maybe_unused]] auto& _forceTestComponentNames = TestComponent::names; }
+
+const Hiding::Table& TestComponent::JournalRules() const { return FacadeHiding::TestComponent(); }
 
 TestComponent::TestComponent()
 {
@@ -125,11 +128,11 @@ void TestComponent::setTestString(const std::u16string &text)
 {
 	try {
 		std::string textLog = ServiceTools::SafeWCHAR2MB(text);
-		REPORT_INFO("Установка текстового значения: " + textLog);
+		REPORT_INFO("Установка текстового значения: " + ServiceTools::Foreign(textLog));
 		this->text = text;
 	}
 	catch (const std::exception& e) {
-		REPORT_ERROR("Ошибка при установке текста: " + std::string(e.what()));
+		REPORT_ERROR("Ошибка при установке текста: " + ServiceTools::Foreign(e.what()));
 	}
 }
 
@@ -154,6 +157,6 @@ void TestComponent::GenerateTestError()
 	}
 	catch (const std::exception& e) {
 		// Перехватываем и логируем исключение
-		REPORT_ERROR("Перехвачено исключение: " + std::string(e.what()));
+		REPORT_ERROR("Перехвачено исключение: " + ServiceTools::Foreign(e.what()));
 	}
 }

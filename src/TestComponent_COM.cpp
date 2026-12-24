@@ -135,8 +135,8 @@ bool TestComponent::OpenPort(const std::u16string &portName, const std::u16strin
     try {
         baudRateInt = std::stoi(baudRateMB);
     } catch (const std::exception& e) {
-        std::string errorMsg = "Некорректная скорость порта: " + baudRateMB + 
-                              ". Используется значение по умолчанию 9600. Ошибка: " + e.what();
+        std::string errorMsg = "Некорректная скорость порта: " + ServiceTools::Foreign(baudRateMB) + 
+                              ". Используется значение по умолчанию 9600. Ошибка: " + ServiceTools::Foreign(e.what());
         REPORT_WARN(errorMsg);
     }
     
@@ -185,7 +185,7 @@ bool TestComponent::OpenPort(const std::u16string &portName, const std::u16strin
             dataHex += hex;
             dataHex += " ";
         }
-        REPORT_DEBUG("Получены данные из COM-порта: " + dataHex);
+        REPORT_DEBUG("Получены данные из COM-порта: " + ServiceTools::Foreign(dataHex));
         
         // Здесь можно добавить логику обработки полученных данных
     });

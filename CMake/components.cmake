@@ -40,6 +40,7 @@ set(HEADER_FILES
     src/platform/Journal.h
     src/platform/HidingRules.h
     src/components/BpoFacadeBase.h
+    src/components/FacadeHidingRules.h
     src/drivers/IAcquiringDriver.h
     src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.h
     src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.h
@@ -78,6 +79,7 @@ set(SOURCE_FILES
     src/components/AddinECRPrivatJSON.cpp
     src/components/AddinLabelPrinter.cpp
     src/components/BpoFacadeBase.cpp
+    src/components/FacadeHidingRules.cpp
     src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.cpp
     src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.cpp
     src/components/AcquiringFacadeBase.cpp
@@ -508,6 +510,8 @@ add_dependencies(prro_driver_info_component base_component nlohmann_json helpers
 add_library(hiding_tables_component OBJECT
     src/helpers/UAPKIConnect/UapkiHidingRules.h
     src/helpers/UAPKIConnect/UapkiHidingRules.cpp
+    src/components/FacadeHidingRules.h
+    src/components/FacadeHidingRules.cpp
 )
 set_target_properties(hiding_tables_component PROPERTIES
     POSITION_INDEPENDENT_CODE ON

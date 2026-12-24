@@ -1,5 +1,6 @@
 #include "../core/pch.h"
 #include "AddinLabelPrinter.h"
+#include "FacadeHidingRules.h"
 #include "../helpers/ServiceTools.h"
 #include "../drivers/label_printer/LabelXml.h"
 #include <string>
@@ -61,6 +62,8 @@ AddinLabelPrinter::~AddinLabelPrinter() {
     REPORT_INFO("Завершення роботи компоненти LabelPrinter");
     if (!DeviceId().empty()) driver_.Disconnect(DeviceId());
 }
+
+const Hiding::Table& AddinLabelPrinter::JournalRules() const { return FacadeHiding::LabelPrinter(); }
 
 // ============================ гачки BpoFacadeBase ============================
 
@@ -206,8 +209,9 @@ bool AddinLabelPrinter::ProbeDevice(std::string& resultOut, bool& demoOut) {
 
     const std::string target = DescribeTarget(profile);
     if (!env.ok) {
-        SetError(CodeToInt(env.code), env.description);
-        REPORT_ERROR("Принтер недоступний (" + target + "): " + env.description);
+        const std::string description = env.foreign ? ServiceTools::Foreign(env.description) : env.description;
+        SetError(CodeToInt(env.code), description);
+        REPORT_ERROR("Принтер недоступний (" + target + "): " + description);
         resultOut = target + " — недоступно: " + env.description;
         return false;
     }
@@ -228,8 +232,8 @@ void AddinLabelPrinter::RegisterPrinterMethods() {
                 if (!CheckDeviceId(id)) return false;
                 return MapEnvToBool(driver_.InitializePrinter(id));
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
-                REPORT_ERROR(std::string("Помилка ИнициализацияПринтера: ") + e.what());
+                SetError(-1, ServiceTools::Foreign(e.what()));
+                REPORT_ERROR(std::string("Помилка ИнициализацияПринтера: ") + ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),
@@ -254,8 +258,8 @@ void AddinLabelPrinter::RegisterPrinterMethods() {
                 }
                 return MapEnvToBool(driver_.PrintLabels(id, batch, VariantToString(packageStatus)));
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
-                REPORT_ERROR(std::string("Помилка ПечатьЭтикеток: ") + e.what());
+                SetError(-1, ServiceTools::Foreign(e.what()));
+                REPORT_ERROR(std::string("Помилка ПечатьЭтикеток: ") + ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),

@@ -37,6 +37,9 @@ int main() {
 #include <cwchar>
 #include <thread>
 #include <chrono>
+#include <fstream>
+#include <iterator>
+#include <nlohmann/json.hpp>
 
 // SDK 1С (include/). types.h визначає WCHAR_T=wchar_t та ADDIN_API=__stdcall
 // лише коли задано _WINDOWS — його задає CMake для цієї цілі (див. CMakeLists).
@@ -97,10 +100,12 @@ public:
 
 class HostConnect : public IAddInDefBase {
 public:
+    std::string errors;   ///< тексти всіх AddError, по рядку
     bool ADDIN_API AddError(unsigned short wcode, const WCHAR_T* source,
                             const WCHAR_T* descr, long scode) override {
         printf("  [AddError] wcode=%u scode=%ld src=%s descr=%s\n",
                (unsigned)wcode, scode, wz2u8(source).c_str(), wz2u8(descr).c_str());
+        errors += wz2u8(descr) + "\n";
         return true;
     }
     bool ADDIN_API Read(WCHAR_T* /*wszPropName*/, tVariant* /*pVal*/,
@@ -124,6 +129,270 @@ static int g_failed = 0;
     if (c) { std::printf("[PASS] %s\n", (n)); } \
     else   { std::printf("[FAIL] %s\n", (n)); ++g_failed; } \
 } while (0)
+
+// ========================================================================
+// Журнал фасадів (#129): що з викликів БПО, паспортів і TestComponent видно у файлі на Trace.
+// ========================================================================
+using json = nlohmann::json;
+
+/// Виклик методу за іменем 1С: аргументи - рядки й числа. texts - рядки, що лежать у параметрах після виклику.
+struct Reply {
+    bool ok = false;                  ///< результат - Істина
+    long number = 0;                  ///< числовий результат
+    std::vector<std::string> texts;
+};
+
+static Reply Invoke(IComponentBase* comp, const wchar_t* method, const std::vector<json>& args) {
+    Reply reply;
+    const long idx = comp->FindMethod(method);
+    if (idx < 0) { std::printf("  немає методу %ls\n", method); ++g_failed; return reply; }
+    std::vector<tVariant> p(args.empty() ? 1 : args.size());
+    for (auto& v : p) tVarInit(&v);
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i].is_string()) {
+            const std::wstring w = u8to16(args[i].get<std::string>());
+            const size_t bytes = (w.size() + 1) * sizeof(wchar_t);
+            p[i].vt = VTYPE_PWSTR;
+            p[i].pwstrVal = (WCHAR_T*)malloc(bytes);
+            memcpy(p[i].pwstrVal, w.c_str(), bytes);
+            p[i].wstrLen = (uint32_t)w.size();
+        } else {
+            p[i].vt = VTYPE_R8;
+            p[i].dblVal = args[i].get<double>();
+        }
+    }
+    const auto text = [](tVariant& v) {
+        std::string s;
+        if (v.vt == VTYPE_PWSTR && v.pwstrVal) {
+            s = u16to8(reinterpret_cast<const wchar_t*>(v.pwstrVal), v.wstrLen);
+            free(v.pwstrVal);
+            v.pwstrVal = nullptr;
+        }
+        return s;
+    };
+    tVariant ret; tVarInit(&ret);
+    if (comp->HasRetVal(idx)) comp->CallAsFunc(idx, &ret, p.data(), (long)args.size());
+    else comp->CallAsProc(idx, p.data(), (long)args.size());
+    reply.ok = ret.vt == VTYPE_BOOL && ret.bVal;
+    reply.number = ret.vt == VTYPE_I4 ? ret.lVal : 0;
+    text(ret);
+    for (size_t i = 0; i < args.size(); ++i) reply.texts.push_back(text(p[i]));
+    return reply;
+}
+
+static std::string ReadFile(const std::wstring& path) {
+    std::ifstream file(path.c_str(), std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+}
+
+/// Останній у файлі рядок ev методу m класу cls; немає - порожній об'єкт, тож кожна перевірка має за чим впасти.
+static json Last(const std::wstring& path, const char* ev, const char* m, const char* cls) {
+    std::ifstream file(path.c_str(), std::ios::binary);
+    json found = json::object();
+    for (std::string line; std::getline(file, line);) {
+        const json j = json::parse(line, nullptr, false);
+        if (j.is_object() && j.value("ev", "") == ev && j.value("m", "") == m && j.value("cls", "") == cls) found = j;
+    }
+    return found;
+}
+
+static json At(const json& j, const char* pointer) {
+    const json::json_pointer at(pointer);
+    return j.contains(at) ? j.at(at) : json();
+}
+
+static bool Marked(const json& j, const char* pointer) {
+    const json v = At(j, pointer);
+    return v.is_object() && v.contains("~");
+}
+
+/// Текст для 1С без службових символів, якими позначають чужий фрагмент (U+FDD0, U+FDD1).
+static bool NoMarks(const std::string& text) {
+    return text.find("\xEF\xB7\x90") == std::string::npos && text.find("\xEF\xB7\x91") == std::string::npos;
+}
+
+static void TestJournal(GetClassObjectPtr create, DestroyObjectPtr destroy, HostConnect& conn, HostMemoryManager& mem,
+                        LabelEmulator& emu) {
+    wchar_t temp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring dir = std::wstring(temp) + L"saj_label_MARK-dir_" + std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(dir.c_str(), nullptr);
+    const std::wstring file = dir + L"\\journal.jsonl";
+    const std::string path = w2u8(file);
+    DeleteFileW(file.c_str());
+
+    const auto make = [&](const wchar_t* name) {
+        IComponentBase* c = nullptr;
+        create(name, &c);
+        if (c) { c->Init((void*)&conn); c->setMemManager((void*)&mem); }
+        return c;
+    };
+    IComponentBase* printer = make(L"LabelPrinter");
+    IComponentBase* test = make(L"AddInNative");
+    IComponentBase* prro = make(L"SimplyPRRODriverInfo");
+    IComponentBase* terminal = make(L"ECRPrivatBPO3004");
+    CHECK(printer && test && prro && terminal, "журнал: об'єкти створено");
+    if (!printer || !test || !prro || !terminal) return;
+    conn.errors.clear();
+
+    const auto last = [&](const char* ev, const char* m) { return Last(file, ev, m, "LabelPrinter"); };
+    const auto set = [&](IComponentBase* c, const std::string& name, const json& value) {
+        return Invoke(c, L"УстановитьПараметр", { name, value }).ok;
+    };
+
+    // ---- Подключить відкриває журнал сам ----
+    set(printer, "EquipmentType", "ПринтерЭтикеток");
+    set(printer, "TransportKind", "tcp");
+    set(printer, "Host", "127.0.0.1");
+    set(printer, "Port", (double)emu.Port());
+    set(printer, "LogPath", path);
+    set(printer, "LogLevel", "Trace");
+    CHECK(ReadFile(file).empty(), "журнал: до Подключить файла немає");
+    Reply connected = Invoke(printer, L"Подключить", { "" });
+    const std::string id = connected.texts.empty() ? std::string() : connected.texts[0];
+    CHECK(connected.ok && !id.empty(), "журнал: Подключить -> true");
+    json ret = last("ret", "Connect");
+    CHECK(At(ret, "/ok") == true && At(ret, "/args/DeviceID") == id && last("call", "Connect").empty(),
+          "журнал: Подключить, що відкрив журнал, дає ret з args");
+
+    // ---- Параметри й паспорт ----
+    set(printer, "LogPath", path);
+    json call = last("call", "SetParameter");
+    CHECK(At(call, "/args/Name") == "LogPath" && At(call, "/args/Value/~0") == "path" && At(call, "/args/Value/ext") == ".jsonl",
+          "журнал: LogPath - вид місця й розширення");
+    set(printer, "PrinterName", "Принтер складу 2");
+    CHECK(At(last("call", "SetParameter"), "/args/Value") == "Принтер складу 2", "журнал: ім'я черги видно");
+    set(printer, "MARK-name", "MARK-value");
+    call = last("call", "SetParameter");
+    CHECK(Marked(call, "/args/Name") && Marked(call, "/args/Value"), "журнал: незнайомий параметр приховано з назвою");
+    Invoke(printer, L"Подключить", { "" });
+    CHECK(At(last("ret", "Connect"), "/out/DeviceID").is_string() && !last("call", "Connect").empty(),
+          "журнал: повторний Подключить - call і ret з ИДУстройства");
+    const std::string device = At(last("ret", "Connect"), "/out/DeviceID").is_string()
+        ? At(last("ret", "Connect"), "/out/DeviceID").get<std::string>() : id;
+
+    Invoke(printer, L"ПолучитьОписание", { "" });
+    const json passport = At(last("ret", "GetDescription"), "/out/DriverDescription/xml/DriverDescription");
+    CHECK(At(passport, "/@Name") == "Драйвер принтера этикеток (SimplyAddinConnect)"
+          && At(passport, "/@EquipmentType") == "LabelPrinter" && At(passport, "/@DriverVersion").is_string()
+          && At(passport, "/@Description").is_string() && At(passport, "/@LogIsEnabled") == "true"
+          && At(passport, "/@LogPath/~0") == "path", "журнал: паспорт принтера - атрибути видно, шлях - вид місця");
+    Invoke(printer, L"ПолучитьПараметры", { "" });
+    CHECK(Marked(last("ret", "GetParameters"), "/out/DriverParameters"), "журнал: форма налаштувань - позначка");
+
+    // ---- Друк: штрихкод, текст, картинка ----
+    const std::string png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const std::string labels =
+        "<Data><Formatting Width=\"60\" Height=\"40\">"
+        "<Text FieldName=\"Name\" Left=\"1\" Top=\"1\" Width=\"55\" Height=\"10\" FontName=\"Arial\" FontSize=\"8\"/>"
+        "<Text FieldName=\"Note\" Left=\"1\" Top=\"11\" Width=\"55\" Height=\"5\" Static=\"true\" Value=\"MARK-static\"/>"
+        "<Barcode FieldName=\"Bar\" Type=\"EAN13\" Left=\"1\" Top=\"22\" Height=\"10\" PrintHRI=\"true\"/>"
+        "<Image FieldName=\"Logo\" Left=\"40\" Top=\"22\" Width=\"10\" Height=\"10\" Static=\"true\" Value=\"" + png + "\"/>"
+        "<UserData FieldName=\"Extra\" Value=\"MARK-user\"/>"
+        "</Formatting><Labels><Label Quantity=\"2\">"
+        "<Record FieldName=\"Name\" Value=\"MARK-text\"/>"
+        "<Record FieldName=\"Bar\" Value=\"482000123456\"/>"
+        "</Label></Labels></Data>";
+    CHECK(Invoke(printer, L"ПечатьЭтикеток", { device, labels, "first" }).ok, "журнал: ПечатьЭтикеток -> true");
+    call = last("call", "PrintLabels");
+    const json formatting = At(call, "/args/LabelsTable/xml/Data/Formatting");
+    const json label = At(call, "/args/LabelsTable/xml/Data/Labels/Label");
+    CHECK(At(call, "/args/PackageStatus") == "first" && At(formatting, "/@Width") == "60" && At(formatting, "/@Height") == "40"
+          && At(label, "/@Quantity") == "2" && At(formatting, "/Barcode/@Type") == "EAN13"
+          && At(label, "/Record/0/@FieldName") == "Name", "журнал: розміри, кількість, тип і імена полів видно");
+    CHECK(Marked(label, "/Record/0/@Value") && Marked(label, "/Record/1/@Value") && Marked(formatting, "/Image/@Value")
+          && Marked(formatting, "/Text/1/@Value") && Marked(formatting, "/UserData/@Value"),
+          "журнал: тексти, штрихкод і картинка - позначки");
+    CHECK(At(last("ret", "PrintLabels"), "/ok") == true, "журнал: ret друку - ok");
+
+    // ---- Чужий текст у помилці ----
+    const std::string unsupported =
+        "<Data><Formatting Width=\"60\" Height=\"40\">"
+        "<Barcode FieldName=\"Bar\" Type=\"MARK-type\" Left=\"1\" Top=\"22\" Height=\"10\"/>"
+        "</Formatting><Labels><Label Quantity=\"1\"><Record FieldName=\"Bar\" Value=\"MARK-bad\"/></Label></Labels></Data>";
+    CHECK(!Invoke(printer, L"ПечатьЭтикеток", { device, unsupported, "first" }).ok, "журнал: непідтриманий штрихкод -> false");
+    ret = last("ret", "PrintLabels");
+    CHECK(At(ret, "/result") == false && At(ret, "/error/code") == "UNSUPPORTED_BARCODE" && Marked(ret, "/error/text"),
+          "журнал: від помилки з чужим текстом лишається код");
+    Reply error = Invoke(printer, L"ПолучитьОшибку", { "" });
+    CHECK(error.number == 14 && error.texts[0].find("Тип штрихкоду не підтримується нативно: MARK-type") == 0
+          && NoMarks(error.texts[0]), "журнал: 1С дістає повний текст без службових символів");
+    ret = last("ret", "GetLastError");
+    CHECK(At(ret, "/result") == 14 && Marked(ret, "/out/ErrorDescription") && !ret.contains("error"),
+          "журнал: ПолучитьОшибку - код видно, текст - позначка, чужої помилки в ret немає");
+    Invoke(printer, L"ИнициализацияПринтера", { device });
+    ret = last("ret", "InitializePrinter");
+    CHECK(At(ret, "/ok") == true && At(ret, "/result") == true && !ret.contains("error")
+          && At(last("call", "InitializePrinter"), "/args/DeviceID") == device,
+          "журнал: виклик після помилки її не несе");
+
+    CHECK(!Invoke(printer, L"ПечатьЭтикеток", { device, "<Data MARK-xml", "first" }).ok, "журнал: битий XML -> false");
+    ret = last("ret", "PrintLabels");
+    CHECK(At(ret, "/error/code") == "BAD_INPUT"
+          && At(ret, "/error/text") == "Помилка розбору XML LabelsTable: [приховано]"
+          && Marked(last("call", "PrintLabels"), "/args/LabelsTable"), "журнал: битий XML - код, чужу частину тексту приховано");
+    Invoke(printer, L"ПечатьЭтикеток", { "no-such-device", labels, "first" });
+    error = Invoke(printer, L"ПолучитьОшибку", { "" });
+    CHECK(error.texts[0] == "Невідомий ідентифікатор пристрою: no-such-device", "журнал: текст відмови для 1С незмінний");
+    CHECK(Invoke(printer, L"ТестУстройства", { "", "" }).ok
+          && Marked(last("ret", "EquipmentTest"), "/out/TestResult"), "журнал: РезультатТеста - позначка");
+
+    // ---- TestComponent: порт і швидкість видно, текст - позначка ----
+    Invoke(test, L"УстановитьТекст", { "MARK-settext" });
+    Invoke(test, L"ПолучитьТекст", {});
+    CHECK(Marked(Last(file, "call", "SetText", "AddInNative"), "/args/0")
+          && Marked(Last(file, "ret", "GetText", "AddInNative"), "/result"), "журнал: текст TestComponent - позначка");
+    Invoke(test, L"ОткрытьПорт", { "COM250", "9600" });
+    call = Last(file, "call", "OpenPort", "AddInNative");
+    CHECK(At(call, "/args/0") == "COM250" && At(call, "/args/1") == "9600"
+          && At(Last(file, "ret", "OpenPort", "AddInNative"), "/result") == false, "журнал: порт, швидкість і результат видно");
+
+    // ---- SimplyPRRODriverInfo ----
+    set(prro, "DriverVersion", "9.8.7.6");
+    CHECK(At(Last(file, "call", "SetParameter", "SimplyPRRODriverInfo"), "/args/Value") == "9.8.7.6",
+          "журнал: DriverVersion ПРРО видно");
+    set(prro, "MARK-prro-name", "MARK-prro-value");
+    call = Last(file, "call", "SetParameter", "SimplyPRRODriverInfo");
+    CHECK(Marked(call, "/args/Name") && Marked(call, "/args/Value"), "журнал: інший параметр ПРРО приховано");
+    {
+        // Семипараметрова форма: параметри заповнені, щоб компонента не вважала їх пропущеними.
+        Invoke(prro, L"ПолучитьОписание", { "", "", "", 2005.0, 0.0, 0.0, "" });
+        const json out = At(Last(file, "ret", "GetDescription", "SimplyPRRODriverInfo"), "/out");
+        CHECK(At(out, "/DriverDescription") == "simplyPRRO" && At(out, "/EquipmentType") == "ФискальныйРегистратор"
+              && At(out, "/Description").is_string() && At(out, "/InterfaceRevision") == 3000,
+              "журнал: паспорт ПРРО, семипараметрова форма");
+        // Однопараметрова: пропущені параметри платформа бере з GetParamDefValue.
+        const long idx = prro->FindMethod(L"ПолучитьОписание");
+        tVariant p[7];
+        for (auto& v : p) tVarInit(&v);
+        for (long i = 1; i < 7; ++i) prro->GetParamDefValue(idx, i, &p[i]);
+        tVariant r; tVarInit(&r);
+        prro->CallAsFunc(idx, &r, p, 7);
+        for (auto& v : p) if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
+        const json xml = At(Last(file, "ret", "GetDescription", "SimplyPRRODriverInfo"),
+                            "/out/DriverDescription/xml/DriverDescription");
+        CHECK(At(xml, "/@Name") == "simplyPRRO" && At(xml, "/@DriverVersion") == "9.8.7.6"
+              && At(xml, "/@Description").is_string(), "журнал: паспорт ПРРО, XML");
+    }
+
+    // ---- Фасад еквайрингу таблиці не має: спільні правила БПО до нього не доходять ----
+    set(terminal, "Host", "MARK-terminal");
+    call = Last(file, "call", "SetParameter", "ECRPrivatBPO3004");
+    CHECK(Marked(call, "/args/Name") && Marked(call, "/args/Value"), "журнал: фасад еквайрингу - параметрів у call немає");
+
+    // ---- Увесь файл ----
+    destroy(&printer);
+    destroy(&test);
+    destroy(&prro);
+    destroy(&terminal);
+    const std::string all = ReadFile(file);
+    CHECK(!all.empty() && all.find("MARK-") == std::string::npos && all.find("482000123456") == std::string::npos
+          && all.find(png.substr(0, 24)) == std::string::npos, "журнал: міток, штрихкоду й картинки у файлі немає");
+    CHECK(NoMarks(all) && NoMarks(conn.errors) && !conn.errors.empty(),
+          "журнал: службових символів немає ні у файлі, ні в AddError");
+    if (g_failed) std::printf("  журнал лишено для розбору: %s\n", path.c_str());
+    else { DeleteFileW(file.c_str()); RemoveDirectoryW(dir.c_str()); }
+}
 
 int main() {
     // %ls у діагностиці нижче конвертує wchar_t за LC_CTYPE: у дефолтній
@@ -483,6 +752,8 @@ int main() {
             pDestroyObject(&info);
         }
     }
+
+    TestJournal(pGetClassObject, pDestroyObject, conn, mem, emu);   // останнім: журнал один на процес
 
     FreeLibrary(h);
     emu.Stop();
