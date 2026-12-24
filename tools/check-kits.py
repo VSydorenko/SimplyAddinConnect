@@ -37,9 +37,31 @@ def check(name, ok, info=""):
     print(("PASS " if ok else "FAIL ") + name + ("" if ok else "  <<< " + str(info)[-1500:]), flush=True)
 
 
+TAKEN, TAKING = set(), threading.Lock()      # порти, вже роздані в цьому процесі
+
+
+def free_port():
+    """(вільний порт, тримач «порт + 1»). Крок A1 комплекту пробує «порт + 1» і чекає відмови, а Windows роздає вільні
+    порти поспіль, тож сусід часто дістається іншій частині. Тримач прив'язаний без listen: з'єднання дістає відмову, а
+    інший процес цей порт не візьме. Тримач закриває той, хто брав порт."""
+    with TAKING:
+        for _ in range(1000):
+            with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+            if port in TAKEN or port + 1 in TAKEN: continue
+            guard = socket.socket()
+            try:
+                # Чужий слухач на всіх адресах тримачу не заважає, а з'єднання прийняв би, тож спершу проба на 0.0.0.0.
+                with socket.socket() as s: s.bind(("0.0.0.0", port + 1))
+                guard.bind(("127.0.0.1", port + 1))
+            except (OSError, OverflowError): guard.close(); continue
+            TAKEN.update((port, port + 1))
+            return port, guard
+    raise OSError("немає пари вільних сусідніх портів")
+
+
 class Bench:
     def __init__(self, kit, exe, tmp):
-        with socket.socket() as s: s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]
+        self.port, self.guard = free_port()
         self.ps1 = HERE / ("%s-field-test" % kit) / ("%s-test.ps1" % kit)
         self.dir = pathlib.Path(tmp) / ("%s-session" % kit)
         self.out = open(pathlib.Path(tmp) / "emulator.log", "wb")
@@ -86,7 +108,7 @@ class Bench:
     def close(self):
         try: self.tell("quit"); self.emu.wait(10)
         except (OSError, subprocess.TimeoutExpired): self.emu.kill()
-        self.out.close()
+        self.out.close(); self.guard.close()
 
 
 def read_privat(b): b.step("читання", ["PAX s800", "версія"], "A1", "-Ip", "127.0.0.1", "-Port", b.port)
@@ -317,10 +339,11 @@ def cut_frames(kit, tmp):
             threading.Thread(target=serve, args=(c,), daemon=True).start()
 
     d = pathlib.Path(tmp) / "cut_frames"; d.mkdir()
-    with socket.socket() as srv:
-        srv.bind(("127.0.0.1", 0)); srv.listen(20); threading.Thread(target=loop, daemon=True).start()
+    port, guard = free_port()
+    with guard, socket.socket() as srv:
+        srv.bind(("127.0.0.1", port)); srv.listen(20); threading.Thread(target=loop, daemon=True).start()
         b = Bench.__new__(Bench); b.ps1, b.dir = HERE / ("%s-field-test" % kit) / ("%s-test.ps1" % kit), d / "session"
-        b.run("A1", "-Ip", "127.0.0.1", "-Port", srv.getsockname()[1])
+        b.run("A1", "-Ip", "127.0.0.1", "-Port", port)
         for name, text in CUTS.items():
             cut[0] = text; b.run(case)
         rows = [json.loads(x) for f in sorted(b.dir.glob("[0-9]*-%s.jsonl" % case)) for x in f.read_text(encoding="utf-8").splitlines()]

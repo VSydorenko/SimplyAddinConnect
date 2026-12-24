@@ -244,6 +244,37 @@ def run_of_play(tmp):
     check("чужа сума в рядку: підсумок сховано", out["totalSaleAmount"] == {"~": "str"} and "458790" not in str(out) and not a.known, str(out))
 
 
+def ssi_raw(tmp, auth, **more):
+    """Сирий запис SSI: оплата, uid каси - GUID із хвостом «літера й п'ять цифр»; код авторизації стає відомим лише з відповіді."""
+    from live_run import rules_ssi
+    pay = {"transAmount": "100", "transactionUid": "3f0c9a1e-5b7d-4e2a-9c41-0b6d2fc71538"}
+    got = {"method": "Purchase", "params": dict(pay, authCode=auth, **more), "error": False, "errorCode": "", "errorDescription": ""}
+    ev = [{"ev": "meta", "tool": "ssi-test/1"},
+          {"ev": "tx", "hex": rules_ssi.frame(json.dumps({"method": "Purchase", "params": pay}).encode()).hex()},
+          {"ev": "rx", "state": "frame", "body": json.dumps(got)}]
+    ev = [dict(e, seq=i, t=100 * i, wall="2027-02-05T11:45:00.%d00+02:00" % i, case="C4", conn=1) for i, e in enumerate(ev)]
+    d = pathlib.Path(tempfile.mkdtemp(dir=tmp))
+    (d / "001-C4.jsonl").write_text("".join(json.dumps(e) + "\n" for e in ev), encoding="utf-8")
+    return d
+
+
+def replacement_clash(tmp):
+    """Заміна GUID має той самий вигляд: нулі, «a» й одиниця в кінці. Її хвіст «a00001» - не справжній код «A00001» (#140)."""
+    rc, o, text = anonymize(ssi_raw(tmp, "A00001"), tmp)
+    ev = [json.loads(x) for x in (text or "{}").splitlines()]
+    check("заміна не збігається зі справжнім значенням того самого прогону", rc == 0 and "a00001" not in text.lower()
+          and ev[1]["json"]["params"]["transactionUid"] == ev[2]["json"]["params"]["transactionUid"], o + (text or ""))
+    rc, o, text = anonymize(ssi_raw(tmp, "A00001", invoiceNum="4477", responseCode="4477"), tmp)
+    check("поряд зі збігом заміни справжній номер у дозволеному полі: 1, названо рід", rc == 1 and text is None
+          and "у результаті: 1 (номер - 1)" in o and "4477" not in o, o)
+    # Той самий рід у тому самому місці, але значення справжнє: заміни тут не було.
+    from live_run import core, rules_ssi
+    a = core.Anonymizer(rules_ssi.PROTOCOL); a._link("A00001")
+    try: a.check([core.dump({"ev": "tx", "json": {"params": {"transactionUid": "00000000-aaaa-0000-0000-000000a00001"}}})]); msg = ""
+    except core.Leak as e: msg = str(e)
+    check("справжній код авторизації в uid: відмова з родом, без значення", "(номер - 1)" in msg and "00001" not in msg, msg)
+
+
 def wrapped_name():
     """Ім'я великими літерами, з перенесенням і латинськими двійниками кирилиці - те саме ім'я."""
     from live_run import core, rules_privat
@@ -256,7 +287,7 @@ def wrapped_name():
 if __name__ == "__main__":
     for s in (sys.stdout, sys.stderr): s.reconfigure(encoding="utf-8")
     with tempfile.TemporaryDirectory() as tmp:
-        compare_cases(tmp); anonymizer_cases(tmp); recorder_fields(tmp); run_of_play(tmp)
+        compare_cases(tmp); anonymizer_cases(tmp); recorder_fields(tmp); run_of_play(tmp); replacement_clash(tmp)
     wrapped_name()
     print("ЗБОЇВ:", fails)
     sys.exit(bool(fails))

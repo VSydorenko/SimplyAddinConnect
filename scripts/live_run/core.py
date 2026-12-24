@@ -6,6 +6,7 @@
 те саме, що дав термінал чи надіслала каса. `hex` (протокол із кадром) - повний кадр, лише коли позначок у ньому немає:
 за verbatim=true контрольну суму порахував термінал, інакше вона перерахована. `step` - стале ім'я виконання кроку.
 """
+import collections
 import datetime as dt
 import json
 import re
@@ -120,6 +121,11 @@ class Names:
                 self.used.add(s)
                 return s
 
+    def ban(self, bad):
+        """Почати заміни заново: ті, що з bad, більше не видаються."""
+        self.used.difference_update(self.map.values()); self.used.update(bad)
+        self.map.clear(); self.count.clear()
+
 
 def shape(v):
     return re.sub(r"[^\W\d_]", lambda m: "A" if m[0].isupper() else "a", re.sub(r"\d", "9", v))
@@ -222,28 +228,38 @@ class Anonymizer:
     def __init__(self, proto):
         self.p, self.names, self.warnings = proto, Names(), {}
         self.secrets, self.plain = set(), set()     # plain - дати й час: порівнюються як є, без нормалізації
+        self.kinds = {}                             # справжнє значення -> його рід: повідомлення про витік значень не називає
         self.sealed, self.known = 0, set()          # known - числа, які й так випливають з еталона
         self.shift, self.real_times, self.new_times, self.now = dt.timedelta(0), set(), set(), None
 
     # -- вхід --
     def run(self, events):
-        """Сирі події -> очищені. Двічі: спершу зібрати всі заміни, потім записати."""
+        """Сирі події -> очищені. Двічі: спершу зібрати всі заміни, потім записати.
+
+        Заміна, у якій check побачив би справжнє значення того самого прогону, - випадковий збіг: власного змісту вона не
+        має (лише вигляд і лічильник). Така відкидається, і прохід повторюється. Кількість спроб обмежена: далі вирішує check."""
         events = [self._decode(e) for e in events if e["ev"] in ("connect", "close", "tx", "rx")]
         if not any(e["ev"] == "rx" for e in events): raise BadInput("у записі немає жодної відповіді термінала")
         for e in events: self._prime(e.get("json"))
         for e in events: self._merchants(e.get("json"))
         first = events[0]["wall"].replace(second=0, microsecond=0)     # цілі хвилини: на чеку час без секунд
-        for hour in range(24):
-            self.shift, self.real_times, self.new_times = BASE + dt.timedelta(hours=hour) - first, set(), set()
-            for e in events: self._event(e)
-            if not self.real_times & self.new_times: break
-        self.warnings.clear()
-        steps = {}
-        for e in events:
-            names = steps.setdefault(e["case"], {})
-            n = names.setdefault(e["run"], len(names) + 1)
-            e["step"] = e["case"] if n == 1 else "%s#%d" % (e["case"], n)
-        return squash([self._event(e) for e in events], self.p)
+        for _ in range(100):
+            for hour in range(24):
+                self.shift, self.real_times, self.new_times = BASE + dt.timedelta(hours=hour) - first, set(), set()
+                for e in events: self._event(e)
+                if not self.real_times & self.new_times: break
+            self.warnings.clear()
+            steps = {}
+            for e in events:
+                names = steps.setdefault(e["case"], {})
+                n = names.setdefault(e["run"], len(names) + 1)
+                e["step"] = e["case"] if n == 1 else "%s#%d" % (e["case"], n)
+            out = [self._event(e) for e in events]
+            wanted = list(self._wanted())
+            clash = {r for r in self.names.map.values() if any(self._hit(s, r, norm(r)) for s in wanted)}
+            if not clash: break
+            self.names.ban(clash)
+        return squash(out, self.p)
 
     def _decode(self, e):
         e = dict(e)
@@ -335,7 +351,7 @@ class Anonymizer:
                 known = k in self.p.keys or (re.fullmatch(r"\d{1,2}", k) and "#" in self.p.keys)
                 if not known and (parent not in self.p.containers or self.sealed or not KEY_RX.fullmatch(k)
                                   or (norm(k) in self.secrets and norm(k) not in self.p.exempt)):
-                    self._secret(k); self._warn("назва поля", parent); k = "~key%d" % i
+                    self._secret(k, "назва поля"); self._warn("назва поля", parent); k = "~key%d" % i
                     r[k] = self.value(UNKNOWN, v, k)
                 else: r[k] = self.value(UNKNOWN if self.sealed else self.p.rule(parent, k), v, k)
             if self.p.derived and not self.sealed: self._derived(o, r)
@@ -404,14 +420,20 @@ class Anonymizer:
         key = key if key in self.p.keys or KEY_RX.fullmatch(key or "") else "?"
         self.warnings[(what, key)] = self.warnings.get((what, key), 0) + 1
 
-    def _secret(self, s):
-        self.secrets.update(n for n in map(norm, [s] + words(s)) if n)
+    def _note(self, found, kind, *values):
+        """Значення на перевірку витоку: found - self.secrets або self.plain."""
+        for v in values:
+            if v: found.add(v); self.kinds.setdefault(v, kind)
+
+    def _secret(self, s, kind="значення"):
+        self._note(self.secrets, kind, norm(s))
+        for w in words(s): self._note(self.secrets, "число" if w.isdigit() else "слово", norm(w))
 
     def _link(self, v):
         s = self.names.get(v)
         if s != v:
-            self.secrets.add(norm(v))
-            if re.search(r"[*xX•]{3,}", v): self.secrets.update(re.findall(r"\d{4,}", v))      # відкриті цифри маски картки
+            self._note(self.secrets, "номер", norm(v))
+            if re.search(r"[*xX•]{3,}", v): self._note(self.secrets, "цифри картки", *re.findall(r"\d{4,}", v))      # відкриті цифри маски картки
         return s
 
     def _groups(self, v, m):
@@ -432,12 +454,12 @@ class Anonymizer:
             if kind == "date":
                 f = "%d.%m.%Y" if "." in v else "%d/%m/%Y"
                 d = dt.datetime.strptime(v, f)
-                self.plain.update((v, d.strftime("%Y%m%d"), d.strftime("%Y-%m-%d")))
+                self._note(self.plain, "дата", v, d.strftime("%Y%m%d"), d.strftime("%Y-%m-%d"))
                 return (dt.datetime.combine(d, self.now.time()) + self.shift).strftime(f)
             t = dt.datetime.strptime(v, "%H:%M:%S")
         except ValueError: return None
         s = (t + self.shift).strftime("%H:%M:%S")
-        self.real_times.add(v); self.new_times.add(s); self.plain.add(v)
+        self.real_times.add(v); self.new_times.add(s); self._note(self.plain, "час", v)
         return s
 
     def _receipt(self, v):
@@ -454,7 +476,8 @@ class Anonymizer:
             found = rx.findall(part)
             labels += found
             rest = rx.sub(" ", part)
-            for w in words(re.sub(r"(?<=\w)-\s*(?=\w)", "", rest)): self.secrets.add(norm(w))      # слово, перенесене дефісом
+            for w in words(re.sub(r"(?<=\w)-\s*(?=\w)", "", rest)):      # слово, перенесене дефісом
+                self._note(self.secrets, "число з чека" if w.isdigit() else "слово з чека", norm(w))
             if part.strip() and not found: other += 1
         r = {MARK: "receipt", "form": form, "len": len(v), "labels": labels, "other": other}
         if form == "json" and self.p.receipt_items: r["text"] = dump([self._receipt_item(i) for i in items if isinstance(i, dict)])
@@ -478,7 +501,7 @@ class Anonymizer:
             m = re.search(r"(\d\d/\d\d/\d{4}) (\d\d:\d\d)", rest)
             if m:
                 moved = dt.datetime.strptime(m[0], "%d/%m/%Y %H:%M") + self.shift
-                self.plain.add(m[1])
+                self._note(self.plain, "дата", m[1])
                 at = rest[:m.start()].count("\0"); slots.insert(at, moved.strftime("%d/%m/%Y %H:%M")); rest = rest[:m.start()] + "\0" + rest[m.end():]
             bare = re.sub("|".join([re.escape(x) for x in sorted(self.p.labels, key=len, reverse=True)] + [safe, "\0"]), "", rest)
             if re.search(r"\w", bare): out[f] = "ТЕКСТ"; self._warn("рядок чека", "receipt"); continue
@@ -487,6 +510,19 @@ class Anonymizer:
         return out
 
     # -- вихід --
+    def _wanted(self):
+        """Справжні значення, які має сенс шукати в результаті."""
+        for s in self.secrets | self.plain:
+            if s in self.p.exempt or s in self.known or len(s) < 4 or len(set(s)) == 1: continue
+            if s.isdigit() and int(s) < 10: continue         # 0001 нічого не розкриває, а перша заміна має саме такий кінець
+            yield s
+
+    def _hit(self, s, raw, flat, walls=""):
+        """Чи трапилось значення: raw - рядки як є, flat - нормалізовані, walls - часи запису."""
+        if s in self.plain: return s in raw or (":" not in s and s in walls)
+        if s.isdigit() and len(s) < 6: return bool(re.search(r"(?<![^\W_])%s(?![^\W_])" % s, raw))
+        return s in flat
+
     def check(self, lines, tokens=()):
         """Жодне справжнє значення з замінених полів не трапляється в результаті ніде. Повертає кількість перевірених."""
         out, walls = [], []
@@ -496,19 +532,17 @@ class Anonymizer:
             if "hex" in e: out.append(bytes.fromhex(e.pop("hex")).decode("utf-8", "replace"))      # у кадрі шукаємо текст, не цифри hex
             _strings(e.pop("json", None), out)
             _strings(e, out, ints=False)                    # довжини, порт і час від старту збираємо самі
-        raw, flat = "\n".join(out), "\n".join(map(norm, out))
-        bad, seen = 0, 0
-        for s in self.secrets | self.plain:
-            if s in self.p.exempt or s in self.known or len(s) < 4 or len(set(s)) == 1: continue
-            if s.isdigit() and int(s) < 10: continue         # 0001 нічого не розкриває, а перша заміна має саме такий кінець
+        raw, flat, walls = "\n".join(out), "\n".join(map(norm, out)), "\n".join(walls)
+        bad, seen = collections.Counter(), 0
+        for s in self._wanted():
             seen += 1
-            if s in self.plain: hit = s in raw or (":" not in s and s in "\n".join(walls))
-            elif s.isdigit() and len(s) < 6: hit = re.search(r"(?<![^\W_])%s(?![^\W_])" % s, raw)
-            else: hit = s in flat
-            bad += bool(hit)
-        bad += len(find_tokens(tokens, raw)) + sum(1 for t in tokens if norm(t) in flat and
-                                                        (len(norm(t)) >= 6 or re.search(r"(?<![^\W_])%s(?![^\W_])" % re.escape(t), raw, re.I)))
-        if bad: raise Leak("справжніх значень у результаті: %d" % bad)
+            if self._hit(s, raw, flat, walls): bad[self.kinds.get(s, "значення")] += 1
+        listed = len(find_tokens(tokens, raw)) + sum(1 for t in tokens if norm(t) in flat and
+                                                     (len(norm(t)) >= 6 or re.search(r"(?<![^\W_])%s(?![^\W_])" % re.escape(t), raw, re.I)))
+        if listed: bad["з переліку --tokens"] = listed
+        if bad:
+            kinds = ", ".join("%s - %d" % x for x in sorted(bad.items()))
+            raise Leak("справжніх значень у результаті: %d (%s)" % (sum(bad.values()), kinds))
         return seen + len(tokens)
 
 
