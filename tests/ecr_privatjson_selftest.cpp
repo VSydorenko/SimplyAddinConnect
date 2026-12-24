@@ -1,5 +1,6 @@
 // ecr_privatjson_selftest — харнес пілотного драйвера ECRPrivatJSON (кодек/класифікатор/
 // емулятор/e2e) без 1С і без UAPKI. Свій хенд-ролед раннер (як wire_selftest). pch тут НЕ підключаємо.
+#include "support/CrashDump.h"
 #include "../src/platform/ResultEnvelope.h"
 #include "../src/drivers/ecr_privatjson/EcrJsonCodec.h"
 #include "../src/drivers/ecr_privatjson/EcrPrivatJsonClassifier.h"
@@ -3236,7 +3237,10 @@ static void RunMoney() {
 }
 
 int main(int argc, char** argv) {
+    crash_dump::Install();
     const std::string only = argc > 1 ? argv[1] : "";
+    if (only == "--dump-test")                              // навмисне падіння; "stack" - переповненням стека
+        return crash_dump::CrashOnPurpose(argc > 2 && std::string(argv[2]) == "stack");
     if (only == "--transcript" || only == "--money") {      // лише постійний транскрипт або лише Н1-Н6 і Н10
         if (only == "--money") RunMoney(); else RunWireTranscript();
         std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed);

@@ -105,8 +105,8 @@ target_include_directories(ecr_privatjson_selftest PRIVATE
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(ecr_privatjson_selftest PRIVATE _WINDOWS UNICODE _UNICODE)
-# ws2_32 — Winsock: TransportTCP із transport_component і TCP-емулятор термінала.
-target_link_libraries(ecr_privatjson_selftest PRIVATE spdlog::spdlog ws2_32)
+# ws2_32 — Winsock: TransportTCP із transport_component і TCP-емулятор термінала; dbghelp — дамп падіння (support/CrashDump.h).
+target_link_libraries(ecr_privatjson_selftest PRIVATE spdlog::spdlog ws2_32 dbghelp)
 if(MSVC)
     target_compile_options(ecr_privatjson_selftest PRIVATE /utf-8)
 endif()
