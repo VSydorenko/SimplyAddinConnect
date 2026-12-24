@@ -973,6 +973,60 @@ static void TestServiceQuarantineExpiresWithoutDuplicate() {
     session.Stop();
 }
 
+// Класифікатор-подвійник протоколу, де відмова не називає метод: клас виводить із зайнятих доріжок, а не зі
+// сценарію, і пам'ятає, чи бачив відмову саме при «primary є, service порожній».
+class UnnamedRejectClassifier : public IFrameClassifier {
+public:
+    explicit UnnamedRejectClassifier(std::atomic<int>& primaryOnlyRejects) : primaryOnlyRejects_(primaryOnlyRejects) {}
+    Classification Classify(const PendingView& pv, const std::vector<uint8_t>& frame) override {
+        if (frame == B("notImplemented")) {
+            if (pv.primary && pv.service) return { FrameClass::RejectBoth, RejectReason::Unsupported };
+            if (pv.service)               return { FrameClass::RejectService, RejectReason::Unsupported };
+            if (!pv.primary)              return { FrameClass::Unsolicited, RejectReason::Unsupported };
+            primaryOnlyRejects_.fetch_add(1);
+            return { FrameClass::RejectPrimary, RejectReason::Unsupported };
+        }
+        return { pv.primary ? FrameClass::PrimaryResponse : FrameClass::Unsolicited, RejectReason::Busy };
+    }
+private:
+    std::atomic<int>& primaryOnlyRejects_;
+};
+
+// Гроші (#122): опитування стану не дістало відповіді, оплата вже на дроті, доріжка service порожня -
+// і приходить запізніла відмова на те опитування. У вікні карантину вона оплати не завершує; після вікна
+// та сама відмова завершує primary одразу, як і раніше.
+static void TestLateServiceRejectDoesNotFinishPrimary(bool insideWindow) {
+    const std::string tag = insideWindow ? "LateReject[вікно]: " : "LateReject[після вікна]: ";
+    SessionConfig cfg;
+    cfg.autoReconnect    = false;
+    cfg.serviceTimeoutMs = insideWindow ? 10000 : 30;   // вікно карантину рахується від конфіга, не від виклику
+    std::atomic<int> primaryOnlyRejects{ 0 };
+    auto transport = std::make_unique<LoopbackTransport>();
+    LoopbackTransport* tp = transport.get();
+    DeviceSession session(std::move(transport), std::make_unique<NullTerminatedFramer>(),
+                          std::make_unique<UnnamedRejectClassifier>(primaryOnlyRejects), cfg);
+    CHECK(session.Start(), (tag + "Start connects").c_str());
+
+    CHECK(session.RequestService(B("poll"), 50).status == RequestStatus::Timeout, (tag + "опитування не дістало відповіді").c_str());
+    CHECK(tp->WaitForSend(), (tag + "опитування було на дроті").c_str());
+    if (!insideWindow) std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    RequestResult r{};
+    std::thread th([&] { r = session.RequestPrimary(B("Purchase"), 5000); });
+    CHECK(tp->WaitForSend(), (tag + "оплата на дроті").c_str());
+    tp->InjectRecv(NT("notImplemented"));
+    tp->InjectRecv(NT("approved"));
+    th.join();
+
+    CHECK(primaryOnlyRejects.load() == 1, (tag + "відмова прийшла, коли зайнята лише primary").c_str());
+    if (insideWindow)
+        CHECK(r.status == RequestStatus::Response && r.frame == B("approved"),
+              (tag + "оплату завершила її власна відповідь, а не чужа відмова").c_str());
+    else
+        CHECK(r.status == RequestStatus::Unsupported, (tag + "відмова завершує primary одразу").c_str());
+    session.Stop();
+}
+
 // Обрив під час in-flight запиту → pending {Disconnected} + автоматичний реконект.
 static void TestDisconnectDuringPending() {
     SessionConfig cfg;
@@ -1722,6 +1776,8 @@ int main(){ std::printf("=== wire_selftest ===\n"); TestNullTerminatedFramer();
     RunGuarded("TestStaleFrameAfterReconnect", TestStaleFrameAfterReconnect);
     RunGuarded("TestServiceTimeoutQuarantine", TestServiceTimeoutQuarantine);
     RunGuarded("TestServiceQuarantineExpiresWithoutDuplicate", TestServiceQuarantineExpiresWithoutDuplicate);
+    RunGuarded("TestLateServiceReject[вікно]", [] { TestLateServiceRejectDoesNotFinishPrimary(true); });
+    RunGuarded("TestLateServiceReject[після вікна]", [] { TestLateServiceRejectDoesNotFinishPrimary(false); });
     RunGuarded("TestDisconnectDuringPending", TestDisconnectDuringPending);
     RunGuarded("TestInitialOpenFailure", TestInitialOpenFailure);
     RunGuarded("TestReconnectMaxTries", TestReconnectMaxTries);
