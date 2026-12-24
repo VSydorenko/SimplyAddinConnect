@@ -441,7 +441,7 @@ exit-код 0.
 ## 11. Збірка (CMake, коротко)
 
 - `driver_label_printer_component` (OBJECT): `LabelModel`/`LabelUnits`/`GfEncoder`/`BarcodeZpl`/
-  `LabelRaster`/`LabelZplGenerator`/`LabelPrinterDriver`/`LabelXml`; deps `base_component spdlog
+  `LabelRaster`/`LabelZplGenerator`/`LabelPrinterDriver`/`LabelXml`; deps `base_component
   nlohmann_json`.
 - `bpo_facade_component` (OBJECT): `BpoFacadeBase` — спільна контрактна половина БПО-фасадів.
   Виділена **окремою** ціллю свідомо: `label_printer_selftest` лінкує саме її й не має тягнути

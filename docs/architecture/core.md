@@ -6,7 +6,7 @@
 `AddInNative`, а весь прикладний код логує та конвертує рядки через `ServiceTools`.
 
 Ядро — власна реалізація з замороженим публічним контрактом ([ADR-0002](../adr/0002-own-addinnative-core.md)),
-логування лишається на `spdlog` ([ADR-0014](../adr/0014-logging-on-spdlog.md)).
+логування пише у власний журнал компоненти ([ADR-0026](../adr/0026-logging-without-spdlog.md)).
 
 Усі шляхи наведено відносно кореня репозиторію. Наведені імена
 файлів, функцій і полів звірені з кодом.
@@ -623,8 +623,8 @@ Init → setMemManager → GetInfo → робота → Done
 
 ### 5.1. Логування: `REPORT_*` і `NEUTRAL_REPORT_*`
 
-Логування побудовано поверх `spdlog`; **прямий доступ до `spdlog` у компонентах
-заборонено** (див. [AGENTS.md](../../AGENTS.md) «Конвенції коду»).
+**Логування — лише макросами** (див. [AGENTS.md](../../AGENTS.md) «Конвенції коду»): вихід повідомлень один, там же
+діятиме приховування даних ([ADR-0026](../adr/0026-logging-without-spdlog.md)).
 
 Макроси для методів компоненти (використовують `this` і `__func__`,
 `src/helpers/ServiceTools.h`):
@@ -824,13 +824,10 @@ bool PostExternalEvent(const std::u16string& message, const std::u16string& data
   а не адресу, приведену до `long`: приведення 64-бітного вказівника до
   `long` усікає його (UB на x64). При `*pInterface != nullptr` — одразу `0`
   (відмова створювати поверх наявного).
-- **Fallback-sink логера.** До першого `EnableLogging` `GetLogger`
-  (`ServiceTools_Log.cpp`) повертає не «порожній» `spdlog::default_logger`, а
-  `GetFallbackLogger()` — `msvc_sink_mt(false)` (OutputDebugString), рівень
-  `warn`: рання діагностика старту DLL не губиться. Аргумент `false` вимикає
-  перевірку `IsDebuggerPresent`: DebugView читає буфер DBWIN, але відладчиком не
-  є, тож із дефолтним `check_debugger_present=true` він не бачив би ЖОДНОГО рядка,
-  а діагностику без Visual Studio зібрати було б неможливо.
+- **Діагностика без відкритого журналу.** Поки журнал не відкрито, `Warn` і `Error`
+  ідуть в `OutputDebugStringW` (`Report` у `ServiceTools_Log.cpp`): рання діагностика
+  старту DLL не губиться, а DebugView бачить її без відладчика. Формат і ввімкнення
+  журналу — [journal.md](journal.md).
 
 ### 6.7. Захист індексів методів/властивостей
 

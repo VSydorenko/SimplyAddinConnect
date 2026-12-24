@@ -17,7 +17,7 @@ spdlog у компонентах і драйверах заборонено: л�
 ## Why
 - `src/helpers/ServiceTools_Log.cpp` — єдине місце в `src/`, що звертається до spdlog; конвенція записана в `AGENTS.md`
   («Конвенції коду») і `docs/architecture/core.md` §5.1.
-- Сабмодуль `extern/spdlog` стоїть на релізному тегу v1.17.0; ліцензію вказано в `THIRD-PARTY-NOTICES.md`, який входить
+- Сабмодуль spdlog стоїть на релізному тегу v1.17.0; ліцензію вказано в `THIRD-PARTY-NOTICES.md`, який входить
   у ZIP поставки.
 - Wire-трейс — це `DeviceSession::SetWireTraceHandler` (`src/transport/DeviceSession.h`), а не окремий логер.
 
