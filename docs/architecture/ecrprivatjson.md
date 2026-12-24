@@ -883,8 +883,8 @@ if (!IsReady()) { EnsureRecoveryRunning(); return Fail("RECONNECTING", …); } /
 - **Межа 1С:** виняток C++ межу 1С не перетинає. Виняток усередині команди ловить клас і віддає конверт
   `EXCEPTION` (§6.5) з рядком у журналі; виняток поза нею ловить метод фасаду. Синхронна команда в обох випадках
   повідомляє 1С: `runSync` на конверт `EXCEPTION` кличе `REPORT_ERROR` (лог + `AddError`).
-- `EnableLogging`/`ИспользоватьЛогирование` — успадкований (реєструвати не треба); у деструкторі —
-  `driver_.Disconnect()` + `ServiceTools::DisableComponentLogging(this)`.
+- `EnableLogging`/`ИспользоватьЛогирование` — успадкований (реєструвати не треба). У деструкторі —
+  `driver_.Disconnect()`; з журналу компоненти об'єкт прибирає деструктор `AddInNative` ([journal.md](journal.md)).
 
 ### 7.1. Опційні події — `ВключитьСобытия`
 
