@@ -200,8 +200,7 @@ static void TestPrivatRepeatAtGate(GetClassObjectPtr create, DestroyObjectPtr de
     check(!PayAs(d, "held") && d.Error() == 17 && t.purchases == 1, "третя команда з тим самим номером на дріт не йде");
 }
 
-/// Істина лише з approved (інваріант 2); повтор після 22 (інваріант 3); питання про іншу операцію гейта не відкриває
-/// (інваріант 10).
+/// Істина лише з approved (інваріант 2); повтор після 22 (інваріант 3); незабрані факти обірваної оплати тримають гейт.
 static void TestPrivatOneEntry(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-entry: " + what).c_str()); };
     PrivatTerminal t;
@@ -232,7 +231,7 @@ static void TestPrivatOneEntry(GetClassObjectPtr create, DestroyObjectPtr destro
           "оплата обірвалась -> 17, фонове з'ясування дістало чек");
     const int wire = t.purchases;
     check(Str(Summary(d, "sync"), "status") == "unknown_request" && !PayAs(d, "blocked") && d.Error() == 17 && t.purchases == wire,
-          "підсумок іншої операції фактів касі не віддав: наступна оплата -> 17");
+          "факти не забрано - наступна оплата -> 17; номер, витіснений з пам'яті фасаду, -> unknown_request");
     check(WaitFor(20000, [&] { s = Summary(d, "blocked"); return Str(s.value("previous", json()), "verdict") != "pending"; }),
           "долю обірваної з'ясовано");
     const json previous = s.value("previous", json());

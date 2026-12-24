@@ -2946,7 +2946,7 @@ static void TestWireBusyLimit() {
     CHECK(t.Connect(), "Wire[busy]: Connect");
     t.Returned("Purchase", t.drv.Execute("Purchase",
         nlohmann::json{{"amount","100.51"},{"discount",""},{"merchantId","0"},{"facepay","false"}}, 1800));
-    CHECK(WaitSettled(t.drv, t.st.pings, 2), "Wire[busy]: долю з'ясовано");
+    CHECK(WaitSettled(t.drv, t.st.pings, 2), "Wire[busy]: зв'язок відновлено, джоб з'ясування вийшов");
     t.Returned("Inquire", Inquired(t.drv));
     t.Finish("busy", wire::kBusyLimit);
 }
@@ -2973,16 +2973,30 @@ static void TestNumericStatusCode() {
         if (mt == "identify")
             return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
         st.statusPolls.fetch_add(1);
-        return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":6},"error":false})";
+        return std::string(R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":)")
+             + std::to_string(st.statusCode.load()) + R"(},"error":false})";
     });
-    emu.OnRequest("Purchase", [&st](const nlohmann::json&) {
+    std::atomic<bool> drop{ false };
+    emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string {
+        if (drop.load()) { emu.DropConnection(); return ""; }
         WaitFor([&]{ return st.statusPolls.load() >= 2; });   // перше опитування вже розібрано
         return kApproved;
     });
+    st.statusCode.store(6);
     EcrPrivatJsonDriver drv;
     const bool connected = emu.Start() && drv.Connect(EmuConn(emu));
     const bool paid = drv.Purchase("100.51").ok;
     CHECK(connected && paid && st.statusPolls.load() >= 2, "NumericStatus: LastStatMsgCode числом - оплата проходить");
+
+    // Число справді розібрано: 0 - термінал у спокої, і лише тоді з'ясування питає чек.
+    drop.store(true);
+    st.statusCode.store(0);
+    CHECK(OutcomeObj(drv.Purchase("100.51")).value("state", std::string{}) == "pending", "NumericStatus: обрив -> 17, доля «очікує»");
+    CHECK(WaitFor([&]{ return st.receipts.load() == 1; }) && WaitFor([&]{ return drv.RecoveryJobStateForTest() == JobState::Done; }),
+          "NumericStatus: числовий 0 - спокій, чек запитано");
+    const auto oc = OutcomeOf(drv);   // одне читання без чекання: воно саме запустило б з'ясування
+    CHECK(oc.value("state", std::string{}) == "resolved" && oc.value("terminalIdle", false),
+          "NumericStatus: долю з'ясовано за чеком, terminalIdle");
     drv.Disconnect();
     emu.Stop();
 }
