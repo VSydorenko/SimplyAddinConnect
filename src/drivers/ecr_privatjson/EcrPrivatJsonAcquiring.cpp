@@ -85,6 +85,7 @@ ResultEnvelope EcrPrivatJsonAcquiring::Open(const std::map<std::string, std::str
 
 void EcrPrivatJsonAcquiring::Close()            { drv_.Disconnect(); }
 bool EcrPrivatJsonAcquiring::IsConnected() const { return drv_.IsConnected(); }
+bool EcrPrivatJsonAcquiring::HasSomethingToClose() const { return drv_.HasSession(); }
 std::string EcrPrivatJsonAcquiring::Vendor() const { return drv_.Vendor(); }
 std::string EcrPrivatJsonAcquiring::Model() const  { return drv_.Model(); }
 

@@ -65,9 +65,10 @@ public:
     virtual ResultEnvelope Open(const std::map<std::string, std::string>& params) = 0;
     virtual void Close() = 0;
     virtual bool IsConnected() const = 0;
-    /// Чи є що закривати на Отключить. Драйвер, у якого канал буває закритий посеред операції
-    /// (з'єднання на запит), перевизначає; інакше Отключить не зупинив би його перепідключення.
-    virtual bool HasSomethingToClose() const { return IsConnected(); }
+    /// Чи драйвер ще тримає ціль: канал відкритий або буде перевідкритий. Після невдалого Open фасад так вирішує, чи
+    /// ТестУстройства перевіряє живе з'єднання. Без типової реалізації: IsConnected() у паузі перепідключення каже «ні»,
+    /// і перевірка відкрила б друге з'єднання до монопольного термінала. Close від цього не залежить.
+    virtual bool HasSomethingToClose() const = 0;
 
     // ---- ідентичність і опис ----
     virtual std::string Vendor() const = 0;

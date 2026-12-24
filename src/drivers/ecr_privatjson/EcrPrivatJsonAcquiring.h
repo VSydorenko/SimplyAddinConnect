@@ -11,6 +11,7 @@ public:
     ResultEnvelope Open(const std::map<std::string, std::string>& params) override;
     void Close() override;
     bool IsConnected() const override;
+    bool HasSomethingToClose() const override;
 
     std::string Vendor() const override;
     std::string Model() const override;

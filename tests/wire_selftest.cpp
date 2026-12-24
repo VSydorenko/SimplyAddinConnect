@@ -1657,6 +1657,32 @@ static void TestTcpStateUpGate() {
     CHECK(downs.load() == 0, "TcpStateUpGate: state(false) не зʼявився і після деструкції");
 }
 
+// Stop не чекає спроби з'єднання, що вже триває: термінал вимкнено, а Отключить тримав би потік 1С (#138).
+// Порт без слухача: Windows повторює SYN, і Open триває близько 2 с.
+static void TestTcpStopCancelsConnect() {
+    using Clock = std::chrono::steady_clock;
+    const auto since = [](Clock::time_point t) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count();
+    };
+    SessionConfig config;
+    config.reconnectDelayMs = 1;
+    DeviceSession session(std::make_unique<TransportTCP>("127.0.0.1", ProbeFreePort()), std::make_unique<NullTerminatedFramer>(),
+                          std::make_unique<EchoClassifier>(), config);
+    auto t = Clock::now();
+    CHECK(!session.Start(), "TcpStopCancelsConnect: слухача немає");
+    const auto open = since(t);
+    if (open < 1000) {
+        std::printf("[SKIP] TcpStopCancelsConnect: спроба з'єднання тривала лише %lld мс\n", static_cast<long long>(open));
+        return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));   // супервізор уже в новій спробі
+    t = Clock::now();
+    session.Stop();
+    const auto stop = since(t);
+    std::printf("  спроба %lld мс, Stop %lld мс\n", static_cast<long long>(open), static_cast<long long>(stop));
+    CHECK(stop < 500, "TcpStopCancelsConnect: Stop перериває спробу");
+}
+
 // Keepalive увімкнено завжди: без нього тихий обрив у простої не виявляється ніколи
 // (recv висить, FIN/RST не буде). Перевіряємо сам факт увімкнення - виявлення мертвої
 // лінії за ~20 с перевіряється лише на залізі (ecrprivatjson.md §9.2).
@@ -1713,6 +1739,7 @@ int main(){ std::printf("=== wire_selftest ===\n"); TestNullTerminatedFramer();
     RunGuarded("TestTcpCleanCloseNoPhantomError", TestTcpCleanCloseNoPhantomError);
     RunGuarded("TestTcpStateUpGate", TestTcpStateUpGate);
     RunGuarded("TestTcpKeepAliveEnabled", TestTcpKeepAliveEnabled);
+    RunGuarded("TestTcpStopCancelsConnect", TestTcpStopCancelsConnect);
     RunGuarded("TestComSendAllOrError", TestComSendAllOrError);
     RunGuarded("TestComCloseCleansHandle", TestComCloseCleansHandle);
     RunGuarded("TestComStateUpGate", TestComStateUpGate);
