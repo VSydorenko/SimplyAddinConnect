@@ -15,6 +15,13 @@ enum class AcquiringVerdict {
     Pending     ///< ще з'ясовується
 };
 
+/// Автоскасування оплати, проведеної на іншу суму (§5.2.4). Веде його лише фасад, драйвер про нього не знає.
+enum class AcquiringReversal {
+    None,
+    Pending,   ///< долю скасування ще з'ясовують: покоління запису належить скасуванню, а не оплаті
+    Done       ///< проведено й скасовано: вердикт rejected, а повторювати ідентифікатор однаково не можна
+};
+
 /// Стан за замовчуванням - review, вирішує оператор: забути заповнити безпечно.
 struct AcquiringJudgement {
     AcquiringVerdict verdict = AcquiringVerdict::Review;
@@ -41,6 +48,7 @@ struct AcquiringJudgement {
     /// автоскасування немає.
     bool otherAmountConfirmed = false;
     bool amountUnparsed = false;         ///< термінал назвав суму, але її не розібрано
+    AcquiringReversal reversal = AcquiringReversal::None;
 
     /// Реквізити посилання на оплату; усі порожні - посилання не видавати.
     struct Reference {

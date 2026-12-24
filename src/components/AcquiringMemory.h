@@ -21,14 +21,14 @@ struct AcquiringRecord {
 
     /// Каса повторила ідентифікатор, і клас операції відмовив: текст відмови. Підсумок далі - error.
     std::optional<std::string> repeatRefusal;
-    /// Термінал провів оплату, яку потім скасовано: вердикт rejected, а повторювати номер однаково не можна.
-    bool reversed = false;
 
     /// Операція, що зупинила цю команду на гейті.
     std::shared_ptr<AcquiringRecord> previous;
 
     /// Чи відбити нову команду з цим ідентифікатором.
-    bool ForbidsRepeat() const { return judgement.verdict != AcquiringVerdict::Rejected || reversed; }
+    bool ForbidsRepeat() const {
+        return judgement.verdict != AcquiringVerdict::Rejected || judgement.reversal == AcquiringReversal::Done;
+    }
 };
 
 /// Дві операції: остання і остання, яка при завершенні дістала pending чи review.
@@ -42,7 +42,8 @@ public:
     Ptr Open(std::string requestId, std::string operation, long long requested);
     /// Команда завершилась, вердикт у записі остаточний для неї.
     void Close(const Ptr& record);
-    /// Факти зі знімка драйвера: змінюють лише запис цього покоління, що досі pending.
+    /// Факти зі знімка драйвера: змінюють лише запис цього покоління, що досі pending. Знімок автоскасування вердикту
+    /// оплаті не передає: підтверджене скасування - це rejected оплати.
     void Observe(const AcquiringReply& reply);
     /// Операція, про яку каже відповідь гейта. Асинхронної в пам'яті немає - її запис складається зі знімка.
     Ptr HolderOf(const AcquiringReply& held) const;
@@ -53,6 +54,12 @@ private:
     Ptr last_;
     Ptr unresolved_;
 };
+
+/// «X замість Y» для тексту касиру. named - сума словами термінала, коли числа немає.
+std::string AcquiringAmountsText(const AcquiringJudgement& judgement, const std::string& named = {});
+/// Вердикт оплати, проведеної на іншу суму, за вердиктом її автоскасування (§5.2.4). Незавершене скасування тексту
+/// не міняє, завершене пише власний.
+void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal);
 
 /// Чому доля невідома - зі знімка у відповіді; порожньо - знімка немає.
 std::string AcquiringOutcomeReason(const AcquiringReply& reply);

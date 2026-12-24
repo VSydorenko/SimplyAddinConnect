@@ -69,3 +69,21 @@ std::string AcquiringDateTime(const std::string& date, const std::string& time) 
 
 std::string AcquiringRrn(std::string rrn) { return Fit(std::move(rrn), 100, "rrn"); }
 std::string AcquiringInvoiceNumber(std::string number) { return Fit(std::move(number), 10, "invoiceNumber"); }
+
+std::string AcquiringPrintable(const std::string& s) {
+    constexpr int kLimit = 32;
+    std::string out;
+    int count = 0;
+    for (std::size_t i = 0; i < s.size();) {
+        const unsigned char lead = static_cast<unsigned char>(s[i]);
+        const std::size_t length = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+        const bool control = lead < 0x20 || lead == 0x7F
+            || (lead == 0xC2 && i + 1 < s.size() && static_cast<unsigned char>(s[i + 1]) < 0xA0);
+        if (!control) {
+            if (count++ == kLimit) return out + "...";
+            out += s.substr(i, length);
+        }
+        i += length;
+    }
+    return out;
+}

@@ -135,25 +135,6 @@ struct TerminalAmount {
     std::string              raw;       ///< для журналу й касира
 };
 
-/// Рядок термінала для журналу й касира: до 32 символів UTF-8, без керівних.
-std::string Printable(const std::string& s) {
-    constexpr int kLimit = 32;
-    std::string out;
-    int count = 0;
-    for (std::size_t i = 0; i < s.size();) {
-        const unsigned char lead = static_cast<unsigned char>(s[i]);
-        const std::size_t length = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
-        const bool control = lead < 0x20 || lead == 0x7F
-            || (lead == 0xC2 && i + 1 < s.size() && static_cast<unsigned char>(s[i + 1]) < 0xA0);
-        if (!control) {
-            if (count++ == kLimit) return out + "...";
-            out += s.substr(i, length);
-        }
-        i += length;
-    }
-    return out;
-}
-
 /// Звичайний пробіл, U+00A0 і U+202F.
 std::string WithoutSpaces(std::string s) {
     for (const char* space : { " ", "\xC2\xA0", "\xE2\x80\xAF" }) {
@@ -197,7 +178,7 @@ TerminalAmount ReadAmount(const nlohmann::json& params, const std::optional<long
     const nlohmann::json& value = params["amount"];
     const std::string text = value.is_string() ? value.get<std::string>()
                                                : value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-    a.raw = Printable(text);
+    a.raw = AcquiringPrintable(text);
     const std::string compact = WithoutSpaces(text);
     if (value.is_string() && compact.empty()) return a;
 
@@ -281,7 +262,7 @@ void JudgeAnswer(AcquiringJudgement& j, const AcquiringIntent& intent, const Res
     const bool partial = answer.code == "PARTIAL_APPROVED";
     if (answer.code != "OK" && !partial) {
         j.description = "Термінал не дав однозначної відповіді на операцію"
-            + (answer.deviceCode.empty() ? std::string{} : " (код " + Printable(answer.deviceCode) + ")")
+            + (answer.deviceCode.empty() ? std::string{} : " (код " + AcquiringPrintable(answer.deviceCode) + ")")
             + OperatorAdvice(intent);
         return;
     }
@@ -298,8 +279,10 @@ void JudgeAnswer(AcquiringJudgement& j, const AcquiringIntent& intent, const Res
     }
     if (amount.is == AmountIs::Unparsed) {
         j.amountUnparsed = true;
-        j.description = "Операцію схвалено, але суму термінала не розпізнано: \"" + amount.raw + "\", " + requested
-            + "; звірте чек, не повторюйте " + CommandWord(intent);
+        const bool refund = intent.method == "Refund";
+        j.description = std::string(refund ? "Повернення" : "Оплату") + " схвалено, але суму термінала не розпізнано («"
+            + amount.raw + "»). Звірте чек" + (j.invoiceNumber.empty() ? std::string{} : " " + j.invoiceNumber)
+            + ", НЕ повторюйте " + (refund ? "повернення" : "оплату карткою");
         return;
     }
     j.verdict = AcquiringVerdict::Approved;
@@ -313,7 +296,7 @@ std::vector<std::string> Mismatches(const AcquiringIntent& intent, const nlohman
     std::vector<std::string> found;
     const std::string code = ResponseCodeText(facts);
     if (ResponseCodeNumber(code) != 0)
-        found.push_back(code.empty() ? std::string("код чека не названо") : "код чека " + Printable(code));
+        found.push_back(code.empty() ? std::string("код чека не названо") : "код чека " + AcquiringPrintable(code));
 
     if (!amount.kopecks)
         found.push_back(amount.raw.empty() ? std::string("суму чека не названо")
@@ -325,7 +308,7 @@ std::vector<std::string> Mismatches(const AcquiringIntent& intent, const nlohman
     const bool refund = intent.method == "Refund";
     if (ResponseCodeNumber(type) != (refund ? 2 : 1))
         found.push_back(type.empty() ? std::string("тип чека не названо")
-                                     : "тип чека " + Printable(type) + (refund ? " - це не повернення" : " - це не оплата"));
+                                     : "тип чека " + AcquiringPrintable(type) + (refund ? " - це не повернення" : " - це не оплата"));
 
     if (before.state != LastReceipt::State::None) {
         const LastReceipt now = ReceiptOf(facts);
@@ -366,7 +349,7 @@ void JudgeReceipt(AcquiringJudgement& j, const AcquiringEvidence& evidence, cons
     for (const char* key : { "responseCode", "amount", "txnType", "rrn", "invoiceNumber", "date", "time" })
         receipt[key] = FactText(facts, key);
     const std::string when = AcquiringDateTime(FactText(facts, "date"), FactText(facts, "time"));
-    const std::string shown = Printable(FactText(facts, "date") + " " + FactText(facts, "time"));
+    const std::string shown = AcquiringPrintable(FactText(facts, "date") + " " + FactText(facts, "time"));
     std::string time = "; час чека " + (WithoutSpaces(shown).empty() ? std::string("не названо") : shown);
     if (!when.empty() && when < LocalTime(intent.startedAt))
         time += ", це раніше за початок операції: чек може бути від попередньої оплати";

@@ -12,3 +12,6 @@ std::string AcquiringDateTime(const std::string& date, const std::string& time);
 /// Задовге значення - порожньо й WARN: обрізаний реквізит виглядав би справжнім.
 std::string AcquiringRrn(std::string rrn);
 std::string AcquiringInvoiceNumber(std::string number);
+
+/// Рядок термінала для журналу й тексту касиру: до 32 символів UTF-8, без керівних.
+std::string AcquiringPrintable(const std::string& s);

@@ -1643,7 +1643,9 @@ struct FakeAcquiringState {
     int refundCalls = 0;
     OriginalRef voidRef, refundRef;      ///< що саме дійшло до драйвера
     std::function<AcquiringReply()> command;   ///< відповідь оплати, а якщо задано - і скасування
+    std::function<AcquiringReply()> reversal;  ///< відповідь автоскасування
     int inquiries = 0;
+    bool repeated = false;               ///< ознака повтору, з якою прийшов останній ідентифікатор
 };
 
 class FakeAcquiring : public IAcquiringDriver {
@@ -1674,8 +1676,9 @@ public:
         return ResultEnvelope::Ok({ { "rrn", "R-1" } });
     }
     AcquiringReply Purchase(double) override { return s_->command(); }
+    AcquiringReply CancelByReceipt(const std::string&) override { return s_->reversal(); }
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t) override { ++s_->inquiries; return std::nullopt; }
-    void SetRequestId(const std::string&, bool) override {}
+    void SetRequestId(const std::string& id, bool repeated) override { if (!id.empty()) s_->repeated = repeated; }
 private:
     FakeAcquiringState* s_;
 };
@@ -1804,6 +1807,44 @@ static void TestPaymentEntryVerdicts() {
     CHECK(!ok && f.LastErrorCode() == 17 && st.inquiries == 0 && s.value("verdict", "") == "review"
               && s.value("cashierMayConfirm", false) && s.value("amount", 0.0) == 100.50 && s.value("rrn", "") == "555000333",
           "вхід: факти встигли в тій самій відповіді 17 -> підсумок читає їх і драйвера не питає");
+
+    // 24 зі знімком скасування: з'ясованим одразу або потім заміненим іншим (драйвер віддає nullopt).
+    const struct { const char* what; AcquiringVerdict reversal; const char* verdict; int inquiries; } settled[] = {
+        { "скасування одразу підтверджено", AcquiringVerdict::Approved, "rejected", 0 },
+        { "скасування одразу відхилено", AcquiringVerdict::Rejected, "review", 0 },
+        { "знімок скасування зник", AcquiringVerdict::Pending, "review", 1 },
+    };
+    for (const auto& row : settled) {
+        FakeAcquiringState state;
+        state.command = [] {
+            AcquiringReply reply = ResultEnvelope::Ok({ { "invoiceNumber", "91" }, { "amount", "30.00" } });
+            reply.judgement.requested = 10050;
+            reply.judgement.amount = 3000;
+            reply.judgement.rrn = "555000333";
+            reply.judgement.otherAmountConfirmed = true;
+            return reply;
+        };
+        state.reversal = [&row] {
+            AcquiringReply reply = ResultEnvelope::Fail("UNKNOWN_OUTCOME", "обрив");
+            reply.generation = 9;
+            reply.judgement.verdict = row.reversal;
+            return reply;
+        };
+        VoidProbeFacade facade(&state);
+        facade.Connect();
+        facade.SetId("id-3");
+        const bool paid = facade.RunPayment({ Command::Kind::Sale, facade.DeviceId(), 100.50 }, [](const AcquiringReply&) {});
+        const int number = facade.LastErrorCode();
+        const nlohmann::json summary = facade.Summary("id-3");
+        const bool rejected = std::string(row.verdict) == "rejected";
+        CHECK(!paid && number == 24 && state.inquiries == row.inquiries && summary.value("verdict", "") == row.verdict
+                  && !summary.value("cashierMayConfirm", true) && summary["amount"].is_null() == rejected
+                  && summary.value("rrn", "") == (rejected ? "" : "555000333"),
+              (std::string("вхід: 24, ") + row.what + " -> " + row.verdict + ": " + summary.dump()).c_str());
+        facade.SetId("id-3");
+        facade.RunPayment({ Command::Kind::Sale, facade.DeviceId(), 100.50 }, [](const AcquiringReply&) {});
+        CHECK(state.repeated, (std::string("вхід: 24, ") + row.what + ": повтор ідентифікатора позначено").c_str());
+    }
 }
 
 // Зведення сеттера з параметрами команди (ADR-0017): порожнє береться з іншого джерела, різні - відмова.

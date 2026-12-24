@@ -1069,10 +1069,19 @@ int main(int argc, char** argv) {
                 });
                 {
                     const json gen0 = outcome().value("generation", json());
+                    tVariant id; tVarInit(&id); setInStr(id, L"withdraw-cut");
+                    bpo->CallAsProc(bpo->FindMethod(L"SetRequestId"), &id, 1);
+                    if (id.vt == VTYPE_PWSTR && id.pwstrVal) free(id.pwstrVal);
                     const bool rb = pay(100.50);
                     const long code = lastErr();
                     const json j = lastErrJson();
                     const json gen1 = outcome().value("generation", json());
+                    bool sb = false; std::string summary; bool sg = false;
+                    callFunc(bpo, bpo->FindMethod(L"ИтогОперацииJSON"), { "withdraw-cut" }, sb, summary, sg);
+                    const json s = json::parse(summary, nullptr, false);
+                    CHECK(s.is_object() && s.value("verdict", std::string{}) == "review" && !s.value("cashierMayConfirm", true)
+                          && s["amount"] == 30.00 && s["rrn"] == "555000333",
+                          ("L3-bpo: часткове + обрив на Withdrawal -> review, оператор: " + summary).c_str());
                     std::printf("  generation: %s -> %s\n", gen0.dump().c_str(), gen1.dump().c_str());
                     CHECK(!rb && code == 24 && j.value("cancelCode", std::string{}) == "DISCONNECTED"
                           && !gen0.is_null() && gen1 == gen0,

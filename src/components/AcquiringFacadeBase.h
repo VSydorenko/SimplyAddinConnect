@@ -123,9 +123,13 @@ private:
     /// openFailed = true - тимчасовий драйвер не відкрився, повернуто конверт Open.
     ResultEnvelope RunOnTarget(const std::function<ResultEnvelope(IAcquiringDriver&)>& op,
                                bool& openFailed);
-    /// Автоскасування часткового схвалення синхронної оплати (docs/architecture/bpo-contract.md §4.3):
-    /// одна спроба CancelByReceipt, результат - конверт 22/23/24 з машинними полями.
-    AcquiringReply CancelPartialApproval(const AcquiringReply& partial, double amount);
+    /// Автоскасування синхронної оплати, проведеної на іншу суму (docs/architecture/bpo-contract.md §4.3):
+    /// одна спроба CancelByReceipt, результат - конверт 22/23/24 з машинними полями й вердикт ОПЛАТИ. generation
+    /// відповіді, коли він є, - знімка скасування.
+    AcquiringReply CancelPartialApproval(const AcquiringReply& payment, double amount);
+    static ResultEnvelope PartialEnvelope(const char* category, const std::string& text, const AcquiringReply& answer,
+                                          double amount, const std::string& cancelCode);
+    static std::string ActualAmount(const AcquiringReply& answer);
     bool VoidAsRefundEnabled() const { return ParamBool("VoidAsRefund", true); }
 
     mutable std::unique_ptr<IAcquiringDriver> driver_;   ///< лінива ініціалізація, див. Driver()

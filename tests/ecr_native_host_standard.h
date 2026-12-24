@@ -13,6 +13,9 @@ struct PrivatTerminal {
     std::atomic<bool> dropPurchase{ false };    ///< наступну оплату прийняти й обірвати зв'язок
     std::mutex        m;
     std::string       purchase = Answer("0000", "100.50", "555000111", "77");
+    std::string       refund = Answer("0000", "100.50", "555000222", "78", "Refund");
+    std::string       withdrawal = kWithdrawn;
+    std::string       cancelledInvoice;         ///< номер чека останнього Withdrawal
     std::string       receipt;
     TerminalEmulator  emu;                      ///< останнім: його потоки читають поля вище
 
@@ -35,9 +38,15 @@ struct PrivatTerminal {
             std::lock_guard<std::mutex> lk(m);
             return purchase;
         });
-        emu.OnRequest("Withdrawal", [this](const json&) {
+        emu.OnRequest("Refund", [this](const json&) {
+            std::lock_guard<std::mutex> lk(m);
+            return refund;
+        });
+        emu.OnRequest("Withdrawal", [this](const json& q) {
             ++withdrawals;
-            return std::string(R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"91"},"error":false})");
+            std::lock_guard<std::mutex> lk(m);
+            cancelledInvoice = q.contains("params") ? q["params"].value("invoiceNumber", std::string{}) : std::string{};
+            return withdrawal;
         });
         emu.OnRequest("GetReceiptInfo", [this](const json&) {
             std::lock_guard<std::mutex> lk(m);
@@ -45,8 +54,11 @@ struct PrivatTerminal {
         });
     }
 
-    static std::string Answer(const char* code, const char* amount, const char* rrn, const char* invoice) {
-        return json{ { "method", "Purchase" }, { "error", false },
+    static constexpr const char* kWithdrawn =
+        R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"91"},"error":false})";
+    static std::string Answer(const char* code, const char* amount, const char* rrn, const char* invoice,
+                              const char* method = "Purchase") {
+        return json{ { "method", method }, { "error", false },
                      { "params", { { "responseCode", code }, { "amount", amount }, { "rrn", rrn }, { "invoiceNumber", invoice },
                                    { "approvalCode", "A12345" }, { "pan", "444455**1234" }, { "receiptText", "СЛІП" } } } }.dump();
     }
@@ -169,7 +181,8 @@ static void TestPrivatOneEntry(GetClassObjectPtr create, DestroyObjectPtr destro
 
     t.SetPurchase(PrivatTerminal::Answer("0000", "5000", "555000444", "80"));
     std::string text;
-    check(!PayAs(d, "odd") && d.Error(&text) == 23 && text.find("не повторюйте") != std::string::npos,
+    check(!PayAs(d, "odd") && d.Error(&text) == 23
+              && text == "Оплату схвалено, але суму термінала не розпізнано («5000»). Звірте чек 80, НЕ повторюйте оплату карткою",
           "схвалено, але сума не розібрана -> Ложь, 23: " + text);
     json s = Summary(d, "odd");
     check(Str(s, "verdict") == "review" && !s.value("cashierMayConfirm", true) && s["amount"].is_null()
@@ -195,6 +208,73 @@ static void TestPrivatOneEntry(GetClassObjectPtr create, DestroyObjectPtr destro
     check(Str(s, "verdict") == "rejected" && Str(previous, "requestId") == "async" && Str(previous, "verdict") == "approved"
               && previous.value("amount", json()) == 100.50 && Str(previous, "rrn") == "555000666",
           "previous - асинхронна оплата зі знімка: " + s.dump());
+
+    // Відповідь гейта несе вердикт попередньої операції з ознакою «інша сума»: скасовувати за ним не можна.
+    t.SetPurchase(PrivatTerminal::Answer("0000", "50.00", "555000777", "93"));
+    check(d.StartPurchase(100.50) && WaitFor(20000, [&] { return d.Number(L"OperationState") == 3; }), "НачатьОплату на іншу суму завершено");
+    const int cancelled = t.withdrawals;
+    const bool passed = PayAs(d, "guarded");
+    s = Summary(d, "guarded");
+    check(!passed && d.Error() == 17 && t.withdrawals == cancelled && Str(s, "verdict") == "rejected"
+              && s["previous"].is_object() && s["previous"]["amount"] == 50.00,
+          "гейт тримає оплата на іншу суму -> 17, автоскасування немає: " + s.dump());
+}
+
+/// Сценарій 9 і скасування поверненням (§5.2.4).
+static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-amount: " + what).c_str()); };
+    PrivatTerminal t;
+    check(t.emu.Start(), "емулятор стартував");
+    const auto device = PrivatDevice(create, destroy, 3004, t.emu.Port());
+    check(device->Created() && device->Connect(), "Подключить");
+    if (!device->Created()) return;
+    BpoDevice& d = *device;
+
+    const char* const declined =
+        R"({"method":"Withdrawal","params":{"responseCode":"0005"},"error":true,"errorDescription":"Declined"})";
+    const struct {
+        const char* what; BpoDevice::Kind kind; const char* amount; const char* withdrawal;
+        long number; const char* verdict; const char* operation;
+    } rows[] = {
+        { "менша сума", BpoDevice::Pay, "60.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale" },
+        { "більша сума", BpoDevice::Pay, "200.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale" },
+        { "скасування відхилено", BpoDevice::Pay, "60.00", declined, 23, "review", "sale" },
+        { "повернення на іншу суму", BpoDevice::Refund, "200.00", declined, 23, "review", "refund" },
+        { "скасування поверненням на іншу суму", BpoDevice::Void, "60.00", declined, 23, "review", "void" },
+        { "скасування поверненням", BpoDevice::Void, "100.50", declined, 0, "approved", "void" },
+    };
+    int n = 0;
+    for (const auto& row : rows) {
+        const std::string id = "other-" + std::to_string(++n);
+        const bool sale = row.kind == BpoDevice::Pay;
+        {
+            std::lock_guard<std::mutex> lk(t.m);
+            (sale ? t.purchase : t.refund) = PrivatTerminal::Answer("0000", row.amount, "555000888", "94", sale ? "Purchase" : "Refund");
+            t.withdrawal = row.withdrawal;
+            t.cancelledInvoice.clear();
+        }
+        const int before = t.withdrawals;
+        BpoDevice::Slots slots;
+        if (!sale) slots.rrn = "555000111";
+        d.SetRequestId(id);
+        const bool ok = d.Command(row.kind, 100.50, slots);
+        std::string text, machine;
+        const long number = d.Error(&text);
+        d.Call(L"ПоследняяОшибкаJSON", {}, nullptr, &machine);
+        const json error = json::parse(machine, nullptr, false);
+        const json s = Summary(d, id);
+        check(ok == (row.number == 0) && number == row.number && Str(s, "verdict") == row.verdict
+                  && Str(s, "operation") == row.operation && !s.value("cashierMayConfirm", true)
+                  && (row.number == 22 ? Empty(s) : s["amount"] == std::stod(row.amount) && Str(s, "rrn") == "555000888"),
+              std::string(row.what) + " -> " + std::to_string(row.number) + ": " + s.dump());
+        check(t.withdrawals == before + (sale ? 1 : 0) && t.cancelledInvoice == (sale ? "94" : ""),
+              std::string(row.what) + ": Withdrawal " + (sale ? "рівно один, за чеком оплати" : "немає"));
+        if (row.number != 0)
+            check(text.find(row.amount) != std::string::npos && text.find("100.50") != std::string::npos
+                      && text.find("лише") == std::string::npos && Str(error, "approvedAmount") == row.amount
+                      && Str(error, "requestedAmount") == "100.50" && Str(error, "deviceCode") == "0000",
+                  std::string(row.what) + ": обидві суми в тексті й машинних полях: " + text);
+    }
 }
 
 /// Сценарії 6, 7, 8 однакові для обох банків і ревізій.
@@ -303,6 +383,55 @@ static void TestSsiHeldByApproved(GetClassObjectPtr create, DestroyObjectPtr des
           "її підсумок - rejected, previous - перша, approved: " + s.dump());
 }
 
+/// Сценарій 5. Автоскасування лишило долю невідомою; далі термінал його підтверджує або відхиляє. Обрив - справжня хвилина.
+static void TestSsiReversalUnknown(GetClassObjectPtr create, DestroyObjectPtr destroy, bool reversed) {
+    const auto check = [&](bool ok, const std::string& what) {
+        CHECK(ok, (std::string("L3-std-reversal, ") + (reversed ? "підтверджено: " : "відхилено: ") + what).c_str());
+    };
+    using Outcome = SsiTerminalEmulator::Outcome;
+    SsiTerminalEmulator emu;
+    check(emu.Start(), "емулятор стартував");
+    emu.SetStepMs(100, 1500);
+    emu.SetOutcome(Outcome::Partial);
+    const auto device = SsiDevice(create, destroy, 3004, emu.Port());
+    check(device->Created() && device->Connect(), "Подключить");
+    if (!device->Created()) return;
+    BpoDevice& d = *device;
+
+    std::thread cut([&] {
+        // Наслідок команди емулятор бере на її старті: оплата вже часткова, скасування дістане новий.
+        WaitFor(10000, [&] { return emu.Count("Purchase") == 1; });
+        emu.SetOutcome(reversed ? Outcome::Approve : Outcome::Decline);
+        WaitFor(20000, [&] { return emu.Count("Void") == 1 && emu.Status() == "S04"; });
+        emu.SetOnline(false);
+    });
+    const bool paid = PayAs(d, "sale", 9.00);
+    cut.join();
+    check(!paid && d.Error() == 24 && emu.Count("Void") == 1, "обрив на автоскасуванні -> 24");
+    check(!PayAs(d, "next", 9.00) && d.Error() == 17, "нова оплата -> 17");
+    json s = Summary(d, "next");
+    json previous = s.value("previous", json());
+    check(Str(s, "verdict") == "rejected" && Str(previous, "requestId") == "sale" && Str(previous, "verdict") == "pending"
+              && Str(previous, "operation") == "sale" && previous.value("requestedAmount", json()) == 9.00,
+          "previous - оплата, а не її приховане скасування; pending: " + s.dump());
+
+    emu.SetOnline(true);
+    check(WaitFor(30000, [&] { s = Summary(d, "sale"); return Str(s, "verdict") != "pending"; }), "долю скасування з'ясовано");
+    if (reversed)
+        check(Str(s, "verdict") == "rejected" && Empty(s) && s["requestedAmount"] == 9.00
+                  && Str(s, "description").find("4.50 замість 9.00") != std::string::npos,
+              "оплата - rejected, поля порожні: " + s.dump());
+    else
+        check(Str(s, "verdict") == "review" && !s.value("cashierMayConfirm", true) && s["amount"] == 4.50 && !Str(s, "rrn").empty()
+                  && Str(s, "description").find("НЕ повторюйте") != std::string::npos,
+              "оплата - review, вирішує оператор, поля оплати: " + s.dump());
+    std::string text;
+    const bool repeated = PayAs(d, "sale", 9.00);
+    const long number = d.Error(&text);
+    check(!repeated && number == 17 && text.find(kRepeatText) != std::string::npos && emu.Count("Purchase") == 1,
+          "повтор ідентифікатора оплати на дріт не йде: " + text);
+}
+
 static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     std::vector<std::thread> all;
     for (const int rev : { 3004, 4000 }) {
@@ -312,6 +441,9 @@ static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     all.emplace_back([=] { TestPrivatLostPayment(create, destroy); });
     all.emplace_back([=] { TestPrivatRepeatAtGate(create, destroy); });
     all.emplace_back([=] { TestPrivatOneEntry(create, destroy); });
+    all.emplace_back([=] { TestPrivatOtherAmount(create, destroy); });
     all.emplace_back([=] { TestSsiHeldByApproved(create, destroy); });
+    for (const bool reversed : { true, false })
+        all.emplace_back([=] { TestSsiReversalUnknown(create, destroy, reversed); });
     for (auto& thread : all) thread.join();
 }

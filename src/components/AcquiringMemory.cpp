@@ -1,5 +1,6 @@
 #include "../core/pch.h"
 #include "AcquiringMemory.h"
+#include "../platform/MoneyFormat.h"
 #include <utility>
 
 namespace {
@@ -8,6 +9,40 @@ std::string OutcomeText(const AcquiringReply& reply, const nlohmann::json::json_
     if (!reply.payload.contains(path) || !reply.payload.at(path).is_string()) return {};
     return reply.payload.at(path).get<std::string>();
 }
+
+std::string Money(long long kopecks) { return MoneyToString(static_cast<double>(kopecks) / 100.0); }
+}
+
+std::string AcquiringAmountsText(const AcquiringJudgement& judgement, const std::string& named) {
+    return (judgement.amount ? Money(*judgement.amount) : named.empty() ? std::string("не названу терміналом суму") : named)
+        + " замість " + (judgement.requested ? Money(*judgement.requested) : std::string("запитаної"));
+}
+
+void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal) {
+    if (reversal == AcquiringVerdict::Pending) {
+        payment.verdict = AcquiringVerdict::Pending;
+        payment.reversal = AcquiringReversal::Pending;
+        return;
+    }
+    const std::string what = "Банк провів оплату на " + AcquiringAmountsText(payment);
+    if (reversal == AcquiringVerdict::Approved) {
+        AcquiringJudgement settled;   // rejected полів результату не має; що саме скасовано - у diagnostic
+        settled.verdict = AcquiringVerdict::Rejected;
+        settled.reversal = AcquiringReversal::Done;
+        settled.operation = payment.operation;
+        settled.requested = payment.requested;
+        settled.diagnostic = payment.diagnostic;
+        settled.diagnostic["reversed"] = { { "amount", payment.amount ? Money(*payment.amount) : std::string() },
+                                           { "invoiceNumber", payment.invoiceNumber }, { "rrn", payment.rrn } };
+        settled.description = what + ", операцію скасовано. Оберіть інший спосіб оплати";
+        payment = std::move(settled);
+        return;
+    }
+    payment.verdict = AcquiringVerdict::Review;
+    payment.cashierMayConfirm = false;
+    payment.reversal = AcquiringReversal::None;
+    payment.description = what + ", скасування не підтверджено (чек " + payment.invoiceNumber
+        + "). Розберіть операцію вручну, НЕ повторюйте оплату карткою";
 }
 
 std::string AcquiringOutcomeReason(const AcquiringReply& reply) {
@@ -39,7 +74,10 @@ void AcquiringMemory::Close(const Ptr& record) {
 void AcquiringMemory::Observe(const AcquiringReply& reply) {
     const Ptr record = FindGeneration(reply.generation);
     if (!record || record->judgement.verdict != AcquiringVerdict::Pending) return;
-    record->judgement = reply.judgement;
+    if (record->judgement.reversal == AcquiringReversal::Pending)
+        AcquiringSettleReversal(record->judgement, reply.judgement.verdict);
+    else
+        record->judgement = reply.judgement;
 }
 
 AcquiringMemory::Ptr AcquiringMemory::HolderOf(const AcquiringReply& held) const {
