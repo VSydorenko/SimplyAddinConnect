@@ -532,7 +532,7 @@ def squash(events, proto):
         elif e["ev"] == "tx":
             if held: out.append(held)
             held = e
-        elif last is not None and last["json"] == e["json"]:
+        elif last is not None and all(last.get(k) == e.get(k) for k in ("json", "state", "lrcOk", "jsonOk", "extra", "skipped")):
             last["repeat"] = last.get("repeat", 1) + 1; last["tLast"] = e["t"]; held = None
         else:
             if held: out.append(held); held = None

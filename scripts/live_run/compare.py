@@ -182,9 +182,9 @@ class Step:
             known = x["answers"].get(s)
             if not known: continue                      # новий стан уже названо в порядку станів
             for e in answers:
-                if any(k["json"] == e["json"] and facts_of(k) == facts_of(e) for k in known): continue
+                twin = next((k for k in known if k["json"] == e["json"]), known[0])      # та сама відповідь, інакше перша
                 where = "%s / стан %s" % (self.where, s)
-                self._facts(where, known[0], e); self._value(where, "", "", known[0]["json"], e["json"])
+                self._facts(where, twin, e); self._value(where, "", "", twin["json"], e["json"])
 
     # -- значення --
     def _value(self, where, parent, key, a, b):

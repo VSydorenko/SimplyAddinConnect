@@ -88,7 +88,7 @@ def compare_cases(tmp):
 NAME, RRN, MASK, SERIAL = "Вигаданенко", "771234567890", "Z9Q877X1", "ABC123456789"
 
 
-def raw_run(tmp, extra=None, purchase=None, link=None, json_ok=True):
+def raw_run(tmp, extra=None, purchase=None, link=None, json_ok=True, polls=()):
     ev, t = [{"ev": "meta", "tool": "privat-test/1"}], 0
 
     def add(kind, **kw):
@@ -106,6 +106,10 @@ def raw_run(tmp, extra=None, purchase=None, link=None, json_ok=True):
     send({"method": "GetTerminalInfo", "step": 0})
     got({"method": "GetTerminalInfo", "step": 0, "params": {"version": "3.1 %s%s" % (MASK, SERIAL)}, "error": False, "errorDescription": ""})
     send({"method": "Purchase", "step": 0, "params": {"amount": "1.00"}})
+    for facts in polls:
+        send({"method": "ServiceMessage", "step": 0, "params": {"msgType": "getLastStatMsgCode"}})
+        got({"method": "ServiceMessage", "step": 0, "params": {"msgType": "getLastStatMsgCode", "LastStatMsgCode": "9"}, "error": False, "errorDescription": ""})
+        ev[-1].update(facts)
     got({"method": "Purchase", "step": 0, "params": p, "error": False, "errorDescription": ""})
     send({"method": "Refund", "step": 0, "params": {"amount": "1.00", "rrn": RRN}})
     got({"method": "Refund", "step": 0, "params": dict(p, txnType="5"), "error": False, "errorDescription": ""})
@@ -168,6 +172,11 @@ def recorder_fields(tmp):
     rc, o = tool("compare-live-run.py", N950, raw_run(tmp))
     check("запис комплекту проти еталона з журналу: службове поле - не різниця", " кадру: " not in o and "jsonOk: службове поле" in o, o)
     rc, o = tool("compare-live-run.py", N950, raw_run(tmp, json_ok=False)); check("jsonOk:false у записі - різниця завжди", rc == 1 and "jsonOk кадру" in o, o)
+    # Те саме опитування двічі, друга відповідь із пошкодженим кадром: згортання однакових не сміє її сховати.
+    d = pathlib.Path(tempfile.mkdtemp(dir=tmp)); (d / "run.jsonl").write_text(anonymize(raw_run(tmp, polls=({}, {})), tmp)[2], encoding="utf-8")
+    rc, o = tool("compare-live-run.py", d, raw_run(tmp, polls=({}, {}, {}))); check("ще одне таке саме опитування: 0", rc == 0, o)
+    for facts, want in (({"extra": 5}, "extra кадру: 0 -> 5"), ({"skipped": 3}, "skipped кадру: 0 -> 3"), ({"jsonOk": False}, "jsonOk кадру: True -> False")):
+        rc, o = tool("compare-live-run.py", d, raw_run(tmp, polls=({}, facts))); check("сирий запис, друге опитування: " + want, rc == 1 and want in o, o)
     base = [json.loads(x) for x in (SSI / "run.jsonl").read_text(encoding="utf-8").splitlines()]
     for name, change, want in (("еталон поле має, запис ні", lambda e: e.pop("jsonOk"), "jsonOk кадру: True -> None"),
                                ("зайві байти після кадру", lambda e: e.update(extra=5), "extra кадру: 0 -> 5")):
