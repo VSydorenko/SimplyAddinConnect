@@ -61,8 +61,8 @@ private:
 };
 
 /// Вердикт оплати, проведеної на іншу суму, за вердиктом її автоскасування (§5.2.4). Незавершене скасування тексту
-/// не міняє, завершене пише власний.
-void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal);
+/// не міняє, завершене пише власний. factsCode - код розв'язки скасування, якщо його завершено зі знімка.
+void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal, const std::string& factsCode = {});
 
 /// Чому доля невідома - зі знімка у відповіді; порожньо - знімка немає.
 std::string AcquiringOutcomeReason(const AcquiringReply& reply);

@@ -287,6 +287,19 @@ static void TestOriginalRef(GetClassObjectPtr getClass, DestroyObjectPtr destroy
     check(lastError() == 0 && !set("{не json") && !set(R"({"invoiceNumber":77})") && lastError() == 0,
           "непридатний JSON -> Ложь, lastError не чіпає");
     check(cmd(Refund, id, "", "R1", "") && wire().second == "R1", "непридатний JSON скидає попереднє значення");
+    // Обрізаний JSON - реквізити передавали: повернення пішло б на дріт без них. Порожній рядок лише скидає.
+    for (const char* j : { "{не json", "", " " }) {
+        set(R"({"rrn":"STALE"})");
+        const bool blank = std::string(j).find_first_not_of(' ') == std::string::npos;
+        const int was = wire().first;
+        const bool accepted = set(j);
+        const bool done = cmd(Refund, id, "", "", "");
+        check(!accepted && done == blank && lastError() == (blank ? 0 : 12)
+                  && wire().first == was + (blank ? 1 : 0) && (!blank || wire().second.empty()),
+              std::string("повернення без RRN після «") + j + (blank ? "» іде на дріт" : "» -> 12, на дроті нічого"));
+    }
+    set("{не json");
+    check(cmd(Pay, id, "", "", "") && cmd(Refund, id, "", "R1", ""), "оплату непридатний JSON не зупиняє, а значення вона спалює");
     // Асинхронне повернення: суперечність до дроту.
     set(R"({"rrn":"X"})");
     const int before = wire().first;

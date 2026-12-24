@@ -897,12 +897,15 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
     // код авторизації у команду повернення не кладе. Ложь - JSON не прийнято, попереднє значення теж
     // скинуто: краща відмова драйвера, ніж реквізити чужої операції. lastError НЕ чіпає, як і сеттер вище.
     // Непридатне посилання (ключ reference) - Истина: відмовляє команда, бо каса, що не читає відповіді сеттера, пішла б
-    // на дріт без реквізитів. З тієї ж причини Ложь через ключ не рядком пам'ятає, що посилання було.
+    // на дріт без реквізитів. З тієї ж причини Ложь пам'ятає непорожній рядок, що не є об'єктом JSON (обрізаний міг нести
+    // посилання), і посилання поруч із ключем не рядком. Порожній рядок лише скидає.
     AddFunction(u"SetOriginalRef", u"УстановитьРеквизитыИсходнойОперации",
         Ret([this](VH json) -> bool {
             pendingOriginalRef_ = SetterRef{};
             try {
-                const nlohmann::json j = nlohmann::json::parse(VariantToString(json));
+                const std::string text = VariantToString(json);
+                pendingOriginalRef_.unreadable = !AcquiringTrim(text).empty();
+                const nlohmann::json j = nlohmann::json::parse(text);
                 if (!j.is_object()) throw std::invalid_argument("очікується об'єкт JSON");
                 const auto given = j.find("reference");
                 const bool blank = given == j.end() || given->is_null()

@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 #include <nlohmann/json.hpp>
 #include "../platform/JobEngine.h"
 #include "../platform/ResultEnvelope.h"
@@ -225,8 +226,9 @@ public:
 
     /// Знімок долі або факти незабраного результату. Слот вільний і доля невідома - ще й одна спроба з'ясування.
     AcquiringReply Inquire();
-    /// Те саме, але лише про операцію покоління generation. nullopt - знімок уже не її: нічого не змінено, чужого
-    /// незабраного результату не перенесено й відданим не позначено, тож наступну команду зупинить гейт.
+    /// Те саме, але лише про операцію покоління generation; завершену через Abandon читають і тоді, коли знімок уже
+    /// замінено. nullopt - знімок уже не її: нічого не змінено, чужого незабраного результату не перенесено й відданим
+    /// не позначено, тож наступну команду зупинить гейт.
     std::optional<AcquiringReply> InquireOf(std::uint64_t generation);
 
     /// Знімок тієї самої форми, що payload.outcome, лише для читання: нічого не з'ясовує, слота не бере,
@@ -319,6 +321,8 @@ private:
     /// Чи дістала каса розв'язку snapshot_. Доки ні, гейт закритий: інакше фонове Complete
     /// зняло б його мовчки, і каса провела б другу оплату, не дізнавшись про першу.
     mutable bool            delivered_ = false;
+    /// Завершені через Abandon. Знімок замінить операція іншої цілі, а підсумок мусить і далі слати на попередній термінал.
+    std::vector<Snapshot>   abandoned_;
     JobState                asyncState_ = JobState::Idle;
     /// Його facts є, лише доки результат не прочитано й не перенесено у знімок.
     mutable Reply           asyncReply_;

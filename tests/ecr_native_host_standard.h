@@ -766,6 +766,8 @@ static void TestReferenceRefusals(BpoDevice& d, const std::string& tag, const st
         { "обрізане", json{ { "reference", own.substr(0, own.size() - 1) } }.dump(), "", "пошкоджене" },
         { "новіша версія", R"({"reference":"SA2.ssi.r=900000000001.F0C3B220"})", "", "Оновіть компоненту" },
         { "reference не рядок", R"({"reference":123})", "", "пошкоджене", false },
+        { "обрізаний JSON", json{ { "reference", own } }.dump().substr(0, 20), "", "пошкоджене", false },
+        { "JSON не об'єкт", json(own).dump(), "", "пошкоджене", false },
         { "сусідній ключ не рядок", json{ { "reference", own }, { "rrn", 555 } }.dump(), "", "пошкоджене", false },
     };
     const auto refused = [&](const std::string& what, const char* text, const std::function<bool()>& command) {
@@ -959,9 +961,11 @@ static bool PayAndLose(BpoDevice& d, SsiTerminalEmulator& emu, const std::string
 }
 
 /// Подключить до іншої адреси завершує «очікує» (§5.4 п. 3), зокрема автоскасування; інваріант 10 у цьому стику.
-static void TestSsiSwitchTerminal(GetClassObjectPtr create, DestroyObjectPtr destroy, bool reversal) {
+/// late - підсумок першої читають, коли знімок драйвера вже зайняла операція другого термінала.
+static void TestSsiSwitchTerminal(GetClassObjectPtr create, DestroyObjectPtr destroy, bool reversal, bool late) {
     const auto check = [&](bool ok, const std::string& what) {
-        CHECK(ok, ((reversal ? "L3-std-switch, автоскасування: " : "L3-std-switch, оплата: ") + what).c_str());
+        CHECK(ok, (std::string("L3-std-switch, ") + (reversal ? "автоскасування" : "оплата") + (late ? ", пізній підсумок: " : ": ")
+                   + what).c_str());
     };
     SsiTerminalEmulator first, second;
     check(first.Start() && second.Start(), "емулятори стартували");
@@ -984,15 +988,23 @@ static void TestSsiSwitchTerminal(GetClassObjectPtr create, DestroyObjectPtr des
     check(d.Connect() && PayAs(d, "second", 9.00) && second.Count("Purchase") == 1, "оплата на другому проходить з першого разу");
     // Підсумку першої ще не читали: інакше запис уже не pending, і драйвера ніхто не спитав би.
     check(d.StartPurchase(7.00) && WaitFor(20000, [&] { return d.Number(L"OperationState") == 3; }), "НачатьОплату на другому завершено");
-    const json lost = Summary(d, "first");
-    check(Str(lost, "verdict") == "review" && !lost.value("cashierMayConfirm", true) && Str(lost, "operation") == "sale"
-              && (reversal ? lost["amount"] == 4.50 && !Str(lost, "reference").empty() : Empty(lost)),
-          "підсумок першої - review, вирішує оператор: " + lost.dump());
+    json lost;
+    const auto readLost = [&] {
+        lost = Summary(d, "first");
+        check(Str(lost, "verdict") == "review" && !lost.value("cashierMayConfirm", true) && Str(lost, "operation") == "sale"
+                  && (reversal ? lost["amount"] == 4.50 && !Str(lost, "reference").empty() : Empty(lost)),
+              "підсумок першої - review, вирішує оператор: " + lost.dump());
+        check(Str(lost, "description").find("ПОПЕРЕДНЬОМУ терміналі") != std::string::npos
+                  && Str(lost.value("diagnostic", json::object()), "factsCode") == "TARGET_CHANGED",
+              "оператора послано на попередній термінал: " + Str(lost, "description"));
+    };
+    if (!late) readLost();
     const bool passed = PayAs(d, "blocked", 9.00);
     const json previous = Summary(d, "blocked").value("previous", json());
     check(!passed && d.Error() == 17 && second.Count("Purchase") == 2 && Str(previous, "verdict") == "approved"
               && previous.value("amount", json()) == 7.00,
           "незабраний результат другого далі під гейтом -> 17: " + previous.dump());
+    if (late) readLost();
 
     d.SetNumber("Port", first.Port());
     const int purchases = first.Count("Purchase");
@@ -1086,7 +1098,8 @@ static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     all.emplace_back([=] { TestPrivatReference(create, destroy); });
     all.emplace_back([=] { TestSsiReference(create, destroy); });
     all.emplace_back([=] { TestSsiDeviceIdentity(create, destroy); });
-    for (const bool reversal : { false, true }) all.emplace_back([=] { TestSsiSwitchTerminal(create, destroy, reversal); });
+    for (const bool reversal : { false, true })
+        for (const bool late : { false, true }) all.emplace_back([=] { TestSsiSwitchTerminal(create, destroy, reversal, late); });
     all.emplace_back([=] { TestSsiSameTerminal(create, destroy); });
     all.emplace_back([=] { TestContractVersion(create, destroy); });
     for (auto& thread : all) thread.join();

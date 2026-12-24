@@ -1,6 +1,7 @@
 #include "../core/pch.h"
 #include "AcquiringOperation.h"
 #include "../helpers/ServiceTools.h"
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <exception>
@@ -241,7 +242,16 @@ AcquiringReply AcquiringOperation::Inquire() {
 std::optional<AcquiringReply> AcquiringOperation::InquireOf(std::uint64_t generation) {
     // PromoteUnread тут не кличемо: він поставив би на місце названої операції чужий незабраний результат.
     const auto isOurs = [generation](const Snapshot& s) { return s.fate != Fate::None && s.generation == generation; };
-    if (!isOurs(CopySnapshot())) return std::nullopt;
+    if (!isOurs(CopySnapshot())) {
+        std::optional<Snapshot> abandoned;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            const auto it = std::find_if(abandoned_.begin(), abandoned_.end(), isOurs);
+            if (it != abandoned_.end()) abandoned = *it;
+        }
+        if (!abandoned) return std::nullopt;
+        return std::move(DescribeOutcome(*abandoned).envelope);   // віддано ще в Abandon
+    }
     ResolveIfFree();
     const Snapshot s = CopySnapshot();   // доки з'ясовували, знімок могла замінити команда з іншого потоку
     if (!isOurs(s)) return std::nullopt;
@@ -282,6 +292,10 @@ void AcquiringOperation::Close(const std::function<void()>& exclusive) {
 void AcquiringOperation::Abandon(AcquiringResolution resolution) {
     const Snapshot s = CopySnapshot();
     if (!ApplyResolution(s.generation, std::move(resolution), /*sameTarget=*/false, /*delivered=*/true)) return;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        abandoned_.push_back(snapshot_);
+    }
     NEUTRAL_REPORT_WARN(kLog, "Ціль змінено до з'ясування долі: " + s.intent.method + ", сума " + s.intent.amount
                         + ", ідентифікатор запиту " + s.intent.requestId + ", покоління " + std::to_string(s.generation));
 }
