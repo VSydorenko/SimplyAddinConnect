@@ -701,7 +701,8 @@ static void TestJudgement(const std::vector<Fixture>& fixtures) {
     unknownAnswer.code = "NEW_CODE";
     const struct { const char* name; AcquiringJudgement j; const char* text; } unclear[] = {
         { "NOT_FOUND", Judged(sale.intent, std::nullopt, SsiNotFoundResolution(true)), "не знає операції" },
-        { "TARGET_CHANGED", Judged(sale.intent, std::nullopt, SsiNotFoundResolution(false)), "інший термінал" },
+        { "TARGET_CHANGED", Judged(sale.intent, std::nullopt, SsiNotFoundResolution(false)),
+          "інший термінал, і результату операції вже не з'ясувати; перевірте операцію на ПОПЕРЕДНЬОМУ терміналі, не повторюйте оплату" },
         { "код термінала", Judged(sale.intent, std::nullopt, SsiCodeResolution("E05")), "E05" },
         { "незнайомий код після обриву", Judged(sale.intent, std::nullopt, unknownCode), "суперечливий" },
         { "незнайомий код у відповіді", Judged(sale.intent, AcquiringOutcome::Known(unknownAnswer)), "суперечливий" } };

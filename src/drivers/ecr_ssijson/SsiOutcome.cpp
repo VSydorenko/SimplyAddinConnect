@@ -345,14 +345,14 @@ std::string ReviewText(const AcquiringEvidence& evidence, const std::string& cod
             + evidence.intent.amount + " грн";
     }
     if (code == "NOT_FOUND") return "Термінал не знає операції з цим номером";
-    if (code == "TARGET_CHANGED") return "Підключено інший термінал, і операції з цим номером він не знає";
+    if (code == "TARGET_CHANGED") return "Касу перемкнено на інший термінал, і результату операції вже не з'ясувати";
     if (evidence.resolution && !facts.is_object()) return "Термінал не віддав результату операції (код " + code + ")";
     return "Термінал дав суперечливий результат операції"
         + (deviceCode.empty() ? std::string{} : " (код " + deviceCode + ")");
 }
 
-std::string AdviceFor(const std::string& method) {
-    return std::string("перевірте операцію на терміналі, не повторюйте ")
+std::string AdviceFor(const std::string& method, const char* where = "терміналі") {
+    return std::string("перевірте операцію на ") + where + ", не повторюйте "
         + (method == "Refund" ? "повернення" : method == kVoid ? "скасування" : "оплату");
 }
 } // namespace
@@ -536,7 +536,9 @@ AcquiringJudgement SsiJudgementOf(const AcquiringEvidence& evidence) {
         j.amountUnparsed = resolution->portData.value("amountNamed", true)
             && !TryKopecks(Str(resolution->facts, "amount"), kopecks);
     }
-    j.description = ReviewText(evidence, code, deviceCode, j.amountUnparsed) + "; " + AdviceFor(intent.method);
+    // Операція - на попередньому терміналі; на підключеному зараз її не знайдуть і повторять.
+    j.description = ReviewText(evidence, code, deviceCode, j.amountUnparsed) + "; "
+        + (code == "TARGET_CHANGED" ? AdviceFor(intent.method, "ПОПЕРЕДНЬОМУ терміналі") : AdviceFor(intent.method));
     return j;
 }
 
