@@ -2,6 +2,7 @@
 
 Status: accepted 2026-11-27
 Decided by: owner
+Amended: 2026-12-24, машинних полів помилки немає (ADR-0027)
 Spec: docs/architecture/bpo-contract.md §4.3; docs/integration-1c/ecr-privatjson.md §8
 
 ## Context
@@ -37,3 +38,7 @@ Spec: docs/architecture/bpo-contract.md §4.3; docs/integration-1c/ecr-privatjso
 Безпека залежить від обробки 23/24 у розширенні 1С — вона перевіряється там, не в цьому репо; змінити її без
 попередження означає зняти захист. Контракт для розширення — `docs/integration-1c/ecr-privatjson.md` §8. Додавати в
 компоненту «запобіжник» повторної оплати після 23/24 не слід без нового рішення власника.
+
+## Amendment 2026-12-24 (#130)
+`ПоследняяОшибкаJSON` прибрано ([ADR-0027](0027-one-acquiring-exit.md)). Факти 22–24 несуть текст `ПолучитьОшибку` і
+підсумок операції (`ИтогОперацииJSON`, результат скасування — `diagnostic.cancelCode`). Захист на боці 1С чинний.
