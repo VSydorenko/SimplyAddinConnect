@@ -385,7 +385,7 @@ else {
 }
 
 # =====================================================================
-# ЕТАП 0.7 (L0.7): ecr_privatjson_selftest — пілотний драйвер ECRPrivatJSON
+# ЕТАП 0.7 (L0.7): ecr_privatjson_selftest — драйвер термінала ПриватБанку
 # (кодек/класифікатор/емулятор/transport-e2e). Не залежить від UAPKI: збирається
 # завжди при BUILD_TESTS=ON. Критерій — exit-код 0 (усі CHECK — PASS).
 # =====================================================================
@@ -569,12 +569,12 @@ foreach ($run in $liveStarted) {
 }
 
 # =====================================================================
-# ЕТАП 2-ecr (L2-ecr): ecr_native_host — компонента ECRPrivatJSON через ГОЛОВНУ DLL
-# (LoadLibraryW+GetClassObject → IComponentBase) проти in-process емулятора термінала.
+# ЕТАП 2-ecr (L2-ecr): ecr_native_host — БПО-фасади еквайрингу через ГОЛОВНУ DLL
+# (LoadLibraryW+GetClassObject → IComponentBase) проти in-process емуляторів термінала.
 # Не залежить від UAPKI: проходить і в режимі -NoUapki (потребує головну DLL + exe з
 # -WithTests). Критерій — exit-код 0 (усі CHECK — PASS).
 # =====================================================================
-Section 'ЕТАП 2-ecr (L2-ecr): ecr_native_host компоненти ECRPrivatJSON через DLL'
+Section 'ЕТАП 2-ecr (L2-ecr): ecr_native_host БПО-фасадів еквайрингу через DLL'
 
 if (-not (Test-Path $MainDll)) {
     Add-Result 'L2-ecr' 'ecr_native_host' 'BLOCKED' "немає головної DLL: $MainDll — зберіть build_project.ps1"

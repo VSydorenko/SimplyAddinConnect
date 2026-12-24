@@ -30,15 +30,7 @@ public:
     ResultEnvelope Audit() override;
     std::string ReferenceProtocol() const override;
 
-    bool StartPurchase(double amount) override;
-    bool StartRefund(double amount, const OriginalRef& orig) override;
-    int  OperationState() const override;
-    bool TryGetOperationResult(AcquiringReply& out) const override;
-    int  LastStatus() const override;
-    void CancelOperation() override;
-
     std::string StuckOutcomeAdvice() const override;
-    AcquiringReply InquireLastOutcome() override;
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) override;
     void SetRequestId(const std::string& id, bool repeated) override;
 

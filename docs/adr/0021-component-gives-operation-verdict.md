@@ -3,6 +3,7 @@
 Status: accepted 2026-12-23
 Decided by: architect (прийняв власник 2026-12-23 разом зі спекою); п. 3 для ПриватБанку — owner 2026-12-23; п. 8 — owner 2026-12-23, уточнено owner 2026-12-24
 Amends: принцип «компонента з'ясовує факти, каса вирішує» (docs/architecture/ecrprivatjson.md §6.7); ADR-0020 п. 6, 8
+Amended: 2026-12-24, прямий клас, асинхронна пара й старі методи прибрані (ADR-0027)
 Spec: docs/specs/2026-12-23-acquiring-standard-design.md §5.1, §5.2
 
 ## Context
@@ -69,3 +70,7 @@ Spec: docs/specs/2026-12-23-acquiring-standard-design.md §5.1, §5.2
 `ok:false`, `PARTIAL_APPROVED` замість `ok:true`; гроші при цьому рухались, тож `ok:false` там не означає відмови.
 
 Старі методи лишаються до переходу розширення.
+
+## Amendment 2026-12-24 (#130)
+Абзац про асинхронну пару й прямий клас і речення «Старі методи лишаються» більше не діють: їх прибрано
+([ADR-0027](0027-one-acquiring-exit.md)). У п. 6 замість `Inquire` — читання за поколінням (`InquireOf`).

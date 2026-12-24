@@ -98,14 +98,13 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-# ecr_privatjson_selftest — харнес пілотного драйвера ECRPrivatJSON (без UAPKI).
+# ecr_privatjson_selftest — харнес драйвера ПриватБанку (без UAPKI).
 # Кодек/класифікатор/емулятор/e2e поверх DeviceSession+TransportTCP проти власного
 # протокол-обізнаного TCP-емулятора термінала (support/TerminalEmulator).
 # ---------------------------------------------------------------------------
 add_executable(ecr_privatjson_selftest ecr_privatjson_selftest.cpp
     support/TerminalEmulator.cpp
     support/TestTcpServer.cpp
-    $<TARGET_OBJECTS:ecr_facade_component>       # 1С-фасад AddinECRPrivatJSON (смоук через CreateObject)
     $<TARGET_OBJECTS:driver_ecr_privatjson_component>
     $<TARGET_OBJECTS:acquiring_operation_component>   # життєвий цикл операції драйвера
     $<TARGET_OBJECTS:platform_component>
@@ -192,7 +191,7 @@ target_compile_definitions(ssi_emulator_selftest PRIVATE
 
 # ---------------------------------------------------------------------------
 # acquiring_operation_selftest — правила життєвого циклу фінансової операції на підставних
-# портах (без UAPKI, без мережі). Драйвер ECRPrivatJSON тут лише еталон форми знімка.
+# портах (без UAPKI, без мережі). Драйвер ПриватБанку тут лише еталон форми знімка.
 # ---------------------------------------------------------------------------
 add_executable(acquiring_operation_selftest acquiring_operation_selftest.cpp
     $<TARGET_OBJECTS:acquiring_operation_component>
@@ -257,7 +256,7 @@ endif()
 
 # ---------------------------------------------------------------------------
 # ecr_terminal_emulator — standalone-EXE емулятора термінала (ручний інструмент
-# для тестування ECRPrivatJSON з реальної 1С без обладнання). Не залежить від UAPKI.
+# для тестування драйвера ПриватБанку з реальної 1С без обладнання). Не залежить від UAPKI.
 # ---------------------------------------------------------------------------
 add_executable(ecr_terminal_emulator ecr_terminal_emulator_main.cpp support/TerminalEmulator.cpp support/TestTcpServer.cpp)
 set_target_properties(ecr_terminal_emulator PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
@@ -270,7 +269,7 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-# ecr_native_host — L3-харнес ECRPrivatJSON і БПО-фасадів еквайрингу (ПриватБанк, SSI) поверх ГОЛОВНОЇ DLL.
+# ecr_native_host — L3-харнес БПО-фасадів еквайрингу (ПриватБанк, SSI) поверх ГОЛОВНОЇ DLL.
 # Емулює платформу 1С: вантажить головну DLL через LoadLibraryW у рантаймі й
 # викликає компоненту через IComponentBase (Подключить/Оплата). Термінал —
 # in-process TerminalEmulator. Не залежить від UAPKI — тому ДО гейта нижче.

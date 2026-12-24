@@ -1,6 +1,6 @@
 //
 // @file tests/ecr_native_host.cpp
-// @brief L3-харнес компоненти ECRPrivatJSON поверх ГОЛОВНОЇ DLL.
+// @brief L3-харнес БПО-фасадів еквайрингу поверх ГОЛОВНОЇ DLL.
 //        Емулює платформу 1С: вантажить головну DLL через LoadLibraryW,
 //        отримує IComponentBase через експорт GetClassObject, надає власні
 //        IAddInDefBase та IMemoryManager і викликає методи "Подключить"/"Оплата"
@@ -114,14 +114,7 @@ public:
     bool ADDIN_API RegisterProfileAs(WCHAR_T* /*wszProfileName*/) override { return true; }
     bool ADDIN_API SetEventBufferDepth(long /*lDepth*/) override { return true; }
     long ADDIN_API GetEventBufferDepth() override { return 0; }
-    bool ADDIN_API ExternalEvent(WCHAR_T* /*wszSource*/, WCHAR_T* wszMessage, WCHAR_T* wszData) override {
-        if (wz2u8(wszMessage) != "result") return true;
-        std::lock_guard<std::mutex> lk(eventMutex);   // подію шле робочий потік
-        resultEvents.push_back(wz2u8(wszData));
-        return true;
-    }
-    std::mutex               eventMutex;
-    std::vector<std::string> resultEvents;   ///< дані подій result прямого класу
+    bool ADDIN_API ExternalEvent(WCHAR_T* /*wszSource*/, WCHAR_T* /*wszMessage*/, WCHAR_T* /*wszData*/) override { return true; }
     void ADDIN_API CleanEventBuffer() override {}
     bool ADDIN_API SetStatusLine(WCHAR_T* /*wszStatusLine*/) override { return true; }
     void ADDIN_API ResetStatusLine() override {}
@@ -302,143 +295,19 @@ static void TestOriginalRef(GetClassObjectPtr getClass, DestroyObjectPtr destroy
     }
     set("{не json");
     check(cmd(Pay, id, "", "", "") && cmd(Refund, id, "", "R1", ""), "оплату непридатний JSON не зупиняє, а значення вона спалює");
-    // Асинхронне повернення: суперечність до дроту.
-    set(R"({"rrn":"X"})");
-    const int before = wire().first;
-    tVariant refund[2], started; tVarInit(&refund[0]); tVarInit(&refund[1]); tVarInit(&started);
-    refund[0].vt = VTYPE_R8; refund[0].dblVal = 1.00;
-    const std::wstring r1 = u8to16("R1");
-    refund[1].vt = VTYPE_PWSTR;
-    refund[1].pwstrVal = (WCHAR_T*)malloc((r1.size() + 1) * sizeof(wchar_t));
-    memcpy(refund[1].pwstrVal, r1.c_str(), (r1.size() + 1) * sizeof(wchar_t));
-    refund[1].wstrLen = (uint32_t)r1.size();
-    bpo->CallAsFunc(bpo->FindMethod(L"StartRefund"), &started, refund, 2);
-    if (refund[1].vt == VTYPE_PWSTR && refund[1].pwstrVal) free(refund[1].pwstrVal);
-    check(!(started.vt == VTYPE_BOOL && started.bVal) && lastError() == 12 && wire().first == before,
-          "НачатьВозврат: суперечність -> 12, на дроті нічого");
-
     // Порожній (VTYPE_EMPTY) параметр не сміє відбити виклик до того, як значення сеттера спалено.
-    auto callEmpty = [&](const wchar_t* name, long n) {
-        tVariant p[2], ret; tVarInit(&p[0]); tVarInit(&p[1]); tVarInit(&ret);
-        bpo->CallAsFunc(bpo->FindMethod(name), &ret, p, n);
-        return ret.vt == VTYPE_BOOL && ret.bVal;
-    };
-    const std::pair<const wchar_t*, long> burners[] = { { L"StartRefund", 2L }, { L"StartPurchase", 1L }, { L"SetOriginalRef", 1L } };
-    for (const auto& b : burners) {
-        set(R"({"rrn":"STALE"})");
-        const int was = wire().first;
-        check(!callEmpty(b.first, b.second) && wire().first == was
+    set(R"({"rrn":"STALE"})");
+    const int was = wire().first;
+    {
+        tVariant p, ret; tVarInit(&p); tVarInit(&ret);
+        bpo->CallAsFunc(bpo->FindMethod(L"SetOriginalRef"), &ret, &p, 1);
+        check(!(ret.vt == VTYPE_BOOL && ret.bVal) && wire().first == was
                   && cmd(Refund, id, "", "R1", "") && wire().second == "R1",
-              w2u8(b.first) + " з порожнім параметром значення сеттера спалює");
+              "SetOriginalRef з порожнім параметром значення сеттера спалює");
     }
 
     call(L"Disconnect", { id });
     destroy(&bpo);
-}
-
-// ==================== видимість асинхронного результату (#100, #90, #105) ====================
-// Н8, прямий клас і БПО: поки оплата йде, старий результат за її результат не видається; синхронна команда,
-// відбита CONCURRENT, нічого не ховає; прочитаний результат після нової оплати не повертається.
-static void TestAsyncResultVisibility(GetClassObjectPtr getClass, DestroyObjectPtr destroy, TerminalEmulator& emu, bool direct) {
-    const std::string tag = direct ? "L3-async(прямий): " : "L3-async(БПО): ";
-    auto check = [&](bool ok, const std::string& what) { CHECK(ok, (tag + what).c_str()); };
-
-    std::atomic<int> purchases{ 0 };
-    std::atomic<bool> release{ false };
-    emu.OnRequest("Purchase", [&](const json&) {
-        const bool first = purchases.fetch_add(1) == 0;
-        for (int i = 0; first && i < 500 && !release.load(); ++i) Sleep(20);
-        return std::string(R"({"method":"Purchase","params":{"responseCode":"0000","amount":"1.00","invoiceNumber":")")
-             + (first ? "ASYNC" : "SYNC") + R"("},"error":false})";
-    });
-
-    IComponentBase* comp = nullptr;
-    getClass(direct ? L"ECRPrivatJSON" : L"ECRPrivatBPO3004", &comp);
-    if (!comp) { check(false, "компонента створена"); return; }
-    HostConnect conn; HostMemoryManager mem;
-    comp->Init((void*)&conn);
-    comp->setMemManager((void*)&mem);
-
-    std::string text; bool flag = false;
-    auto call = [&](const wchar_t* name, const std::vector<std::string>& args) {
-        bool gs = false;
-        callFunc(comp, comp->FindMethod(name), args, flag, text, gs);
-        return flag;
-    };
-    std::string id;
-    if (direct) {
-        check(call(L"Connect", { "tcp://127.0.0.1:" + std::to_string(emu.Port()) }), "Подключить");
-    } else {
-        call(L"SetParameter", { "EquipmentType", "ЭквайринговыйТерминал" });
-        call(L"SetParameter", { "TransportKind", "tcp" });
-        call(L"SetParameter", { "Host", "127.0.0.1" });
-        call(L"SetParameter", { "Port", std::to_string(emu.Port()) });
-        tVariant p, ret; tVarInit(&p); tVarInit(&ret);
-        comp->CallAsFunc(comp->FindMethod(L"Connect"), &ret, &p, 1);
-        if (p.vt == VTYPE_PWSTR && p.pwstrVal) {
-            id = u16to8(reinterpret_cast<const wchar_t*>(p.pwstrVal), p.wstrLen);
-            free(p.pwstrVal);
-        }
-        check(ret.vt == VTYPE_BOOL && ret.bVal, "Подключить");
-    }
-    // Синхронна оплата: "OK", "CONCURRENT" або інше.
-    auto pay = [&]() -> std::string {
-        if (direct) {
-            call(L"Purchase", { "1.00" });
-            const json j = json::parse(text, nullptr, false);
-            return j.is_object() ? j.value("code", std::string{}) : text;
-        }
-        tVariant p[7];
-        for (auto& v : p) tVarInit(&v);
-        const std::wstring w = u8to16(id);
-        p[0].vt = VTYPE_PWSTR;
-        p[0].pwstrVal = (WCHAR_T*)malloc((w.size() + 1) * sizeof(wchar_t));
-        memcpy(p[0].pwstrVal, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
-        p[0].wstrLen = (uint32_t)w.size();
-        p[2].vt = VTYPE_R8; p[2].dblVal = 1.00;
-        tVariant ret; tVarInit(&ret);
-        comp->CallAsFunc(comp->FindMethod(L"PayByPaymentCard"), &ret, p, 7);
-        for (auto& v : p) if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
-        if (ret.vt == VTYPE_BOOL && ret.bVal) return "OK";
-        tVariant ep, eret; tVarInit(&ep); tVarInit(&eret);
-        comp->CallAsFunc(comp->FindMethod(L"GetLastError"), &eret, &ep, 1);
-        if (ep.vt == VTYPE_PWSTR && ep.pwstrVal) free(ep.pwstrVal);
-        return eret.vt == VTYPE_I4 && eret.lVal == 8 ? "CONCURRENT" : "інша помилка";
-    };
-    auto state = [&] {
-        tVariant ret; tVarInit(&ret);
-        comp->CallAsFunc(comp->FindMethod(L"OperationState"), &ret, nullptr, 0);
-        return ret.vt == VTYPE_I4 ? (long)ret.lVal : (long)ret.dblVal;
-    };
-    auto result = [&] { call(L"OperationResult", {}); return text; };
-    auto waitFor = [](const std::function<bool()>& ready) {
-        for (int i = 0; i < 500 && !ready(); ++i) Sleep(20);
-        return ready();
-    };
-
-    if (direct) {
-        call(L"StartPurchase", { "1.00" });
-    } else {   // БПО бере суму лише числом
-        tVariant p, ret; tVarInit(&p); tVarInit(&ret);
-        p.vt = VTYPE_R8; p.dblVal = 1.00;
-        comp->CallAsFunc(comp->FindMethod(L"StartPurchase"), &ret, &p, 1);
-        flag = ret.vt == VTYPE_BOOL && ret.bVal;
-    }
-    check(flag && waitFor([&] { return purchases.load() == 1; }) && state() == 1, "стан - НачатьОплату на дроті, операція йде");
-    check(pay() == "CONCURRENT" && purchases.load() == 1, "синхронна оплата під час неї -> CONCURRENT, на дріт не пішла");
-    const std::string during = result();
-    check(state() == 1 && during == "{}", "РезультатОперацииJSON, поки операція йде -> {} (" + during + ")");
-    release.store(true);
-    check(waitFor([&] { return state() == 3; }), "відбита команда стану не ховає: СостояниеОперации = 3");
-    check(result().find("\"ASYNC\"") != std::string::npos, "результат - саме асинхронної оплати");
-    check(pay() == "OK" && purchases.load() == 2, "наступна синхронна оплата проходить");
-    const std::string after = result();
-    check(state() == 0 && (direct ? after.find("\"SYNC\"") != std::string::npos : after == "{}"),
-          direct ? "після неї РезультатОперацииJSON - її результат, стан 0" : "після неї РезультатОперацииJSON -> {}, стан 0");
-
-    if (direct) comp->CallAsProc(comp->FindMethod(L"Disconnect"), nullptr, 0);
-    else call(L"Disconnect", { id });
-    destroy(&comp);
 }
 
 #include "ecr_native_host_ssi.h"
@@ -494,7 +363,7 @@ int main(int argc, char** argv) {
     });
     CHECK(emu.Start(), "L3: емулятор стартував");
 
-    // 2) Завантажити ГОЛОВНУ DLL і створити компоненту ECRPrivatJSON.
+    // 2) Завантажити ГОЛОВНУ DLL.
     std::wstring dllPath = std::wstring(L"" HOST_BIN_DIR) + L"/SimplyAddinConnectWin" ARCH_W L".dll";
     std::printf("  dllPath=%s\n", w2u8(dllPath).c_str());
     HMODULE h = LoadLibraryW(dllPath.c_str());
@@ -518,80 +387,7 @@ int main(int argc, char** argv) {
         return g_failed ? 1 : 0;
     }
 
-    IComponentBase* comp = nullptr; // GetClassObject вимагає *pIntf == nullptr
-    pGetClassObject(L"ECRPrivatJSON", &comp);
-    CHECK(comp != nullptr, "L3: компонента ECRPrivatJSON створена через DLL");
-    if (!comp) { std::printf("\nFAILED\n"); return 1; }
-
-    // 3) Ініціалізація життєвого циклу точно як платформа 1С.
-    HostConnect conn;
-    HostMemoryManager mem;
-    bool initOk = comp->Init((void*)&conn) && comp->setMemManager((void*)&mem);
-    CHECK(initOk, "L3: Init + setMemManager");
-
-    // 4) Подключить(tcp://127.0.0.1:<emuPort>) → bool true.
-    long idxConnect = comp->FindMethod(L"Connect"); // англ. і рос. аліаси обидва зареєстровані
-    CHECK(idxConnect >= 0, "L3: метод Connect/Подключить знайдено");
-    if (idxConnect >= 0) {
-        std::string url = std::string("tcp://127.0.0.1:") + std::to_string(emu.Port());
-        bool rb = false; std::string rs; bool gotStr = false;
-        bool ok = callFunc(comp, idxConnect, { url }, rb, rs, gotStr);
-        CHECK(ok && !gotStr && rb, "L3: Подключить → true");
-    }
-
-    // 5) Оплата("100.50") → JSON-рядок; звірити responseCode 0000 + invoiceNumber 77.
-    long idxPurchase = comp->FindMethod(L"Purchase");
-    CHECK(idxPurchase >= 0, "L3: метод Purchase/Оплата знайдено");
-    if (idxPurchase >= 0) {
-        bool rb = false; std::string rs; bool gotStr = false;
-        bool ok = callFunc(comp, idxPurchase, { "100.50" }, rb, rs, gotStr);
-        std::printf("  Оплата result: %s\n", rs.c_str());
-        CHECK(ok && gotStr && !rs.empty(), "L3: Оплата повернула JSON-рядок");
-        if (gotStr && !rs.empty()) {
-            json j;
-            bool parsed = false;
-            try { j = json::parse(rs); parsed = true; }
-            catch (...) { std::printf("  [json] не розпарсено: %s\n", rs.c_str()); }
-            CHECK(parsed, "L3: результат Оплата — валідний JSON");
-            if (parsed) {
-                // ResultEnvelope::ToJson: code/payload на верхньому рівні.
-                std::string code = j.value("code", std::string{});
-                std::string invoice;
-                if (j.contains("payload") && j["payload"].is_object())
-                    invoice = j["payload"].value("invoiceNumber", std::string{});
-                CHECK(code == "OK", "L3: Оплата code == OK");
-                CHECK(invoice == "77", "L3: Оплата invoiceNumber == 77");
-            }
-        }
-    }
-
-    // 5-біс) Прямий API: знімок долі доступний і тут, тими самими іменами.
-    {
-        long idxSetId = comp->FindMethod(L"SetRequestId");
-        CHECK(idxSetId >= 0, "L3: метод УстановитьИдентификаторЗапроса знайдено в ECRPrivatJSON");
-        long idxOutcome = comp->FindMethod(L"InquireLastOutcome");
-        CHECK(idxOutcome >= 0, "L3: метод ИсходПоследнейОперацииJSON знайдено в ECRPrivatJSON");
-        if (idxOutcome >= 0) {
-            bool rb = false; std::string rs; bool gotStr = false;
-            callFunc(comp, idxOutcome, {}, rb, rs, gotStr);
-            CHECK(gotStr && !rs.empty(), "L3: ИсходПоследнейОперацииJSON повернув рядок");
-            json j = json::parse(rs, nullptr, false);
-            // Оплата на кроці 5 пройшла успішно, тож питання про долю не стояло взагалі.
-            CHECK(!j.is_discarded() && j.value("ok", false) == true &&
-                  j.value("code", std::string{}) == "OK",
-                  "L3: після успішної оплати знімок - ok/OK, не помилка");
-            CHECK(j["payload"]["outcome"].value("state", std::string{}) == "none",
-                  "L3: state=none - з'ясовувати нема чого");
-        }
-    }
-
-    // 6) Відключити прямий клас — доступ до термінала монопольний, і БПО-фасад
-    //    нижче має підключитися сам.
-    comp->FindMethod(L"Disconnect") >= 0
-        ? (void)comp->CallAsProc(comp->FindMethod(L"Disconnect"), nullptr, 0)
-        : (void)0;
-
-    // ================= 7) БПО-фасад ревізії 3004 через ту саму DLL =================
+    // ================= 3) БПО-фасад ревізії 3004 через ту саму DLL =================
     // Перевіряє найризикованіше: диспетчеризацію семи параметрів, IN/OUT-запис у
     // слоти платформи, числову СуммаОперации (VTYPE_R8) і чесну відмову там, де
     // драйвер операції не має. Контракт — docs/architecture/bpo-contract.md §2.4.
@@ -950,35 +746,13 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Асинхронна трійця ПОВЕРХ БПО: штатний обробник її не кличе, її бере
-            // розширення з точки розширення РМК, щоб показати живий статус.
-            {
-                const wchar_t* asyncNames[] = { L"StartPurchase", L"StartRefund",
-                                                L"OperationState", L"OperationResult",
-                                                L"LastStatus", L"CancelOperation" };
-                bool allFound = true;
-                for (const wchar_t* n : asyncNames)
-                    if (bpo->FindMethod(n) < 0) { allFound = false; std::printf("  немає: %ls\n", n); }
-                CHECK(allFound, "L3-bpo: асинхронна трійця зареєстрована на фасаді");
-
-                long idxState = bpo->FindMethod(L"OperationState");
-                if (idxState >= 0) {
-                    tVariant ret; tVarInit(&ret);
-                    bpo->CallAsFunc(idxState, &ret, nullptr, 0);
-                    long st = (ret.vt == VTYPE_I4) ? ret.lVal : (long)ret.dblVal;
-                    CHECK(st == 0, "L3-bpo: СостояниеОперации == 0 (Idle) без активної операції");
-                }
-            }
-
             // ---- Таксономія 19..24 і автоскасування часткового схвалення (docs/architecture/bpo-contract.md §4.3) ----
             // Стоїть ДО блоку обриву з 17: там лишається намір, гейт якого відбив би оплати тут.
             if (idxPay >= 0 && !deviceId.empty()) {
                 long idxLastErr = bpo->FindMethod(L"GetLastError");
                 const long idxBpoConnM = bpo->FindMethod(L"Connect");
                 const long idxBpoDiscM = bpo->FindMethod(L"Disconnect");
-                long idxLastErrJson = bpo->FindMethod(L"ПоследняяОшибкаJSON");   // кириличне ім'я: /utf-8 під контролем
                 long idxRefund = bpo->FindMethod(L"ReturnPaymentByPaymentCard");
-                long idxOc = bpo->FindMethod(L"InquireLastOutcome");
                 auto pay = [&](double amount) -> bool {
                     tVariant p[7];
                     for (auto& v : p) tVarInit(&v);
@@ -1002,6 +776,7 @@ int main(int argc, char** argv) {
                         if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
                     return ret.vt == VTYPE_BOOL && ret.bVal;
                 };
+                std::string lastText;
                 auto lastErr = [&]() -> long {
                     tVariant ep, eret; tVarInit(&ep); tVarInit(&eret);
                     bpo->CallAsFunc(idxLastErr, &eret, &ep, 1);
@@ -1012,38 +787,36 @@ int main(int argc, char** argv) {
                     }
                     const long code = (eret.vt == VTYPE_I4) ? eret.lVal : -100;
                     std::printf("  bpo ПолучитьОшибку: %ld %s\n", code, desc.c_str());
+                    lastText = desc;
                     return code;
                 };
-                auto lastErrJson = [&]() -> json {
-                    bool rb = false; std::string rs; bool gs = false;
-                    callFunc(bpo, idxLastErrJson, {}, rb, rs, gs);
-                    std::printf("  bpo ПоследняяОшибкаJSON: %s\n", rs.c_str());
-                    json j = json::parse(rs, nullptr, false);
-                    return j.is_object() ? j : json::object();
+                auto setId = [&](const wchar_t* requestId) {
+                    tVariant id; tVarInit(&id); setInStr(id, requestId);
+                    bpo->CallAsProc(bpo->FindMethod(L"SetRequestId"), &id, 1);
+                    if (id.vt == VTYPE_PWSTR && id.pwstrVal) free(id.pwstrVal);
                 };
-                auto outcome = [&]() -> json {
+                auto summaryOf = [&](const std::string& requestId) -> json {
                     bool rb = false; std::string rs; bool gs = false;
-                    callFunc(bpo, idxOc, {}, rb, rs, gs);
+                    callFunc(bpo, bpo->FindMethod(L"ИтогОперацииJSON"), { requestId }, rb, rs, gs);
                     json j = json::parse(rs, nullptr, false);
-                    if (j.is_object() && j.contains("payload") && j["payload"].is_object()
-                        && j["payload"].contains("outcome") && j["payload"]["outcome"].is_object())
-                        return j["payload"]["outcome"];
-                    return json::object();
+                    if (!j.is_object()) j = json::object();
+                    if (!j.contains("diagnostic")) j["diagnostic"] = json::object();
+                    return j;
                 };
-                CHECK(idxLastErr >= 0 && idxLastErrJson >= 0 && idxRefund >= 0 && idxOc >= 0,
-                      "L3-bpo: ПолучитьОшибку/ПоследняяОшибкаJSON/Возврат/ИсходПоследнейОперацииJSON знайдено");
+                CHECK(idxLastErr >= 0 && idxRefund >= 0, "L3-bpo: ПолучитьОшибку/Возврат знайдено");
 
-                // Відмова банку за протоколом (error:true) -> 19, код пристрою - у JSON.
+                // Відмова банку за протоколом (error:true) -> 19, код пристрою - у підсумку.
                 emu.OnRequest("Purchase", [](const json&) {
                     return std::string(R"({"method":"Purchase","params":{"responseCode":"0005","invoiceNumber":"90"},"error":true,"errorDescription":"Declined"})");
                 });
                 {
+                    setId(L"declined");
                     const bool rb = pay(100.50);
                     const long code = lastErr();
-                    const json j = lastErrJson();
-                    CHECK(!rb && code == 19 && j.value("deviceCode", std::string{}) == "0005",
-                          "L3-bpo: відмова 0005 -> Ложь, 19, deviceCode 0005 у ПоследняяОшибкаJSON");
-                    CHECK(!j.contains("protocolViolation"), "L3-bpo: звичайна відмова protocolViolation не несе");
+                    const json s = summaryOf("declined");
+                    CHECK(!rb && code == 19 && s["diagnostic"].value("deviceCode", std::string{}) == "0005",
+                          "L3-bpo: відмова 0005 -> Ложь, 19, deviceCode 0005 у підсумку");
+                    CHECK(s.value("verdict", std::string{}) == "rejected", "L3-bpo: звичайна відмова -> rejected");
                 }
                 // Колізія: відмова банку з кодом 0017 не стає 17 (UNKNOWN_OUTCOME).
                 emu.OnRequest("Purchase", [](const json&) {
@@ -1058,10 +831,11 @@ int main(int argc, char** argv) {
                     return std::string(R"({"method":"Purchase","params":{"responseCode":"05"},"error":false})");
                 });
                 {
+                    setId(L"violation");
                     const bool rb = pay(100.50);
                     CHECK(!rb && lastErr() == 19, "L3-bpo: error:false + 05 -> Ложь, 19");
-                    CHECK(lastErrJson().value("protocolViolation", false),
-                          "L3-bpo: error:false + 05 -> protocolViolation у ПоследняяОшибкаJSON");
+                    CHECK(summaryOf("violation").value("verdict", std::string{}) == "review",
+                          "L3-bpo: error:false + 05 -> review у підсумку");
                 }
 
                 // Часткове схвалення: 30.00 з 100.50, чек 91.
@@ -1082,12 +856,8 @@ int main(int argc, char** argv) {
                 {
                     const bool rb = pay(100.50);
                     const long first = lastErr();
-                    const json j = lastErrJson();
-                    const long second = lastErr();
-                    CHECK(!rb && first == 23 && j.value("invoiceNumber", std::string{}) == "91",
-                          "L3-bpo: часткове + Withdrawal error:true 0005 -> 23, invoiceNumber у ПоследняяОшибкаJSON");
-                    CHECK(second == first && j.value("code", -1) == first,
-                          "L3-bpo: ПолучитьОшибку ПІСЛЯ ПоследняяОшибкаJSON - те саме число");
+                    CHECK(!rb && first == 23 && lastText.find("(чек 91, код 0005)") != std::string::npos,
+                          "L3-bpo: часткове + Withdrawal error:true 0005 -> 23, номер чека в тексті");
                 }
                 emu.OnRequest("Withdrawal", [](const json&) {
                     return std::string(R"({"method":"Withdrawal","params":{"responseCode":"05","invoiceNumber":"91"},"error":false})");
@@ -1103,30 +873,21 @@ int main(int argc, char** argv) {
                     const bool rb = pay(100.50);
                     CHECK(!rb && lastErr() == 24, "L3-bpo: часткове + Withdrawal 1000 -> 24");
                 }
-                // Обрив на Withdrawal: 24, а не 17 і не 23; намір не створюється (generation не росте).
+                // Обрив на Withdrawal: 24, а не 17 і не 23; наміру немає: підсумок не pending, а наступну оплату гейт не тримає.
                 emu.OnRequest("Withdrawal", [&emu](const json&) -> std::string {
                     emu.DropConnection();
                     return "";
                 });
                 {
-                    const json gen0 = outcome().value("generation", json());
-                    tVariant id; tVarInit(&id); setInStr(id, L"withdraw-cut");
-                    bpo->CallAsProc(bpo->FindMethod(L"SetRequestId"), &id, 1);
-                    if (id.vt == VTYPE_PWSTR && id.pwstrVal) free(id.pwstrVal);
+                    setId(L"withdraw-cut");
                     const bool rb = pay(100.50);
                     const long code = lastErr();
-                    const json j = lastErrJson();
-                    const json gen1 = outcome().value("generation", json());
-                    bool sb = false; std::string summary; bool sg = false;
-                    callFunc(bpo, bpo->FindMethod(L"ИтогОперацииJSON"), { "withdraw-cut" }, sb, summary, sg);
-                    const json s = json::parse(summary, nullptr, false);
-                    CHECK(s.is_object() && s.value("verdict", std::string{}) == "review" && !s.value("cashierMayConfirm", true)
+                    const json s = summaryOf("withdraw-cut");
+                    CHECK(s.value("verdict", std::string{}) == "review" && !s.value("cashierMayConfirm", true)
                           && s["amount"] == 30.00 && s["rrn"] == "555000333",
-                          ("L3-bpo: часткове + обрив на Withdrawal -> review, оператор: " + summary).c_str());
-                    std::printf("  generation: %s -> %s\n", gen0.dump().c_str(), gen1.dump().c_str());
-                    CHECK(!rb && code == 24 && j.value("cancelCode", std::string{}) == "DISCONNECTED"
-                          && !gen0.is_null() && gen1 == gen0,
-                          "L3-bpo: часткове + обрив на Withdrawal -> 24, cancelCode DISCONNECTED, generation не зріс");
+                          ("L3-bpo: часткове + обрив на Withdrawal -> review, оператор: " + s.dump()).c_str());
+                    CHECK(!rb && code == 24 && s["diagnostic"].value("cancelCode", std::string{}) == "DISCONNECTED",
+                          "L3-bpo: часткове + обрив на Withdrawal -> 24, cancelCode DISCONNECTED");
                 }
                 emu.OnRequest("Purchase", [](const json&) {
                     return std::string(R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"77",)"
@@ -1136,16 +897,17 @@ int main(int argc, char** argv) {
                 emu.OnRequest("Withdrawal", [](const json&) {
                     return std::string(R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"91"},"error":false})");
                 });
-                // Доказ стану перед оплатою (правило 2): зв'язок відновлено, наміру немає.
+                // Доки зв'язок відновлюється, оплата відмовляє до дроту: 1 (сокет закрито) або 18. Гейт дав би 17.
                 {
-                    bool ready = false;
-                    for (int i = 0; i < 1000 && !ready; ++i) {
-                        const json oc = outcome();
-                        ready = oc.value("linkState", std::string{}) == "ready" && oc.value("state", std::string{}) == "none";
-                        if (!ready) Sleep(20);
+                    bool paid = false;
+                    long code = 0;
+                    for (int i = 0; i < 200 && !paid; ++i) {
+                        paid = pay(100.50);
+                        code = paid ? 0 : lastErr();
+                        if (!paid && code != 1 && code != 18) break;
+                        if (!paid) Sleep(100);
                     }
-                    CHECK(ready, "L3-bpo: після обриву на Withdrawal зв'язок ready, наміру немає");
-                    CHECK(pay(100.50), "L3-bpo: після реконекту Оплата -> true");
+                    CHECK(paid, "L3-bpo: після реконекту Оплата -> true, гейт її не тримає");
                 }
 
                 // Повернення з частковим схваленням -> 23; той самий шлях і для відкату «Отмена».
@@ -1186,7 +948,7 @@ int main(int argc, char** argv) {
                                        R"("amount":"100.50","receiptText":"ПОВЕРНЕННЯ"},"error":false})");
                 });
 
-                // ---- Мерчант (#34, docs/architecture/ecrprivatjson.md §6.9): merchantId на дроті для семи шляхів ----
+                // ---- Мерчант (#34, docs/architecture/ecrprivatjson.md §6.9): merchantId на дроті для п'яти шляхів ----
                 // Обробники in-process запам'ятовують merchantId запиту (тест не залежить від консольного емулятора). Стоїть ДО блоку обриву з 17.
                 {
                     std::mutex mm;
@@ -1225,26 +987,8 @@ int main(int argc, char** argv) {
                         if (p.vt == VTYPE_PWSTR && p.pwstrVal) free(p.pwstrVal);
                         return ret.vt == VTYPE_BOOL && ret.bVal;
                     };
-                    auto asyncDone = [&] {
-                        long idxState = bpo->FindMethod(L"OperationState");
-                        for (int i = 0; i < 1000; ++i) {
-                            tVariant ret; tVarInit(&ret);
-                            bpo->CallAsFunc(idxState, &ret, nullptr, 0);
-                            const long st = (ret.vt == VTYPE_I4) ? ret.lVal : (long)ret.dblVal;
-                            if (st == 3 || st == 4) return st == 3;
-                            Sleep(20);
-                        }
-                        return false;
-                    };
-                    // Непрочитаний результат зупинив би наступну фінансову команду (#105).
-                    auto asyncReadOk = [&] {
-                        bool rb = false; std::string rs; bool gs = false;
-                        callFunc(bpo, bpo->FindMethod(L"OperationResult"), {}, rb, rs, gs);
-                        const json j = json::parse(rs, nullptr, false);
-                        return j.is_object() && j.value("ok", false);
-                    };
-                    // Сім шляхів: Purchase, Refund, «Отмена»->Refund, StartPurchase, StartRefund, Audit, Verify.
-                    auto runSevenPaths = [&](const std::string& expected, const char* label) {
+                    // П'ять шляхів: Purchase, Refund, «Отмена»->Refund, Audit, Verify.
+                    auto runFivePaths = [&](const std::string& expected, const char* label) {
                         const std::string tag = std::string("L3-bpo: merchantId ") + label;
                         clearSeen();
                         { const bool rb = pay(100.50);
@@ -1255,23 +999,6 @@ int main(int argc, char** argv) {
                         clearSeen();
                         { bool rb = false; std::string slip; callVoid("555000111", rb, slip);
                           CHECK(rb && seenOf("Refund") == expected, (tag + " - Отмена (відкат на Refund)").c_str()); }
-                        clearSeen();
-                        { tVariant a; tVarInit(&a); a.vt = VTYPE_R8; a.dblVal = 100.50;   // як у відповіді емулятора: інша сума - ok:false
-                          tVariant ret; tVarInit(&ret);
-                          bpo->CallAsFunc(bpo->FindMethod(L"StartPurchase"), &ret, &a, 1);
-                          const bool started = ret.vt == VTYPE_BOOL && ret.bVal;
-                          const bool done = started && asyncDone() && asyncReadOk();
-                          CHECK(done && seenOf("Purchase") == expected, (tag + " - НачатьОплату (StartPurchase)").c_str()); }
-                        clearSeen();
-                        { tVariant a[2]; tVarInit(&a[0]);
-                          a[0].vt = VTYPE_R8; a[0].dblVal = 100.50;
-                          setInStr(a[1], u8to16("555000111"));
-                          tVariant ret; tVarInit(&ret);
-                          bpo->CallAsFunc(bpo->FindMethod(L"StartRefund"), &ret, a, 2);
-                          if (a[1].vt == VTYPE_PWSTR && a[1].pwstrVal) free(a[1].pwstrVal);
-                          const bool started = ret.vt == VTYPE_BOOL && ret.bVal;
-                          const bool done = started && asyncDone() && asyncReadOk();
-                          CHECK(done && seenOf("Refund") == expected, (tag + " - НачатьВозврат (StartRefund)").c_str()); }
                         clearSeen();
                         { bool rb = false; std::string rs; bool gs = false;
                           callFunc(bpo, bpo->FindMethod(L"DoAdditionalAction"), { "XReport" }, rb, rs, gs);
@@ -1287,18 +1014,8 @@ int main(int argc, char** argv) {
                           CHECK(rb && seenOf("Verify") == expected, (tag + " - ИтогиДняПоКартам (Verify)").c_str()); }
                     };
 
-                    // Доказ стану (правило 2): зв'язок ready, наміру немає - інакше гейт 17 відбив би оплати.
-                    {
-                        bool ready = false;
-                        for (int i = 0; i < 1000 && !ready; ++i) {
-                            const json oc = outcome();
-                            ready = oc.value("linkState", std::string{}) == "ready" && oc.value("state", std::string{}) == "none";
-                            if (!ready) Sleep(20);
-                        }
-                        CHECK(ready, "L3-bpo: merchantId - перед блоком зв'язок ready, наміру немає");
-                    }
                     CHECK(reconnectWith("2"), "L3-bpo: Подключить з MerchantIndex=2 -> true");
-                    runSevenPaths("2", "2 на дроті");
+                    runFivePaths("2", "2 на дроті");
                     // TargetKey не залежить від MerchantIndex: ТестУстройства бачить ту саму ціль, текст не міняється.
                     {
                         bool sb = false; std::string ss; bool sg = false;
@@ -1322,7 +1039,7 @@ int main(int argc, char** argv) {
                               "L3-bpo: значення, змінене після Подключить, не діє до наступного Подключить");
                     }
                     CHECK(reconnectWith(""), "L3-bpo: Подключить з порожнім MerchantIndex -> true");
-                    runSevenPaths("0", "порожній -> 0 на дроті");
+                    runFivePaths("0", "порожній -> 0 на дроті");
                     // 0 і нечислове - BAD_INPUT на Подключить, ПолучитьОшибку = 12.
                     { const bool rb = reconnectWith("0");
                       CHECK(!rb && lastErr() == 12, "L3-bpo: MerchantIndex=0 -> Подключить Ложь, BAD_INPUT (12)"); }
@@ -1397,47 +1114,24 @@ int main(int argc, char** argv) {
                 bpo->CallAsFunc(idxErr, &eret, &ep, 1);
                 CHECK(eret.vt == VTYPE_I4 && eret.lVal == 17, "L3-bpo: ПолучитьОшибку = 17 (UNKNOWN_OUTCOME)");
 
-                long idxOutcome = bpo->FindMethod(L"InquireLastOutcome");
-                CHECK(idxOutcome >= 0, "L3-bpo: метод ИсходПоследнейОперацииJSON знайдено");
-                if (idxOutcome >= 0) {
+                {
                     bool rb = false; std::string rs; bool gotStr = false;
-                    callFunc(bpo, idxOutcome, {}, rb, rs, gotStr);
-                    CHECK(gotStr && !rs.empty(), "L3-bpo: ИсходПоследнейОперацииJSON повернув рядок");
-                    json j = json::parse(rs, nullptr, false);
-                    CHECK(!j.is_discarded() && j.value("code", std::string{}) == "UNKNOWN_OUTCOME",
-                          "L3-bpo: конверт знімка - код 17");
-                    // Порожній об'єкт тут (а не j["payload"]["outcome"] напряму) дає дефолтні
-                    // значення у .value() нижче, тож негативна верифікація (override прибрано ->
-                    // outcome відсутній) дає читаний CHECK-FAIL, а не необроблений виняток
-                    // nlohmann (.value() на не-об'єкті кидає type_error.302). Той самий ідіом,
-                    // що OutcomeObj у ecr_privatjson_selftest.cpp: contains+is_object, НЕ
-                    // .value(..., object()) - інакше дефолт-об'єкт сам проходить перевірку
-                    // is_object(), і гілка з відсутнім ключем помилково береться "правдивою".
-                    const auto payload = j.is_object() ? j.value("payload", nlohmann::json::object())
-                                                        : nlohmann::json::object();
-                    const auto oc = (payload.is_object() && payload.contains("outcome") &&
-                                      payload["outcome"].is_object())
-                        ? payload["outcome"] : nlohmann::json::object();
-                    // contains("state") ОБОВ'ЯЗКОВИЙ: без нього предикат вакуумно
-                    // істинний — при повністю відсутньому outcome value() дає "", а "" != "none",
-                    // і CHECK проходить, нічого не довівши. Текст CHECK-а обіцяє «знімок має стан»,
-                    // тож він і мусить падати, коли знімка немає.
-                    CHECK(oc.contains("state") && oc.value("state", std::string{}) != "none",
-                          "L3-bpo: знімок має стан");
-                    // .value() (не oc["intent"]) - те саме застереження: на const json
-                    // відсутній ключ у operator[] кидає out_of_range, а не тихо повертає null.
-                    const auto intent = oc.value("intent", nlohmann::json::object());
-                    CHECK(intent.value("requestId", std::string{}) == "req-42",
-                          "L3-bpo: ИдентификаторЗапроса пройшов крізь усі шари");
+                    callFunc(bpo, bpo->FindMethod(L"ИтогОперацииJSON"), { "req-42" }, rb, rs, gotStr);
+                    const json s = json::parse(rs, nullptr, false);
+                    // Фонове з'ясування могло вже встигнути: тоді вердикт - за чеком.
+                    const std::string verdict = s.is_object() ? s.value("verdict", std::string{}) : std::string{};
+                    CHECK((verdict == "pending" || verdict == "review") && s.value("requestId", std::string{}) == "req-42"
+                              && s["diagnostic"].value("reason", std::string{}) == "DISCONNECTED",
+                          ("L3-bpo: підсумок за ідентифікатором каси - pending або review, DISCONNECTED: " + rs).c_str());
                 }
-                // Інваріант (ecrprivatjson.md §7.0): знімок НЕ чіпає lastError - 1С може читати ПолучитьОшибку() і ПІСЛЯ нього.
+                // Інваріант (ecrprivatjson.md §7.0): підсумок НЕ чіпає lastError - 1С може читати ПолучитьОшибку() і ПІСЛЯ нього.
                 // Той самий виклик GetLastError, що вище (свіжі tVariant - OUT-рядок першого виклику не перевикористовуємо).
                 {
                     tVariant ep2, eret2; tVarInit(&ep2); tVarInit(&eret2);
                     ep2.vt = VTYPE_PWSTR; ep2.pwstrVal = nullptr; ep2.wstrLen = 0;
                     bpo->CallAsFunc(idxErr, &eret2, &ep2, 1);
                     CHECK(eret2.vt == VTYPE_I4 && eret2.lVal == 17,
-                          "L3-bpo: ПолучитьОшибку ПІСЛЯ ИсходПоследнейОперацииJSON - усе ще 17, знімок помилку не чистить");
+                          "L3-bpo: ПолучитьОшибку ПІСЛЯ ИтогОперацииJSON - усе ще 17, підсумок помилку не чистить");
                 }
 
                 // Термінал спільний з наступним блоком (БПО 4000): повертаємо штатний
@@ -1637,16 +1331,13 @@ int main(int argc, char** argv) {
 
     TestOriginalRef(pGetClassObject, pDestroyObject, emu, 3004);
     TestOriginalRef(pGetClassObject, pDestroyObject, emu, 4000);
-    TestAsyncResultVisibility(pGetClassObject, pDestroyObject, emu, /*direct=*/true);
-    TestAsyncResultVisibility(pGetClassObject, pDestroyObject, emu, /*direct=*/false);
     {
         std::thread standard([&] { TestStandard(pGetClassObject, pDestroyObject); });   // свої емулятори й об'єкти
         TestSsiAndDisconnect(pGetClassObject, pDestroyObject);
         standard.join();
     }
 
-    // 9) Прибирання: знищити об'єкт компоненти й вивантажити DLL.
-    pDestroyObject(&comp);
+    // Прибирання: вивантажити DLL.
     FreeLibrary(h);
     emu.Stop();
 

@@ -154,23 +154,9 @@ public:
     /// роками, тож НЕ міняється ніколи. Без типової реалізації: дві однакові ознаки пустили б чужу оплату на дріт.
     virtual std::string ReferenceProtocol() const = 0;
 
-    // ---- асинхронне розширення (не БПО; його бере розширення 1С із точки РМК) ----
-    virtual bool StartPurchase(double amount) { (void)amount; return false; }
-    virtual bool StartRefund(double amount, const OriginalRef& orig) {
-        (void)amount; (void)orig; return false;
-    }
-    /// 0 Idle, 1 Running, 2 Interrupting, 3 Done, 4 Error (значення JobState).
-    virtual int  OperationState() const { return 0; }
-    virtual bool TryGetOperationResult(AcquiringReply& out) const { (void)out; return false; }
-    /// Онлайн-статус термінала, числа за протоколом драйвера; -1 = ще не було.
-    virtual int  LastStatus() const { return -1; }
-    virtual void CancelOperation() {}
-
-    /// Доля останньої фінансової операції у вигляді конверта (ecrprivatjson.md §6.7). ПриватБанк мережею не
-    /// ходить; SSI робить одну коротку спробу з'ясування. Дефолт - чесна відмова: драйвер, який цього не вміє, лишається чесним.
-    virtual AcquiringReply InquireLastOutcome() { return AcquiringUnsupported("Доля останньої операції"); }
-    /// Те саме, але лише про операцію покоління generation (AcquiringReply::generation). nullopt - доля вже не її:
-    /// нічого не змінено, і чужого незабраного результату касі не віддано.
+    /// Доля фінансової операції покоління generation (AcquiringReply::generation) у вигляді конверта
+    /// (ecrprivatjson.md §6.7). ПриватБанк мережею не ходить; SSI робить одну коротку спробу з'ясування. nullopt - доля
+    /// вже не її: нічого не змінено, і чужої долі касі не віддано.
     virtual std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) {
         (void)generation; return std::nullopt;
     }

@@ -96,7 +96,6 @@ ResultEnvelope PlainFailure(const SsiAskResult& reply) {
     if (verdict.ack != SsiAck::Duplicate) return BadReply();
     // E22 на команді без номера операції протокол не передбачає: це звичайна відмова термінала.
     ResultEnvelope refused = ResultEnvelope::Fail("TERMINAL_ERROR", "Термінал не прийняв команду");
-    refused.source = "terminal";
     refused.deviceCode = reply.response.errorCode;
     return refused;
 }
@@ -118,7 +117,6 @@ ResultEnvelope ZReportUnknown(ResultEnvelope cause) {
 ResultEnvelope ReportFailed(const SsiResponse& report) {
     ResultEnvelope failed = ResultEnvelope::Fail("TERMINAL_ERROR", report.errorDescription.empty()
         ? std::string("Термінал не сформував звіт") : report.errorDescription);
-    failed.source = "terminal";
     failed.deviceCode = report.errorCode.empty() ? Text(report.params, "responseCode") : report.errorCode;
     return failed;
 }
@@ -228,16 +226,6 @@ AcquiringReply EcrSsiJsonDriver::CancelByReceipt(const std::string& invoiceNumbe
     return op_.Run(std::move(intent));
 }
 
-bool EcrSsiJsonDriver::StartPurchase(double amount) { return op_.Start(MakeIntent("Purchase", amount)); }
-
-bool EcrSsiJsonDriver::StartRefund(double amount, const OriginalRef& orig) {
-    return op_.Start(MakeIntent("Refund", amount, orig));
-}
-
-void EcrSsiJsonDriver::CancelOperation() { op_.Cancel(); }
-JobState EcrSsiJsonDriver::OperationState() const { return op_.State(); }
-bool EcrSsiJsonDriver::TryGetOperationResult(AcquiringReply& out) const { return op_.TryGetResult(out); }
-AcquiringReply EcrSsiJsonDriver::InquireLastOutcome() { return op_.Inquire(); }
 std::optional<AcquiringReply> EcrSsiJsonDriver::InquireOutcomeOf(std::uint64_t generation) {
     return op_.InquireOf(generation);
 }
@@ -258,7 +246,6 @@ AcquiringOutcome EcrSsiJsonDriver::Perform(AcquiringIntent& intent, AcquiringCon
     if (status.empty()) return AcquiringOutcome::Known(NotConnected());
     if (status != kIdle) {
         ResultEnvelope busy = ResultEnvelope::Fail("DEVICE_BUSY", "Термінал зайнятий іншою операцією (стан " + status + ")");
-        busy.source = "terminal";
         return AcquiringOutcome::Known(std::move(busy));
     }
 
@@ -298,7 +285,6 @@ AcquiringOutcome EcrSsiJsonDriver::Perform(AcquiringIntent& intent, AcquiringCon
 AcquiringOutcome EcrSsiJsonDriver::Await(const AcquiringIntent& intent, Watch& watch) {
     const bool duplicate = trail_.ack == SsiAck::Duplicate;   // операція вже була: спокою не чекаємо
     std::optional<SsiResponse> reserve;
-    bool interrupted = false;
     int pause = duplicate ? 0 : timings_.firstPollMs;
     for (;;) {
         Pause(watch, watch.answered ? pause : timings_.reconnectMs);
@@ -310,8 +296,6 @@ AcquiringOutcome EcrSsiJsonDriver::Await(const AcquiringIntent& intent, Watch& w
             if (status.empty()) continue;
             if (status != kIdle) {
                 trail_.leftIdle = true;
-                if (!interrupted && watch.ctx.CancelRequested() && SsiCanInterrupt(status))
-                    interrupted = Request(watch, "Interrupt").status != SsiAskStatus::NoAnswer;
                 continue;
             }
         }
@@ -373,7 +357,7 @@ std::optional<AcquiringResolution> EcrSsiJsonDriver::TryResolve(const AcquiringQ
     const Clock::time_point started = Clock::now();
     NoteCommandSession();
     if (!link_.EnsureSession()) return std::nullopt;
-    // Ліміт - на запити; гейт обмежує ще й усе разом зі з'єднанням, для Inquire ця межа недосяжна.
+    // Ліміт - на запити; гейт обмежує ще й усе разом зі з'єднанням, для InquireOf ця межа недосяжна.
     const Clock::time_point deadline = (std::min)(Clock::now() + query.limit, started + Ms(timings_.gateMs));
     Watch watch{ ctx, deadline, deadline, /*breakable=*/true, /*single=*/true,
                  started + Ms(timings_.gateMs - timings_.link.connectMs) };
@@ -682,7 +666,6 @@ std::optional<ResultEnvelope> EcrSsiJsonDriver::RefuseReport() {
     NoteStatus(status);
     if (ReadyForReport(status)) return std::nullopt;
     ResultEnvelope busy = ResultEnvelope::Fail("DEVICE_BUSY", "Термінал зайнятий іншою операцією (стан " + status + ")");
-    busy.source = "terminal";
     return busy;
 }
 
