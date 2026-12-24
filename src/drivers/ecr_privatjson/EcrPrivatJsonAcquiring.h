@@ -38,6 +38,7 @@ public:
     AcquiringReply CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) override;   ///< -> Withdrawal драйвера
     AcquiringReply DayTotals() override;
     ResultEnvelope Audit() override;
+    std::string ReferenceProtocol() const override;
     // Void/EmergencyVoid НЕ перевизначені: власних операцій протокол не має,
     // працює дефолтна чесна відмова (скасування фасад робить поверненням за RRN).
 

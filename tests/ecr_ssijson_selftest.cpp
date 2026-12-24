@@ -220,6 +220,12 @@ static void TestMoney() {
     CHECK(ToWire(99999999.99, "9999999999") && !TrySsiAmountToWire(100000000.0, out),
           "4. Межа 99 999 999,99");
     CHECK(TrySsiAmountFromWire("100", out) && out == "1.00", "4. Зворотно 100 -> 1.00");
+
+    const struct { double amount; bool whole; } sums[] = {
+        { 0.29, true }, { 1.15, true }, { 100.50, true }, { 999999.99, true }, { 0.1 + 0.2, true }, { 1.005 * 100, true },
+        { 99999999.99, true }, { 100.504, false }, { 100.505, false } };
+    for (const auto& s : sums)
+        CHECK(IsWholeKopecks(s.amount) == s.whole, "4. Ціле число копійок: " + std::to_string(s.amount));
 }
 
 static void TestReceipt(const std::vector<Fixture>& fixtures) {
@@ -531,7 +537,8 @@ static void TestResultCategories(const std::vector<Fixture>& fixtures) {
         { "сума менша, команду не підтверджено", { { "transAmount", "50" } }, "UNKNOWN_OUTCOME", "", SsiAck::Unknown },
         { "повна сума, команду не підтверджено", Json::object(), "OK", "00", SsiAck::Unknown },
         { "сума більша", { { "transAmount", "200" } }, "PARTIAL_APPROVED", "00" },
-        { "сума числом", { { "transAmount", 100 } }, "UNKNOWN_OUTCOME", "" },
+        { "сума цілим числом", { { "transAmount", 100 } }, "OK", "00" },
+        { "сума дробовим числом", { { "transAmount", 100.0 } }, "PARTIAL_APPROVED", "00" },
         { "error:true з APPROVED", { { "error", true } }, "UNKNOWN_OUTCOME", "" },
         { "APPROVED з кодом 10", { { "responseCode", "10" } }, "UNKNOWN_OUTCOME", "" },
         { "APPROVED з кодом null", { { "responseCode", nullptr } }, "UNKNOWN_OUTCOME", "" },
@@ -634,14 +641,17 @@ static void TestJudgement(const std::vector<Fixture>& fixtures) {
     struct Row {
         const char* name; const Command& command; Path path; SsiAck ack; Json changes;
         AcquiringVerdict verdict; long long amount; const char* text;   // amount 0 - поля й reference порожні
-        bool confirmed = false, unparsed = false;
+        bool confirmed = false; const char* amountText = "";
     };
+    constexpr long long kNoAmount = -1;   // поля заповнено, сума - null
     const SsiAck ok = SsiAck::Accepted, e22 = SsiAck::Duplicate, lost = SsiAck::Unknown;
     const Row rows[] = {
         { "оплата", sale, Answer, ok, Json::object(), Approved, 100, "Оплату схвалено" },
         { "повернення", refund, Answer, ok, Json::object(), Approved, 100, "Повернення проведено" },
         { "скасування", cancel, Answer, ok, Json::object(), Approved, 100, "Оплату скасовано" },
-        { "суму не названо", sale, Answer, ok, { { "transAmount", "" } }, Approved, 100, "Оплату схвалено" },
+        { "суму не названо", sale, Answer, ok, { { "transAmount", "" } }, Review, kNoAmount, "суму термінал не назвав", true },
+        { "сума null", sale, Answer, ok, { { "transAmount", nullptr } }, Review, kNoAmount, "суму термінал не назвав", true },
+        { "сума - пробіли", refund, Answer, ok, { { "transAmount", "  " } }, Review, kNoAmount, "суму термінал не назвав", true },
         { "суму не названо після E22", sale, Answer, e22, { { "transAmount", "" } }, Review, 0, "суму термінал не назвав" },
         { "суму не названо, команду не підтверджено", sale, Answer, lost, { { "transAmount", "" } }, Review, 0, "суму термінал не назвав" },
         { "сума менша", sale, Answer, ok, less, Review, 50, "0.50 грн замість 1.00", true },
@@ -650,8 +660,13 @@ static void TestJudgement(const std::vector<Fixture>& fixtures) {
         { "сума менша після E22", sale, Answer, e22, less, Review, 0, "0.50 грн замість 1.00" },
         { "сума більша після E22", sale, Answer, e22, more, Review, 0, "2.00 грн замість 1.00" },
         { "сума більша, команду не підтверджено", sale, Answer, lost, more, Review, 0, "2.00 грн замість 1.00" },
-        { "сума числом", sale, Answer, ok, { { "transAmount", 100 } }, Review, 0, "не розпізнано", false, true },
-        { "сума нуль", sale, Answer, ok, { { "transAmount", "0" } }, Review, 0, "не розпізнано", false, true },
+        { "сума цілим числом", sale, Answer, ok, { { "transAmount", 100 } }, Approved, 100, "Оплату схвалено" },
+        { "інша сума цілим числом", sale, Answer, ok, { { "transAmount", 900 } }, Review, 900, "9.00 грн замість 1.00", true },
+        { "сума дробовим числом", sale, Answer, ok, { { "transAmount", 100.5 } }, Review, kNoAmount, "не розпізнано («100.5»)", true, "100.5" },
+        { "сума від'ємним числом", sale, Answer, ok, { { "transAmount", -100 } }, Review, kNoAmount, "не розпізнано («-100»)", true, "-100" },
+        { "сума нуль", sale, Answer, ok, { { "transAmount", "0" } }, Review, kNoAmount, "не розпізнано («0»)", true, "0" },
+        { "сума сміттям після E22", sale, Answer, e22, { { "transAmount", "1,00" } }, Review, 0, "не розпізнано («1,00»)" },
+        { "сума сміттям, команду не підтверджено", sale, Answer, lost, { { "transAmount", "1,00" } }, Review, 0, "не розпізнано («1,00»)" },
         { "відмова банку", sale, Answer, ok, refused, Rejected, 0, "Банк відхилив операцію" },
         { "protocolViolation", sale, Answer, ok, declined, Review, 0, "код 05" },
         { "суперечливий запис", sale, Answer, ok, { { "error", true } }, Review, 0, "суперечливий" },
@@ -662,13 +677,13 @@ static void TestJudgement(const std::vector<Fixture>& fixtures) {
         { "після обриву, скасовано на терміналі", sale, After, ok, stopped, Rejected, 0, "скасовано на терміналі" },
         { "після обриву, помилка термінала", sale, After, ok, failed, Rejected, 0, "Картку не прикладено" },
         { "після обриву, protocolViolation", sale, After, ok, declined, Review, 0, "код 05" },
-        { "після обриву, суму не названо", sale, After, ok, { { "transAmount", "" } }, Approved, 100, "Оплату схвалено" },
+        { "після обриву, суму не названо", sale, After, ok, { { "transAmount", "" } }, Review, kNoAmount, "суму термінал не назвав" },
         { "після обриву, суму не названо, без підтвердження", sale, After, lost, { { "transAmount", "" } }, Review, 0,
           "суму термінал не назвав" },
         { "після обриву, сума менша", sale, After, ok, less, Review, 50, "0.50 грн замість 1.00" },
         { "після обриву, сума більша", sale, After, ok, more, Review, 200, "2.00 грн замість 1.00" },
         { "після обриву, сума менша без підтвердження", sale, After, lost, less, Review, 0, "0.50 грн замість 1.00" },
-        { "після обриву, сума сміттям", sale, After, ok, { { "transAmount", "1,00" } }, Review, 0, "не розпізнано", false, true },
+        { "після обриву, сума сміттям", sale, After, ok, { { "transAmount", "1,00" } }, Review, kNoAmount, "не розпізнано («1,00»)", false, "1,00" },
         { "після обриву, скасовано інший RRN", cancel, After, ok, { { "rrn", "900000000009" } }, Review, 0, "іншим RRN" },
         { "після обриву, суперечливий запис", sale, After, ok, { { "error", true } }, Review, 0, "суперечливий" },
     };
@@ -681,7 +696,7 @@ static void TestJudgement(const std::vector<Fixture>& fixtures) {
         const Json& p = row.command.record["params"];
         const bool isSale = intent.method == "Purchase";
         const bool fields = row.amount == 0 ? NoFields(j)
-            : j.amount == row.amount && j.rrn == p["rrn"] && j.invoiceNumber == p["invoiceNum"]
+            : (row.amount == kNoAmount ? !j.amount : j.amount == row.amount) && j.rrn == p["rrn"] && j.invoiceNumber == p["invoiceNum"]
                 && j.approvalCode == p["authCode"] && j.pan == p["pan"] && j.dateTime == row.command.dateTime
                 && j.terminalId == "TERM0001" && j.merchantId == "MERCHANT0000001"
                 && j.receiptText == (row.path == Answer ? "чек" : "")
@@ -690,7 +705,7 @@ static void TestJudgement(const std::vector<Fixture>& fixtures) {
                 && j.reference.terminalId == (isSale ? j.terminalId : "");
         const bool advised = j.description.find("перевірте операцію на терміналі, не повторюйте") != std::string::npos;
         CHECK(j.verdict == row.verdict && !j.cashierMayConfirm && fields && j.otherAmountConfirmed == row.confirmed
-              && j.amountUnparsed == row.unparsed && j.description.find(row.text) != std::string::npos
+              && j.amountText == row.amountText && j.description.find(row.text) != std::string::npos
               && advised == (row.verdict == Review) && j.description.find("лише") == std::string::npos
               && (intent.method == "Void" || j.requested == 100), std::string("13. Вердикт: ") + row.name + ": " + j.description);
     }
@@ -701,7 +716,8 @@ static void TestJudgement(const std::vector<Fixture>& fixtures) {
     unknownAnswer.code = "NEW_CODE";
     const struct { const char* name; AcquiringJudgement j; const char* text; } unclear[] = {
         { "NOT_FOUND", Judged(sale.intent, std::nullopt, SsiNotFoundResolution(true)), "не знає операції" },
-        { "TARGET_CHANGED", Judged(sale.intent, std::nullopt, SsiNotFoundResolution(false)), "інший термінал" },
+        { "TARGET_CHANGED", Judged(sale.intent, std::nullopt, SsiNotFoundResolution(false)),
+          "інший термінал, і результату операції вже не з'ясувати; перевірте операцію на ПОПЕРЕДНЬОМУ терміналі, не повторюйте оплату" },
         { "код термінала", Judged(sale.intent, std::nullopt, SsiCodeResolution("E05")), "E05" },
         { "незнайомий код після обриву", Judged(sale.intent, std::nullopt, unknownCode), "суперечливий" },
         { "незнайомий код у відповіді", Judged(sale.intent, AcquiringOutcome::Known(unknownAnswer)), "суперечливий" } };
@@ -721,7 +737,7 @@ static void TestJudgement(const std::vector<Fixture>& fixtures) {
     const AcquiringJudgement odd = Judged(sale.intent, SsiOutcomeOf(sale.intent, Changed(noAmount,
         { { "pan", "4000001234560002" }, { "rrn", std::string(101, '1') }, { "invoiceNum", "12345678901" },
           { "date", "31.02.2026" } }), ok, ""));
-    CHECK(odd.verdict == Approved && odd.amount == 100 && odd.pan == "400000******0002" && odd.rrn.empty()
+    CHECK(odd.verdict == Review && !odd.amount && odd.pan == "400000******0002" && odd.rrn.empty()
           && odd.invoiceNumber.empty() && odd.dateTime.empty() && odd.approvalCode == "A00001"
           && odd.reference.approvalCode.empty(), "13. Єдині поля: маска, задовгі реквізити, неможлива дата, суми немає");
     const struct { const char* pan; const char* masked; } pans[] = {
@@ -1200,6 +1216,7 @@ static void TestRefusedAndInput() {
     Rig rig;
     OriginalRef orig;
     orig.invoiceNumber = "000999";
+    orig.rrn = "900000000099";
     const ResultEnvelope env = rig.driver.Void(1.0, orig);
     CHECK(env.code == "TERMINAL_ERROR" && env.deviceCode == "E21" && rig.emulator.Count("Void") == 1,
           "О3: E21 на скасування - одна команда на дроті");
@@ -1446,7 +1463,12 @@ static void TestTargets() {
         // localhost може спершу дати ::1, де ніхто не слухає: доводимо, що запит дійшов до емулятора.
         const bool reached = rig.AwaitStatus("S00") && rig.driver.Open("localhost", rig.emulator.Port()).ok
             && rig.emulator.Connections() > connections;
-        CHECK(reached && IsResolved(rig.driver.InquireLastOutcome(), "OK"), "О24: інша адреса, власний запис є - факти");
+        const int searches = rig.emulator.Count("GetResultByUid");
+        const ResultEnvelope moved = rig.driver.InquireLastOutcome();
+        const bool back = rig.Reopen();
+        CHECK(reached && IsResolved(moved, "TARGET_CHANGED") && back && IsResolved(rig.driver.InquireLastOutcome(), "TARGET_CHANGED")
+              && rig.emulator.Count("GetResultByUid") == searches,
+              "О24: інша адреса завершує «очікує», хоч запис є; повернення не поновлює");
     }
     Rig rig(10);
     SsiTerminalEmulator second;
@@ -1454,13 +1476,16 @@ static void TestTargets() {
     const bool started = second.Start() && rig.driver.StartPurchase(1.0) && rig.AwaitStatus("S04");
     rig.emulator.SetOnline(false);
     const bool lost = WaitFor([&] { return !rig.driver.IsReady(); });
+    const bool silent = !rig.driver.Open(kHost, Listener::FreePort()).ok;
+    CHECK(silent && IsResolved(rig.driver.InquireLastOutcome(), "TARGET_CHANGED"),
+          "О34: нова адреса не відповіла - «очікує» однаково завершено");
     const bool opened = rig.driver.Open(kHost, second.Port()).ok;
     AcquiringReply env;
     CHECK(started && lost && opened && rig.driver.TryGetOperationResult(env) && IsPending(env, "STOPPED"),
           "О34: Open на іншу ціль під час перепідключення - «очікує», STOPPED");
-    env = rig.driver.InquireLastOutcome();
-    CHECK(IsResolved(env, "TARGET_CHANGED") && OutcomeOf(env)["facts"].is_null(), "О24, О34: на іншій цілі не знайдено - TARGET_CHANGED");
     CHECK(rig.driver.Purchase(1.0).ok && second.Count("Purchase") == 1, "О34: гейт знято, оплата йде на новий термінал");
+    env = rig.driver.InquireLastOutcome();
+    CHECK(IsResolved(env, "TARGET_CHANGED") && OutcomeOf(env)["facts"].is_null(), "О34: попередню завершено - TARGET_CHANGED");
 }
 
 static void TestMaturity() {

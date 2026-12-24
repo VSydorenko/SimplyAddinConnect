@@ -101,7 +101,7 @@ struct FakePort : IAcquiringPort {
 
     std::string TargetKey() override { return target; }
 
-    void OnAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& env) override {
+    void OnAnswerReady(const AcquiringIntent& intent, const AcquiringReply& env) override {
         if (answerReady) answerReady(intent, env);
     }
     std::string UnknownOutcomeText(const AcquiringIntent&, const std::string& reason, const AcquiringResolution* r) override {
@@ -608,6 +608,41 @@ static void TestTarget(bool background) {   // п. 9
     }
 }
 
+// Зміна цілі в дії Close: «очікує» завершується відданим, а чого каса ще не бачила - лишається під гейтом.
+static void TestAbandon(bool background) {
+    enum class Before { Pending, Resolved, Unread };
+    const struct { Before before; const char* name; const char* facts; } rows[] = {
+        { Before::Pending, "«очікує» -> віддано, гейт відкрито", "TARGET_CHANGED" },
+        { Before::Resolved, "з'ясоване, але не віддане лишається під гейтом", "OK" },
+        { Before::Unread, "незабраний асинхронний результат лишається під гейтом", "OK" } };
+    for (const auto& row : rows) {
+        FakePort port(background);
+        AcquiringOperation op(port);
+        port.perform = [&](AcquiringIntent&, AcquiringContext& ctx) {
+            if (row.before != Before::Unread) return Lost(ctx);
+            ctx.OnWire();
+            return AcquiringOutcome::Known(ResultEnvelope::Ok(), Approved());
+        };
+        bool ready = false;
+        if (row.before == Before::Unread) ready = op.Start(Payment()) && WaitFor([&] { return op.State() == JobState::Done; });
+        else ready = IsUnknown(op.Run(Payment()), "pending");
+        if (row.before == Before::Resolved) ready = ready && CompleteFromThread(op, 1, Approved());
+
+        AcquiringResolution changed;
+        changed.factsCode = "TARGET_CHANGED";
+        op.Close([&] { op.Abandon(changed); });
+        port.perform = [](AcquiringIntent&, AcquiringContext&) { return Success(); };
+        const bool late = CompleteFromThread(op, 1, Approved("LATE"));
+        const AcquiringReply next = op.Run(Payment());
+        const AcquiringReply first = op.Inquire();
+        const bool open = row.before == Before::Pending;
+        CHECK(ready && !late && next.ok == open && next.marks.heldByGate == !open && port.resolves == 0
+              && StateOf(first) == "resolved" && GenerationOf(first) == 1 && first.generation == 1
+              && OutcomeOf(first)["factsCode"] == row.facts && first.judgement.verdict == AcquiringVerdict::Review,
+              std::string("Зміна цілі: ") + row.name);
+    }
+}
+
 // Асинхронний результат із фактами, якого каса не прочитала, один раз зупиняє фінансову команду й звірку (п. 6).
 static void TestUnreadResult(bool background) {
     const auto gateText = [](const AcquiringIntent&, const AcquiringResolution*) { return std::string("звірка"); };
@@ -930,6 +965,7 @@ int main() {
         TestBackgroundCompletion(background);
         TestClose(background);
         TestTarget(background);
+        TestAbandon(background);
         TestUnreadResult(background);
         TestSnapshotShape(background);
         TestPeek(background);

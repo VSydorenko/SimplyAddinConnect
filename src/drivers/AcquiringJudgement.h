@@ -29,7 +29,7 @@ struct AcquiringJudgement {
 
     std::string              operation;   ///< sale | refund | void; порожнє клас заповнює за intent.method
     std::optional<long long> requested;   ///< запитана сума, копійки
-    std::optional<long long> amount;      ///< фактична сума, копійки; порожньо - не названо або не наша
+    std::optional<long long> amount;      ///< фактична сума, копійки; порожньо - не названо, не розібрано або не наша
 
     // Поля результату (§5.1.5): лише коли операція доведено наша або чек схожий.
     std::string rrn;
@@ -44,10 +44,10 @@ struct AcquiringJudgement {
     std::string    description;                             ///< готовий текст касиру
     nlohmann::json diagnostic = nlohmann::json::object();   ///< для журналу 1С; рішень за ним не ухвалюють
 
-    /// Проведено на іншу суму, і термінал підтвердив саме цю команду. Лише у відповіді самої команди: після обриву
-    /// автоскасування немає.
+    /// Термінал підтвердив саме цю команду, але не суму, рівну запитаній: назвав іншу, нерозбірливу або жодної. Лише у
+    /// відповіді самої команди: після обриву автоскасування немає.
     bool otherAmountConfirmed = false;
-    bool amountUnparsed = false;         ///< термінал назвав суму, але її не розібрано
+    std::string amountText;              ///< сума словами термінала, коли її не розібрано; порожньо - розібрано або не названо
     AcquiringReversal reversal = AcquiringReversal::None;
 
     /// Реквізити посилання на оплату; усі порожні - посилання не видавати.
@@ -81,3 +81,15 @@ struct AcquiringReply : ResultEnvelope {
     std::uint64_t      generation = 0;
     AcquiringJudgement judgement;
 };
+
+/// «X замість Y» для тексту касиру. Рядок «не названу терміналом суму» сталий: за ним у журналі шукають операції,
+/// де термінал суми не назвав (спека §5.2.4). Суми рівні - пояснення про часткове схвалення.
+std::string AcquiringAmountsText(const AcquiringJudgement& judgement);
+
+/// Термінал підтвердив саме цю команду, але не суму, рівну запитаній. Відповідь гейта несе вердикт ПОПЕРЕДНЬОЇ операції:
+/// за ним скасували б чужу оплату або приписали б новій команді чужі гроші.
+bool AcquiringChargedOtherAmount(const AcquiringReply& reply);
+
+/// Конверт для JSON-методів 1С: гроші рухались, але не на запитану суму - ok:false, PARTIAL_APPROVED (спека §5.2.4).
+/// Лише на самому виході до 1С: на ok:true драйвера стоять автоскасування й запобіжники фасаду.
+ResultEnvelope AcquiringOutwardEnvelope(const AcquiringReply& reply);

@@ -212,7 +212,7 @@ private:
     /// Лише будить фонове з'ясування: гейт відповідає одразу, а не тримає касу до ліміту класу.
     std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query, const AcquiringContext& ctx) override;
     void OnPending(std::uint64_t generation, const AcquiringIntent& intent) override;
-    void OnAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) override;
+    void OnAnswerReady(const AcquiringIntent& intent, const AcquiringReply& reply) override;
     AcquiringJudgement Judge(const AcquiringEvidence& evidence) override;
     AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
     std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;

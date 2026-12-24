@@ -36,8 +36,9 @@ public:
     EcrSsiJsonDriver(const EcrSsiJsonDriver&) = delete;
     EcrSsiJsonDriver& operator=(const EcrSsiJsonDriver&) = delete;
 
-    /// Спершу як Close, потім нова ціль, з'єднання й PingDevice. Знімок долі лишається. Невдача ціль не
-    /// скасовує: наступна команда чи InquireLastOutcome відкриє зв'язок сама.
+    /// Спершу як Close, потім нова ціль, з'єднання й PingDevice. Невдача ціль не скасовує: наступна команда чи
+    /// InquireLastOutcome відкриє зв'язок сама. Та сама ціль - знімок долі лишається. Інша - «очікує» завершується
+    /// як TARGET_CHANGED і гейта не тримає, навіть коли нова адреса не відповіла (ADR-0023).
     ResultEnvelope Open(const std::string& host, int port);
     /// Чекає активну операцію; перепідключення, з'ясування й очікування звіту перериває (§5.3.10 п. 8).
     void Close();

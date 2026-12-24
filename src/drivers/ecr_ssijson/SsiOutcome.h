@@ -66,7 +66,7 @@ AcquiringResolution SsiResolutionOf(const AcquiringIntent& intent, const SsiResp
 /// Вердикт операції. Відповідь на команду й запис після обриву судяться за тими самими фактами запису:
 /// свій запис доводить номер операції.
 AcquiringJudgement SsiJudgementOf(const AcquiringEvidence& evidence);
-/// Розв'язка без фактів: NOT_FOUND, а на іншій цілі - TARGET_CHANGED.
+/// Розв'язка без фактів: NOT_FOUND, а коли ціль уже інша - TARGET_CHANGED.
 AcquiringResolution SsiNotFoundResolution(bool sameTarget);
 /// Розв'язка без фактів: відповіді на пошук стало непридатні, code - код останньої.
 AcquiringResolution SsiCodeResolution(const std::string& code);

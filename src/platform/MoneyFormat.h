@@ -18,6 +18,12 @@ inline std::string MoneyToString(double amount) {
     return s;
 }
 
+/// Чи сума - ціле число копійок. Допуск покриває лише похибку double (0.1 + 0.2); до 6 млрд грн вона менша.
+inline bool IsWholeKopecks(double amount) {
+    const double kopecks = amount * 100.0;
+    return std::fabs(kopecks - std::round(kopecks)) <= 1e-4;
+}
+
 // Зворотний розбір: сума з payload драйвера в double. Пара до MoneyToString і
 // живе поруч саме тому — обидві сторони мають однаково розуміти роздільник.
 //

@@ -8,6 +8,7 @@
 #include "../../transport/Transport_TCP.h"
 #include "../../transport/Transport_COM.h"
 #include "../AcquiringFields.h"
+#include "../IAcquiringDriver.h"
 #include "../../helpers/ServiceTools.h"
 #include <algorithm>
 #include <thread>
@@ -127,7 +128,7 @@ LastReceipt ReceiptOf(const nlohmann::json& facts) {
 
 // ---- сума термінала (спека стандарту §5.2.4). Лише цілі копійки: похибка дробу скасувала б справжню оплату ----
 
-enum class AmountIs { NotNamed, Requested, RequestedInKopecks, Other, Unparsed };
+enum class AmountIs { NotNamed, Requested, Other, Unparsed };
 
 struct TerminalAmount {
     AmountIs                 is = AmountIs::NotNamed;
@@ -144,76 +145,67 @@ std::string WithoutSpaces(std::string s) {
     return s;
 }
 
-struct ParsedNumber { long long kopecks = 0; bool hasSeparator = false; };
-
-/// "100.50", "100,5", "350" -> копійки; ціле без роздільника - гривні. nullopt - нуль або не сума.
-std::optional<ParsedNumber> ParseNumber(const std::string& s) {
+/// Гривні "100.50", "100,5", "350", ".50", "100." -> копійки; nullopt - нуль або не сума.
+std::optional<long long> ParseKopecks(const std::string& s) {
     constexpr std::size_t kMaxDigits = 13;   // далі копійки могли б не вміститись
     const auto digits = [](const std::string& part) {
-        return !part.empty() && std::all_of(part.begin(), part.end(), [](char c) { return c >= '0' && c <= '9'; });
+        return std::all_of(part.begin(), part.end(), [](char c) { return c >= '0' && c <= '9'; });
     };
     const std::size_t separator = s.find_first_of(".,");
-    ParsedNumber n;
-    n.hasSeparator = separator != std::string::npos;
     std::string whole = s.substr(0, separator);
-    std::string fraction = n.hasSeparator ? s.substr(separator + 1) : std::string("0");
+    std::string fraction = separator != std::string::npos ? s.substr(separator + 1) : std::string("0");
     if (!digits(whole) || !digits(fraction)) return std::nullopt;   // зокрема другий роздільник
+    if (separator != std::string::npos && whole.empty() && fraction.empty()) return std::nullopt;
     if (fraction.size() > 2) return std::nullopt;   // "1.000" - це може бути й тисяча
+    if (whole.empty()) whole = "0";
     whole.erase(0, (std::min)(whole.find_first_not_of('0'), whole.size() - 1));
     if (whole.size() > kMaxDigits) return std::nullopt;
     fraction.resize(2, '0');
-    n.kopecks = std::stoll(whole) * 100 + std::stoll(fraction);
-    if (n.kopecks == 0) return std::nullopt;
-    return n;
+    const long long kopecks = std::stoll(whole) * 100 + std::stoll(fraction);
+    return kopecks != 0 ? std::optional<long long>(kopecks) : std::nullopt;
 }
 
-std::optional<long long> RequestedKopecks(const std::string& amount) {
-    const auto n = ParseNumber(amount);
-    return n ? std::optional<long long>(n->kopecks) : std::nullopt;
+/// Сума рядком каси (прямий клас ECRPrivatJSON): частка копійки або запис, якого вердикт не прочитає: проведену за ним
+/// оплату він назвав би незбігом. Нечисловий рядок, нуль і від'ємне судить термінал.
+std::optional<ResultEnvelope> RefuseAmount(const std::string& amount) {
+    std::string text = WithoutSpaces(amount);
+    std::replace(text.begin(), text.end(), ',', '.');
+    double value = 0.0;
+    if (!TryMoneyFromString(text, value)) return std::nullopt;
+    if (std::optional<ResultEnvelope> refused = AcquiringRefuseFraction(value)) return refused;
+    if (!(value > 0.0) || ParseKopecks(amount)) return std::nullopt;
+    return ResultEnvelope::Fail("BAD_INPUT", "Суму «" + AcquiringPrintable(amount) + "» записано не так: очікується гривні "
+        "без пробілів і не більше двох знаків після роздільника, наприклад 100.50");
 }
 
+/// Збіг - лише той самий запис запитаної суми в гривнях. Здогадів немає, зокрема про копійки: сума мусить дорівнювати
+/// запитаній (рішення власника 2026-12-24). Формат живого N950 виміряно на 1.00; більших сум не міряли (#60).
 TerminalAmount ReadAmount(const nlohmann::json& params, const std::optional<long long>& requested) {
     TerminalAmount a;
     if (!params.is_object() || !params.contains("amount") || params["amount"].is_null()) return a;
     const nlohmann::json& value = params["amount"];
     const std::string text = value.is_string() ? value.get<std::string>()
                                                : value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-    a.raw = AcquiringPrintable(text);
     const std::string compact = WithoutSpaces(text);
     if (value.is_string() && compact.empty()) return a;
 
-    a.is = AmountIs::Unparsed;
-    const auto n = value.is_string() || value.is_number() ? ParseNumber(compact) : std::nullopt;
-    if (!n || !requested) return a;
-    if (n->kopecks == *requested) {
-        a.is = AmountIs::Requested;
-    } else if (n->kopecks == *requested * 100) {
-        // Рівно в 100 разів більше - схоже на копійки (формат живого N950 не виміряно, #60). З роздільником це вже
-        // здогад, а «інша сума» скасувала б справжню оплату.
-        if (n->hasSeparator) return a;
-        a.is = AmountIs::RequestedInKopecks;
-    } else if (n->hasSeparator) {
-        a.is = AmountIs::Other;
-    } else {
-        return a;   // ціле може бути і гривнями, і копійками
-    }
-    a.kopecks = a.is == AmountIs::Other ? n->kopecks : *requested;
+    a.raw = AcquiringPrintable(text);
+    if (value.is_string() || value.is_number()) a.kopecks = ParseKopecks(compact);
+    a.is = !a.kopecks               ? AmountIs::Unparsed
+         : a.kopecks == requested   ? AmountIs::Requested : AmountIs::Other;
     return a;
 }
 
 /// Формат суми живого термінала видно лише звідси: кадрів через БПО журнал не пише. Даних картки тут немає.
 void LogAmount(const std::string& method, const std::string& requested, const nlohmann::json& params) {
     if (!params.is_object() || params.empty()) return;
-    const TerminalAmount a = ReadAmount(params, RequestedKopecks(requested));
-    const char* verdict = a.is == AmountIs::NotNamed           ? "не названо"
-                        : a.is == AmountIs::Requested          ? "збіг"
-                        : a.is == AmountIs::RequestedInKopecks ? "збіг у копійках"
-                        : a.is == AmountIs::Other              ? "інша" : "не розібрано";
+    const TerminalAmount a = ReadAmount(params, ParseKopecks(requested));
+    const char* verdict = a.is == AmountIs::NotNamed  ? "не названо"
+                        : a.is == AmountIs::Requested ? "збіг"
+                        : a.is == AmountIs::Other     ? "інша" : "не розібрано";
     NEUTRAL_REPORT_INFO("ECRPrivatJSON", "Сума термінала: " + method + ", термінал "
                         + (a.raw.empty() ? std::string("немає") : "\"" + a.raw + "\"")
                         + ", запитана " + requested + ", висновок: " + verdict);
-    if (a.is == AmountIs::RequestedInKopecks)
-        NEUTRAL_REPORT_WARN("ECRPrivatJSON", "Термінал назвав суму в копійках, без роздільника");
 }
 
 // ---- вердикт ----
@@ -245,6 +237,7 @@ std::string OperatorAdvice(const AcquiringIntent& intent) {
 void FillResult(AcquiringJudgement& j, const AcquiringIntent& intent, const nlohmann::json& facts,
                 const TerminalAmount& amount) {
     j.amount = amount.kopecks;
+    if (amount.is == AmountIs::Unparsed) j.amountText = amount.raw;
     j.rrn = AcquiringRrn(FactText(facts, "rrn"));
     j.invoiceNumber = AcquiringInvoiceNumber(FactText(facts, "invoiceNumber"));
     j.approvalCode = FactText(facts, "approvalCode");
@@ -254,8 +247,9 @@ void FillResult(AcquiringJudgement& j, const AcquiringIntent& intent, const nloh
     j.merchantId = FactText(facts, "merchant");
     j.receiptText = FactText(facts, "receiptText");
     if (j.receiptText.empty()) j.receiptText = FactText(facts, "receipt");
-    if (intent.method == "Purchase" && !j.rrn.empty())
-        j.reference = { j.rrn, j.approvalCode, j.invoiceNumber, j.terminalId };
+    // Повернення й скасування (воно теж повернення) беруть лише RRN; terminalId відповіді - номер на хості, звірити його
+    // нема з чим.
+    if (intent.method == "Purchase" && !AcquiringTrim(j.rrn).empty()) j.reference.rrn = j.rrn;
 }
 
 void JudgeAnswer(AcquiringJudgement& j, const AcquiringIntent& intent, const ResultEnvelope& answer) {
@@ -269,24 +263,20 @@ void JudgeAnswer(AcquiringJudgement& j, const AcquiringIntent& intent, const Res
     const TerminalAmount amount = ReadAmount(answer.payload, j.requested);
     FillResult(j, intent, answer.payload, amount);
     const std::string requested = "запитано " + intent.amount + " грн";
-    if (partial || amount.is == AmountIs::Other) {
-        // 0010 - слова банку, тож сума тут лише для тексту: її могли й не назвати.
+    if (partial || amount.is != AmountIs::Requested) {
+        // Не названа й не розібрана - теж незбіг. Термінал, що сам друкує чеки, за протоколом §5.1.2 може прислати лише
+        // responseCode (залежить від його профілю; живцем не бачили): успіх без суми закрив би чек наосліп.
+        // Код 0010 каже, що схвалено не все, тож рівна сума поруч із ним запитаної не підтверджує.
         j.otherAmountConfirmed = true;
-        j.description = (partial ? "Банк схвалив операцію частково: " : "Термінал провів операцію на іншу суму: ")
-            + (amount.kopecks ? Hryvnias(*amount.kopecks) : amount.raw.empty() ? std::string("суму не названо") : std::string("суму не розпізнано")) + ", " + requested
-            + OperatorAdvice(intent);
-        return;
-    }
-    if (amount.is == AmountIs::Unparsed) {
-        j.amountUnparsed = true;
-        const bool refund = intent.method == "Refund";
-        j.description = std::string(refund ? "Повернення" : "Оплату") + " схвалено, але суму термінала не розпізнано («"
-            + amount.raw + "»). Звірте чек" + (j.invoiceNumber.empty() ? std::string{} : " " + j.invoiceNumber)
-            + ", НЕ повторюйте " + (refund ? "повернення" : "оплату карткою");
+        j.description = amount.is == AmountIs::Requested
+            ? "Банк повідомив про часткове схвалення, хоч назвав повну суму: " + Hryvnias(*amount.kopecks) + OperatorAdvice(intent)
+            : (partial ? "Банк схвалив операцію частково: " : "Термінал не підтвердив запитаної суми: ")
+            + (amount.kopecks ? Hryvnias(*amount.kopecks)
+               : amount.raw.empty() ? std::string("суму не названо") : "суму не розпізнано («" + amount.raw + "»)")
+            + ", " + requested + OperatorAdvice(intent);
         return;
     }
     j.verdict = AcquiringVerdict::Approved;
-    if (!j.amount) j.amount = j.requested;   // не названо - порівнювати нічого
     j.description = intent.method == "Refund" ? "Повернення проведено" : "Оплату схвалено";
 }
 
@@ -306,18 +296,24 @@ std::vector<std::string> Mismatches(const AcquiringIntent& intent, const nlohman
 
     const std::string type = FactText(facts, "txnType");
     const bool refund = intent.method == "Refund";
-    if (ResponseCodeNumber(type) != (refund ? 2 : 1))
+    const int typeNumber = ResponseCodeNumber(type);
+    // Повернення: 2 - за протоколом; 5 - N950 у відповіді на Refund (tests/data/ecr_privat/live-n950-20260829/run.jsonl),
+    // хоча в переліку BPOS (docs/ECRCommXBPOS1_Protokol.md) це IdentifyCard.
+    if (refund ? typeNumber != 2 && typeNumber != 5 : typeNumber != 1)
         found.push_back(type.empty() ? std::string("тип чека не названо")
                                      : "тип чека " + AcquiringPrintable(type) + (refund ? " - це не повернення" : " - це не оплата"));
 
     if (before.state != LastReceipt::State::None) {
         const LastReceipt now = ReceiptOf(facts);
-        // Нумерація чеків після звірки може початись заново: коли RRN є в обох, номера не питаємо.
-        const bool byRrn = !before.rrn.empty() && !now.rrn.empty();
-        const bool byNumber = !byRrn && !before.invoiceNumber.empty() && !now.invoiceNumber.empty();
-        if (before.state == LastReceipt::State::Unknown || (!byRrn && !byNumber))
+        // Нова оплата чужого RRN мати не може: рівний RRN - чек попередньої, хоч між ними й було її повернення з іншим
+        // номером. Повернення на N950 має RRN своєї оплати, тож його чек попередній, лише коли збіглось усе, що є в обох.
+        // Самого номера замало, доки є RRN: нумерація після звірки може початись заново.
+        const bool rrns = !before.rrn.empty() && !now.rrn.empty();
+        const bool numbers = !before.invoiceNumber.empty() && !now.invoiceNumber.empty();
+        const bool sameNumber = !numbers || before.invoiceNumber == now.invoiceNumber;
+        if (before.state == LastReceipt::State::Unknown || (!rrns && !numbers))
             found.push_back("попередню операцію теж не з'ясовано, тож чек може бути її");
-        else if (byRrn ? before.rrn == now.rrn : before.invoiceNumber == now.invoiceNumber)
+        else if (rrns ? before.rrn == now.rrn && (!refund || sameNumber) : sameNumber)
             found.push_back(refund ? "це чек попередньої операції" : "це чек попередньої оплати");
     }
 
@@ -355,7 +351,8 @@ void JudgeReceipt(AcquiringJudgement& j, const AcquiringEvidence& evidence, cons
         time += ", це раніше за початок операції: чек може бути від попередньої оплати";
 
     const char* unproven = !evidence.sameTarget ? "Підключення змінено, і не доведено, що останній чек термінала від цієї операції"
-        : partial ? "Останній чек термінала - часткове схвалення, на іншу суму"
+        : partial ? (amount.is == AmountIs::Requested ? "Останній чек термінала - часткове схвалення, хоч названо повну суму"
+                                                      : "Останній чек термінала - часткове схвалення, на іншу суму")
         : StringParam(intent.fields, kMerchantIndex).empty() || merchantCheck == "match" ? nullptr
         : merchantCheck == "mismatch" ? "Останній чек термінала належить іншому мерчанту"
                                       : "Не доведено, що останній чек термінала належить нашому мерчанту";
@@ -433,10 +430,12 @@ std::unique_ptr<DeviceSession> EcrPrivatJsonDriver::MakeSession(const EcrConnPar
     // Колбеки — ЛИШЕ до Start() (DeviceSession: після Start — no-op+WARN).
     // deviceBusy без нашого запиту - лише пізній дубль на таймаутнутий запит (протокол §6.1);
     // інших самостійних нотифікацій протокол не документує. Логуємо, щоб wire-трасування
-    // показувало, що прийшло без запиту.
+    // показувало, що прийшло без запиту. Вмісту не пишемо: у пізній відповіді на оплату - ім'я, строк дії й доріжка картки.
     s->SetUnsolicitedHandler([](std::vector<uint8_t> frame) {
-        NEUTRAL_REPORT_DEBUG("ECRPrivatJSON",
-            "Кадр без запиту: " + std::string(frame.begin(), frame.end()));
+        std::string method, msgType;
+        const bool parsed = EcrJsonCodec::PeekMethod(frame, method, msgType);
+        NEUTRAL_REPORT_DEBUG("ECRPrivatJSON", "Кадр без запиту: method " + (parsed ? AcquiringPrintable(method) : "не розібрано")
+            + ", байтів " + std::to_string(frame.size()));
     });
     // Стан зв'язку слухає ЛИШЕ персистентна сесія - хук їй ставить Connect() (крок 3).
     // Короткоживучі hs/id його не мають: на момент їх створення session_ уже обнулено.
@@ -807,7 +806,7 @@ AcquiringJudgement EcrPrivatJsonDriver::JudgementOf(const AcquiringEvidence& evi
                                                     const LastReceipt& before) {
     const ResultEnvelope* answer = evidence.envelope;
     AcquiringJudgement j = AcquiringCommonJudgement(evidence);
-    j.requested = RequestedKopecks(evidence.intent.amount);
+    j.requested = ParseKopecks(evidence.intent.amount);
     if (answer) {
         j.diagnostic["code"] = answer->code;
         if (!answer->deviceCode.empty()) j.diagnostic["deviceCode"] = answer->deviceCode;
@@ -1016,6 +1015,7 @@ AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, Acquiring
     }
     if (intent.portData.contains(kPendingForTest))
         return AcquiringOutcome::Unknown(intent.portData[kPendingForTest].get<std::string>());
+    if (std::optional<ResultEnvelope> refused = RefuseAmount(intent.amount)) return AcquiringOutcome::Known(std::move(*refused));
     if (std::optional<ResultEnvelope> refused = RefuseByLink()) return AcquiringOutcome::Known(std::move(*refused));
 
     intent.portData[kStateSent] = true;
@@ -1086,8 +1086,9 @@ void EcrPrivatJsonDriver::OnPending(std::uint64_t generation, const AcquiringInt
     if (IsConnected() && !intent.portData.value(kDesync, false)) WaitOutcomeBounded(generation);
 }
 
-void EcrPrivatJsonDriver::OnAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) {
-    if (intent.portData.contains(kStateSent)) EmitResult(envelope);
+void EcrPrivatJsonDriver::OnAnswerReady(const AcquiringIntent& intent, const AcquiringReply& reply) {
+    // Подія йде касі повз фасад, тож мусить казати про суму те саме, що й результат.
+    if (intent.portData.contains(kStateSent)) EmitResult(AcquiringOutwardEnvelope(reply));
 }
 
 AcquiringJudgement EcrPrivatJsonDriver::Judge(const AcquiringEvidence& evidence) {

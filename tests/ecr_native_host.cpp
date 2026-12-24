@@ -27,6 +27,8 @@ int main() {
 #include <cstdlib>
 #include <cwchar>
 #include <atomic>
+#include <fstream>
+#include <iterator>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -102,16 +104,24 @@ public:
                             const WCHAR_T* descr, long scode) override {
         printf("  [AddError] wcode=%u scode=%ld src=%s descr=%s\n",
                (unsigned)wcode, scode, wz2u8(source).c_str(), wz2u8(descr).c_str());
+        lastReported = wz2u8(descr);
         return true;
     }
+    std::string lastReported;   ///< останній REPORT_ERROR: той самий рядок іде в журнал
     bool ADDIN_API Read(WCHAR_T* /*wszPropName*/, tVariant* /*pVal*/,
                         long* /*pErrCode*/, WCHAR_T** /*errDescriptor*/) override { return false; }
     bool ADDIN_API Write(WCHAR_T* /*wszPropName*/, tVariant* /*pVar*/) override { return true; }
     bool ADDIN_API RegisterProfileAs(WCHAR_T* /*wszProfileName*/) override { return true; }
     bool ADDIN_API SetEventBufferDepth(long /*lDepth*/) override { return true; }
     long ADDIN_API GetEventBufferDepth() override { return 0; }
-    bool ADDIN_API ExternalEvent(WCHAR_T* /*wszSource*/, WCHAR_T* /*wszMessage*/,
-                                 WCHAR_T* /*wszData*/) override { return true; }
+    bool ADDIN_API ExternalEvent(WCHAR_T* /*wszSource*/, WCHAR_T* wszMessage, WCHAR_T* wszData) override {
+        if (wz2u8(wszMessage) != "result") return true;
+        std::lock_guard<std::mutex> lk(eventMutex);   // подію шле робочий потік
+        resultEvents.push_back(wz2u8(wszData));
+        return true;
+    }
+    std::mutex               eventMutex;
+    std::vector<std::string> resultEvents;   ///< дані подій result прямого класу
     void ADDIN_API CleanEventBuffer() override {}
     bool ADDIN_API SetStatusLine(WCHAR_T* /*wszStatusLine*/) override { return true; }
     void ADDIN_API ResetStatusLine() override {}
@@ -278,11 +288,33 @@ static void TestOriginalRef(GetClassObjectPtr getClass, DestroyObjectPtr destroy
     set(R"({"rrn":"STALE"})");
     check(lastError() == 0 && !set("{не json") && !set(R"({"invoiceNumber":77})") && lastError() == 0,
           "непридатний JSON -> Ложь, lastError не чіпає");
-    check(cmd(Refund, id, "", "R1", "") && wire().second == "R1", "непридатний JSON скидає попереднє значення");
+    check(!cmd(Refund, id, "", "R1", "") && lastError() == 12, "після Ложь сеттера власний RRN команди не рятує");
+    // Ложь на непорожній рядок - реквізити передавали: повернення пішло б на дріт без них. Порожній рядок лише скидає.
+    for (const char* j : { "{не json", R"({"rrn":555})", "", " " }) {
+        set(R"({"rrn":"STALE"})");
+        const bool blank = std::string(j).find_first_not_of(' ') == std::string::npos;
+        const int was = wire().first;
+        const bool accepted = set(j);
+        const bool done = cmd(Refund, id, "", "", "");
+        check(!accepted && done == blank && lastError() == (blank ? 0 : 12)
+                  && wire().first == was + (blank ? 1 : 0) && (!blank || wire().second.empty()),
+              std::string("повернення без RRN після «") + j + (blank ? "» іде на дріт" : "» -> 12, на дроті нічого"));
+    }
+    set("{не json");
+    check(cmd(Pay, id, "", "", "") && cmd(Refund, id, "", "R1", ""), "оплату непридатний JSON не зупиняє, а значення вона спалює");
     // Асинхронне повернення: суперечність до дроту.
     set(R"({"rrn":"X"})");
     const int before = wire().first;
-    check(!call(L"StartRefund", { "1.00", "R1" }) && lastError() == 12 && wire().first == before,
+    tVariant refund[2], started; tVarInit(&refund[0]); tVarInit(&refund[1]); tVarInit(&started);
+    refund[0].vt = VTYPE_R8; refund[0].dblVal = 1.00;
+    const std::wstring r1 = u8to16("R1");
+    refund[1].vt = VTYPE_PWSTR;
+    refund[1].pwstrVal = (WCHAR_T*)malloc((r1.size() + 1) * sizeof(wchar_t));
+    memcpy(refund[1].pwstrVal, r1.c_str(), (r1.size() + 1) * sizeof(wchar_t));
+    refund[1].wstrLen = (uint32_t)r1.size();
+    bpo->CallAsFunc(bpo->FindMethod(L"StartRefund"), &started, refund, 2);
+    if (refund[1].vt == VTYPE_PWSTR && refund[1].pwstrVal) free(refund[1].pwstrVal);
+    check(!(started.vt == VTYPE_BOOL && started.bVal) && lastError() == 12 && wire().first == before,
           "НачатьВозврат: суперечність -> 12, на дроті нічого");
 
     // Порожній (VTYPE_EMPTY) параметр не сміє відбити виклик до того, як значення сеттера спалено.
@@ -384,7 +416,14 @@ static void TestAsyncResultVisibility(GetClassObjectPtr getClass, DestroyObjectP
         return ready();
     };
 
-    call(L"StartPurchase", { "1.00" });
+    if (direct) {
+        call(L"StartPurchase", { "1.00" });
+    } else {   // БПО бере суму лише числом
+        tVariant p, ret; tVarInit(&p); tVarInit(&ret);
+        p.vt = VTYPE_R8; p.dblVal = 1.00;
+        comp->CallAsFunc(comp->FindMethod(L"StartPurchase"), &ret, &p, 1);
+        flag = ret.vt == VTYPE_BOOL && ret.bVal;
+    }
     check(flag && waitFor([&] { return purchases.load() == 1; }) && state() == 1, "стан - НачатьОплату на дроті, операція йде");
     check(pay() == "CONCURRENT" && purchases.load() == 1, "синхронна оплата під час неї -> CONCURRENT, на дріт не пішла");
     const std::string during = result();
@@ -498,12 +537,12 @@ int main(int argc, char** argv) {
         CHECK(ok && !gotStr && rb, "L3: Подключить → true");
     }
 
-    // 5) Оплата("10.00") → JSON-рядок; звірити responseCode 0000 + invoiceNumber 77.
+    // 5) Оплата("100.50") → JSON-рядок; звірити responseCode 0000 + invoiceNumber 77.
     long idxPurchase = comp->FindMethod(L"Purchase");
     CHECK(idxPurchase >= 0, "L3: метод Purchase/Оплата знайдено");
     if (idxPurchase >= 0) {
         bool rb = false; std::string rs; bool gotStr = false;
-        bool ok = callFunc(comp, idxPurchase, { "10.00" }, rb, rs, gotStr);
+        bool ok = callFunc(comp, idxPurchase, { "100.50" }, rb, rs, gotStr);
         std::printf("  Оплата result: %s\n", rs.c_str());
         CHECK(ok && gotStr && !rs.empty(), "L3: Оплата повернула JSON-рядок");
         if (gotStr && !rs.empty()) {
@@ -1215,7 +1254,7 @@ int main(int argc, char** argv) {
                         { bool rb = false; std::string slip; callVoid("555000111", rb, slip);
                           CHECK(rb && seenOf("Refund") == expected, (tag + " - Отмена (відкат на Refund)").c_str()); }
                         clearSeen();
-                        { tVariant a; tVarInit(&a); a.vt = VTYPE_R8; a.dblVal = 10.0;
+                        { tVariant a; tVarInit(&a); a.vt = VTYPE_R8; a.dblVal = 100.50;   // як у відповіді емулятора: інша сума - ok:false
                           tVariant ret; tVarInit(&ret);
                           bpo->CallAsFunc(bpo->FindMethod(L"StartPurchase"), &ret, &a, 1);
                           const bool started = ret.vt == VTYPE_BOOL && ret.bVal;
@@ -1223,7 +1262,7 @@ int main(int argc, char** argv) {
                           CHECK(done && seenOf("Purchase") == expected, (tag + " - НачатьОплату (StartPurchase)").c_str()); }
                         clearSeen();
                         { tVariant a[2]; tVarInit(&a[0]);
-                          a[0].vt = VTYPE_R8; a[0].dblVal = 10.0;
+                          a[0].vt = VTYPE_R8; a[0].dblVal = 100.50;
                           setInStr(a[1], u8to16("555000111"));
                           tVariant ret; tVarInit(&ret);
                           bpo->CallAsFunc(bpo->FindMethod(L"StartRefund"), &ret, a, 2);

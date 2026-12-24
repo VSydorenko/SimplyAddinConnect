@@ -11,6 +11,7 @@
 #include "../src/transport/NullTerminatedFramer.h"
 #include "../src/drivers/ecr_privatjson/EcrPrivatJsonDriver.h"
 #include "../src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.h"
+#include "../src/drivers/AcquiringReference.h"
 #include "../src/platform/JobEngine.h"
 #include "../src/core/AddInNative.h"   // 1С-фасад: інстанціювання компоненти через CreateObject
 #include "../src/components/AcquiringFacadeBase.h"
@@ -761,8 +762,10 @@ static void TestRecoveryJobTakesCurrentIntent() {
     CHECK(WaitFor([&]{ return st.receipts.load() >= receiptsBefore + 1; }, 20000),
           "FreshIntent: джоб з'ясував долю свіжого наміру (чек запитано)");
     drv.SetBeforeReadyHookForTest(nullptr);
+    // Лічильник росте ДО відправки чека, тож драйвер міг його ще не дістати. Чек один: самозцілення з Inquire не спрацювало.
+    CHECK(WaitFor([&]{ return OutcomeOf(drv).value("state", std::string{}) == "resolved"; })
+              && st.receipts.load() == receiptsBefore + 1, "FreshIntent: знімок готовий (resolved)");
     const auto oc = OutcomeOf(drv);
-    CHECK(oc.value("state", std::string{}) == "resolved", "FreshIntent: знімок готовий (resolved)");
     CHECK(oc["facts"].is_object() && oc["facts"].value("rrn", std::string{}) == "555000111",
           "FreshIntent: у знімку факти чека");
 
@@ -1660,6 +1663,7 @@ public:
     std::string DriverDescription() const override { return "Лише для тесту"; }
     std::string SettingsXml() const override { return "<Settings/>"; }
     AcquiringCapabilities Capabilities() const override { return {}; }
+    std::string ReferenceProtocol() const override { return "fake"; }
     std::string TargetKey(const std::map<std::string, std::string>&) const override {
         return "fake://void-probe";   // ціль фіксована: тест перевіряє RunVoid, не ProbeDevice
     }
@@ -1773,10 +1777,12 @@ static void TestPaymentEntryVerdicts() {
     using Command = VoidProbeFacade::PaymentCommand;
     const auto thrown = []() -> AcquiringReply { throw std::runtime_error("збій"); };
     const auto caught = []() -> AcquiringReply { return ResultEnvelope::Fail("EXCEPTION", "збій"); };
-    const struct { const char* what; Command::Kind kind; std::function<AcquiringReply()> command; } rows[] = {
-        { "виняток оплати",            Command::Kind::Sale, thrown },
-        { "виняток скасування",        Command::Kind::Void, thrown },
-        { "EXCEPTION адаптера",        Command::Kind::Sale, caught },
+    const auto unjudged = []() -> AcquiringReply { return ResultEnvelope::Ok(); };
+    const struct { const char* what; Command::Kind kind; std::function<AcquiringReply()> command; int number; } rows[] = {
+        { "виняток оплати",            Command::Kind::Sale, thrown, 11 },
+        { "виняток скасування",        Command::Kind::Void, thrown, 11 },
+        { "EXCEPTION адаптера",        Command::Kind::Sale, caught, 11 },
+        { "успіх без вердикту",        Command::Kind::Sale, unjudged, 23 },
     };
     for (const auto& row : rows) {
         FakeAcquiringState st;
@@ -1786,8 +1792,8 @@ static void TestPaymentEntryVerdicts() {
         f.SetId("id-1");
         const bool ok = f.RunPayment({ row.kind, f.DeviceId(), 100.50 }, [](const AcquiringReply&) {});
         const nlohmann::json s = f.Summary("id-1");
-        CHECK(!ok && f.LastErrorCode() == 11 && s.value("verdict", "") == "review" && !s.value("cashierMayConfirm", true),
-              (std::string("вхід: ") + row.what + " -> Ложь, 11, review, а не rejected").c_str());
+        CHECK(!ok && f.LastErrorCode() == row.number && s.value("verdict", "") == "review" && !s.value("cashierMayConfirm", true),
+              (std::string("вхід: ") + row.what + " -> Ложь, " + std::to_string(row.number) + ", review, а не rejected").c_str());
     }
 
     FakeAcquiringState st;
@@ -1852,12 +1858,72 @@ static void TestResolveOriginalRef() {
     FakeAcquiringState st;
     VoidProbeFacade f(&st);
     OriginalRef out;
-    CHECK(f.ResolveOriginalRef({ "", "A1", "77" }, { "R1", "", "77 " }, out)
+    using Command = VoidProbeFacade::PaymentCommand;
+    CHECK(f.ResolveOriginalRef(Command::Kind::Refund, { { "", "A1", "77" } }, { "R1", "", "77 " }, out)
               && out.rrn == "R1" && out.approvalCode == "A1" && out.invoiceNumber == "77 ",
           "реквізити: порожні поля доповнено, крайні пробіли - не суперечність");
     out = OriginalRef{};
-    CHECK(!f.ResolveOriginalRef({ "R2", "", "" }, { "R1", "", "" }, out) && out.rrn.empty(),
+    CHECK(!f.ResolveOriginalRef(Command::Kind::Refund, { { "R2", "", "" } }, { "R1", "", "" }, out) && out.rrn.empty(),
           "реквізити: різні непорожні значення - відмова");
+}
+
+// Посилання на оплату, формат 1 (AcquiringReference.h). Контрольні суми рядків пораховано zlib, а не цим кодеком.
+static void TestReferenceCodec() {
+    using R = AcquiringJudgement::Reference;
+    using Status = AcquiringDecodedReference::Status;
+    const auto same = [](const R& a, const R& b) {
+        return a.rrn == b.rrn && a.approvalCode == b.approvalCode && a.invoiceNumber == b.invoiceNumber && a.terminalId == b.terminalId;
+    };
+
+    // ⚠️ Перші два рядки - еталони: такі лежать у базах 1С. Розійшлись - зламано формат, а не тест.
+    const std::string privat = "SA1.privat.r=555000111.185D539D";
+    const std::string ssi = "SA1.ssi.r=900000000001.a=A00001.i=000101.t=TERM0001.EC01EB17";
+    const struct { const char* what; const char* protocol; R requisites; std::string text; } valid[] = {
+        { "еталон ПриватБанку", "privat", { "555000111", "", "", "" }, privat },
+        { "еталон SSI", "ssi", { "900000000001", "A00001", "000101", "TERM0001" }, ssi },
+        { "крапка, пробіл, кирилиця, коса риска", "ssi", { "a.b ї", "", "x/y", "" }, "SA1.ssi.r=a%2Eb%20%D1%97.i=x%2Fy.04AC7994" },
+    };
+    for (const auto& v : valid) {
+        const auto back = AcquiringDecodeReference("  " + v.text + " \r\n");
+        CHECK(AcquiringEncodeReference(v.protocol, v.requisites) == v.text && back.status == Status::Usable
+                  && back.protocol == v.protocol && same(back.requisites, v.requisites),
+              (std::string("посилання, запис і читання: ") + v.what).c_str());
+    }
+
+    std::string changed = ssi;
+    changed[changed.find("000101") + 5] = '2';
+    const struct { const char* what; std::string text; Status status; } rows[] = {
+        { "порожнє", "", Status::Empty },
+        { "самі пробіли", " \t ", Status::Empty },
+        { "обрізане", ssi.substr(0, ssi.size() - 1), Status::Damaged },
+        { "обрізане до пари", ssi.substr(0, ssi.rfind(".t=")), Status::Damaged },
+        { "змінений символ", changed, Status::Damaged },
+        { "сторонній текст", "555000111", Status::Damaged },
+        { "версія 2", "SA2.ssi.r=900000000001.F0C3B220", Status::NewerVersion },
+        { "версія 2 іншої будови", "SA2.ssi:anything.A9784200", Status::NewerVersion },
+        { "версія 2, сума хибна", "SA2.ssi.r=900000000002.F0C3B220", Status::Damaged },
+        { "версія 01", "SA01.ssi.r=1.72092223", Status::Damaged },
+        { "невідомий ключ", "SA1.ssi.x=1.CB38CB26", Status::Damaged },
+        { "повторений ключ", "SA1.ssi.r=1.r=2.3319D3DF", Status::Damaged },
+        { "порожнє значення", "SA1.ssi.r=.ACFD322D", Status::Damaged },
+        { "немає реквізитів", "SA1.ssi.F1329966", Status::Damaged },
+        { "%X наприкінці", "SA1.ssi.r=%4.6063913F", Status::Damaged },
+        { "%XX не цифри", "SA1.ssi.r=%4g.B7D255DA", Status::Damaged },
+        { "не ASCII", "SA1.ssi.r=ї.5F6C47D4", Status::Damaged },
+    };
+    for (const auto& r : rows) {
+        const auto d = AcquiringDecodeReference(r.text);
+        CHECK(d.status == r.status && d.protocol.empty() && same(d.requisites, {}),
+              (std::string("посилання, читання: ") + r.what).c_str());
+    }
+
+    const std::size_t frame = std::string("SA1.privat.r=").size() + std::string(".185D539D").size();
+    const auto longest = AcquiringEncodeReference("privat", { std::string(255 - frame, '1'), "", "", "" });
+    CHECK(longest.size() == 255 && AcquiringDecodeReference(longest).status == Status::Usable
+              && AcquiringEncodeReference("privat", { std::string(256 - frame, '1'), "", "", "" }).empty(),
+          "посилання: 255 символів вміщується, 256 - порожнє, а не обрізане");
+    CHECK(AcquiringEncodeReference("privat", {}).empty() && AcquiringEncodeReference("ssi", { " ", "", "", "" }).empty(),
+          "посилання: реквізитів немає або самі пробіли - порожнє");
 }
 
 // Під Pending друга оплата не йде на дріт; після Resolved гейт знято.
@@ -2490,21 +2556,22 @@ static bool NoResultFields(const AcquiringJudgement& j) {
     return !j.amount;
 }
 
-// Усі поля - зі зразка ReceiptParams; посилання - лише в оплати. Суму звіряє рядок таблиці.
+// Усі поля - зі зразка ReceiptParams; посилання - лише в оплати й лише RRN (§5.3.2). Суму звіряє рядок таблиці.
 static bool HasResultFields(const AcquiringJudgement& j, bool sale) {
     return j.rrn == "555000111" && j.invoiceNumber == "77" && j.approvalCode == "A12345" && j.pan == "473100******9838"
         && j.dateTime == "2026-12-24T12:00:30" && j.terminalId == "TSTSALE2" && j.merchantId == "TSTTTTTT"
         && j.receiptText == "текст чека" && j.reference.rrn == (sale ? j.rrn : "")
-        && j.reference.approvalCode == (sale ? j.approvalCode : "")
-        && j.reference.invoiceNumber == (sale ? j.invoiceNumber : "")
-        && j.reference.terminalId == (sale ? j.terminalId : "");
+        && j.reference.approvalCode.empty() && j.reference.invoiceNumber.empty() && j.reference.terminalId.empty();
 }
 
 static nlohmann::json ReceiptParams(const nlohmann::json& changes) {
     nlohmann::json p = { { "responseCode", "0000" }, { "amount", "100.50" }, { "rrn", "555000111" }, { "invoiceNumber", "77" },
         { "approvalCode", "A12345" }, { "pan", "4731001234569838" }, { "date", "24.12.2026" }, { "time", "12:00:30" },
         { "terminalId", "TSTSALE2" }, { "merchant", "TSTTTTTT" }, { "receipt", "текст чека" }, { "txnType", "1" } };
-    for (const auto& [key, value] : changes.items()) p[key] = value;
+    for (const auto& [key, value] : changes.items()) {
+        if (value.is_discarded()) p.erase(key);
+        else p[key] = value;
+    }
     return p;
 }
 
@@ -2538,35 +2605,45 @@ static void TestJudgeAnswer() {
     constexpr auto Rejected = AcquiringVerdict::Rejected;
     constexpr auto Review = AcquiringVerdict::Review;
 
-    enum Sum { Same, Other, Garbage };
+    const nlohmann::json missing(nlohmann::json::value_t::discarded);
+    enum Sum { Same, Other, Garbage, Unnamed };   // усе, крім Same, - автоскасування
     const struct { const char* name; nlohmann::json amount; const char* requested; Sum sum; long long kopecks; } sums[] = {
         { "100.50", "100.50", "100.50", Same, 10050 },
         { "кома", "100,50", "100.50", Same, 10050 },
         { "пробіли", " 1 000.50 ", "1000.50", Same, 100050 },
         { "нерозривний пробіл", "1\xC2\xA0" "000.50", "1000.50", Same, 100050 },
-        { "копійки без роздільника", "10050", "100.50", Same, 10050 },
+        { "вузький нерозривний пробіл", "1\xE2\x80\xAF" "000.50", "1000.50", Same, 100050 },
         { "один знак дробу", "1000.0", "1000.00", Same, 100000 },
         { "ціле у гривнях", "350", "350.00", Same, 35000 },
         { "число JSON", 100.5, "100.50", Same, 10050 },
-        { "порожньо", "", "100.50", Same, 10050 },
-        { "null", nullptr, "100.50", Same, 10050 },
+        { "без цілої частини", ".50", "0.50", Same, 50 },
+        { "без дробової частини", "100.", "100.00", Same, 10000 },
+        { "сам роздільник", ".", "100.50", Garbage, 0 },
+        { "поля немає", missing, "100.50", Unnamed, 0 },
+        { "порожньо", "", "100.50", Unnamed, 0 },
+        { "самі пробіли", " \xC2\xA0 ", "100.50", Unnamed, 0 },
+        { "null", nullptr, "100.50", Unnamed, 0 },
         { "менша", "50.00", "100.50", Other, 5000 },
         { "більша", "200,00", "100.50", Other, 20000 },
-        { "інше ціле", "5000", "100.50", Garbage, 0 },
+        { "інше ціле", "5000", "100.50", Other, 500000 },
+        { "копійки без роздільника", "10050", "100.50", Other, 1005000 },
+        { "копійки з роздільником", "10050.00", "100.50", Other, 1005000 },
+        { "копійки числом JSON", 10050.0, "100.50", Other, 1005000 },
         { "нуль", "0", "100.50", Garbage, 0 },
         { "три знаки дробу", "100.505", "100.50", Garbage, 0 },
         { "крапка між тисячами", "1.000", "1000.00", Garbage, 0 },
-        { "копійки з роздільником", "10050.00", "100.50", Garbage, 0 },
-        { "копійки числом JSON", 10050.0, "100.50", Garbage, 0 },
+        { "від'ємна", "-100.50", "100.50", Garbage, 0 },
         { "сміття", "100.50 грн", "100.50", Garbage, 0 },
-        { "не рядок і не число", true, "100.50", Garbage, 0 },
+        { "true", true, "100.50", Garbage, 0 },
+        { "об'єкт", nlohmann::json::object(), "100.50", Garbage, 0 },
+        { "масив", nlohmann::json::array({ "100.50" }), "100.50", Garbage, 0 },
     };
     for (const auto& s : sums) {
         const AcquiringJudgement j = JudgeAnswerOf(JudgedIntent("Purchase", s.requested),
             AnswerEnvelope("Purchase", ReceiptParams({ { "amount", s.amount } }), false));
         CHECK(j.verdict == (s.sum == Same ? Approved : Review) && !j.cashierMayConfirm
               && j.amount.value_or(0) == s.kopecks && HasResultFields(j, true)
-              && j.otherAmountConfirmed == (s.sum == Other) && j.amountUnparsed == (s.sum == Garbage),
+              && j.otherAmountConfirmed == (s.sum != Same) && j.amountText.empty() == (s.sum != Garbage),
               (std::string("Вердикт, сума: ") + s.name + ": " + j.description).c_str());
     }
 
@@ -2595,7 +2672,7 @@ static void TestJudgeAnswer() {
         const AcquiringJudgement j = JudgeAnswerOf(JudgedIntent(r.method, "100.50"), r.env);
         CHECK(j.verdict == r.verdict && !j.cashierMayConfirm && j.requested == 10050 && j.amount.value_or(0) == r.kopecks
               && (r.kopecks ? HasResultFields(j, std::string(r.method) == "Purchase") : NoResultFields(j))
-              && j.otherAmountConfirmed == r.confirmed && !j.amountUnparsed && j.description.find(r.text) != std::string::npos,
+              && j.otherAmountConfirmed == r.confirmed && j.amountText.empty() && j.description.find(r.text) != std::string::npos,
               (std::string("Вердикт, відповідь: ") + r.name + ": " + j.description).c_str());
     }
 }
@@ -2621,11 +2698,16 @@ static void TestJudgeReceipt() {
         { "1: код", receipt({ { "responseCode", "0005" } }), none, Cashier, { "код чека 0005" } },
         { "1: сума", receipt({ { "amount", "50.00" } }), none, Cashier, { "50.00 грн замість 100.50" } },
         { "1: суму не названо", receipt({ { "amount", "" } }), none, Cashier, { "суму чека не названо" } },
-        { "1: суму не розібрано", receipt({ { "amount", "5000" } }), none, Cashier, { "не розпізнано: \"5000\"" } },
+        { "1: сума копійками", receipt({ { "amount", "10050" } }), none, Cashier, { "10050.00 грн замість 100.50" } },
+        { "1: суму не розібрано", receipt({ { "amount", "1.000" } }), none, Cashier, { "не розпізнано: \"1.000\"" } },
         { "2: тип", receipt({ { "txnType", "3" } }), none, Cashier, { "тип чека 3" } },
+        { "2: тип повернення N950 для оплати", receipt({ { "txnType", "5" } }), none, Cashier, { "тип чека 5" } },
         { "2: типу немає", receipt({ { "txnType", nullptr } }), none, Cashier, { "тип чека не названо" } },
+        { "2: тип повернення N950", receipt({ { "txnType", "5" } }), none, Similar, { "схожий" }, "Refund" },
         { "2: тип оплати для повернення", receipt({}), none, Cashier, { "тип чека 1" }, "Refund" },
-        { "3: той самий RRN", receipt({}), known("555000111", "76"), Cashier, { "це чек попередньої оплати" } },
+        { "3: ті самі RRN і номер", receipt({}), known("555000111", "77"), Cashier, { "це чек попередньої оплати" } },
+        { "3: той самий RRN, номер інший", receipt({}), known("555000111", "76"), Cashier, { "це чек попередньої оплати" } },
+        { "3: той самий RRN, номера немає", receipt({}), known("555000111", ""), Cashier, { "це чек попередньої оплати" } },
         { "3: той самий номер, RRN різні", receipt({}), known("555000110", "77"), Similar, { "схожий" } },
         { "3: той самий номер, RRN немає", receipt({}), known("", "77"), Cashier, { "це чек попередньої оплати" } },
         { "3: порівняти нічого", receipt({ { "invoiceNumber", "" } }), known("", "76"), Cashier, { "попередню операцію теж не з'ясовано" } },
@@ -2654,7 +2736,7 @@ static void TestJudgeReceipt() {
         const bool texts = std::all_of(r.texts.begin(), r.texts.end(),
             [&](const std::string& t) { return j.description.find(t) != std::string::npos; });
         CHECK(j.verdict == AcquiringVerdict::Review && j.cashierMayConfirm == (r.who != Operator) && fields && texts
-              && !j.otherAmountConfirmed && !j.amountUnparsed,
+              && !j.otherAmountConfirmed && j.amountText.empty(),
               (std::string("Вердикт, чек після обриву: ") + r.name + ": " + j.description).c_str());
     }
 
@@ -2728,6 +2810,51 @@ static void TestShownReceiptNotReused() {
           ("ShownReceipt: чек, показаний до зміни термінала, - поля порожні: " + back.description).c_str());
     drv.Disconnect();
     other.Stop();
+    emu.Stop();
+}
+
+/// Сума прямого класу з часткою копійки або не в тому записі: BAD_INPUT, на дроті нічого (спека стандарту §5.2.4).
+static void TestFractionalAmount() {
+    TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
+    std::atomic<int> commands{ 0 };
+    std::mutex sentMutex;
+    std::string sent;   // сума на дроті
+    for (const char* method : { "Purchase", "Refund" })
+        emu.OnRequest(method, [&, method](const nlohmann::json& q) {
+            { std::lock_guard<std::mutex> lk(sentMutex); sent = q["params"].value("amount", std::string{}); }
+            commands.fetch_add(1);
+            return nlohmann::json{ { "method", method }, { "error", false },
+                { "params", { { "responseCode", "0000" }, { "amount", "100.50" }, { "rrn", "1" }, { "invoiceNumber", "1" } } } }.dump();
+        });
+    CHECK(emu.Start(), "Fractional: емулятор стартував");
+    EcrPrivatJsonDriver drv;
+    CHECK(drv.Connect(EmuConn(emu)), "Fractional: Connect");
+    const auto async = [&](bool started) {
+        AcquiringReply reply;
+        CHECK(started && WaitDone(drv) && drv.TryGetOperationResult(reply), "Fractional: асинхронна команда завершилась");
+        return reply;
+    };
+    const char* const fraction = "не більше двох знаків після коми";
+    const char* const record = "записано не так";
+    const std::pair<std::string, const char*> refused[] = { { "100.504", fraction }, { "100,505", fraction },
+                                                            { "100.500", record }, { "1 000.00", record } };
+    for (const auto& [amount, text] : refused) {
+        const struct { const char* what; AcquiringReply reply; } rows[] = {
+            { "оплата", drv.Purchase(amount) }, { "повернення", drv.Refund(amount, "123456") },
+            { "НачатьОплату", async(drv.StartPurchase(amount)) }, { "НачатьВозврат", async(drv.StartRefund(amount, "123456")) } };
+        for (const auto& r : rows)
+            CHECK(!r.reply.ok && r.reply.code == "BAD_INPUT" && r.reply.judgement.verdict == AcquiringVerdict::Rejected
+                  && r.reply.description.find(text) != std::string::npos,
+                  ("Fractional: " + amount + ", " + r.what + " -> BAD_INPUT: " + r.reply.ToJson().dump()).c_str());
+    }
+    CHECK(commands.load() == 0, "Fractional: на дроті нічого");
+    int passed = 0;
+    for (const char* amount : { "100,50", "100.50", "100" }) {
+        const bool ok = drv.Purchase(amount).ok;
+        std::lock_guard<std::mutex> lk(sentMutex);
+        CHECK(ok && commands.load() == ++passed && sent == amount, (std::string("Fractional: «") + amount + "» іде як є").c_str());
+    }
+    drv.Disconnect();
     emu.Stop();
 }
 
@@ -2970,7 +3097,7 @@ const char* const kApproved =
 } // namespace
 
 
-// Еталони (старий драйвер).
+// Еталони (старий драйвер). Подія result за не підтвердженої суми - вже за правилом §5.2.4: ok:false, як і результат.
 namespace wire {
 const char* const kPayRefund = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
@@ -2983,7 +3110,7 @@ E result job=Idle ready=0 {"code":"OK","description":"","deviceCode":"0000","ok"
 R Purchase {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"amount":"100.51","invoiceNumber":"42","responseCode":"0000","rrn":"123456"},"source":"bank"}
 E state job=Idle {"method":"Refund","state":"Running"}
 W c3 {"method":"Refund","params":{"amount":"50.00","discount":"","merchantId":"0","rrn":"123456"},"step":0}\0
-E result job=Idle ready=0 {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"invoiceNumber":"43","responseCode":"0000","rrn":"123457"},"source":"bank","state":"Done"}
+E result job=Idle ready=0 {"code":"PARTIAL_APPROVED","description":"Повернено не названу терміналом суму замість 50.00 (чек 43). Розберіть операцію вручну, НЕ повторюйте повернення","deviceCode":"0000","ok":false,"payload":{"approvedAmount":"","invoiceNumber":"43","requestedAmount":"50.00","responseCode":"0000","rrn":"123457"},"source":"bank","state":"Error"}
 R Refund {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"invoiceNumber":"43","responseCode":"0000","rrn":"123457"},"source":"bank"}
 E connection job=Idle {"reason":"closed","state":"disconnected"}
 --
@@ -2993,7 +3120,7 @@ W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
 E connection job=Idle {"reason":"","state":"ready"}
 E state job=Idle {"method":"Purchase","state":"Running"}
 W c3 {"method":"Purchase","params":{"amount":"10.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-E result job=Idle ready=0 {"code":"PARTIAL_APPROVED","description":"","deviceCode":"0010","ok":true,"payload":{"amount":"3.00","approvedAmount":"3.00","invoiceNumber":"44","partial":true,"responseCode":"0010"},"source":"bank","state":"Done"}
+E result job=Idle ready=0 {"code":"PARTIAL_APPROVED","description":"Банк провів оплату на 3.00 замість 10.00 (чек 44). Розберіть операцію вручну, НЕ повторюйте оплату карткою","deviceCode":"0010","ok":false,"payload":{"amount":"3.00","approvedAmount":"3.00","invoiceNumber":"44","partial":true,"requestedAmount":"10.00","responseCode":"0010"},"source":"bank","state":"Error"}
 R Purchase {"code":"PARTIAL_APPROVED","description":"","deviceCode":"0010","ok":true,"payload":{"amount":"3.00","approvedAmount":"3.00","invoiceNumber":"44","partial":true,"requestedAmount":"10.00","responseCode":"0010"},"source":"bank"}
 E state job=Idle {"method":"Purchase","state":"Running"}
 W c3 {"method":"Purchase","params":{"amount":"11.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
@@ -3423,12 +3550,14 @@ int main(int argc, char** argv) {
     RUN(TestFacadeSmoke);
     RUN(TestVoidFallbackOnlyOnUnsupported);
     RUN(TestResolveOriginalRef);
+    RUN(TestReferenceCodec);
     RUN(TestPaymentEntryVerdicts);
     RUN(TestGateBlocksSecondPurchase);
     RUN(TestGateBeforeReconnecting);
     RUN(TestGateConsumesRequestId);
     RunMoney();
     RunWireTranscript();
+    RUN(TestFractionalAmount);
     std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed);
     return g_failed ? 1 : 0;
 }

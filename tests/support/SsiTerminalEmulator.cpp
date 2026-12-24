@@ -170,8 +170,11 @@ struct SsiTerminalEmulator::Impl {
     int cardMs = 60;
     int bankMs = 60;
     int startDelayMs = 0;
+    std::optional<std::string> recordAmount;
     int idleMs = 0;
     std::vector<std::string> merchants{ "MERCHANT0000001" };
+    bool terminalNamed = true;
+    bool rrnNamed = true;
     Faults faults;
 
     std::string status = "S00";
@@ -312,8 +315,10 @@ struct SsiTerminalEmulator::Impl {
             authCode.clear();
             if (original && op.outcome != Outcome::WrongRrn) rrn = Field(*original, "rrn");
         }
+        if (!rrnNamed) rrn.clear();
         if (op.outcome == Outcome::Partial)
             amount = std::to_string(std::max<long long>(1, std::atoll(amount.c_str()) / 2));
+        if (recordAmount && op.method != "Void") amount = *recordAmount;
         if (op.outcome == Outcome::ApprovedNonZeroCode) responseCode = "10";
 
         r.params = Record(Shape::Success, op.method, "APPROVED_ONLINE", responseCode, amount, authCode, rrn,
@@ -461,7 +466,7 @@ struct SsiTerminalEmulator::Impl {
         if (method == "GetMerchantListDetailed") {
             Json list = Json::array();
             for (size_t i = 0; i < merchants.size(); ++i)
-                list.push_back({ { "merchantId", merchants[i] }, { "terminalId", "TERM" + Digits(i + 1, 4) },
+                list.push_back({ { "merchantId", merchants[i] }, { "terminalId", terminalNamed ? "TERM" + Digits(i + 1, 4) : std::string() },
                                  { "merchantName", "Тестовий мерчант" } });
             return Ok(method, { { "merchantCount", merchants.size() }, { "merchantList", list } });
         }
@@ -652,6 +657,8 @@ int SsiTerminalEmulator::Port() const { return impl_->server.Port(); }
 void SsiTerminalEmulator::SetOutcome(Outcome o) { SSI_LOCK; impl_->outcome = o; }
 void SsiTerminalEmulator::SetStepMs(int cardMs, int bankMs) { SSI_LOCK; impl_->cardMs = cardMs; impl_->bankMs = bankMs; }
 void SsiTerminalEmulator::SetMerchants(std::vector<std::string> ids) { SSI_LOCK; impl_->merchants = std::move(ids); }
+void SsiTerminalEmulator::SetTerminalNamed(bool on) { SSI_LOCK; impl_->terminalNamed = on; }
+void SsiTerminalEmulator::SetRrnNamed(bool on) { SSI_LOCK; impl_->rrnNamed = on; }
 void SsiTerminalEmulator::RejectNext(const std::string& method, const std::string& errorCode) {
     SSI_LOCK; impl_->faults.reject[method] = errorCode;
 }
@@ -661,6 +668,7 @@ void SsiTerminalEmulator::DropAfter(const std::string& method, bool beforeReply)
 void SsiTerminalEmulator::LoseNext(const std::string& method) { SSI_LOCK; impl_->faults.lose.insert(method); }
 void SsiTerminalEmulator::SilenceNext(const std::string& method) { SSI_LOCK; impl_->faults.silence.insert(method); }
 void SsiTerminalEmulator::DropWhenStatus(const std::string& status) { SSI_LOCK; impl_->faults.dropStatus = status; }
+void SsiTerminalEmulator::SetRecordAmount(std::optional<std::string> transAmount) { SSI_LOCK; impl_->recordAmount = std::move(transAmount); }
 void SsiTerminalEmulator::SetStartDelayMs(int ms) { SSI_LOCK; impl_->startDelayMs = ms; }
 void SsiTerminalEmulator::SetSilent(const std::string& method, bool on) {
     SSI_LOCK;
@@ -713,6 +721,7 @@ void SsiTerminalEmulator::Reset() {
     impl_->op = Op{};
     impl_->SetStatus("S00");
     impl_->startDelayMs = 0;
+    impl_->recordAmount.reset();
     impl_->faults.muted.clear();
     impl_->faults.errors.clear();
     impl_->last = Result{};
