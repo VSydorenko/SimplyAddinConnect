@@ -241,9 +241,9 @@ class Anonymizer:
         events = [self._decode(e) for e in events if e["ev"] in ("connect", "close", "tx", "rx")]
         if not any(e["ev"] == "rx" for e in events): raise BadInput("у записі немає жодної відповіді термінала")
         for e in events: self._prime(e.get("json"))
-        for e in events: self._merchants(e.get("json"))
         first = events[0]["wall"].replace(second=0, microsecond=0)     # цілі хвилини: на чеку час без секунд
         for _ in range(100):
+            for e in events: self._merchants(e.get("json"))
             for hour in range(24):
                 self.shift, self.real_times, self.new_times = BASE + dt.timedelta(hours=hour) - first, set(), set()
                 for e in events: self._event(e)
