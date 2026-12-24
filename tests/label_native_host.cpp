@@ -255,9 +255,6 @@ int main() {
     if (idxSetParam >= 0) {
         CHECK(callBool(idxSetParam, { "EquipmentType", "ПринтерЭтикеток" }),
               "L-p3: УстановитьПараметр(EquipmentType) прийнято");
-        CHECK(!callBool(idxSetParam, { "EquipmentType", "ЭквайринговыйТерминал" }),
-              "L-p3: чужий тип обладнання відхилено");
-        callBool(idxSetParam, { "EquipmentType", "ПринтерЭтикеток" });
         callBool(idxSetParam, { "TransportKind", "tcp" });
         callBool(idxSetParam, { "Host", "127.0.0.1" });
 
@@ -279,6 +276,9 @@ int main() {
               "L-p3: УстановитьПараметр приймає ЧИСЛОВЕ значення (Port)");
         CHECK(setNumber("DotsPerMm", 8.0),
               "L-p3: УстановитьПараметр приймає ЧИСЛОВЕ значення (DotsPerMm)");
+        // Після параметрів: далі ТестУстройства доводить, що відхилений тип їх не зачепив (#138).
+        CHECK(!callBool(idxSetParam, { "EquipmentType", "ЭквайринговыйТерминал" }),
+              "L-p3: чужий тип обладнання відхилено");
     }
 
     // 8) ТестУстройства: реально відкриває канал до емулятора й закриває.
@@ -379,7 +379,9 @@ int main() {
     //     принтер. Адміністратор має побачити BAD_INPUT (12) з назвою параметра,
     //     інакше він шукатиме несправність у мережі замість форми налаштувань.
     if (idxSetParam >= 0 && idxConnect >= 0) {
-        callBool(idxSetParam, { "Host", "" });
+        // Host не передано зовсім: нова передача (EquipmentType) не бере його з попередньої (#138).
+        callBool(idxSetParam, { "EquipmentType", "ПринтерЭтикеток" });
+        callBool(idxSetParam, { "TransportKind", "tcp" });
         tVariant p; tVarInit(&p);
         tVariant ret; tVarInit(&ret);
         comp->CallAsFunc(idxConnect, &ret, &p, 1);

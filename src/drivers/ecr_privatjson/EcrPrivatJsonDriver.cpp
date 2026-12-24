@@ -638,6 +638,7 @@ void EcrPrivatJsonDriver::CloseSession() {
 }
 
 bool EcrPrivatJsonDriver::IsConnected() const { return session_ && session_->IsConnected(); }
+bool EcrPrivatJsonDriver::HasSession() const { return session_ != nullptr; }
 std::string EcrPrivatJsonDriver::Vendor() const { return vendor_; }
 std::string EcrPrivatJsonDriver::Model() const { return model_; }
 

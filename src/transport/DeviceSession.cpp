@@ -107,7 +107,8 @@ void DeviceSession::Stop() {
         supervisorCv_.notify_all();   // розбудити супервізора на завершення
     }
 
-    // Крок 2: розбудити+join супервізор.
+    // Крок 2: розбудити+join супервізор. Він може стояти в Open: до недоступної адреси це секунди.
+    if (transport_) transport_->CancelOpen();
     if (supervisor_.joinable() &&
         std::this_thread::get_id() != supervisor_.get_id()) {
         supervisor_.join();
