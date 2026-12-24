@@ -279,6 +279,10 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
     } rows[] = {
         { "менша сума", BpoDevice::Pay, "0000", "60.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale", "на 60.00 замість 100.50", "OK" },
         { "більша сума", BpoDevice::Pay, "0000", "200.00", PrivatTerminal::kWithdrawn, 22, "rejected", "sale", "на 200.00 замість 100.50", "OK" },
+        { "0010, сума рівна", BpoDevice::Pay, "0010", "100.50", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
+          "Банк провів оплату на 100.50 (банк повідомив про часткове схвалення, хоч назвав повну суму), операцію скасовано", "OK" },
+        { "0010, сума рівна, повернення", BpoDevice::Refund, "0010", "100.50", declined, 23, "review", "refund",
+          "Повернено 100.50 (банк повідомив про часткове схвалення, хоч назвав повну суму) (чек 94), розберіть вручну", nullptr },
         { "0010, суму не розібрано", BpoDevice::Pay, "0010", "1.000", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
           "на нерозпізнану суму («1.000») замість 100.50", "OK" },
         { "копійки без роздільника", BpoDevice::Pay, "0000", "10050", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
@@ -445,6 +449,7 @@ static void TestPrivatJsonAmount(GetClassObjectPtr create, DestroyObjectPtr dest
     const JsonAmountRow rows[] = {
         { "інша сума", "0000", "200.00", "200.00", "200.00 замість 100.50" },
         { "0010", "0010", "60.00", "60.00", "60.00 замість 100.50" },
+        { "0010, сума рівна", "0010", "100.50", "100.50", "100.50 (банк повідомив про часткове схвалення, хоч назвав повну суму)" },
         { "суму не названо", "0000", "", "", "не названу терміналом суму замість 100.50" },
         { "суму не розібрано", "0000", 100.504, "100.504", "нерозпізнану суму («100.504») замість 100.50" },
         { "рівна сума", "0000", "100.50", nullptr, "" },
@@ -765,10 +770,11 @@ static void TestReferenceRefusals(BpoDevice& d, const std::string& tag, const st
         { "інший банк", json{ { "reference", foreign } }.dump(), "", "іншого банку" },
         { "обрізане", json{ { "reference", own.substr(0, own.size() - 1) } }.dump(), "", "пошкоджене" },
         { "новіша версія", R"({"reference":"SA2.ssi.r=900000000001.F0C3B220"})", "", "Оновіть компоненту" },
-        { "reference не рядок", R"({"reference":123})", "", "пошкоджене", false },
-        { "обрізаний JSON", json{ { "reference", own } }.dump().substr(0, 20), "", "пошкоджене", false },
-        { "JSON не об'єкт", json(own).dump(), "", "пошкоджене", false },
-        { "сусідній ключ не рядок", json{ { "reference", own }, { "rrn", 555 } }.dump(), "", "пошкоджене", false },
+        { "reference не рядок", R"({"reference":123})", "", "передано з помилкою", false },
+        { "обрізаний JSON", json{ { "reference", own } }.dump().substr(0, 20), "", "передано з помилкою", false },
+        { "JSON не об'єкт", json(own).dump(), "", "передано з помилкою", false },
+        { "сусідній ключ не рядок", json{ { "reference", own }, { "rrn", 555 } }.dump(), "", "передано з помилкою", false },
+        { "лише ключ не рядок", R"({"rrn":555})", "", "передано з помилкою", false },
     };
     const auto refused = [&](const std::string& what, const char* text, const std::function<bool()>& command) {
         const int before = commands();

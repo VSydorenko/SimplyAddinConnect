@@ -20,6 +20,9 @@ std::string NamedAmount(const AcquiringReply& reply) {
 }
 
 std::string AcquiringAmountsText(const AcquiringJudgement& judgement) {
+    // Рівна сума серед незбігів - лише часткове схвалення (0010): «100.50 замість 100.50» касиру нічого не пояснило б.
+    if (judgement.amount && judgement.amount == judgement.requested)
+        return Money(*judgement.amount) + " (банк повідомив про часткове схвалення, хоч назвав повну суму)";
     return (judgement.amount ? Money(*judgement.amount)
             : judgement.amountText.empty() ? std::string("не названу терміналом суму")
                                            : "нерозпізнану суму («" + judgement.amountText + "»)")

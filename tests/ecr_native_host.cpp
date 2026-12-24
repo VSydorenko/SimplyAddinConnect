@@ -286,9 +286,9 @@ static void TestOriginalRef(GetClassObjectPtr getClass, DestroyObjectPtr destroy
     set(R"({"rrn":"STALE"})");
     check(lastError() == 0 && !set("{не json") && !set(R"({"invoiceNumber":77})") && lastError() == 0,
           "непридатний JSON -> Ложь, lastError не чіпає");
-    check(cmd(Refund, id, "", "R1", "") && wire().second == "R1", "непридатний JSON скидає попереднє значення");
-    // Обрізаний JSON - реквізити передавали: повернення пішло б на дріт без них. Порожній рядок лише скидає.
-    for (const char* j : { "{не json", "", " " }) {
+    check(!cmd(Refund, id, "", "R1", "") && lastError() == 12, "після Ложь сеттера власний RRN команди не рятує");
+    // Ложь на непорожній рядок - реквізити передавали: повернення пішло б на дріт без них. Порожній рядок лише скидає.
+    for (const char* j : { "{не json", R"({"rrn":555})", "", " " }) {
         set(R"({"rrn":"STALE"})");
         const bool blank = std::string(j).find_first_not_of(' ') == std::string::npos;
         const int was = wire().first;

@@ -444,8 +444,8 @@ std::string AcquiringFacadeBase::TakeRequestId() { return std::exchange(pendingR
 std::string AcquiringFacadeBase::ReadReference(PaymentCommand::Kind kind, const SetterRef& fromSetter,
                                                OriginalRef& out) const {
     using Status = AcquiringDecodedReference::Status;
-    const AcquiringDecodedReference decoded = fromSetter.unreadable ? AcquiringDecodedReference{}   // пошкоджене
-                                                                    : AcquiringDecodeReference(fromSetter.reference);
+    if (fromSetter.unreadable) return "Реквізити вихідної операції передано з помилкою, операцію виконати не можна";
+    const AcquiringDecodedReference decoded = AcquiringDecodeReference(fromSetter.reference);
     if (decoded.status == Status::Empty) return {};
     if (decoded.status == Status::NewerVersion)
         return "Посилання на вихідну оплату створено новішою версією компоненти. Оновіть компоненту на цій касі";
@@ -897,20 +897,16 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
     // код авторизації у команду повернення не кладе. Ложь - JSON не прийнято, попереднє значення теж
     // скинуто: краща відмова драйвера, ніж реквізити чужої операції. lastError НЕ чіпає, як і сеттер вище.
     // Непридатне посилання (ключ reference) - Истина: відмовляє команда, бо каса, що не читає відповіді сеттера, пішла б
-    // на дріт без реквізитів. З тієї ж причини Ложь пам'ятає непорожній рядок, що не є об'єктом JSON (обрізаний міг нести
-    // посилання), і посилання поруч із ключем не рядком. Порожній рядок лише скидає.
+    // на дріт без реквізитів. З тієї ж причини після Ложь на непорожній рядок команда без реквізитів не йде. Порожній рядок
+    // лише скидає.
     AddFunction(u"SetOriginalRef", u"УстановитьРеквизитыИсходнойОперации",
         Ret([this](VH json) -> bool {
             pendingOriginalRef_ = SetterRef{};
             try {
                 const std::string text = VariantToString(json);
-                pendingOriginalRef_.unreadable = !AcquiringTrim(text).empty();
+                pendingOriginalRef_.unreadable = !AcquiringTrim(text).empty();   // знімає лише прийнятий JSON, нижче
                 const nlohmann::json j = nlohmann::json::parse(text);
                 if (!j.is_object()) throw std::invalid_argument("очікується об'єкт JSON");
-                const auto given = j.find("reference");
-                const bool blank = given == j.end() || given->is_null()
-                    || (given->is_string() && AcquiringTrim(given->get_ref<const std::string&>()).empty());
-                pendingOriginalRef_.unreadable = !blank;   // знімає лише прийнятий JSON, нижче
                 // Лише рядки: число втратило б провідні нулі.
                 auto field = [&j](const char* key) {
                     const auto it = j.find(key);

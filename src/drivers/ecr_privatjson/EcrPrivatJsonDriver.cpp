@@ -266,8 +266,11 @@ void JudgeAnswer(AcquiringJudgement& j, const AcquiringIntent& intent, const Res
     if (partial || amount.is != AmountIs::Requested) {
         // Не названа й не розібрана - теж незбіг. Термінал, що сам друкує чеки, за протоколом §5.1.2 може прислати лише
         // responseCode (залежить від його профілю; живцем не бачили): успіх без суми закрив би чек наосліп.
+        // Код 0010 каже, що схвалено не все, тож рівна сума поруч із ним запитаної не підтверджує.
         j.otherAmountConfirmed = true;
-        j.description = (partial ? "Банк схвалив операцію частково: " : "Термінал не підтвердив запитаної суми: ")
+        j.description = amount.is == AmountIs::Requested
+            ? "Банк повідомив про часткове схвалення, хоч назвав повну суму: " + Hryvnias(*amount.kopecks) + OperatorAdvice(intent)
+            : (partial ? "Банк схвалив операцію частково: " : "Термінал не підтвердив запитаної суми: ")
             + (amount.kopecks ? Hryvnias(*amount.kopecks)
                : amount.raw.empty() ? std::string("суму не названо") : "суму не розпізнано («" + amount.raw + "»)")
             + ", " + requested + OperatorAdvice(intent);
@@ -348,7 +351,8 @@ void JudgeReceipt(AcquiringJudgement& j, const AcquiringEvidence& evidence, cons
         time += ", це раніше за початок операції: чек може бути від попередньої оплати";
 
     const char* unproven = !evidence.sameTarget ? "Підключення змінено, і не доведено, що останній чек термінала від цієї операції"
-        : partial ? "Останній чек термінала - часткове схвалення, на іншу суму"
+        : partial ? (amount.is == AmountIs::Requested ? "Останній чек термінала - часткове схвалення, хоч названо повну суму"
+                                                      : "Останній чек термінала - часткове схвалення, на іншу суму")
         : StringParam(intent.fields, kMerchantIndex).empty() || merchantCheck == "match" ? nullptr
         : merchantCheck == "mismatch" ? "Останній чек термінала належить іншому мерчанту"
                                       : "Не доведено, що останній чек термінала належить нашому мерчанту";

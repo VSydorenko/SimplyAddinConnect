@@ -294,6 +294,7 @@ void AcquiringOperation::Abandon(AcquiringResolution resolution) {
     if (!ApplyResolution(s.generation, std::move(resolution), /*sameTarget=*/false, /*delivered=*/true)) return;
     {
         std::lock_guard<std::mutex> lk(m_);
+        if (abandoned_.size() == kAbandonedKept) abandoned_.erase(abandoned_.begin());
         abandoned_.push_back(snapshot_);
     }
     NEUTRAL_REPORT_WARN(kLog, "Ціль змінено до з'ясування долі: " + s.intent.method + ", сума " + s.intent.amount
