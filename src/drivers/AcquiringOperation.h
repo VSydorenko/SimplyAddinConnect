@@ -34,6 +34,7 @@ struct AcquiringResolution {
     bool           factsOk = false;
     std::string    factsCode;
     bool           terminalIdle = false;
+    nlohmann::json portData = nullptr;  ///< власні дані порту для Judge; у JSON і журнал не виходять
 };
 
 /// Чим закінчилась команда. Стан за замовчуванням - «доля невідома»: забути заповнити безпечно.
@@ -99,7 +100,7 @@ struct AcquiringEvidence {
     Source                     source;
     const AcquiringIntent&     intent;
     const ResultEnvelope*      envelope = nullptr;     ///< лише для Answer
-    const AcquiringResolution* resolution = nullptr;   ///< лише для Resolved
+    const AcquiringResolution* resolution = nullptr;   ///< для Resolved - завжди; для Answer - якщо її дав порт
     AcquiringMarks             marks;                  ///< лише для Answer
     bool                       sameTarget = false;     ///< доведено: доказ дала та сама ціль, що на старті операції
 };
@@ -207,7 +208,7 @@ public:
     using PlainFn = std::function<ResultEnvelope(const AcquiringContext& ctx)>;
     /// Звичайна команда: займає слот, знімка не пише. Із gateText - команда з гейтом, як фінансова: доки доля
     /// невідома чи не віддана касі, відповідь - 17 зі знімком і цим текстом, а command не кличеться.
-    /// Вердикту звичайна команда не має: за command порт не судить.
+    /// За command порт не судить: вердикт є лише в CONCURRENT (rejected) і в команди, яку зупинив гейт.
     AcquiringReply RunPlain(const PlainFn& command, const GateTextFn& gateText = {});
 
     /// Просить перервати активну фінансову операцію. Без неї - нічого не робить.

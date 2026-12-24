@@ -37,7 +37,9 @@ struct AcquiringJudgement {
     std::string    description;                             ///< готовий текст касиру
     nlohmann::json diagnostic = nlohmann::json::object();   ///< для журналу 1С; рішень за ним не ухвалюють
 
-    bool otherAmountConfirmed = false;   ///< проведено на іншу суму, і термінал підтвердив саме цю команду
+    /// Проведено на іншу суму, і термінал підтвердив саме цю команду. Лише у відповіді самої команди: після обриву
+    /// автоскасування немає.
+    bool otherAmountConfirmed = false;
     bool amountUnparsed = false;         ///< термінал назвав суму, але її не розібрано
 
     /// Реквізити посилання на оплату; усі порожні - посилання не видавати.

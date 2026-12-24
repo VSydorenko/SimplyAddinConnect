@@ -492,7 +492,9 @@ void EcrSsiJsonDriver::NoteCommandSession() {
 }
 
 AcquiringJudgement EcrSsiJsonDriver::Judge(const AcquiringEvidence& evidence) {
-    return AcquiringCommonJudgement(evidence);
+    AcquiringJudgement judgement = SsiJudgementOf(evidence);
+    judgement.diagnostic["merchantCheck"] = Describe(evidence.intent, evidence.resolution).merchantCheck;
+    return judgement;
 }
 
 AcquiringLinkInfo EcrSsiJsonDriver::Describe(const AcquiringIntent&, const AcquiringResolution* resolution) {

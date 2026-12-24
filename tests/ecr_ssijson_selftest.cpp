@@ -16,6 +16,7 @@
 #include "../src/drivers/ecr_ssijson/SsiOutcome.h"
 #include "../src/drivers/ecr_ssijson/SsiLink.h"
 #include "../src/drivers/ecr_ssijson/EcrSsiJsonDriver.h"
+#include "../src/drivers/AcquiringFields.h"
 #include "support/SsiTerminalEmulator.h"
 #include "support/TestTcpServer.h"
 
@@ -529,7 +530,7 @@ static void TestResultCategories(const std::vector<Fixture>& fixtures) {
         { "сума менша після E22", { { "transAmount", "50" } }, "UNKNOWN_OUTCOME", "", SsiAck::Duplicate },
         { "сума менша, команду не підтверджено", { { "transAmount", "50" } }, "UNKNOWN_OUTCOME", "", SsiAck::Unknown },
         { "повна сума, команду не підтверджено", Json::object(), "OK", "00", SsiAck::Unknown },
-        { "сума більша", { { "transAmount", "200" } }, "UNKNOWN_OUTCOME", "" },
+        { "сума більша", { { "transAmount", "200" } }, "PARTIAL_APPROVED", "00" },
         { "сума числом", { { "transAmount", 100 } }, "UNKNOWN_OUTCOME", "" },
         { "error:true з APPROVED", { { "error", true } }, "UNKNOWN_OUTCOME", "" },
         { "APPROVED з кодом 10", { { "responseCode", "10" } }, "UNKNOWN_OUTCOME", "" },
@@ -567,6 +568,165 @@ static void TestResultCategories(const std::vector<Fixture>& fixtures) {
               && SsiResolutionOf(paid, declined, SsiAck::Accepted).facts.contains("protocolViolation") == !error,
               std::string("11. protocolViolation у конверті й facts: error:") + (error ? "true - немає" : "false - є"));
     }
+}
+
+/// Порт із готовою відповіддю: вердикт іде крізь клас операції, як у драйвері.
+struct JudgePort : IAcquiringPort {
+    std::optional<AcquiringOutcome> answer;   ///< порожньо - обрив, запис знайдено пізніше
+    AcquiringResolution             found;
+    std::string TargetKey() override { return "ціль"; }
+    AcquiringOutcome Perform(AcquiringIntent&, AcquiringContext& ctx) override {
+        ctx.OnWire();
+        return answer ? *answer : AcquiringOutcome::Unknown("DISCONNECTED");
+    }
+    std::optional<AcquiringResolution> TryResolve(const AcquiringQuery&, const AcquiringContext&) override { return found; }
+    AcquiringJudgement Judge(const AcquiringEvidence& evidence) override { return SsiJudgementOf(evidence); }
+    AcquiringLinkInfo Describe(const AcquiringIntent&, const AcquiringResolution*) override { return {}; }
+    std::string GateText(const AcquiringIntent&, const AcquiringResolution*) override { return {}; }
+};
+
+/// Вердикт відповіді на команду; без відповіді - запису, знайденого після обриву.
+static AcquiringJudgement Judged(const AcquiringIntent& intent, std::optional<AcquiringOutcome> answer,
+                                 const AcquiringResolution& found = {}) {
+    JudgePort port;
+    port.answer = std::move(answer);
+    port.found = found;
+    AcquiringOperation op(port);
+    const AcquiringReply reply = op.Run(intent);
+    if (port.answer) return reply.judgement;
+    CHECK(reply.judgement.verdict == AcquiringVerdict::Pending && !reply.judgement.amount
+          && !reply.judgement.description.empty(), "13. Вердикт: доля невідома - pending");
+    return op.Inquire().judgement;
+}
+
+static bool NoFields(const AcquiringJudgement& j) {
+    for (const std::string* s : { &j.rrn, &j.invoiceNumber, &j.approvalCode, &j.pan, &j.dateTime, &j.terminalId,
+                                  &j.merchantId, &j.receiptText, &j.reference.rrn, &j.reference.approvalCode,
+                                  &j.reference.invoiceNumber, &j.reference.terminalId })
+        if (!s->empty()) return false;
+    return !j.amount;
+}
+
+/// Таблиці §5.1.2 і §5.1.3 спеки стандарту для SSI.
+static void TestJudgement(const std::vector<Fixture>& fixtures) {
+    constexpr auto Approved = AcquiringVerdict::Approved;
+    constexpr auto Rejected = AcquiringVerdict::Rejected;
+    constexpr auto Review = AcquiringVerdict::Review;
+    struct Command { AcquiringIntent intent; Json record; std::string dateTime; };
+    const Command sale{ IntentOf(StepJson(fixtures, "purchase_ok", 5)), StepJson(fixtures, "purchase_ok", 18),
+                        "2026-12-18T16:31:02" };
+    const Command refund{ IntentOf(StepJson(fixtures, "refund_by_auth_ok", 5)),
+                          StepJson(fixtures, "refund_by_auth_ok", 16), "2026-12-18T16:52:55" };
+    Command cancel{ IntentOf(StepJson(fixtures, "void_ok_and_rejected", 5)),
+                    StepJson(fixtures, "void_ok_and_rejected", 16), "2026-12-18T16:33:51" };
+    cancel.intent.fields["rrn"] = "900000000001";
+
+    const Json less{ { "transAmount", "50" } }, more{ { "transAmount", "200" } };
+    const Json declined{ { "transactionResult", "DECLINED_ONLINE" }, { "responseCode", "05" } };
+    Json refused = declined;
+    refused["error"] = true;
+    const Json stopped{ { "error", true }, { "transactionResult", "CANCELLED" }, { "responseCode", "" } };
+    const Json failed{ { "error", true }, { "transactionResult", "FAILED" }, { "responseCode", "" },
+                       { "errorDetails", "Картку не прикладено" } };
+    const Json noAmount = [&] { Json r = sale.record; r["params"].erase("transAmount"); return r; }();
+
+    enum Path { Answer, After };   // відповідь на команду чи запис після обриву
+    struct Row {
+        const char* name; const Command& command; Path path; SsiAck ack; Json changes;
+        AcquiringVerdict verdict; long long amount; const char* text;   // amount 0 - поля й reference порожні
+        bool confirmed = false, unparsed = false;
+    };
+    const SsiAck ok = SsiAck::Accepted, e22 = SsiAck::Duplicate, lost = SsiAck::Unknown;
+    const Row rows[] = {
+        { "оплата", sale, Answer, ok, Json::object(), Approved, 100, "Оплату схвалено" },
+        { "повернення", refund, Answer, ok, Json::object(), Approved, 100, "Повернення проведено" },
+        { "скасування", cancel, Answer, ok, Json::object(), Approved, 100, "Оплату скасовано" },
+        { "суму не названо", sale, Answer, ok, { { "transAmount", "" } }, Approved, 100, "Оплату схвалено" },
+        { "сума менша", sale, Answer, ok, less, Review, 50, "0.50 грн замість 1.00", true },
+        { "сума більша", sale, Answer, ok, more, Review, 200, "2.00 грн замість 1.00", true },
+        { "повернення, сума більша", refund, Answer, ok, more, Review, 200, "2.00 грн замість 1.00", true },
+        { "сума менша після E22", sale, Answer, e22, less, Review, 0, "0.50 грн замість 1.00" },
+        { "сума більша після E22", sale, Answer, e22, more, Review, 0, "2.00 грн замість 1.00" },
+        { "сума більша, команду не підтверджено", sale, Answer, lost, more, Review, 0, "2.00 грн замість 1.00" },
+        { "сума числом", sale, Answer, ok, { { "transAmount", 100 } }, Review, 0, "не розпізнано", false, true },
+        { "сума нуль", sale, Answer, ok, { { "transAmount", "0" } }, Review, 0, "не розпізнано", false, true },
+        { "відмова банку", sale, Answer, ok, refused, Rejected, 0, "Банк відхилив операцію" },
+        { "protocolViolation", sale, Answer, ok, declined, Review, 0, "код 05" },
+        { "суперечливий запис", sale, Answer, ok, { { "error", true } }, Review, 0, "суперечливий" },
+        { "скасовано інший RRN", cancel, Answer, ok, { { "rrn", "900000000009" } }, Review, 0, "іншим RRN" },
+
+        { "після обриву, схвалено", sale, After, lost, Json::object(), Approved, 100, "Оплату схвалено" },
+        { "після обриву, відмова банку", sale, After, ok, refused, Rejected, 0, "Банк відхилив операцію" },
+        { "після обриву, скасовано на терміналі", sale, After, ok, stopped, Rejected, 0, "скасовано на терміналі" },
+        { "після обриву, помилка термінала", sale, After, ok, failed, Rejected, 0, "Картку не прикладено" },
+        { "після обриву, protocolViolation", sale, After, ok, declined, Review, 0, "код 05" },
+        { "після обриву, сума менша", sale, After, ok, less, Review, 50, "0.50 грн замість 1.00" },
+        { "після обриву, сума більша", sale, After, ok, more, Review, 200, "2.00 грн замість 1.00" },
+        { "після обриву, сума менша без підтвердження", sale, After, lost, less, Review, 0, "0.50 грн замість 1.00" },
+        { "після обриву, сума сміттям", sale, After, ok, { { "transAmount", "1,00" } }, Review, 0, "не розпізнано", false, true },
+        { "після обриву, скасовано інший RRN", cancel, After, ok, { { "rrn", "900000000009" } }, Review, 0, "іншим RRN" },
+        { "після обриву, суперечливий запис", sale, After, ok, { { "error", true } }, Review, 0, "суперечливий" },
+    };
+    for (const Row& row : rows) {
+        const AcquiringIntent& intent = row.command.intent;
+        const SsiResponse record = Changed(row.command.record, row.changes);
+        const AcquiringJudgement j = row.path == Answer
+            ? Judged(intent, SsiOutcomeOf(intent, record, row.ack, "чек"))
+            : Judged(intent, std::nullopt, SsiResolutionOf(intent, record, row.ack));
+        const Json& p = row.command.record["params"];
+        const bool isSale = intent.method == "Purchase";
+        const bool fields = row.amount == 0 ? NoFields(j)
+            : j.amount == row.amount && j.rrn == p["rrn"] && j.invoiceNumber == p["invoiceNum"]
+                && j.approvalCode == p["authCode"] && j.pan == p["pan"] && j.dateTime == row.command.dateTime
+                && j.terminalId == "TERM0001" && j.merchantId == "MERCHANT0000001"
+                && j.receiptText == (row.path == Answer ? "чек" : "")
+                && j.reference.rrn == (isSale ? j.rrn : "") && j.reference.approvalCode == (isSale ? j.approvalCode : "")
+                && j.reference.invoiceNumber == (isSale ? j.invoiceNumber : "")
+                && j.reference.terminalId == (isSale ? j.terminalId : "");
+        const bool advised = j.description.find("перевірте операцію на терміналі, не повторюйте") != std::string::npos;
+        CHECK(j.verdict == row.verdict && !j.cashierMayConfirm && fields && j.otherAmountConfirmed == row.confirmed
+              && j.amountUnparsed == row.unparsed && j.description.find(row.text) != std::string::npos
+              && advised == (row.verdict == Review) && j.description.find("лише") == std::string::npos
+              && (intent.method == "Void" || j.requested == 100), std::string("13. Вердикт: ") + row.name + ": " + j.description);
+    }
+
+    AcquiringResolution unknownCode = SsiResolutionOf(sale.intent, Response(sale.record), ok);
+    unknownCode.factsCode = "NEW_CODE";
+    ResultEnvelope unknownAnswer = ResultEnvelope::Ok();
+    unknownAnswer.code = "NEW_CODE";
+    const struct { const char* name; AcquiringJudgement j; const char* text; } unclear[] = {
+        { "NOT_FOUND", Judged(sale.intent, std::nullopt, SsiNotFoundResolution(true)), "не знає операції" },
+        { "TARGET_CHANGED", Judged(sale.intent, std::nullopt, SsiNotFoundResolution(false)), "інший термінал" },
+        { "код термінала", Judged(sale.intent, std::nullopt, SsiCodeResolution("E05")), "E05" },
+        { "незнайомий код після обриву", Judged(sale.intent, std::nullopt, unknownCode), "суперечливий" },
+        { "незнайомий код у відповіді", Judged(sale.intent, AcquiringOutcome::Known(unknownAnswer)), "суперечливий" } };
+    for (const auto& u : unclear)
+        CHECK(u.j.verdict == Review && !u.j.cashierMayConfirm && NoFields(u.j) && !u.j.otherAmountConfirmed
+              && u.j.description.find(u.text) != std::string::npos, std::string("13. Вердикт: ") + u.name + " - review");
+
+    // Повторне скасування того самого чека термінал відхиляє одразу.
+    const SsiAckVerdict again = SsiClassifyAck(::Answer(Response(StepJson(fixtures, "void_ok_and_rejected", 26))));
+    const AcquiringJudgement repeated = Judged(cancel.intent, AcquiringOutcome::Refused(again.envelope));
+    CHECK(repeated.verdict == Rejected && NoFields(repeated)
+          && repeated.description == "Номер чеку не знайдено (можливо, цей чек скасували раніше)"
+          && repeated.diagnostic == nlohmann::json({ { "code", "TERMINAL_ERROR" }, { "deviceCode", "E21" } }),
+          "13. Вердикт: повторне скасування чека - rejected, текст про попереднє скасування");
+
+    // Єдині поля, яких придатний запис не показує.
+    const AcquiringJudgement odd = Judged(sale.intent, SsiOutcomeOf(sale.intent, Changed(noAmount,
+        { { "pan", "4000001234560002" }, { "rrn", std::string(101, '1') }, { "invoiceNum", "12345678901" },
+          { "date", "31.02.2026" } }), ok, ""));
+    CHECK(odd.verdict == Approved && odd.amount == 100 && odd.pan == "400000******0002" && odd.rrn.empty()
+          && odd.invoiceNumber.empty() && odd.dateTime.empty() && odd.approvalCode == "A00001"
+          && odd.reference.approvalCode.empty(), "13. Єдині поля: маска, задовгі реквізити, неможлива дата, суми немає");
+    const struct { const char* pan; const char* masked; } pans[] = {
+        { "400000******0001", "400000******0001" }, { "40000012****0001", "400000******0001" },
+        { "4000 0012 3456 0002", "4000 00** **** 0002" }, { "12345678", "****5678" }, { "*", "*" } };
+    for (const auto& p : pans) CHECK(AcquiringMaskPan(p.pan) == p.masked, std::string("13. Маска картки: ") + p.pan);
+    CHECK(AcquiringDateTime("18.12.2026", "16:31:02") == "2026-12-18T16:31:02"
+          && AcquiringDateTime("29/02/2028", "23:59:59") == "2028-02-29T23:59:59"
+          && AcquiringDateTime("18/12.2026", "16:31:02").empty() && AcquiringDateTime("18/12/2026", "24:00:00").empty(),
+          "13. Дата й час: дві форми, межі");
 }
 
 static void TestGateText(const std::vector<Fixture>& fixtures) {
@@ -971,7 +1131,7 @@ static void TestPurchase() {
         EcrSsiJsonDriver driver(Scaled(20));
         driver.SetMerchant("MERCHANT0000001");
         const bool open = emulator.Start() && driver.Open(kHost, emulator.Port()).ok && driver.IsReady();
-        const ResultEnvelope env = driver.Purchase(12.34);
+        const AcquiringReply env = driver.Purchase(12.34);
         emulator.Stop();
         const Json sent = [&] {
             for (const Json& r : emulator.Received()) if (r["method"] == "Purchase") return r["params"];
@@ -980,6 +1140,9 @@ static void TestPurchase() {
         CHECK(open && env.ok && env.code == "OK" && env.payload["amount"] == "12.34" && env.payload["invoiceNumber"] == "000102"
               && env.payload["rrn"] == "900000000001" && env.payload["approvalCode"] == "A00001"
               && Has(env.payload["receiptText"].get<std::string>(), "ОПЕРАЦІЮ СХВАЛЕНО"), "О1: оплата - OK з реквізитами й чеком");
+        CHECK(env.judgement.verdict == AcquiringVerdict::Approved && env.judgement.amount == 1234
+              && !env.judgement.dateTime.empty() && env.judgement.diagnostic.value("merchantCheck", "") == "match",
+              "О1: вердикт судить драйвер");
         CHECK(states == "S02 S01 S04 S01 S00 " && driver.LastStatus() == 0 && emulator.Count("Purchase") == 1,
               "О1: хід станів: " + states);
         CHECK(sent.value("transAmount", "") == "1234" && sent.value("transCurrency", "") == "980"
@@ -1654,6 +1817,7 @@ int main() {
     TestLookup(fixtures);
     TestSearch(fixtures);
     TestResultCategories(fixtures);
+    TestJudgement(fixtures);
     TestGateText(fixtures);
     TestMaskAndTotals(fixtures);
     TestInterruptStates();

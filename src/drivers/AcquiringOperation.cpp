@@ -18,10 +18,11 @@ ResultEnvelope ExceptionEnvelope(const std::string& what, const std::string& met
     return ResultEnvelope::Fail("EXCEPTION", what);
 }
 
-/// Звичайна команда наміру не має, тож вердикту порт за неї не виносить.
+/// Звичайна команда наміру не має, тож порт за неї не судить: вердикт - той самий, що дає ознака.
 AcquiringReply PlainConcurrent() {
     AcquiringReply reply = Concurrent();
     reply.marks.moneyUntouched = true;
+    reply.judgement.verdict = AcquiringVerdict::Rejected;
     return reply;
 }
 
@@ -369,7 +370,8 @@ AcquiringOperation::Reply AcquiringOperation::Conduct(AcquiringIntent& intent) {
         // Успіх чи факти без OnWire - порт забув його покликати; доказом «гроші не рухались» це не є.
         const bool beforeWire = !ctx.onWire_ && !reply.envelope.ok && !outcome.resolution;
         reply.envelope.marks.moneyUntouched = outcome.refused || beforeWire;
-        reply.envelope.judgement = SafeJudge({ AcquiringEvidence::Source::Answer, intent, &reply.envelope, nullptr,
+        reply.envelope.judgement = SafeJudge({ AcquiringEvidence::Source::Answer, intent, &reply.envelope,
+                                               outcome.resolution ? &*outcome.resolution : nullptr,
                                                reply.envelope.marks, /*sameTarget=*/true });
         if (outcome.resolution)
             reply.facts = Snapshot{ Fate::Resolved, 0, {}, intent, std::move(*outcome.resolution),
