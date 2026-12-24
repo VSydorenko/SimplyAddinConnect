@@ -163,7 +163,7 @@ public:
     void MarkPendingForTest(const std::string& method, const std::string& amount, const std::string& reason,
                             const std::string& merchantIndex = std::string{});
     /// Шов для детермінованого тесту епохи: хук викликається в EnsureReady МІЖ
-    /// отриманням Response/Busy на Ping і SetLinkState(Ready, "", epoch) - у вікні, де тест сам
+    /// отриманням Response/Busy на Ping і SetLinkState(Ready, epoch) - у вікні, де тест сам
     /// рве з'єднання, епоха встигає піти вперед, і Ready записується зі СВІДОМО застарілим
     /// знімком epoch. Викликається СИНХРОННО на потоці джоба; nullptr (дефолт) - без хука.
     void SetBeforeReadyHookForTest(std::function<void()> hook);
@@ -315,9 +315,9 @@ private:
 
     mutable std::mutex linkMutex_;
     LinkState          linkState_ = LinkState::Disconnected;   ///< під linkMutex_
-    /// ПОКОЛІННЯ З'ЄДНАННЯ: ++ на КОЖНОМУ записі не-Ready, ДО перевірки «той самий стан».
-    /// Не «вихід із Ready»: в гонці «Ping відповіли, сокет упав» хук вийшов би без інкременту,
-    /// а Ready ліг би на мертвий сокет (ecrprivatjson.md §5.2).
+    /// ПОКОЛІННЯ З'ЄДНАННЯ: ++ на КОЖНОМУ записі не-Ready, і тоді, коли стан не міняється.
+    /// Не «вихід із Ready»: у гонці «Ping відповіли, сокет упав» стан уже Connecting, і без інкременту
+    /// Ready ліг би на мертвий сокет (ecrprivatjson.md §5.2).
     std::uint64_t      linkEpoch_ = 0;
     mutable std::mutex sendGateMutex_;
     std::chrono::steady_clock::time_point lastSend_{};

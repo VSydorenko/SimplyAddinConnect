@@ -591,7 +591,7 @@ bool EcrPrivatJsonDriver::StartRefund(const std::string& amount, const std::stri
 
 JobState EcrPrivatJsonDriver::OperationState() const {
     const JobState s = op_.State();
-    // Живу операцію видно завжди: ознаку Start скидає вже після старту потоку, а подія state може прийти раніше.
+    // Живу операцію видно завжди: ознаку Start скидає вже після старту потоку, а каса може спитати стан раніше.
     return asyncHidden_.load() && !IsLive(s) ? JobState::Idle : s;
 }
 
