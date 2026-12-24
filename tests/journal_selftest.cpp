@@ -408,7 +408,7 @@ static void TestEnableRules() {
     CHECK(Journal::Enable(owner.id, Level::Info, other) && WritesTo(other) && ProbeWrite(path) == 0,
           "інший шлях: новий файл відкрито, старий закрито");
     const auto last = Lines(path).back();
-    CHECK(last["ev"] == "msg" && Contains(last["text"], "other.log"), "інший шлях: останнє в старому - msg про перемикання");
+    CHECK(last["ev"] == "msg" && last["text"] == "Журнал перемкнуто на інший файл", "інший шлях: останнє в старому - msg про перемикання, без шляху");
 
     // Вимкнення: Disable - порожній LogPath, Level::Off - рівень off.
     Journal::Disable(stranger.id);

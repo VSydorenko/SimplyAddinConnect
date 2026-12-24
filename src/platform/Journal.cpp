@@ -311,7 +311,7 @@ bool Enable(unsigned object, Level level, const std::wstring& path) noexcept {
                 { "lvl", LevelName(Level::Info) },
                 { "src", "Journal" },
                 { "fn", __func__ },
-                { "text", "Журнал перемкнуто на " + Utf8(next->file.Path()) },
+                { "text", "Журнал перемкнуто на інший файл" },   // без шляху: приховування сюди не дістає
             } });
         }
         active.store(Pack(next->number, level));

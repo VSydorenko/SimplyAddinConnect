@@ -262,7 +262,7 @@ static void TestPrivatStrayFrameLog(GetClassObjectPtr create, DestroyObjectPtr d
     t.SetPurchase(late + '\0' + cut + '\0' + PrivatTerminal::Answer("0000", "100.50", "555000111", "77"));
     check(t.emu.Start(), "емулятор стартував");
     const char* const temp = std::getenv("TEMP");
-    const std::string path = std::string(temp ? temp : ".") + "\\ecr_native_host_stray.log";
+    const std::string path = std::string(temp ? temp : ".") + "\\ecr_native_host_stray_" + std::to_string(GetCurrentProcessId()) + ".log";
     std::remove(path.c_str());
     const auto device = PrivatDevice(create, destroy, 3004, t.emu.Port());
     if (!device->Created()) { check(false, "об'єкт створено"); return; }
@@ -288,10 +288,10 @@ static void TestJournalFacades(GetClassObjectPtr create, DestroyObjectPtr destro
     SsiTerminalEmulator ssi;
     check(privat.emu.Start() && ssi.Start(), "емулятори стартували");
     const char* const temp = std::getenv("TEMP");
-    const std::string path = std::string(temp ? temp : ".") + "\\ecr_native_host_journal.log";
+    const std::string path = std::string(temp ? temp : ".") + "\\ecr_native_host_journal_" + std::to_string(GetCurrentProcessId()) + ".log";
     std::remove(path.c_str());
     auto first = PrivatDevice(create, destroy, 3004, privat.emu.Port());
-    const auto second = SsiDevice(create, destroy, 4000, ssi.Port());
+    auto second = SsiDevice(create, destroy, 4000, ssi.Port());
     if (!first->Created() || !second->Created()) { check(false, "об'єкти створено"); return; }
 
     const auto passport = [](BpoDevice& d, bool open, const std::string& logPath) {
@@ -329,10 +329,17 @@ static void TestJournalFacades(GetClassObjectPtr create, DestroyObjectPtr destro
     second->Set("LogPath", "");
     check(second->Connect() && passport(*second, false, ""), "порожній LogPath і Подключить вимикають журнал");
 
-    const auto bare = PrivatDevice(create, destroy, 3004, privat.emu.Port());   // як принтер: LogPath не передано
+    auto bare = PrivatDevice(create, destroy, 3004, privat.emu.Port());   // як принтер: LogPath не передано
     bare->Call(L"ИспользоватьЛогирование", { "info", path });
     check(bare->Connect() && passport(*bare, true, path), "LogPath не передано: Подключить журналу не чіпає");
-    bare->Call(L"ИспользоватьЛогирование", { "off", "" });
+
+    // Відкритий журнал на запис більше ніхто не відкриє.
+    const auto writable = [&] { return std::ofstream(path, std::ios::app).is_open(); };
+    second.reset();
+    check(!writable(), "живий ще один фасад - файл відкрито");
+    bare.reset();
+    check(writable(), "знищено останній фасад - файл закрито");
+    std::remove(path.c_str());
 }
 
 /// Сума не числом - 12 до дроту, а не нуль на термінал; СуммаОригинальнойОперации рядком не обходить відмови (§5.2.4).
