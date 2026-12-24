@@ -75,7 +75,8 @@ std::string UnparsedAmount(const SsiResponse& r) {
 /// Чи назвав термінал суму. Нерозібрана - теж названа.
 bool NamesAmount(const SsiResponse& r) { return !RecordAmount(r).empty() || !UnparsedAmount(r).empty(); }
 
-/// Сума запису рівна запитаній, для скасування - RRN вихідному. Не названа й не розібрана сума - незбіг.
+/// Сума запису рівна запитаній, для скасування - RRN вихідному. Не названа й не розібрана сума - незбіг: у записі живого
+/// термінала порожня transAmount є лише в Echo.
 bool MatchesIntent(const AcquiringIntent& intent, const SsiResponse& r) {
     if (intent.method == kVoid) {
         const std::string rrn = Str(intent.fields, "rrn");
