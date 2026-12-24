@@ -290,27 +290,6 @@ ResultEnvelope EcrPrivatJsonAcquiring::Audit() {
 
 std::string EcrPrivatJsonAcquiring::ReferenceProtocol() const { return "privat"; }
 
-bool EcrPrivatJsonAcquiring::StartPurchase(double amount) {
-    return drv_.StartPurchase(MoneyToString(amount), MerchantExtra());
-}
-bool EcrPrivatJsonAcquiring::StartRefund(double amount, const OriginalRef& orig) {
-    return drv_.StartRefund(MoneyToString(amount), orig.rrn, MerchantExtra());
-}
-int  EcrPrivatJsonAcquiring::OperationState() const { return static_cast<int>(drv_.OperationState()); }
-bool EcrPrivatJsonAcquiring::TryGetOperationResult(AcquiringReply& out) const {
-    return drv_.TryGetOperationResult(out);
-}
-int  EcrPrivatJsonAcquiring::LastStatus() const { return drv_.LastStatus(); }
-void EcrPrivatJsonAcquiring::CancelOperation()  { drv_.CancelOperation(); }
-
-AcquiringReply EcrPrivatJsonAcquiring::InquireLastOutcome() {
-    try { return drv_.InquireLastOutcome(); }
-    catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка InquireLastOutcome: ") + e.what());
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
-    }
-}
-
 std::optional<AcquiringReply> EcrPrivatJsonAcquiring::InquireOutcomeOf(std::uint64_t generation) {
     try { return drv_.InquireOutcomeOf(generation); }
     catch (const std::exception& e) {

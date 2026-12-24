@@ -1,7 +1,6 @@
 #include "../core/pch.h"
 #include "AcquiringFacadeBase.h"
 #include "../helpers/ServiceTools.h"
-#include "../platform/MoneyFormat.h"
 #include "../drivers/AcquiringFields.h"
 #include "../drivers/AcquiringReference.h"
 #include <cmath>
@@ -87,34 +86,13 @@ ResultEnvelope AcquiringFacadeBase::Unsupported(const std::string& method) {
 
 // ---------------------------- операції ----------------------------
 
-// Конверт 22/23/24 (docs/architecture/bpo-contract.md §4.3): source bank, deviceCode - код відповіді, з якої все
-// почалося; результат скасування - у тексті й у машинному полі cancelCode.
-// Машинні поля кладуться в payload, звідки їх бере BpoFacadeBase::SetErrorFromEnv.
+// Конверт 22/23/24 (docs/architecture/bpo-contract.md §4.3): deviceCode - код відповіді, з якої все почалося; суми,
+// номер чека й код відмови скасування каса читає з тексту, результат скасування - з підсумку (diagnostic.cancelCode).
 ResultEnvelope AcquiringFacadeBase::PartialEnvelope(const char* category, const std::string& text,
-                                                    const AcquiringReply& answer, double amount,
-                                                    const std::string& cancelCode) {
-    std::string requested = PayloadStr(answer, "requestedAmount");
-    if (requested.empty()) requested = MoneyToString(amount);
+                                                    const AcquiringReply& answer) {
     ResultEnvelope env = ResultEnvelope::Fail(category, text);
-    env.source = "bank";
     env.deviceCode = answer.deviceCode;
-    env.payload = nlohmann::json{
-        {"invoiceNumber",   AcquiringTrim(PayloadStr(answer, "invoiceNumber"))},
-        {"rrn",             PayloadStr(answer, "rrn")},
-        {"approvedAmount",  ActualAmount(answer)},
-        {"requestedAmount", requested},
-        {"cancelCode",      cancelCode}};
     return env;
-}
-
-/// Нерозібрана сума - словами термінала, і раніше за payload: число JSON PayloadStr округлив би (100.504 -> "100.50").
-/// approvedAmount - сума в PARTIAL_APPROVED; за інших успіхів вона з вердикту.
-std::string AcquiringFacadeBase::ActualAmount(const AcquiringReply& answer) {
-    if (!answer.judgement.amountText.empty()) return answer.judgement.amountText;
-    const std::string approved = PayloadStr(answer, "approvedAmount");
-    if (!approved.empty()) return approved;
-    if (answer.judgement.amount) return MoneyToString(Hryvnias(*answer.judgement.amount));
-    return PayloadStr(answer, "amount");
 }
 
 /// Відповідь складеної команди: конверт новий, а вердикт і поля - самої оплати чи повернення (review).
@@ -125,7 +103,7 @@ static AcquiringReply Composed(const AcquiringReply& payment, ResultEnvelope env
     return reply;
 }
 
-AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& payment, double amount) {
+AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& payment) {
     const std::string invoice = AcquiringTrim(PayloadStr(payment, "invoiceNumber"));
     const std::string what = "Банк провів оплату на " + AcquiringAmountsText(payment.judgement);
 
@@ -151,7 +129,7 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
 
     if (cancel.ok && cancel.code == "OK") {
         AcquiringReply reply = Composed(payment, PartialEnvelope("PARTIAL_REVERSED",
-            what + ", операцію скасовано. Оберіть інший спосіб оплати", payment, amount, cancel.code));
+            what + ", операцію скасовано. Оберіть інший спосіб оплати", payment));
         AcquiringSettleReversal(reply.judgement, AcquiringVerdict::Approved);
         reply.judgement.description = reply.description;
         note(reply);
@@ -173,7 +151,7 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
             : what + ", скасувати не вдалося (чек " + invoice + ", код " + why
                 + "). Розберіть операцію вручну, НЕ повторюйте оплату карткою";
         REPORT_ERROR(text);
-        AcquiringReply reply = Composed(payment, PartialEnvelope("PARTIAL_NOT_REVERSED", text, payment, amount, cancel.code));
+        AcquiringReply reply = Composed(payment, PartialEnvelope("PARTIAL_NOT_REVERSED", text, payment));
         note(reply);
         return reply;
     }
@@ -182,7 +160,7 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
     const std::string text = what + ", результат скасування невідомий (чек " + invoice
         + "). Перевірте останній чек на терміналі, НЕ повторюйте оплату карткою";
     REPORT_ERROR(text + " (результат скасування: " + cancel.code + ")");
-    AcquiringReply reply = Composed(payment, PartialEnvelope("PARTIAL_REVERSAL_UNKNOWN", text, payment, amount, cancel.code));
+    AcquiringReply reply = Composed(payment, PartialEnvelope("PARTIAL_REVERSAL_UNKNOWN", text, payment));
     // Скасування йде без ідентифікатора каси, тож зв'язати його знімок з оплатою можна лише зараз. Під гейтом знімок
     // чужий: про наше скасування він не каже нічого.
     if (cancel.generation != 0 && !cancel.marks.heldByGate) {
@@ -193,14 +171,14 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
     return reply;
 }
 
-AcquiringReply AcquiringFacadeBase::NotReversible(const AcquiringReply& answer, double amount) {
+AcquiringReply AcquiringFacadeBase::NotReversible(const AcquiringReply& answer) {
     const bool cancel = answer.judgement.operation == "void";   // що пішло на дріт: скасування поверненням тут - refund
     const std::string invoice = AcquiringTrim(PayloadStr(answer, "invoiceNumber"));
     const std::string text = (cancel ? "Скасовано " : "Повернено ") + AcquiringAmountsText(answer.judgement)
         + (invoice.empty() ? std::string{} : " (чек " + invoice + ")") + ", розберіть вручну, НЕ повторюйте "
         + (cancel ? "скасування" : "повернення");
     REPORT_ERROR(text);
-    return Composed(answer, PartialEnvelope("PARTIAL_NOT_REVERSED", text, answer, amount, std::string()));
+    return Composed(answer, PartialEnvelope("PARTIAL_NOT_REVERSED", text, answer));
 }
 
 AcquiringReply AcquiringFacadeBase::RunPurchase(double amount) {
@@ -212,9 +190,8 @@ AcquiringReply AcquiringFacadeBase::RunPurchase(double amount) {
         if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
         // ⚠️ Оплату на іншу суму, хоч яким кодом її схвалено, БПО-фасад успіхом НЕ віддає: штатний БПО фактичну суму до
         // чека не доносить, і «успіх + фактична сума» дав би чек на Y при списаних X (docs/architecture/bpo-contract.md §4.3).
-        // Тому - автоскасування й 22/23/24. JSON-API (НачатьОплату) нічого не скасовує: він віддає ok:false,
-        // PARTIAL_APPROVED (docs/architecture/ecrprivatjson.md §6.8).
-        if (AcquiringChargedOtherAmount(env)) return CancelPartialApproval(env, amount);
+        // Тому - автоскасування й 22/23/24.
+        if (AcquiringChargedOtherAmount(env)) return CancelPartialApproval(env);
         return env;
     }
     catch (const std::exception& e) {
@@ -230,7 +207,7 @@ AcquiringReply AcquiringFacadeBase::RunRefund(double amount, const OriginalRef& 
         // Повернення на іншу суму скасовувати не можна - 23 (docs/architecture/bpo-contract.md §4.3). Сюди ж
         // приходить відкат «Отмена» -> Refund (RunVoid), тож обидва шляхи покриті однією гілкою, а лямбди
         // ревізійних фасадів не чіпаються.
-        if (AcquiringChargedOtherAmount(env)) return NotReversible(env, amount);
+        if (AcquiringChargedOtherAmount(env)) return NotReversible(env);
         return env;
     }
     catch (const std::exception& e) {
@@ -248,7 +225,7 @@ AcquiringReply AcquiringFacadeBase::RunVoid(double amount, const OriginalRef& or
     // Refund після такого зрушив би гроші ДВІЧІ. UNSUPPORTED — єдина відповідь, що
     // гарантує: команда термінала не досягла й нічого не сталося.
     // Під тестом: TestVoidFallbackOnlyOnUnsupported у ecr_privatjson_selftest.
-    if (env.code != "UNSUPPORTED") return AcquiringChargedOtherAmount(env) ? NotReversible(env, amount) : env;
+    if (env.code != "UNSUPPORTED") return AcquiringChargedOtherAmount(env) ? NotReversible(env) : env;
 
     if (!VoidAsRefundEnabled())
         return Refused(Unsupported("ОтменитьПлатежПоПлатежнойКарте"));
@@ -337,7 +314,7 @@ bool AcquiringFacadeBase::ConcludePayment(const PaymentCommand& command, const A
         if (judgement.description.empty())
             judgement.description = std::string("Термінал провів операцію, але її не підтверджено; ") + kOperatorAdvice;
         REPORT_ERROR(judgement.description);
-        SetErrorFromEnv(PartialEnvelope("PARTIAL_NOT_REVERSED", judgement.description, reply, command.amount.value_or(0.0), std::string()));
+        SetErrorFromEnv(PartialEnvelope("PARTIAL_NOT_REVERSED", judgement.description, reply));
     } else {
         done = MapEnvToBool(reply);
     }
@@ -424,7 +401,7 @@ std::string AcquiringFacadeBase::OperationSummary(const std::string& requestId) 
 void AcquiringFacadeBase::RefreshPending(AcquiringRecord& record) {
     if (record.judgement.verdict != AcquiringVerdict::Pending) return;
     try {
-        // Лише за поколінням: звичайний Inquire віддав би касі чужий незабраний результат і зняв би гейт.
+        // Лише за поколінням: знімок іншої операції касі не віддаємо, інакше її гейт відкрився б.
         const std::optional<AcquiringReply> reply = Driver().InquireOutcomeOf(record.generation);
         if (reply) {
             memory_.Observe(*reply);   // виняток адаптера покоління не має, і запис лишається pending
@@ -773,120 +750,17 @@ void AcquiringFacadeBase::RegisterAcquiringMethods() {
         }),
         std::vector<ParamSpec>{ ParamSpec{ u"DeviceID", u"ИДУстройства", false, {} } });
 
-    RegisterAsyncExtensions();
+    RegisterStandardMethods();
 
     REPORT_INFO("Реєстрація еквайрингових методів БПО-фасаду завершена");
 }
 
-// ==================== асинхронне розширення поверх БПО ====================
+// ==================== методи стандарту поза БПО ====================
 //
-// Штатний обробник БПО цих методів не знає й ніколи не покличе — він працює лише
-// синхронним контрактом. Їх бере РОЗШИРЕННЯ 1С із точки розширення РМК
-// (`МенеджерОборудованияРМККлиентПереопределяемый.НачатьВыполнениеОперацииНа-
-// ЭквайринговомТерминале`), взявши ТОЙ САМИЙ екземпляр через
-// `ПодключенноеУстройство.ОбъектДрайвера`.
-//
-// Чому саме тут, а не в адаптері протоколу: доступ до термінала МОНОПОЛЬНИЙ.
-// Обладнання вже підключене цим об'єктом, тож другий об'єкт до того самого
-// термінала не під'єднається. Один об'єкт — обидва режими.
-//
-// Навіщо взагалі: під час синхронного виклику драйвера клієнтський потік 1С мертвий
-// (зміряно зондом — див. bpo-contract.md §4), тож живий статус можливий лише коли
-// операцію веде розширення: старт → полінг стану й статусу → результат.
-void AcquiringFacadeBase::RegisterAsyncExtensions() {
-
-    AddFunction(u"StartPurchase", u"НачатьОплату",
-        Ret([this](VH amount) -> bool {
-            try {
-                TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
-                const std::string requestId = TakeRequestId();
-                if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
-                const std::optional<double> sum = VariantToNumber(amount);
-                if (!AcceptAmount(sum)) return false;
-                ClearError();
-                RequestIdGuard guard(Driver(), requestId, /*repeated*/false);
-                const bool started = Driver().StartPurchase(*sum);
-                if (started) guard.Release();
-                return started;
-            } catch (const std::exception& e) {
-                SetError(-1, e.what());
-                REPORT_ERROR(std::string("Помилка НачатьОплату: ") + e.what());
-                return false;
-            }
-        }),
-        // Обов'язковість НЕ на ParamSpec: порожній required-параметр ядро відбиває ще до хендлера
-        // (AddInNative::ValidateParams), і значення сеттера реквізитів дожило б до чужої команди.
-        std::vector<ParamSpec>{ ParamSpec{ u"Amount", u"Сумма", false, {} } });
-
-    AddFunction(u"StartRefund", u"НачатьВозврат",
-        Ret([this](VH amount, VH rrn) -> bool {
-            try {
-                const SetterRef fromSetter = TakeOriginalRef();
-                const std::string requestId = TakeRequestId();
-                if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
-                const std::optional<double> sum = VariantToNumber(amount);
-                if (!AcceptAmount(sum)) return false;
-                ClearError();
-                OriginalRef orig;
-                if (!ResolveOriginalRef(PaymentCommand::Kind::Refund, fromSetter,
-                                        OriginalRef{ VariantToString(rrn), {}, {} }, orig)) return false;
-                RequestIdGuard guard(Driver(), requestId, /*repeated*/false);
-                const bool started = Driver().StartRefund(*sum, orig);
-                if (started) guard.Release();
-                return started;
-            } catch (const std::exception& e) {
-                SetError(-1, e.what());
-                REPORT_ERROR(std::string("Помилка НачатьВозврат: ") + e.what());
-                return false;
-            }
-        }),
-        std::vector<ParamSpec>{ ParamSpec{ u"Amount", u"Сумма", false, {} },   // не required - як у НачатьОплату
-                                ParamSpec{ u"RRN", u"СсылочныйНомер", false, {} } });
-
-    // 0 Idle, 1 Running, 2 Interrupting, 3 Done, 4 Error
-    AddFunction(u"OperationState", u"СостояниеОперации",
-        Ret([this]() -> int { return Driver().OperationState(); }));
-
-    AddFunction(u"OperationResult", u"РезультатОперацииJSON",
-        Ret([this]() -> std::string {
-            AcquiringReply out;
-            if (!Driver().TryGetOperationResult(out)) return std::string("{}");
-            memory_.Observe(out);
-            return AcquiringOutwardEnvelope(out).ToJson().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-        }));
-
-    // Онлайн-статус термінала; числа - за протоколом драйвера, -1 - ще не було. Живий ЛИШЕ під час операції; читання дешеве
-    // (атомік), термінала не турбує — тож полінг розширенням безпечний.
-    AddFunction(u"LastStatus", u"СтатусТерминала",
-        Ret([this]() -> int { return Driver().LastStatus(); }));
-
-    AddProcedure(u"CancelOperation", u"ПрерватьОперацию",
-        MethFunction(std::function<void()>([this]() {
-            try { Driver().CancelOperation(); }
-            catch (const std::exception& e) {
-                REPORT_ERROR(std::string("Помилка ПрерватьОперацию: ") + e.what());
-            }
-        })));
-
-    // Доля перерваної операції. Читається у будь-якому стані зв'язку (драйвер із з'єднанням на запит
-    // при цьому робить коротку мережеву спробу з'ясування) - саме
-    // тому доступна одразу після Ложь від платіжного методу, коли потік 1С уже живий.
-    // ІНВАРІАНТ (ecrprivatjson.md §7.0): НЕ чіпає lastError - ні ClearError(), ні SetError(). 1С читає
-    // ПолучитьОшибку() і цей знімок у довільному порядку (integration-1c/ecr-privatjson.md §8); ClearError «за симетрією
-    // з сусідами» тихо дав би 0 замість 17. Перевіряється в ecr_native_host.
-    AddFunction(u"InquireLastOutcome", u"ИсходПоследнейОперацииJSON",
-        Ret([this]() -> std::string {
-            try {
-                const AcquiringReply reply = Driver().InquireLastOutcome();
-                memory_.Observe(reply);
-                return reply.ToJson()
-                           .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-            } catch (const std::exception& e) {
-                REPORT_ERROR(std::string("Помилка ИсходПоследнейОперацииJSON: ") + e.what());
-                return ResultEnvelope::Fail("EXCEPTION", e.what()).ToJson()
-                           .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-            }
-        }));
+// Штатний обробник БПО цих методів не знає: їх кличе РОЗШИРЕННЯ 1С навколо штатної платіжної команди, взявши ТОЙ САМИЙ
+// екземпляр через `ПодключенноеУстройство.ОбъектДрайвера`. Другий об'єкт до того самого термінала не під'єднався б:
+// доступ до нього МОНОПОЛЬНИЙ.
+void AcquiringFacadeBase::RegisterStandardMethods() {
 
     // Підсумок ОПЕРАЦІЇ за її ідентифікатором: вердикт, поля результату й операція, що зупинила команду на гейті
     // (спека стандарту §5.2.2). 1С читає його після кожної платіжної команди, зокрема після Истина. Параметр не

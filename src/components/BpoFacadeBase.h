@@ -72,21 +72,13 @@ protected:
     bool ParamBool(const char* name, bool fallback) const;
     const std::map<std::string, std::string>& Params() const { return params_; }
 
-    /// lastError для ПолучитьОшибку / ПоследняяОшибкаJSON. source — "bank"/"terminal"/"component";
-    /// deviceCode — сирий код пристрою або порожній; machine — машинні поля 22/23/24
-    /// (invoiceNumber, rrn, approvedAmount, requestedAmount, cancelCode; docs/architecture/bpo-contract.md §4.3).
-    void SetError(int code, const std::string& description,
-                  const std::string& source = "component", const std::string& deviceCode = std::string(),
-                  const nlohmann::json& machine = nlohmann::json::object());
-    /// lastError з конверта: число за категорією, source/deviceCode/машинні поля — з конверта,
-    /// текст називає код пристрою.
+    /// lastError для ПолучитьОшибку (docs/architecture/bpo-contract.md §4.3).
+    void SetError(int code, const std::string& description);
+    /// lastError з конверта: число за категорією, текст називає код пристрою.
     void SetErrorFromEnv(const ResultEnvelope& env);
     void ClearError();
     int LastErrorCode() const { return lastErrorCode_; }
     const std::string& LastErrorText() const { return lastErrorDesc_; }
-    /// Поточний lastError рядком JSON {code, name, source, deviceCode, description} (+ машинні
-    /// поля 22/23/24). lastError НЕ чіпає - той самий інваріант, що в ИсходПоследнейОперацииJSON.
-    std::string LastErrorJson() const;
     /// Хвіст методу: ставить lastError із конверта і повертає значення для 1С.
     bool MapEnvToBool(const ResultEnvelope& env);
     /// ЄДИНА числова таксономія на всю компоненту (таблиця kCodes у BpoFacadeBase.cpp).
@@ -114,9 +106,4 @@ private:
     std::string deviceId_;                        ///< видане при Подключить
     int lastErrorCode_ = 0;
     std::string lastErrorDesc_;
-    // Поруч із числом і текстом (docs/architecture/bpo-contract.md §4.3): решта полів ПоследняяОшибкаJSON. Чистить ClearError.
-    std::string lastErrorName_;                                   ///< категорія
-    std::string lastErrorSource_;                                 ///< bank / terminal / component
-    std::string lastErrorDeviceCode_;                             ///< сирий код пристрою
-    nlohmann::json lastErrorMachine_ = nlohmann::json::object();  ///< машинні поля 22/23/24
 };

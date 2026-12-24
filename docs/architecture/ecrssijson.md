@@ -201,8 +201,8 @@ E06, не E22.
    | немає чи непридатна | команда могла дійти: крок 6 |
 
 6. `GetStatus` кожні `pollMs`, перший — через `firstPollMs`. Після запиту без відповіді — нові спроби кожні
-   `reconnectMs`. Стан не `S00` запам'ятовується; при перериванні (`ПрерватьОперацию`) драйвер у `S02`, `S03`, `S08`
-   шле `Interrupt` один раз. Щойно стан `S00` — крок 7.
+   `reconnectMs`. Стан не `S00` запам'ятовується; щойно стан `S00` — крок 7. `Interrupt` драйвер не шле: скасування з
+   каси немає.
 7. **Пошук свого запису** (`Search`, вердикт `SsiJudgeSearch`): `GetResultByUid`, потім `GetLastResult`. Свій запис —
    той, у якого `transactionUid` збігся з нашим **і** `originalTrnName` — з методом команди. Пошук повторюється на
    кожному опитуванні, доки не дасть вердикту.
@@ -257,20 +257,20 @@ E06, не E22.
 Перший збіг виграє (`Judge` у `SsiOutcome.cpp`, рядки команди — §5). «APPROVED*» — `transactionResult`, що починається з
 `APPROVED`.
 
-| Умова | `code` | `source` |
-|---|---|---|
-| правило успіху; `Void`, інший RRN (§5.2) | `UNKNOWN_OUTCOME` з фактами | component |
-| правило успіху; сума збіглася (`CancelByReceipt` її не звіряє) | `OK` | bank |
-| правило успіху; сума інша, не розібрана чи не названа, команду підтверджено без E22 | `PARTIAL_APPROVED` | bank |
-| правило успіху; така сама сума після E22 чи втраченої відповіді | `UNKNOWN_OUTCOME` з фактами | component |
-| APPROVED* чи `responseCode` 0, а правило успіху не виконане | `UNKNOWN_OUTCOME` з фактами | component |
-| `transactionResult` `CANCELLED`, `CANCELLED_BEFORE_START` | `CANCELLED_ON_TERMINAL` | terminal |
-| `responseCode` непорожній і не 0 | `BANK_DECLINED` `(unverified)`; при `error:false` ще `protocolViolation` | bank |
-| `error:true`, решта | `TERMINAL_ERROR` | terminal |
-| `error:false`, решта | `UNKNOWN_OUTCOME` з фактами | component |
+| Умова | `code` |
+|---|---|
+| правило успіху; `Void`, інший RRN (§5.2) | `UNKNOWN_OUTCOME` з фактами |
+| правило успіху; сума збіглася (`CancelByReceipt` її не звіряє) | `OK` |
+| правило успіху; сума інша, не розібрана чи не названа, команду підтверджено без E22 | `PARTIAL_APPROVED` |
+| правило успіху; така сама сума після E22 чи втраченої відповіді | `UNKNOWN_OUTCOME` з фактами |
+| APPROVED* чи `responseCode` 0, а правило успіху не виконане | `UNKNOWN_OUTCOME` з фактами |
+| `transactionResult` `CANCELLED`, `CANCELLED_BEFORE_START` | `CANCELLED_ON_TERMINAL` |
+| `responseCode` непорожній і не 0 | `BANK_DECLINED` `(unverified)`; при `error:false` ще `protocolViolation` |
+| `error:true`, решта | `TERMINAL_ERROR` |
+| `error:false`, решта | `UNKNOWN_OUTCOME` з фактами |
 
-Це конверт драйвера; `РезультатОперацииJSON` віддає `PARTIAL_APPROVED` касі з `ok:false` і без автоскасування: воно лише в
-синхронній оплаті БПО ([ecrprivatjson.md](ecrprivatjson.md) §6.8).
+Це конверт драйвера; у 1С він не виходить. Автоскасування оплати на іншу суму — в команді оплати БПО-фасаду
+([ecrprivatjson.md](ecrprivatjson.md) §6.8).
 
 `PARTIAL_APPROVED` вмикає у фасаді автоскасування оплати (для повернення й скасування — число 23), тож віддається лише коли доведено, що термінал провів саме цю команду, а суми
 рівною запитаній не підтвердив. Після E22 інша сума означає, що номер належить уже проведеній операції. Неуспішний результат не несе
@@ -292,11 +292,11 @@ E06, не E22.
 
 ## 8. З'ясування долі
 
-- З'ясовують лише гейт нової оплати, гейт звірки й `ИсходПоследнейОперацииJSON`: факти з'являються там, де їх одразу
-  віддають касі ([ADR-0020](../adr/0020-shared-acquiring-operation.md)).
+- З'ясовують лише гейт нової оплати, гейт звірки й читання підсумку (`ИтогОперацииJSON` → `InquireOutcomeOf`): факти
+  з'являються там, де їх одразу віддають касі ([ADR-0020](../adr/0020-shared-acquiring-operation.md)).
 - `TryResolve`: `GetStatus` = `S00` → пошук §5. Не `S00`, недосяжний, без відповіді чи незрілий неуспіх → «очікує».
-  Одна спроба; ліміт — `gateMs` на гейті (разом із відкриттям зв'язку) і `inquireMs` на запити в `Inquire`.
-- `ИсходПоследнейОперацииJSON` і `ИтогОперацииJSON` (для `pending`) для SSI ходять мережею, бо фонового джоба немає.
+  Одна спроба; ліміт — `gateMs` на гейті (разом із відкриттям зв'язку) і `inquireMs` на запити в `InquireOf`.
+- Читання підсумку з `pending` для SSI ходить мережею, бо фонового джоба немає.
 - Факти не несуть чека.
 - **Зміна цілі.** `EcrSsiJsonDriver::Open` з іншою адресою викликає `Abandon` з розв'язкою `TARGET_CHANGED` ще до
   з'єднання, тобто й тоді, коли нова адреса не відповість. Мерчант у ключ цілі не входить.
@@ -321,7 +321,7 @@ E06, не E22.
 операції, `transactionUid`, `requestId`, `merchantId`, `merchantIndex` (завжди `""`), `startedAt`. `merchantCheck` —
 `match`/`mismatch` за `facts.merchant` проти мерчанта пристрою, без фактів — `unknown`. `linkState`: `ready` —
 останній запит дістав відповідь, `connecting` — не дістав, `disconnected` — після `Close`. Значення `factsCode` —
-[ecr-ssi.md](../integration-1c/ecr-ssi.md) §5.2.
+[ecr-ssi.md](../integration-1c/ecr-ssi.md) §5.3.
 
 ## 9. Звичайні команди
 
@@ -334,8 +334,7 @@ E06, не E22.
 | `MerchantList` | `GetMerchantListDetailed` |
 | `Audit` (X-звіт) | стан `S00` чи `S06` → `GetLastReport` → `XReport` → чекати зміни `GetLastReport` (`reportMs`) → текст підсумків (`SsiReportTotalsText`). Не змінилась — підсумки як є з `WARN` |
 | `DayTotals` (звірка) | те саме з `ZReport`, чекати `operationMs`, далі `GetLastReportReceipt`. Увесь шлях `(unverified)`. Старий чи чужий звіт не є успіхом: «результат звірки невідомий» |
-| `CancelOperation` | прапорець; цикл шле `Interrupt` у `S02`, `S03`, `S08` |
-| `LastStatus` | номер стану: `S00` → 0 … `S08` → 8; -1 — ще не було |
+| `LastStatus` | номер стану: `S00` → 0 … `S08` → 8; -1 — ще не було. Читає лише адаптер (`StuckOutcomeAdvice`, `S06`) |
 
 Звіти готові лише коли відповідь `GetLastReport` змінилась: термінал лишається в `S00` (виміряно на `XReport`), тож стан
 готовності не доводить. Помилка `GetLastReport` перед командою придатна для порівняння, лише коли повторилась.
