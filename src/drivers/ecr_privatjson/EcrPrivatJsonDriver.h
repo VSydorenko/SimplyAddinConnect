@@ -85,6 +85,17 @@ public:
     static std::optional<AcquiringResolution> ResolutionOf(const ResultEnvelope& env, FactsOrigin origin,
                                                            const std::string& intentAmount, bool terminalIdle);
 
+    /// Останній чек термінала, який знає компонента. Невідомий - команда рухала або могла рухати гроші, а чека не дала.
+    struct LastReceipt {
+        enum class State { None, Known, Unknown };
+        State       state = State::None;
+        std::string rrn, invoiceNumber;   ///< лише для Known
+    };
+    /// Вердикт за таблицями спеки стандарту §5.1.2-§5.1.3. Після обриву approved не буває: чек може бути чужий.
+    /// before - чек, відомий на СТАРТІ операції, а не тепер. Чиста функція; публічна для тесту таблиць.
+    static AcquiringJudgement JudgementOf(const AcquiringEvidence& evidence, const std::string& merchantCheck,
+                                          const LastReceipt& before);
+
     /// Увімкнути/вимкнути wire-трасування (діє з наступного Connect).
     void SetTrace(bool on) { traceEnabled_.store(on); }
 
@@ -218,6 +229,14 @@ private:
                                    const AcquiringContext& ctx);
     void EmitResult(const ResultEnvelope& env);
 
+    LastReceipt CurrentReceipt() const;
+    /// Команда йде на дріт: доки її чека немає, останній чек невідомий. Саме перед відправкою, а не після відповіді:
+    /// тоді виняток посередині не лишить старого чека.
+    void ForgetReceipt();
+    /// Відповідь на команду, що рухає гроші: відомий чек запам'ятати, після однозначної відмови повернути before.
+    void RememberAnswer(const ResultEnvelope& env, const LastReceipt& before);
+    void SetReceipt(LastReceipt receipt);
+
     /// Тіло закриття БЕЗ op_.Close: його кличуть дії Close з Connect і Disconnect, а Close із дії чекав би сам себе.
     void CloseSession();
     /// Хендшейк, Identify і постійна сесія; старої вже немає.
@@ -284,8 +303,18 @@ private:
     /// (targetKey_, індекс мерчанта) -> номер мерчанта банку з params.merchant успішної Purchase
     /// (docs/architecture/ecrprivatjson.md §6.9). Живе стільки, скільки драйвер: не чиститься в Connect/Disconnect.
     std::map<std::pair<std::string, std::string>, std::string> merchantNames_;
+    /// match | mismatch | unknown (docs/architecture/ecrprivatjson.md §6.9).
+    std::string MerchantCheckOf(const AcquiringIntent& intent, const AcquiringResolution* resolution) const;
     /// Поповнити відповідність з успішної Purchase/StartPurchase; розбіжність видаляє запис (WARN).
     void LearnMerchant(const std::string& targetKey, const std::string& merchantIndex, const std::string& merchantName);
+
+    /// За чим судять чек після обриву. Пишуть потік операції, з'ясування й Connect; op_ під цим м'ютексом не кликати.
+    mutable std::mutex receiptMutex_;
+    LastReceipt        lastReceipt_;
+    std::uint64_t      receiptWrites_ = 0;   ///< запис чека з'ясуванням дійсний, лише доки команда його не випередила
+    /// Рядок підключення сесії. Не targetKey_: його Open міняє вже після Connect, а з'ясування стартує всередині.
+    std::string        sessionTarget_;
+    std::string        resolvingTarget_;     ///< sessionTarget_ на старті операції, яку з'ясовує resolving_
 
     /// Єдина точка зміни стану зв'язку. Пишуть три потоки: dispatcher-хук, фоновий джоб
     /// і потік 1С. reason - для події; epoch береться до участі ЛИШЕ для Ready: Ping зі

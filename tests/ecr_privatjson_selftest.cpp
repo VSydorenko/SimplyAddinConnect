@@ -15,6 +15,7 @@
 #include "../src/components/AcquiringFacadeBase.h"
 #include <algorithm>
 #include <cstdio>
+#include <ctime>
 #include <string>
 #include <vector>
 #include <map>
@@ -2360,6 +2361,236 @@ static void TestResolutionMatrix() {
     }
 }
 
+// ==================== Вердикт (спека стандарту §5.1.2-§5.1.3) ====================
+
+static bool NoResultFields(const AcquiringJudgement& j) {
+    for (const std::string* s : { &j.rrn, &j.invoiceNumber, &j.approvalCode, &j.pan, &j.dateTime, &j.terminalId,
+                                  &j.merchantId, &j.receiptText, &j.reference.rrn, &j.reference.approvalCode,
+                                  &j.reference.invoiceNumber, &j.reference.terminalId })
+        if (!s->empty()) return false;
+    return !j.amount;
+}
+
+// Усі поля - зі зразка ReceiptParams; посилання - лише в оплати. Суму звіряє рядок таблиці.
+static bool HasResultFields(const AcquiringJudgement& j, bool sale) {
+    return j.rrn == "555000111" && j.invoiceNumber == "77" && j.approvalCode == "A12345" && j.pan == "473100******9838"
+        && j.dateTime == "2026-12-24T12:00:30" && j.terminalId == "TSTSALE2" && j.merchantId == "TSTTTTTT"
+        && j.receiptText == "текст чека" && j.reference.rrn == (sale ? j.rrn : "")
+        && j.reference.approvalCode == (sale ? j.approvalCode : "")
+        && j.reference.invoiceNumber == (sale ? j.invoiceNumber : "")
+        && j.reference.terminalId == (sale ? j.terminalId : "");
+}
+
+static nlohmann::json ReceiptParams(const nlohmann::json& changes) {
+    nlohmann::json p = { { "responseCode", "0000" }, { "amount", "100.50" }, { "rrn", "555000111" }, { "invoiceNumber", "77" },
+        { "approvalCode", "A12345" }, { "pan", "4731001234569838" }, { "date", "24.12.2026" }, { "time", "12:00:30" },
+        { "terminalId", "TSTSALE2" }, { "merchant", "TSTTTTTT" }, { "receipt", "текст чека" }, { "txnType", "1" } };
+    for (const auto& [key, value] : changes.items()) p[key] = value;
+    return p;
+}
+
+static AcquiringIntent JudgedIntent(const char* method, const char* amount, const char* merchantIndex = "") {
+    AcquiringIntent intent;
+    intent.method = method;
+    intent.amount = amount;
+    intent.fields = { { "merchantIndex", merchantIndex } };
+    std::tm started{};
+    started.tm_year = 126; started.tm_mon = 11; started.tm_mday = 24; started.tm_hour = 12; started.tm_isdst = -1;
+    intent.startedAt = std::chrono::system_clock::from_time_t(std::mktime(&started));
+    return intent;
+}
+
+static ResultEnvelope AnswerEnvelope(const char* method, const nlohmann::json& params, bool error) {
+    const std::string frame = nlohmann::json{ { "method", method }, { "params", params }, { "error", error } }.dump();
+    return EcrPrivatJsonDriver::MapResult(RequestResult{ RequestStatus::Response, Bytes(frame) }, method);
+}
+
+static AcquiringJudgement JudgeAnswerOf(const AcquiringIntent& intent, const ResultEnvelope& env) {
+    using D = EcrPrivatJsonDriver;
+    const auto resolution = D::ResolutionOf(env, D::FactsOrigin::Answer, intent.amount, true);
+    AcquiringMarks marks;
+    marks.moneyUntouched = !resolution && env.code != "UNSUPPORTED";   // як вирішує Perform
+    return D::JudgementOf({ AcquiringEvidence::Source::Answer, intent, &env, resolution ? &*resolution : nullptr,
+                            marks, true }, "unknown", {});
+}
+
+static void TestJudgeAnswer() {
+    constexpr auto Approved = AcquiringVerdict::Approved;
+    constexpr auto Rejected = AcquiringVerdict::Rejected;
+    constexpr auto Review = AcquiringVerdict::Review;
+
+    enum Sum { Same, Other, Garbage };
+    const struct { const char* name; nlohmann::json amount; const char* requested; Sum sum; long long kopecks; } sums[] = {
+        { "100.50", "100.50", "100.50", Same, 10050 },
+        { "кома", "100,50", "100.50", Same, 10050 },
+        { "пробіли", " 1 000.50 ", "1000.50", Same, 100050 },
+        { "нерозривний пробіл", "1\xC2\xA0" "000.50", "1000.50", Same, 100050 },
+        { "копійки без роздільника", "10050", "100.50", Same, 10050 },
+        { "один знак дробу", "1000.0", "1000.00", Same, 100000 },
+        { "ціле у гривнях", "350", "350.00", Same, 35000 },
+        { "число JSON", 100.5, "100.50", Same, 10050 },
+        { "порожньо", "", "100.50", Same, 10050 },
+        { "null", nullptr, "100.50", Same, 10050 },
+        { "менша", "50.00", "100.50", Other, 5000 },
+        { "більша", "200,00", "100.50", Other, 20000 },
+        { "інше ціле", "5000", "100.50", Garbage, 0 },
+        { "нуль", "0", "100.50", Garbage, 0 },
+        { "три знаки дробу", "100.505", "100.50", Garbage, 0 },
+        { "сміття", "100.50 грн", "100.50", Garbage, 0 },
+        { "не рядок і не число", true, "100.50", Garbage, 0 },
+    };
+    for (const auto& s : sums) {
+        const AcquiringJudgement j = JudgeAnswerOf(JudgedIntent("Purchase", s.requested),
+            AnswerEnvelope("Purchase", ReceiptParams({ { "amount", s.amount } }), false));
+        CHECK(j.verdict == (s.sum == Same ? Approved : Review) && !j.cashierMayConfirm
+              && j.amount.value_or(0) == s.kopecks && HasResultFields(j, true)
+              && j.otherAmountConfirmed == (s.sum == Other) && j.amountUnparsed == (s.sum == Garbage),
+              (std::string("Вердикт, сума: ") + s.name + ": " + j.description).c_str());
+    }
+
+    const auto purchase = [](const nlohmann::json& changes, bool error = false) {
+        return AnswerEnvelope("Purchase", ReceiptParams(changes), error);
+    };
+    const auto status = [](RequestStatus s) { return EcrPrivatJsonDriver::MapResult(RequestResult{ s, {} }, "Purchase"); };
+    const struct {
+        const char* name; const char* method; ResultEnvelope env;
+        AcquiringVerdict verdict; long long kopecks; const char* text;   // 0 - поля й посилання порожні
+        bool confirmed = false;
+    } rows[] = {
+        { "повернення", "Refund", AnswerEnvelope("Refund", ReceiptParams({ { "txnType", "2" } }), false), Approved, 10050, "Повернення проведено" },
+        { "повернення на іншу суму", "Refund", AnswerEnvelope("Refund", ReceiptParams({ { "amount", "50.00" } }), false), Review, 5000, "50.00 грн, запитано 100.50", true },
+        { "0010", "Purchase", purchase({ { "responseCode", "0010" }, { "amount", "50.00" } }), Review, 5000, "50.00 грн, запитано 100.50", true },
+        { "відмова банку", "Purchase", purchase({ { "responseCode", "0005" } }, true), Rejected, 0, "Банк відхилив" },
+        { "скасовано на терміналі", "Purchase", purchase({ { "responseCode", "1001" } }, true), Rejected, 0, "скасовано" },
+        { "термінал зайнятий", "Purchase", status(RequestStatus::Busy), Rejected, 0, "зайнятий" },
+        { "UNSUPPORTED після відправки", "Purchase", status(RequestStatus::Unsupported), Review, 0, "однозначної" },
+        { "1008", "Purchase", purchase({ { "responseCode", "1008" } }, true), Review, 0, "код 1008" },
+        { "protocolViolation", "Purchase", purchase({ { "responseCode", "0005" } }), Review, 0, "код 0005" },
+        { "нечисловий код", "Purchase", purchase({ { "responseCode", "ABCD" } }), Review, 0, "однозначної" },
+        { "error:true з кодом 0000", "Purchase", purchase({}, true), Review, 0, "однозначної" },
+    };
+    for (const auto& r : rows) {
+        const AcquiringJudgement j = JudgeAnswerOf(JudgedIntent(r.method, "100.50"), r.env);
+        CHECK(j.verdict == r.verdict && !j.cashierMayConfirm && j.requested == 10050 && j.amount.value_or(0) == r.kopecks
+              && (r.kopecks ? HasResultFields(j, std::string(r.method) == "Purchase") : NoResultFields(j))
+              && j.otherAmountConfirmed == r.confirmed && !j.amountUnparsed && j.description.find(r.text) != std::string::npos,
+              (std::string("Вердикт, відповідь: ") + r.name + ": " + j.description).c_str());
+    }
+}
+
+static void TestJudgeReceipt() {
+    using D = EcrPrivatJsonDriver;
+    using State = D::LastReceipt::State;
+    const D::LastReceipt none{}, unknown{ State::Unknown, {}, {} };
+    const auto known = [](const char* rrn, const char* number) { return D::LastReceipt{ State::Known, rrn, number }; };
+    const auto receipt = [](const nlohmann::json& changes, bool error = false) {
+        return AnswerEnvelope("GetReceiptInfo", ReceiptParams(changes), error);
+    };
+    const ResultEnvelope busy = ResultEnvelope::Fail("TERMINAL_BUSY", "");
+
+    enum Who { Similar, Cashier, Operator };   // чек схожий, поля заповнено; поля порожні
+    const struct {
+        const char* name; ResultEnvelope env; D::LastReceipt before; Who who; std::vector<std::string> texts;
+        const char* method = "Purchase"; const char* index = ""; const char* merchant = "unknown"; bool sameTarget = true;
+    } rows[] = {
+        { "усі перевірки пройдено", receipt({}), known("555000110", "76"), Similar, { "схожий", "100.50 грн", "24.12.2026 12:00:30" } },
+        { "пам'яті немає", receipt({}), none, Similar, { "схожий" } },
+        { "повернення, тип числом", receipt({ { "txnType", 2 } }), none, Similar, { "схожий" }, "Refund" },
+        { "1: код", receipt({ { "responseCode", "0005" } }), none, Cashier, { "код чека 0005" } },
+        { "1: сума", receipt({ { "amount", "50.00" } }), none, Cashier, { "50.00 грн замість 100.50" } },
+        { "1: суму не названо", receipt({ { "amount", "" } }), none, Cashier, { "суму чека не названо" } },
+        { "1: суму не розібрано", receipt({ { "amount", "5000" } }), none, Cashier, { "не розпізнано: \"5000\"" } },
+        { "2: тип", receipt({ { "txnType", "3" } }), none, Cashier, { "тип чека 3" } },
+        { "2: тип оплати для повернення", receipt({}), none, Cashier, { "тип чека 1" }, "Refund" },
+        { "3: той самий RRN", receipt({}), known("555000111", "76"), Cashier, { "це чек попередньої оплати" } },
+        { "3: той самий номер, RRN різні", receipt({}), known("555000110", "77"), Similar, { "схожий" } },
+        { "3: той самий номер, RRN немає", receipt({}), known("", "77"), Cashier, { "це чек попередньої оплати" } },
+        { "3: порівняти нічого", receipt({ { "invoiceNumber", "" } }), known("", "76"), Cashier, { "попередню операцію теж не з'ясовано" } },
+        { "3: попередній чек невідомий", receipt({}), unknown, Cashier, { "попередню операцію теж не з'ясовано" } },
+        { "4: межа допуску", receipt({ { "time", "11:55:00" } }), none, Similar, { "11:55:00", "може бути від попередньої оплати" } },
+        { "4: давніший", receipt({ { "time", "11:54:59" } }), none, Cashier, { "давніший", "11:54:59", "може бути від попередньої оплати" } },
+        { "4: час не розібрано", receipt({ { "time", "1200" } }), none, Cashier, { "час чека не розпізнано", "24.12.2026 1200" } },
+        { "кілька розбіжностей", receipt({ { "responseCode", "0005" }, { "amount", "50.00" }, { "txnType", "2" }, { "time", "10:00:00" } }),
+          known("555000111", "77"), Cashier, { "код чека 0005", "50.00 грн", "тип чека 2", "це чек попередньої оплати", "давніший" } },
+        { "5: мерчант збігся", receipt({}), none, Similar, { "схожий" }, "Purchase", "1", "match" },
+        { "5: інший мерчант", receipt({}), none, Operator, { "іншому мерчанту" }, "Purchase", "1", "mismatch" },
+        { "5: мерчант невідомий", receipt({}), none, Operator, { "Не доведено" }, "Purchase", "1", "unknown" },
+        { "6: інша ціль, чек несхожий", receipt({ { "amount", "50.00" } }), none, Operator, { "Підключення змінено" }, "Purchase", "", "unknown", false },
+        { "часткове схвалення", receipt({ { "responseCode", "0010" } }), none, Operator, { "часткове" } },
+        { "чека немає", busy, none, Operator, { "не віддав" } },
+        { "помилка запиту чека", receipt({ { "responseCode", "1004" } }, true), none, Operator, { "не віддав" } },
+        { "чек без реквізитів", receipt({ { "amount", "" }, { "rrn", "" }, { "invoiceNumber", "" } }), none, Operator, { "не віддав" } },
+    };
+    for (const auto& r : rows) {
+        const AcquiringIntent intent = JudgedIntent(r.method, "100.50", r.index);
+        const auto resolution = D::ResolutionOf(r.env, D::FactsOrigin::Receipt, {}, true);
+        const AcquiringJudgement j = D::JudgementOf({ AcquiringEvidence::Source::Resolved, intent, nullptr, &*resolution, {},
+                                                      r.sameTarget }, r.merchant, r.before);
+        const bool fields = r.who != Similar ? NoResultFields(j)
+            : j.amount == 10050 && j.rrn == "555000111" && j.reference.rrn == (intent.method == "Purchase" ? j.rrn : "");
+        const bool texts = std::all_of(r.texts.begin(), r.texts.end(),
+            [&](const std::string& t) { return j.description.find(t) != std::string::npos; });
+        CHECK(j.verdict == AcquiringVerdict::Review && j.cashierMayConfirm == (r.who != Operator) && fields && texts
+              && !j.otherAmountConfirmed && !j.amountUnparsed,
+              (std::string("Вердикт, чек після обриву: ") + r.name + ": " + j.description).c_str());
+    }
+}
+
+// Інваріант 5: чек, уже показаний касі, не стає «схожим» для наступної операції.
+static void TestShownReceiptNotReused() {
+    TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
+    emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string { emu.DropConnection(); return ""; });
+    std::atomic<int> receipt{ 1 };
+    emu.OnRequest("GetReceiptInfo", [&](const nlohmann::json&) {
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+        localtime_s(&local, &now);
+        char date[16], time[16];
+        std::strftime(date, sizeof(date), "%d.%m.%Y", &local);
+        std::strftime(time, sizeof(time), "%H:%M:%S", &local);
+        return nlohmann::json{ { "method", "GetReceiptInfo" }, { "error", false }, { "params", {
+            { "responseCode", "0000" }, { "amount", "100.51" }, { "txnType", "1" }, { "date", date }, { "time", time },
+            { "rrn", "55500011" + std::to_string(receipt.load()) }, { "invoiceNumber", "7" } } } }.dump();
+    });
+    CHECK(emu.Start(), "ShownReceipt: емулятор стартував");
+    EcrPrivatJsonDriver drv;
+    std::atomic<int> outcomes{ 0 };
+    drv.SetEventHandler([&](const std::string& ev, const std::string&) { if (ev == "outcome") outcomes.fetch_add(1); });
+    CHECK(drv.Connect(EmuConn(emu)), "ShownReceipt: Connect");
+    int interrupted = 0;
+    const auto interrupt = [&] {
+        const bool lost = drv.Purchase("100.51").code == "UNKNOWN_OUTCOME";
+        CHECK(WaitFor([&]{ return outcomes.load() == interrupted + 1; }, 20000) && lost,
+              "ShownReceipt: стан - оплата обірвалась, долю з'ясовано");
+        ++interrupted;
+        return drv.InquireLastOutcome().judgement;   // заразом віддає факти: наступну оплату гейт пустить
+    };
+    const auto cashier = [](const AcquiringJudgement& j, const char* text) {
+        return j.verdict == AcquiringVerdict::Review && j.cashierMayConfirm && j.description.find(text) != std::string::npos;
+    };
+
+    const AcquiringJudgement first = interrupt();
+    CHECK(cashier(first, "схожий") && first.amount == 10051 && first.reference.rrn == "555000111",
+          ("ShownReceipt: перший чек схожий, поля заповнено: " + first.description).c_str());
+    const AcquiringJudgement same = interrupt();
+    CHECK(cashier(same, "це чек попередньої оплати") && NoResultFields(same),
+          ("ShownReceipt: той самий чек удруге - поля порожні: " + same.description).c_str());
+
+    st.statusCode.store(10);
+    drv.SetOutcomeTimingForTest(/*idleWaitMs=*/300, /*syncWaitMs=*/8000);
+    const AcquiringJudgement busy = interrupt();
+    CHECK(!busy.cashierMayConfirm && NoResultFields(busy) && busy.diagnostic.value("factsCode", std::string{}) == "TERMINAL_BUSY",
+          "ShownReceipt: стан - третя оплата скінчилась без чека (TERMINAL_BUSY)");
+    st.statusCode.store(0);
+    drv.SetOutcomeTimingForTest(120000, 8000);
+    receipt.store(2);
+    const AcquiringJudgement next = interrupt();
+    CHECK(cashier(next, "попередню операцію теж не з'ясовано") && NoResultFields(next),
+          ("ShownReceipt: чек після нез'ясованої операції - поля порожні: " + next.description).c_str());
+    drv.Disconnect();
+    emu.Stop();
+}
+
 // Н5: відмова НачатьОплату (немає зв'язку, слот зайнятий) спалює ідентифікатор: до чужої команди він не доживає.
 static void TestRefusedStartBurnsRequestId() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
@@ -2974,6 +3205,9 @@ static void RunMoney() {
     RUN(TestGateHoldsUnseenOutcome);
     RUN(TestUnreadResultHoldsGate);
     RUN(TestResolutionMatrix);
+    RUN(TestJudgeAnswer);
+    RUN(TestJudgeReceipt);
+    RUN(TestShownReceiptNotReused);
     RUN(TestRefusedStartBurnsRequestId);
     RUN(TestVerifyUnderPending);
     RUN(TestConnectResumesPending);
