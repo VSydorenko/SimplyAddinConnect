@@ -248,9 +248,9 @@ E06, не E22.
 
 | Умова | `code` | `source` |
 |---|---|---|
-| правило успіху; сума (`Purchase`, `Refund`) збіглась або її не названо, чи RRN (`Void`) збігся | `OK` | bank |
+| правило успіху; сума (`Purchase`, `Refund`) збіглась або її не названо, а команду підтверджено без E22; чи RRN (`Void`) збігся | `OK` | bank |
 | правило успіху; `Purchase`/`Refund`, сума інша (менша чи більша), команду підтверджено без E22 | `PARTIAL_APPROVED` | bank |
-| правило успіху; суму не розібрано, інша сума після E22 чи втраченої відповіді, інший RRN | `UNKNOWN_OUTCOME` з фактами | component |
+| правило успіху; суму не розібрано; інша або не названа сума після E22 чи втраченої відповіді; інший RRN | `UNKNOWN_OUTCOME` з фактами | component |
 | APPROVED* чи `responseCode` 0, а правило успіху не виконане | `UNKNOWN_OUTCOME` з фактами | component |
 | `transactionResult` `CANCELLED`, `CANCELLED_BEFORE_START` | `CANCELLED_ON_TERMINAL` | terminal |
 | `responseCode` непорожній і не 0 | `BANK_DECLINED` `(unverified)`; при `error:false` ще `protocolViolation` | bank |

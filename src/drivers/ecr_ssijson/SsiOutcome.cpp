@@ -69,15 +69,15 @@ bool NamesAmount(const SsiResponse& r) {
     return it != r.params.end() && !(it->is_string() && it->get_ref<const std::string&>().empty());
 }
 
-enum class Match { Equal, OtherAmount, Other };
+enum class Match { Equal, OtherAmount, NotNamed, Other };
 
-/// Сума запису проти запитаної, для скасування - RRN проти вихідного. Не названу суму порівняти нема з чим.
+/// Сума запису проти запитаної, для скасування - RRN проти вихідного.
 Match MatchIntent(const AcquiringIntent& intent, const SsiResponse& r) {
     if (intent.method == kVoid) {
         const std::string rrn = Str(intent.fields, "rrn");
         return rrn.empty() || rrn == Str(r.params, "rrn") ? Match::Equal : Match::Other;
     }
-    if (!NamesAmount(r)) return Match::Equal;
+    if (!NamesAmount(r)) return Match::NotNamed;
     long long approved = 0, requested = 0;
     if (!TryKopecks(RecordAmount(r), approved) || !TryKopecks(intent.amount, requested)) return Match::Other;
     return approved == requested ? Match::Equal : Match::OtherAmount;
@@ -103,7 +103,8 @@ Verdict Judge(const AcquiringIntent& intent, const SsiResponse& r, SsiAck ack) {
     if (v.success) {
         v.deviceCode = rc;
         const Match match = MatchIntent(intent, r);
-        v.matched = match == Match::Equal;
+        // Без підтвердження номер міг належати вже проведеній операції на іншу суму, а не названа сума цього не покаже.
+        v.matched = match == Match::Equal || (match == Match::NotNamed && ack == SsiAck::Accepted);
         if (v.matched) {
             v.code = "OK";
             v.source = "bank";
@@ -208,6 +209,9 @@ MethodWords WordsOf(const std::string& method) {
 std::string UnclearText(const AcquiringIntent& intent, const SsiResponse& r, const Verdict& v) {
     if (v.success && intent.method == kVoid)
         return "Скасовано операцію з іншим RRN - звірте з терміналом";
+    if (v.success && !NamesAmount(r))
+        return "Операцію з цим номером схвалено, але суму термінал не назвав; запитано " + intent.amount
+            + ". Перевірте операцію на терміналі, перш ніж повторювати";
     if (v.success) {
         const std::string amount = RecordAmount(r);
         return "Термінал схвалив операцію на іншу суму: "
@@ -333,6 +337,8 @@ std::string ReviewText(const AcquiringEvidence& evidence, const std::string& cod
     const nlohmann::json& facts = evidence.resolution ? evidence.resolution->facts : none;
     if (facts.is_object() && facts.value("partial", false)) {   // правило успіху виконано, та операція не та
         if (evidence.intent.method == kVoid) return "Термінал скасував операцію з іншим RRN";
+        if (!evidence.resolution->portData.value("amountNamed", true))
+            return "Операцію з цим номером схвалено, але суму термінал не назвав; запитано " + evidence.intent.amount + " грн";
         if (amountUnparsed)
             return "Термінал схвалив операцію, але її суму не розпізнано; запитано " + evidence.intent.amount + " грн";
         return "Операцію з цим номером термінал провів на " + Str(facts, "amount") + " грн замість "
@@ -527,7 +533,8 @@ AcquiringJudgement SsiJudgementOf(const AcquiringEvidence& evidence) {
         FillResult(j, evidence);
         j.otherAmountConfirmed = answer != nullptr;
     } else if (hasRecord && intent.method != kVoid && resolution->facts.value("partial", false)) {
-        j.amountUnparsed = !TryKopecks(Str(resolution->facts, "amount"), kopecks);
+        j.amountUnparsed = resolution->portData.value("amountNamed", true)
+            && !TryKopecks(Str(resolution->facts, "amount"), kopecks);
     }
     j.description = ReviewText(evidence, code, deviceCode, j.amountUnparsed) + "; " + AdviceFor(intent.method);
     return j;
