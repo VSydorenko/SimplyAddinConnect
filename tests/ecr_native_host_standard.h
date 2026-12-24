@@ -281,6 +281,83 @@ static void TestPrivatStrayFrameLog(GetClassObjectPtr create, DestroyObjectPtr d
           "у журналі method і розмір, без імені й номера картки");
 }
 
+/// Сума не числом - 12 до дроту, а не нуль на термінал; СуммаОригинальнойОперации рядком не обходить відмови (§5.2.4).
+static void TestAmountType(BpoDevice& d, const std::string& tag, int rev, const std::string& rrn, const std::function<int()>& commands) {
+    using D = BpoDevice;
+    int n = 0;
+    const auto refused = [&](const std::string& what, bool summary, const std::function<bool()>& command) {
+        const std::string id = "amount-type-" + std::to_string(++n);
+        const int before = commands();
+        d.Call(L"УстановитьРеквизитыИсходнойОперации", { R"({"rrn":"STALE"})" });
+        d.SetRequestId(id);
+        const bool ok = command();
+        const long number = d.Error();
+        CHECK(!ok && number == 12 && commands() == before, (tag + what + " -> 12, на дроті нічого: " + std::to_string(number)).c_str());
+        if (!summary) return;
+        const json s = Summary(d, id);
+        CHECK(Str(s, "verdict") == "rejected" && s["requestedAmount"].is_null(), (tag + what + ": підсумок " + s.dump()).c_str());
+    };
+    const std::pair<D::As, const char*> types[] = {
+        { D::As::Text, "рядок" }, { D::As::Bool, "Булево" }, { D::As::Date, "Дата" }, { D::As::Empty, "порожній" } };
+    for (const auto& [as, name] : types) {
+        for (const auto kind : { D::Pay, D::Refund, D::Void })
+            refused(std::string(name) + ", команда " + std::to_string(kind), true, [&, as = as] {
+                D::Slots s; s.amountAs = as;
+                return d.Command(kind, 100.50, s);
+            });
+        refused(std::string(name) + ", НачатьОплату", false, [&, as = as] { return d.StartPurchase(100.50, as); });
+        refused(std::string(name) + ", НачатьВозврат", false, [&, as = as] { return d.StartRefund(100.50, "", as); });
+        if (rev != 4000 || as == D::As::Empty) continue;
+        const int before = commands();
+        D::Slots s; s.originalAs = as; s.rrn = rrn;
+        const bool ok = d.Command(D::Void, 100.50, s, {}, 200.00);
+        CHECK(!ok && d.Error() == 12 && commands() == before, (tag + "СуммаОригинальнойОперации, " + name + " -> 12, на дроті нічого").c_str());
+    }
+}
+
+static void TestAmountTypes(GetClassObjectPtr create, DestroyObjectPtr destroy, int rev) {
+    const std::string tag = "L3-std-type" + std::to_string(rev);
+    PrivatTerminal t;
+    SsiTerminalEmulator emu;
+    CHECK(t.emu.Start() && emu.Start(), (tag + ": емулятори стартували").c_str());
+    const auto privat = PrivatDevice(create, destroy, rev, t.emu.Port());
+    const auto ssi = SsiDevice(create, destroy, rev, emu.Port());
+    const bool ready = privat->Created() && ssi->Created() && privat->Connect() && ssi->Connect();
+    CHECK(ready, (tag + ": Подключить").c_str());
+    if (!ready) return;
+    TestAmountType(*privat, tag + "(ПриватБанк): ", rev, "555000111", [&] { return t.purchases + t.refunds + t.withdrawals; });
+    TestAmountType(*ssi, tag + "(SSI): ", rev, "900000000001",
+                   [&] { return emu.Count("Purchase") + emu.Count("Refund") + emu.Count("Void"); });
+    // Відмова спалила реквізити; порожня СуммаОригинальнойОперации - «не задано».
+    BpoDevice::Slots back;
+    back.rrn = "555000111";
+    const bool refunded = privat->Command(BpoDevice::Refund, 100.50) && t.refundedRrn.empty();
+    CHECK(refunded && privat->Command(BpoDevice::Void, 100.50, back) && t.refunds == 2,
+          (tag + ": реквізити спалено, скасування з порожньою СуммаОригинальнойОперации проходить").c_str());
+    using As = BpoDevice::As;
+    // 1С на 4000 завжди передає нуль - «повне скасування».
+    if (rev == 4000) for (const As zero : { As::I4, As::Number }) {
+        const std::string type = zero == As::I4 ? "I4" : "R8";
+        BpoDevice::Slots cancel;
+        cancel.rrn = "555000111"; cancel.originalAs = zero;
+        const int refunds = t.refunds;
+        CHECK(privat->Command(BpoDevice::Void, 100.50, cancel) && t.refunds == refunds + 1,
+              (tag + "(ПриватБанк): СуммаОригинальнойОперации 0 (" + type + ") - скасування на дроті").c_str());
+        BpoDevice::Slots paid;
+        const bool sold = ssi->Command(BpoDevice::Pay, 5.00, paid);
+        paid.originalAs = zero;
+        const int voids = emu.Count("Void");
+        CHECK(sold && ssi->Command(BpoDevice::Void, 5.00, paid) && emu.Count("Void") == voids + 1,
+              (tag + "(SSI): СуммаОригинальнойОперации 0 (" + type + ") - скасування на дроті").c_str());
+    }
+    t.SetPurchase(PrivatTerminal::Answer("0000", "100.00", "555000111", "77"));
+    for (const As as : { As::I2, As::I4, As::UI1, As::R4, As::Number }) {
+        BpoDevice::Slots sale;
+        sale.amountAs = as;
+        CHECK(privat->Command(BpoDevice::Pay, 100.00, sale), (tag + ": числовий тип суми " + std::to_string(int(as)) + " проходить").c_str());
+    }
+}
+
 /// 23 через не названу суму шукають у журналі за цим рядком, хоч який банк і команда; за інших 23 його немає.
 static bool LogNamesCause(const std::string& reported, bool unnamed) {
     return !reported.empty() && (reported.find("не названу терміналом суму") != std::string::npos) == unnamed;
@@ -828,7 +905,7 @@ static void TestReferenceRefusals(BpoDevice& d, const std::string& tag, const st
             CHECK(Str(Summary(d, id), "verdict") == "rejected", (tag + row.what + ": вердикт rejected").c_str());
         }
         refused(std::string(row.what) + ", НачатьВозврат", row.text, [&] {
-            return d.Call(L"УстановитьРеквизитыИсходнойОперации", { row.setter }) != row.accepted || d.Call(L"StartRefund", { "1.00", row.rrn });
+            return d.Call(L"УстановитьРеквизитыИсходнойОперации", { row.setter }) != row.accepted || d.StartRefund(1.00, row.rrn);
         });
     }
 }
@@ -1115,6 +1192,7 @@ static void TestContractVersion(GetClassObjectPtr create, DestroyObjectPtr destr
 static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     std::vector<std::thread> all;
     for (const int rev : { 3004, 4000 }) {
+        all.emplace_back([=] { TestAmountTypes(create, destroy, rev); });
         all.emplace_back([=] { TestPrivatSummary(create, destroy, rev); });
         all.emplace_back([=] { TestSsiSummary(create, destroy, rev); });
     }

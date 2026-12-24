@@ -60,7 +60,7 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
     // самих позиціях повертаються реквізити нової.
     auto run = [this, fillOut](Kind kind, VH deviceId, VH cardNo, VH amount, VH receiptNo,
                                VH rrn, VH authCode, VH slip) -> bool {
-        PaymentCommand command{ kind, VariantToString(deviceId), VariantToDouble(amount) };
+        PaymentCommand command{ kind, VariantToString(deviceId), VariantToNumber(amount) };
         if (kind != Kind::Sale)
             command.original = { VariantToString(rrn), VariantToString(authCode), VariantToString(receiptNo) };
         return RunPayment(command, [&](const AcquiringReply& reply) {

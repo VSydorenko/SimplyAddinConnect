@@ -207,9 +207,10 @@ std::string BpoFacadeBase::VariantToString(VH value) {
     }
 }
 
-double BpoFacadeBase::VariantToDouble(VH value) {
+std::optional<double> BpoFacadeBase::VariantToNumber(VH value) {
+    if (value.type() == VTYPE_ERROR) return std::nullopt;   // код помилки, а не число, хоч ядро його читає
     try { return static_cast<double>(value); }
-    catch (...) { return 0.0; }
+    catch (...) { return std::nullopt; }
 }
 
 std::string BpoFacadeBase::Param(const char* name, const std::string& fallback) const {

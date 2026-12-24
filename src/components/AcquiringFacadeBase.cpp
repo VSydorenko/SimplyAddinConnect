@@ -268,8 +268,8 @@ bool AcquiringFacadeBase::RunPayment(const PaymentCommand& command, const FillOu
     const bool repeated = known && known->ForbidsRepeat();
     const char* const operation = command.kind == PaymentCommand::Kind::Refund ? "refund"
                                 : command.kind == PaymentCommand::Kind::Void   ? "void" : "sale";
-    const AcquiringMemory::Ptr record = repeated ? nullptr
-        : memory_.Open(requestId, operation, std::llround(command.amount * 100.0));
+    const std::optional<long long> requested = command.amount ? std::make_optional(std::llround(*command.amount * 100.0)) : std::nullopt;
+    const AcquiringMemory::Ptr record = repeated ? nullptr : memory_.Open(requestId, operation, requested);
 
     AcquiringReply reply;
     try {
@@ -297,9 +297,10 @@ AcquiringReply AcquiringFacadeBase::ConductPayment(const PaymentCommand& command
     using Kind = PaymentCommand::Kind;
     if (!CheckDeviceId(command.deviceId)) return RefusedByLastError();
     if (command.kind == Kind::SaleWithCash) return Refused(Unsupported("ОплатитьПлатежнойКартойCВыдачейНаличных"));
+    if (!command.originalAmount) return Refused(ResultEnvelope::Fail("BAD_INPUT", "СуммаОригинальнойОперации має бути числом"));
     // Конфігурація мала б відсіяти часткове скасування ДО драйвера за прапорцем PartialCancellation, але якщо
     // виклик усе-таки дійшов (інша гілка, інша збірка) - відмовляємо явно, а не скасовуємо на іншу суму.
-    if (command.originalAmount > 0.0 && !Capabilities().partialCancellation)
+    if (*command.originalAmount > 0.0 && !Capabilities().partialCancellation)
         return Refused(Unsupported("Часткове скасування"));
     if (!AcceptAmount(command.amount)) return RefusedByLastError();
     OriginalRef orig;
@@ -307,9 +308,9 @@ AcquiringReply AcquiringFacadeBase::ConductPayment(const PaymentCommand& command
         return RefusedByLastError();
 
     const RequestIdGuard guard(Driver(), requestId, repeated);
-    if (command.kind == Kind::Refund) return RunRefund(command.amount, orig);
-    if (command.kind == Kind::Void) return RunVoid(command.amount, orig);
-    return RunPurchase(command.amount);
+    if (command.kind == Kind::Refund) return RunRefund(*command.amount, orig);
+    if (command.kind == Kind::Void) return RunVoid(*command.amount, orig);
+    return RunPurchase(*command.amount);
 }
 
 bool AcquiringFacadeBase::ConcludePayment(const PaymentCommand& command, const AcquiringReply& reply,
@@ -329,7 +330,7 @@ bool AcquiringFacadeBase::ConcludePayment(const PaymentCommand& command, const A
         if (judgement.description.empty())
             judgement.description = std::string("Термінал провів операцію, але її не підтверджено; ") + kOperatorAdvice;
         REPORT_ERROR(judgement.description);
-        SetErrorFromEnv(PartialEnvelope("PARTIAL_NOT_REVERSED", judgement.description, reply, command.amount, std::string()));
+        SetErrorFromEnv(PartialEnvelope("PARTIAL_NOT_REVERSED", judgement.description, reply, command.amount.value_or(0.0), std::string()));
     } else {
         done = MapEnvToBool(reply);
     }
@@ -374,8 +375,9 @@ void AcquiringFacadeBase::ExplainHeldReversal(AcquiringReply& reply, const char*
     reply.description = std::move(text);
 }
 
-bool AcquiringFacadeBase::AcceptAmount(double amount) {
-    const std::optional<ResultEnvelope> refused = AcquiringRefuseFraction(amount);
+bool AcquiringFacadeBase::AcceptAmount(const std::optional<double>& amount) {
+    const std::optional<ResultEnvelope> refused = amount ? AcquiringRefuseFraction(*amount)
+        : std::make_optional(ResultEnvelope::Fail("BAD_INPUT", "Суму операції не передано числом"));
     if (refused) SetErrorFromEnv(*refused);
     return !refused;
 }
@@ -792,11 +794,11 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
                 TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
                 const std::string requestId = TakeRequestId();
                 if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
-                if (amount.type() == VTYPE_EMPTY) { SetError(CodeToInt("BAD_INPUT"), "Не передано суму операції"); return false; }
-                if (!AcceptAmount(VariantToDouble(amount))) return false;
+                const std::optional<double> sum = VariantToNumber(amount);
+                if (!AcceptAmount(sum)) return false;
                 ClearError();
                 RequestIdGuard guard(Driver(), requestId, /*repeated*/false);
-                const bool started = Driver().StartPurchase(VariantToDouble(amount));
+                const bool started = Driver().StartPurchase(*sum);
                 if (started) guard.Release();
                 return started;
             } catch (const std::exception& e) {
@@ -815,14 +817,14 @@ void AcquiringFacadeBase::RegisterAsyncExtensions() {
                 const SetterRef fromSetter = TakeOriginalRef();
                 const std::string requestId = TakeRequestId();
                 if (DeviceId().empty()) { SetError(1, "Обладнання не підключено"); return false; }
-                if (amount.type() == VTYPE_EMPTY) { SetError(CodeToInt("BAD_INPUT"), "Не передано суму операції"); return false; }
-                if (!AcceptAmount(VariantToDouble(amount))) return false;
+                const std::optional<double> sum = VariantToNumber(amount);
+                if (!AcceptAmount(sum)) return false;
                 ClearError();
                 OriginalRef orig;
                 if (!ResolveOriginalRef(PaymentCommand::Kind::Refund, fromSetter,
                                         OriginalRef{ VariantToString(rrn), {}, {} }, orig)) return false;
                 RequestIdGuard guard(Driver(), requestId, /*repeated*/false);
-                const bool started = Driver().StartRefund(VariantToDouble(amount), orig);
+                const bool started = Driver().StartRefund(*sum, orig);
                 if (started) guard.Release();
                 return started;
             } catch (const std::exception& e) {

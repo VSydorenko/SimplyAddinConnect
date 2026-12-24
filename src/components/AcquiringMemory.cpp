@@ -54,7 +54,7 @@ AcquiringMemory::Ptr AcquiringMemory::Find(const std::string& requestId) const {
     return nullptr;
 }
 
-AcquiringMemory::Ptr AcquiringMemory::Open(std::string requestId, std::string operation, long long requested) {
+AcquiringMemory::Ptr AcquiringMemory::Open(std::string requestId, std::string operation, std::optional<long long> requested) {
     if (!requestId.empty() && unresolved_ && unresolved_->requestId == requestId) unresolved_.reset();
     auto record = std::make_shared<AcquiringRecord>();
     record->requestId = std::move(requestId);

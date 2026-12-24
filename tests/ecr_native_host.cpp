@@ -305,7 +305,16 @@ static void TestOriginalRef(GetClassObjectPtr getClass, DestroyObjectPtr destroy
     // Асинхронне повернення: суперечність до дроту.
     set(R"({"rrn":"X"})");
     const int before = wire().first;
-    check(!call(L"StartRefund", { "1.00", "R1" }) && lastError() == 12 && wire().first == before,
+    tVariant refund[2], started; tVarInit(&refund[0]); tVarInit(&refund[1]); tVarInit(&started);
+    refund[0].vt = VTYPE_R8; refund[0].dblVal = 1.00;
+    const std::wstring r1 = u8to16("R1");
+    refund[1].vt = VTYPE_PWSTR;
+    refund[1].pwstrVal = (WCHAR_T*)malloc((r1.size() + 1) * sizeof(wchar_t));
+    memcpy(refund[1].pwstrVal, r1.c_str(), (r1.size() + 1) * sizeof(wchar_t));
+    refund[1].wstrLen = (uint32_t)r1.size();
+    bpo->CallAsFunc(bpo->FindMethod(L"StartRefund"), &started, refund, 2);
+    if (refund[1].vt == VTYPE_PWSTR && refund[1].pwstrVal) free(refund[1].pwstrVal);
+    check(!(started.vt == VTYPE_BOOL && started.bVal) && lastError() == 12 && wire().first == before,
           "НачатьВозврат: суперечність -> 12, на дроті нічого");
 
     // Порожній (VTYPE_EMPTY) параметр не сміє відбити виклик до того, як значення сеттера спалено.
@@ -407,7 +416,14 @@ static void TestAsyncResultVisibility(GetClassObjectPtr getClass, DestroyObjectP
         return ready();
     };
 
-    call(L"StartPurchase", { "1.00" });
+    if (direct) {
+        call(L"StartPurchase", { "1.00" });
+    } else {   // БПО бере суму лише числом
+        tVariant p, ret; tVarInit(&p); tVarInit(&ret);
+        p.vt = VTYPE_R8; p.dblVal = 1.00;
+        comp->CallAsFunc(comp->FindMethod(L"StartPurchase"), &ret, &p, 1);
+        flag = ret.vt == VTYPE_BOOL && ret.bVal;
+    }
     check(flag && waitFor([&] { return purchases.load() == 1; }) && state() == 1, "стан - НачатьОплату на дроті, операція йде");
     check(pay() == "CONCURRENT" && purchases.load() == 1, "синхронна оплата під час неї -> CONCURRENT, на дріт не пішла");
     const std::string during = result();

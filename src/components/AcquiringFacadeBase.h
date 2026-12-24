@@ -4,6 +4,7 @@
 #include "../drivers/IAcquiringDriver.h"
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 /// Семантика еквайрингу поверх контракту БПО. Протоколу НЕ знає: працює виключно
@@ -38,9 +39,10 @@ protected:
         enum class Kind { Sale, SaleWithCash, Refund, Void };
         Kind        kind = Kind::Sale;
         std::string deviceId;
-        double      amount = 0.0;
+        std::optional<double> amount;      ///< порожньо - 1С передала не число: відмова до драйвера
         OriginalRef original{};             ///< повернення й скасування: вхідні СсылочныйНомер, КодАвторизации, НомерЧека
-        double      originalAmount = 0.0;   ///< скасування 4000: СуммаОригинальнойОперации; > 0 - часткове
+        /// Скасування 4000: СуммаОригинальнойОперации. 0 - не задано, > 0 - часткове, порожньо - передано не число.
+        std::optional<double> originalAmount = 0.0;
     };
     /// Заповнення OUT-параметрів; кличеться лише за Истина. Суму брати з judgement.amount, а не з payload:
     /// термінал пише ту саму суму по-різному, "100,50" чи "1 000.50" (спека стандарту §5.2.4).
@@ -117,7 +119,7 @@ private:
     AcquiringReply ConductPayment(const PaymentCommand& command, const SetterRef& fromSetter,
                                   const std::string& requestId, bool repeated);
     /// Сума без частки копійки; інакше false і BAD_INPUT у lastError. ЄДИНА перевірка для синхронних і асинхронних команд.
-    bool AcceptAmount(double amount);
+    bool AcceptAmount(const std::optional<double>& amount);
     /// Реквізити з посилання; порожнє посилання - порожні. Непорожній рядок - текст відмови касиру, без вмісту посилання.
     std::string ReadReference(PaymentCommand::Kind kind, const SetterRef& fromSetter, OriginalRef& out) const;
     /// lastError і запис за відповіддю команди; record == nullptr - повтор ідентифікатора, запис належить першій

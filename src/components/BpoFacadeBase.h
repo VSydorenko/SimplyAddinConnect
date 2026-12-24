@@ -2,6 +2,7 @@
 #include "../core/AddInNative.h"
 #include "../platform/ResultEnvelope.h"
 #include <map>
+#include <optional>
 #include <string>
 
 /// Спільна КОНТРАКТНА половина БПО-фасадів — усе, що однакове для будь-якого типу
@@ -105,8 +106,9 @@ protected:
     /// параметри форми налаштувань їхніми ОГОЛОШЕНИМИ типами: Port/Baud/DotsPerMm —
     /// числами, VoidAsRefund — булевим.
     static std::string VariantToString(VH value);
-    /// Те саме для числа: порожній/незаповнений параметр → 0.0 замість винятку.
-    static double VariantToDouble(VH value);
+    /// Число параметра; nullopt - передано не число, зокрема рядок із числом чи порожнє. Нулем його не підміняємо:
+    /// нуль замість суми пішов би на термінал.
+    static std::optional<double> VariantToNumber(VH value);
 
     static std::string XmlEscape(const std::string& s);
     static std::string ToUpperAscii(std::string s);
