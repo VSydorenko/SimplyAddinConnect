@@ -32,7 +32,7 @@ public:
     static Rule Integer();                           ///< до 12 цифр, зокрема рядком
     static Rule Decimal();                           ///< сума чи розмір: до 12 цифр разом із дробом, зокрема рядком
     // ---- Робочі номери ----
-    static Rule Number(size_t maxLength = 64);       ///< UUID, IPv4 з портом або A-Z a-z 0-9 - _ . : / і не номер картки
+    static Rule Number(size_t maxLength = 64);       ///< UUID, IPv4 з портом або A-Z a-z 0-9 - _ . : / без номера картки й понад 19 цифр поспіль
     static Rule Pan();                               ///< лише вже маскований 6+4
     static Rule Path(std::vector<std::string> words = {});   ///< вид місця й розширення; words - сталі замість шляху
     // ---- Чуже ----
@@ -98,7 +98,8 @@ std::string MethodKey(const Table& table, const std::string& method, const Json&
 
 /// Об'єкт у розібраному рядку має до 256 полів, більший стає однією позначкою.
 /// Args і Out: value - об'єкт {ім'я параметра: скаляр}, імена параметрів лишаються. Result і Frame: value - скаляр.
-/// Для Args method може бути й самим методом: варіант визначається тут же.
+/// Для Args method може бути й самим методом: варіант визначається тут же. Готовий ключ, що з аргументами не збігається,
+/// ховає весь виклик.
 /// Розібраний рядок - {"~":"json","json":{...}} (xml, kv); тіло кадру - без обгортки.
 Json Hide(const Table& table, const std::string& method, Place place, const Json& value);
 

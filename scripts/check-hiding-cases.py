@@ -40,13 +40,15 @@ def git_view(proto, text):
 
 
 def exposed(journal, git, source, whole, path):
-    """Журнал сховав source цілком: усе, що git лишив у ньому відкритим. Рядок із JSON обходиться по полях."""
+    """Журнал сховав source цілком: усе, що git лишив у ньому відкритим, і назви теж. Рядок із JSON обходиться по полях."""
     inner = core._json(source) if isinstance(source, str) else None
     if isinstance(inner, (dict, list)) and git != source:
         yield from exposed(journal, git.get("json", git) if isinstance(git, dict) else git, inner, None, path)
     elif isinstance(source, dict):
         if isinstance(git, dict) and not is_mark(git):
-            for (gk, gv), (_, sv) in zip(git.items(), source.items()): yield from exposed(journal, gv, sv, None, "%s.%s" % (path, gk))
+            for (gk, gv), (sk, sv) in zip(git.items(), source.items()):
+                if gk == sk: yield "%s.%s (назва)" % (path, gk)          # приховану назву git пише як ~keyN
+                yield from exposed(journal, gv, sv, None, "%s.%s" % (path, gk))
     elif isinstance(source, list):
         if isinstance(git, list):
             for n, (g, s) in enumerate(zip(git, source)): yield from exposed(journal, g, s, None, "%s[%d]" % (path, n))
@@ -74,14 +76,16 @@ def opened(journal, git, source, whole, path=""):
 
 
 # Пошук відкритого мусить уміти впасти: доки прикладів із git мало, це єдиний його доказ.
-SELF_CHECK = (      # назва, журнал, git, вхід, скільки відкритого
-    ("об'єкт відкрито частково", {"app": {core.MARK: "obj"}}, {"app": {"name": "com.example", "new": {core.MARK: "str", "len": 6}}},
-     {"app": {"name": "com.example", "new": "secret"}}, 1),
-    ("кадр сховано цілком", {core.MARK: "str", "len": 34}, {"method": "Purchase", "params": [1, {core.MARK: "int", "len": 1}]},
-     {"method": "Purchase", "params": [1, 2]}, 2),
-    ("рядок із JSON", {"adv": {core.MARK: "str", "len": 18}}, {"adv": {core.MARK: "json", "json": {"text": "Знижка"}}},
-     {"adv": '{"text": "Знижка"}'}, 1),
-    ("усе сховано", {"app": {core.MARK: "obj"}}, {"app": {"name": {core.MARK: "str", "len": 11}}}, {"app": {"name": "com.example"}}, 0),
+SELF_CHECK = (      # назва, журнал, git, вхід, відкрите
+    ("об'єкт відкрито частково", {"app": {core.MARK: "obj"}}, {"app": {"name": "com.example", "~key2": {core.MARK: "str", "len": 6}}},
+     {"app": {"name": "com.example", "new": "secret"}}, [".app.name (назва)", ".app.name"]),
+    ("кадр сховано цілком", {core.MARK: "str", "len": 34}, {"~key1": "Purchase", "~key2": [1, {core.MARK: "int", "len": 1}]},
+     {"method": "Purchase", "params": [1, 2]}, [".~key1", ".~key2[0]"]),
+    ("рядок із JSON", {"adv": {core.MARK: "str", "len": 18}}, {"adv": {core.MARK: "json", "json": {"~key1": "Знижка"}}},
+     {"adv": '{"text": "Знижка"}'}, [".adv.~key1"]),
+    ("лише назва", {"app": {core.MARK: "obj"}}, {"app": {"name": {core.MARK: "str", "len": 11}}}, {"app": {"name": "com.example"}},
+     [".app.name (назва)"]),
+    ("усе сховано", {"app": {core.MARK: "obj"}}, {"app": {"~key1": {core.MARK: "str", "len": 11}}}, {"app": {"name": "com.example"}}, []),
 )
 
 
@@ -146,8 +150,8 @@ def main():
         print("FAIL прикладів немає: %s" % path)
         return 1
     failed = done = git = 0
-    for name, journal, out, source, count in SELF_CHECK:
-        good = len(list(opened(journal, out, source, core.dump(out)))) == count
+    for name, journal, out, source, wanted in SELF_CHECK:
+        good = list(opened(journal, out, source, core.dump(out))) == wanted
         failed += not good
         print("%s самоперевірка: %s" % ("PASS" if good else "FAIL", name))
     for n, case in enumerate(cases, 1):

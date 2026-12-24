@@ -271,7 +271,8 @@ bool IsWorkNumber(const std::string& text, size_t maxLength) {
     if (IsUuid(text) || IsAddress(text)) return true;
     for (const char c : text)
         if (!IsLetter(c) && !IsDigit(c) && std::string_view("-_.:/").find(c) == std::string_view::npos) return false;
-    return !HasCard(DigitRuns(Wide(text)));
+    const std::vector<DigitRun> runs = DigitRuns(Wide(text));
+    return !HasCard(runs) && !HasLongNumber(runs);
 }
 
 /// Необов'язковий мінус і до maxDigits цифр; якщо дозволено дріб, до 6 з них - після крапки чи коми.
@@ -490,11 +491,12 @@ const MethodByArgument* FindByArgument(const Table& table, const std::string& me
     return nullptr;
 }
 
-/// Метод визначає аргумент, а відомого варіанта в ключі немає: правил для такого виклику немає теж.
-bool IsClosed(const Table& table, const std::string& key) {
+/// Метод визначає аргумент, а відомого варіанта в ключі немає або самі аргументи (args) кажуть інше: приховано весь виклик.
+bool IsClosed(const Table& table, const std::string& key, const Json* args) {
     for (const MethodByArgument& one : table.byArgument) {
         if (key == one.method) return true;
-        if (StartsWith(key, one.method + "/")) return !Contains(one.values, key.substr(one.method.size() + 1));
+        if (!StartsWith(key, one.method + "/")) continue;
+        return !Contains(one.values, key.substr(one.method.size() + 1)) || (args && MethodKey(table, one.method, *args) != key);
     }
     return false;
 }
@@ -505,19 +507,18 @@ bool IsClosed(const Table& table, const std::string& key) {
 
 class Walker {
 public:
-    Walker(const Table& table, std::string method, Place place)
+    /// value - те, що приховуємо; для Args - самі аргументи.
+    Walker(const Table& table, std::string method, Place place, const Json& value)
         : table(table), method(std::move(method)), place(place),
-          closed(IsClosed(table, this->method)) {}
+          closed(IsClosed(table, this->method, place == Place::Args ? &value : nullptr)) {}
 
     Json Parameters(const Json& values) const {
         if (!values.is_object()) return Refuse(values);
         const MethodByArgument* known = nullptr;
         if (!closed && place == Place::Args) known = FindByArgument(table, method.substr(0, method.find('/')));
         Json out = Json::object();
-        for (const auto& [name, value] : values.items()) {
-            if (!known || known->argument != name) out[name] = Scalar(name, value, &values);
-            else out[name] = value.is_string() && method == known->method + "/" + value.get<std::string>() ? value : Refuse(value);
-        }
+        for (const auto& [name, value] : values.items())
+            out[name] = known && known->argument == name ? value : Scalar(name, value, &values);
         return out;
     }
 
@@ -709,7 +710,7 @@ std::string MethodKey(const Table& table, const std::string& method, const Json&
 }
 
 Json Hide(const Table& table, const std::string& method, Place place, const Json& value) {
-    const Walker walker(table, place == Place::Args ? MethodKey(table, method, value) : method, place);
+    const Walker walker(table, place == Place::Args ? MethodKey(table, method, value) : method, place, value);
     try {
         if (place == Place::Args || place == Place::Out) return walker.Parameters(value);
         return walker.Scalar("", value, nullptr);
