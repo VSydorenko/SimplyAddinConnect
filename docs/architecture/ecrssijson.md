@@ -272,14 +272,10 @@ E06, не E22.
 
 ### 7.1. Вердикт (`SsiJudgementOf`)
 
-Спільні правила — [acquiring-operation.md](acquiring-operation.md) §4; що бачить 1С —
+Спільні правила — [acquiring-operation.md](acquiring-operation.md) §4; таблиця «факти → вердикт» —
 [ecr-ssi.md](../integration-1c/ecr-ssi.md) §5.3. Свій запис доводить номер операції, тож відповідь на команду й запис
-після обриву судяться за тими самими фактами:
-
-- свій запис, `code` `OK` і `facts.approved` → `approved`;
-- після обриву однозначна відмова запису (`CANCELLED_ON_TERMINAL`, `BANK_DECLINED`, `TERMINAL_ERROR` без
-  `protocolViolation`) → `rejected`; така ж відмова у відповіді на команду — `Refused`, тобто `rejected` за ознакою класу;
-- решта → `review`, оператор (`cashierMayConfirm` SSI не ставить ніколи).
+після обриву судяться за тими самими фактами. Однозначна відмова у відповіді на команду — `Refused`, тобто `rejected` за
+ознакою класу; `SsiJudgementOf` сам виносить таку відмову лише для запису після обриву.
 
 Поля результату заповнює свій успішний запис: `approved` і `PARTIAL_APPROVED`. Ознаку `otherAmountConfirmed`, що вмикає
 автоскасування, дає лише відповідь на команду. Чек (`receiptText`) є лише у відповіді: вердикт мережею не ходить, тож після
