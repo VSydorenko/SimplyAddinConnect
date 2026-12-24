@@ -379,15 +379,19 @@ virtual bool StartRefund(double amount, const OriginalRef& orig);
    автоматично не закриває (§5.8).
 8. Ліміт 60 с без зв'язку вичерпано → `UNKNOWN_OUTCOME`, знімок «очікує», `reason: "DISCONNECTED"`.
 9. Ліміт 180 с вичерпано, а термінал не в `S00` → `UNKNOWN_OUTCOME`, знімок «очікує», `reason: "TIMEOUT"`.
-10. **Перевірка скасування.** `Void` з успіхом, а `orig.rrn` непорожній: `rrn` результату має дорівнювати `orig.rrn`
-    (виміряно: скасування несе RRN вихідної оплати). Не дорівнює — скасовано іншу операцію: `UNKNOWN_OUTCOME` з
-    фактами й текстом «скасовано операцію з іншим RRN — звірте з терміналом». Ця сама перевірка діє в з'ясуванні
-    (§5.3.5), бо `intent` зберігає вихідні реквізити.
+10. **Перевірка скасування.** `Void` з успіхом звіряється двічі (виміряно: скасування несе RRN і суму вихідної оплати).
+    - Спершу `rrn` результату має дорівнювати `orig.rrn`. Не дорівнює — скасовано іншу операцію, хоч яка сума:
+      `UNKNOWN_OUTCOME` з фактами й текстом «скасовано операцію з іншим RRN — звірте з терміналом».
+    - Потім сума має дорівнювати запитаній. Не дорівнює — як незбіг суми повернення (§5.3.7).
+    - `Void` з 1С без `orig.rrn` на дріт не йде: `BAD_INPUT`. Нульову чи від'ємну суму скасування відхиляє фасад.
+    - `CancelByReceipt` суми не називає, а RRN термінал міг не дати: звіряється лише RRN і лише непорожній.
+
+    Ці самі перевірки діють у з'ясуванні (§5.3.5), бо `intent` зберігає вихідні реквізити й суму.
 
 Інваріанти (кожен тримає тест §5.3.8):
 
-- `OK` лише за збігу номера операції, методу й правила успіху §5.0.5, плюс суми (`Purchase`, `Refund`) чи RRN
-  (`Void`, коли 1С його дала);
+- `OK` лише за збігу номера операції, методу й правила успіху §5.0.5, плюс суми, а для `Void` ще й RRN
+  (`CancelByReceipt` — лише RRN, коли термінал його назвав);
 - запис `GetLastResult` з іншим номером, іншим методом чи без номера ніколи не стає результатом (пастка `Echo`);
 - фінансова команда не повторюється автоматично; E22 веде лише до читання результату;
 - `invoiceNumber`, `rrn`, `approvalCode` неуспішного результату не потрапляють ні в конверт, ні в `facts`;
@@ -436,7 +440,7 @@ virtual bool StartRefund(double amount, const OriginalRef& orig);
 | `date`, `time` | як від термінала (`dd/MM/yyyy`, `HH:mm:ss`) |
 | `responseCode` | як від термінала (`"00"`) |
 | `transactionResult` | як від термінала |
-| `approved` | `true` лише коли виконано правило успіху §5.0.5 **і** (`Purchase`/`Refund`: `amount` == `intent.amount`; `Void`: `rrn` == `intent.rrn`, якщо `intent.rrn` непорожній) |
+| `approved` | `true` лише коли виконано правило успіху §5.0.5 **і** `amount` == `intent.amount`, а для `Void` ще й `rrn` == `intent.rrn`; порожні `intent.amount` і `intent.rrn` бувають лише в `CancelByReceipt` і не звіряються |
 | `partial` | правило успіху виконано, а сума чи RRN не збіглися |
 | `operation` | `originalTrnName` |
 | `transactionUid` | `transactionUid` результату |
@@ -449,7 +453,7 @@ virtual bool StartRefund(double amount, const OriginalRef& orig);
 
 | `factsCode` | `facts` | `factsOk` | Означає |
 |---|---|---|---|
-| `OK` | є | `true` | операцію схвалено, сума чи RRN збіглися |
+| `OK` | є | `true` | операцію схвалено, сума, а для скасування й RRN збіглися |
 | `PARTIAL_APPROVED` | є | `true` | схвалено, а суму, рівну запитаній, не підтверджено |
 | `CANCELLED_ON_TERMINAL`, `BANK_DECLINED`, `TERMINAL_ERROR` | є | `true` | операція не вдалася |
 | `UNKNOWN_OUTCOME` | є | `true` | запис наш, але суперечливий: інша сума чи RRN, §5.3.7 |
@@ -471,10 +475,10 @@ virtual bool StartRefund(double amount, const OriginalRef& orig);
 | відповідь на команду `error:true`, E06 | `DEVICE_BUSY` | terminal |
 | відповідь на команду `error:true`, E07, E19 | `BAD_INPUT` | terminal |
 | відповідь на команду `error:true`, інший код, крім E22 | `TERMINAL_ERROR` | terminal |
-| результат: правило успіху; сума (`Purchase`/`Refund`) чи RRN (`Void`) збіглися | `OK` | bank |
-| результат: правило успіху; `Purchase`/`Refund`, сума не дорівнює запитаній (менша, більша, не розібрана, не названа), команду підтверджено без E22 | `PARTIAL_APPROVED` | bank |
-| результат: правило успіху; `Purchase`/`Refund`, така сама незбіжна сума, але після E22 або коли відповідь на команду втрачено чи не розібрано | `UNKNOWN_OUTCOME`, знімок «з'ясовано» з фактами | component |
-| результат: правило успіху; `Void`, RRN ≠ вихідному | `UNKNOWN_OUTCOME`, знімок «з'ясовано» з фактами | component |
+| результат: правило успіху; `Void`, RRN ≠ вихідному, хоч яка сума | `UNKNOWN_OUTCOME`, знімок «з'ясовано» з фактами | component |
+| результат: правило успіху; сума збіглася (`CancelByReceipt` суми не звіряє) | `OK` | bank |
+| результат: правило успіху; сума не дорівнює запитаній (менша, більша, не розібрана, не названа), команду підтверджено без E22 | `PARTIAL_APPROVED` | bank |
+| результат: правило успіху; така сама незбіжна сума, але після E22 або коли відповідь на команду втрачено чи не розібрано | `UNKNOWN_OUTCOME`, знімок «з'ясовано» з фактами | component |
 | результат: APPROVED* за будь-якого `error` і будь-якого `responseCode`, правило успіху не виконане | `UNKNOWN_OUTCOME`, знімок «з'ясовано» з фактами | component |
 | результат: `responseCode` — число 0, правило успіху не виконане | `UNKNOWN_OUTCOME`, знімок «з'ясовано» з фактами | component |
 | результат: `transactionResult` `CANCELLED`, `CANCELLED_BEFORE_START` | `CANCELLED_ON_TERMINAL` | terminal |
@@ -487,7 +491,7 @@ virtual bool StartRefund(double amount, const OriginalRef& orig);
 за ним однозначну відмову від порушення протоколу для кодів 23 і 24 (bpo-contract.md §4.3).
 
 Правило суми — спека стандарту `docs/specs/2026-12-23-acquiring-standard-design.md` §5.2.4 (рішення власника 2026-12-24).
-`PARTIAL_APPROVED` вмикає автоскасування у фасаді, тож віддається лише коли доведено, що термінал провів саме цю
+`PARTIAL_APPROVED` вмикає у фасаді автоскасування оплати (для повернення й скасування — число 23), тож віддається лише коли доведено, що термінал провів саме цю
 команду. Після E22 інша сума означає, що номер належить уже проведеній операції: скасувати її автоматично не можна. Без розібраної відповіді на
 команду E22 не виключено, тож діє те саме. Повна сума після втраченої відповіді — `OK`. Чи дає термінал E22 за іншої
 суми — `(unverified)`.
@@ -664,7 +668,7 @@ virtual bool StartRefund(double amount, const OriginalRef& orig);
 |---|---|---|
 | `Purchase(amount)` | `Purchase` | — |
 | `Refund(amount, orig)` | `Refund` | `approvalCode`; порожній → `BAD_INPUT` «для повернення потрібен код авторизації оплати» до дроту |
-| `Void(amount, orig)` | `Void` | `invoiceNumber`; порожній → `UNSUPPORTED` до дроту й до забору ідентифікатора (§5.3.3; тоді фасад іде в `Refund` за ADR-0004) |
+| `Void(amount, orig)` | `Void` | `invoiceNumber`; порожній → `UNSUPPORTED` до дроту й до забору ідентифікатора (§5.3.3; тоді фасад іде в `Refund` за ADR-0004). `rrn`; порожній → `BAD_INPUT` до дроту (§5.3.4 п. 10) |
 | `CancelByReceipt`, `Audit`, `DayTotals`, `Probe`, `TerminalIdentity`, `InquireLastOutcome`, `SetRequestId` | §5.3 | — |
 | `StartPurchase`, `StartRefund`, `OperationState`, `TryGetOperationResult`, `LastStatus`, `CancelOperation` | цикл §5.3.4 на `AcquiringOperation` (§5.3.10) | як у синхронних |
 
