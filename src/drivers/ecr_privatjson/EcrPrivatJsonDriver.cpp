@@ -289,7 +289,7 @@ void JudgeAnswer(AcquiringJudgement& j, const AcquiringIntent& intent, const Res
         // 0010 - слова банку, тож сума тут лише для тексту: її могли й не назвати.
         j.otherAmountConfirmed = true;
         j.description = (partial ? "Банк схвалив операцію частково: " : "Термінал провів операцію на іншу суму: ")
-            + (amount.kopecks ? Hryvnias(*amount.kopecks) : std::string("суму не розпізнано")) + ", " + requested
+            + (amount.kopecks ? Hryvnias(*amount.kopecks) : amount.raw.empty() ? std::string("суму не названо") : std::string("суму не розпізнано")) + ", " + requested
             + OperatorAdvice(intent);
         return;
     }
@@ -802,6 +802,17 @@ std::optional<AcquiringResolution> EcrPrivatJsonDriver::ResolutionOf(const Resul
     return res;
 }
 
+AcquiringOutcome EcrPrivatJsonDriver::AnswerOutcome(ResultEnvelope env, const std::string& intentAmount) {
+    // terminalIdle = true: термінал дав остаточну відповідь на команду.
+    std::optional<AcquiringResolution> resolution =
+        ResolutionOf(env, FactsOrigin::Answer, intentAmount, /*terminalIdle=*/true);
+    // Команда вже на дроті, а запізніла відмова на опитування статусу приходить так само (#122): грошей вона не
+    // виключає. Гейт і число - як були: розв'язки немає.
+    if (!resolution && env.code == "UNSUPPORTED") return AcquiringOutcome::Known(std::move(env));
+    if (!resolution) return AcquiringOutcome::Refused(std::move(env));
+    return AcquiringOutcome::Known(std::move(env), std::move(resolution));
+}
+
 AcquiringJudgement EcrPrivatJsonDriver::JudgementOf(const AcquiringEvidence& evidence, const std::string& merchantCheck,
                                                     const LastReceipt& before) {
     const ResultEnvelope* answer = evidence.envelope;
@@ -1023,7 +1034,7 @@ AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, Acquiring
 
     // Тригер «доля невідома» (ecrprivatjson.md §6.7): чотири статуси АБО desync. Порядок перевірки
     // саме такий - статус має пріоритет над desync. Busy/Unsupported/Concurrent без
-    // desync відомі однозначно й тригером не є.
+    // desync - відповідь, а не обрив, і тригером не є (чи доводить вона, що гроші не рухались, - AnswerOutcome).
     const bool desync = session_ && session_->IsDesynchronized();
     const char* reason = nullptr;
     switch (r.status) {
@@ -1057,14 +1068,7 @@ AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, Acquiring
         // StartPurchase старої цілі ще допрацьовує. Навмисно без тесту: гонку не відтворити. Не "спрощувати".
         if (!idx.empty() && !name.empty()) LearnMerchant(intent.targetKey, idx, name);
     }
-    // terminalIdle = true: термінал дав остаточну відповідь на команду.
-    std::optional<AcquiringResolution> resolution =
-        ResolutionOf(env, FactsOrigin::Answer, intent.amount, /*terminalIdle=*/true);
-    // Команда вже на дроті, а запізніла відмова на опитування статусу приходить так само (#122): грошей вона не
-    // виключає. Гейт і число - як були: розв'язки немає.
-    if (!resolution && env.code == "UNSUPPORTED") return AcquiringOutcome::Known(std::move(env));
-    if (!resolution) return AcquiringOutcome::Refused(std::move(env));
-    return AcquiringOutcome::Known(std::move(env), std::move(resolution));
+    return AnswerOutcome(std::move(env), intent.amount);
 }
 
 std::optional<AcquiringResolution> EcrPrivatJsonDriver::TryResolve(const AcquiringQuery&, const AcquiringContext&) {
@@ -1117,7 +1121,7 @@ void EcrPrivatJsonDriver::ForgetReceipt() { SetReceipt({ LastReceipt::State::Unk
 
 void EcrPrivatJsonDriver::RememberAnswer(const ResultEnvelope& env, const LastReceipt& before) {
     if (env.code == "OK" || env.code == "PARTIAL_APPROVED") SetReceipt(ReceiptOf(env.payload));
-    // UNSUPPORTED грошей не виключає - див. Perform.
+    // UNSUPPORTED грошей не виключає - див. AnswerOutcome.
     else if (env.code != "UNSUPPORTED" && !ResolutionOf(env, FactsOrigin::Answer, {}, true)) SetReceipt(before);
 }
 

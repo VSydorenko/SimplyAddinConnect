@@ -2407,10 +2407,10 @@ static ResultEnvelope AnswerEnvelope(const char* method, const nlohmann::json& p
 
 static AcquiringJudgement JudgeAnswerOf(const AcquiringIntent& intent, const ResultEnvelope& env) {
     using D = EcrPrivatJsonDriver;
-    const auto resolution = D::ResolutionOf(env, D::FactsOrigin::Answer, intent.amount, true);
+    const AcquiringOutcome outcome = D::AnswerOutcome(env, intent.amount);
     AcquiringMarks marks;
-    marks.moneyUntouched = !resolution && env.code != "UNSUPPORTED";   // як вирішує Perform
-    return D::JudgementOf({ AcquiringEvidence::Source::Answer, intent, &env, resolution ? &*resolution : nullptr,
+    marks.moneyUntouched = outcome.refused;   // так ознаку ставить клас
+    return D::JudgementOf({ AcquiringEvidence::Source::Answer, intent, &env, outcome.resolution ? &*outcome.resolution : nullptr,
                             marks, true }, "unknown", {});
 }
 
