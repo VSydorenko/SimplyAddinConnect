@@ -108,6 +108,10 @@ target_compile_definitions(ecr_privatjson_selftest PRIVATE _WINDOWS UNICODE _UNI
 # ws2_32 — Winsock: TransportTCP із transport_component і TCP-емулятор термінала; dbghelp — дамп падіння (support/CrashDump.h).
 target_link_libraries(ecr_privatjson_selftest PRIVATE spdlog::spdlog ws2_32 dbghelp)
 if(MSVC)
+    # PDB з іменами функцій: без нього дамп дає лише адреси (#123). /OPT - бо /DEBUG їх вимикає, а код має лишитись тим самим.
+    target_link_options(ecr_privatjson_selftest PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+endif()
+if(MSVC)
     target_compile_options(ecr_privatjson_selftest PRIVATE /utf-8)
 endif()
 
