@@ -327,7 +327,7 @@ AddinLabelPrinter)`, тримає `LabelPrinterDriver driver_`. **Системн
 | Гачок | Що робить у принтера |
 |---|---|
 | `InterfaceRevision` | `3004` |
-| `BuildDriverInfo` | `EquipmentType="LabelPrinter"`, `logEnabled=false` (вимога ІТС про лог за замовчуванням стосується ККТ і POSTerminal; параметрів `LogPath`/`LogLevel` у формі принтера немає) |
+| `BuildDriverInfo` | `EquipmentType="LabelPrinter"`. `LogIsEnabled`/`LogPath` дописує база зі стану журналу компоненти. Параметрів `LogPath`/`LogLevel` у формі принтера немає (вимога ІТС про лог за замовчуванням стосується ККТ і POSTerminal), тож `Подключить` журналу не чіпає, його вмикає `ИспользоватьЛогирование` ([journal.md](journal.md) §1) |
 | `BuildSettingsXml` | форма налаштувань: транспорт/черга/IP/порт/DPI/темність/швидкість/розмір |
 | `AcceptEquipmentType` | приймає `ПринтерЭтикеток` (ім'я значення переліку — саме це шле 1С) **і** `LabelPrinter` |
 | `OpenDevice` | `LabelXml::ProfileFromParameters(Params())` → валідація → `driver_.Connect` |
@@ -375,8 +375,8 @@ AddinLabelPrinter)`, тримає `LabelPrinterDriver driver_`. **Системн
 - Валідація обов'язкових полів профілю живе **у фасаді**, а не в
   `LabelXml::ProfileFromParameters`: її контракт «порожня мапа → дефолти, а не помилка»
   закріплений тестом і ламати його не можна.
-- `EnableLogging`/`ИспользоватьЛогирование` — успадкований (реєструвати не треба); у деструкторі —
-  `driver_.Disconnect(DeviceId())`, `ServiceTools::DisableComponentLogging(this)` робить база.
+- `EnableLogging`/`ИспользоватьЛогирование` — успадкований (реєструвати не треба). У деструкторі —
+  `driver_.Disconnect(DeviceId())`; з журналу компоненти об'єкт прибирає деструктор `AddInNative`.
   `Version` — property, не метод.
 
 **XML-адаптер `LabelXml`** (pugixml): толерантний, з дефолтами; **невідомі параметри/атрибути
@@ -441,7 +441,7 @@ exit-код 0.
 ## 11. Збірка (CMake, коротко)
 
 - `driver_label_printer_component` (OBJECT): `LabelModel`/`LabelUnits`/`GfEncoder`/`BarcodeZpl`/
-  `LabelRaster`/`LabelZplGenerator`/`LabelPrinterDriver`/`LabelXml`; deps `base_component spdlog
+  `LabelRaster`/`LabelZplGenerator`/`LabelPrinterDriver`/`LabelXml`; deps `base_component
   nlohmann_json`.
 - `bpo_facade_component` (OBJECT): `BpoFacadeBase` — спільна контрактна половина БПО-фасадів.
   Виділена **окремою** ціллю свідомо: `label_printer_selftest` лінкує саме її й не має тягнути

@@ -37,14 +37,38 @@ set_target_properties(core_selftest PROPERTIES
 target_include_directories(core_selftest PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
-    ${SPDLOG_INCLUDE_DIR}
+    ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 # _WINDOWS — критично: types.h саме за ним вмикає WCHAR_T=wchar_t і
 # ADDIN_API=__stdcall; об'єкти ядра зібрані з _WINDOWS — ABI мусить збігатися.
 target_compile_definitions(core_selftest PRIVATE _WINDOWS UNICODE _UNICODE)
-target_link_libraries(core_selftest PRIVATE spdlog::spdlog)
 if(MSVC)
     target_compile_options(core_selftest PRIVATE /utf-8)
+endif()
+
+# ---------------------------------------------------------------------------
+# journal_selftest — L0.11-харнес журналу компоненти (без 1С, без UAPKI).
+# Другий процес у тестах — цей самий exe з аргументом.
+# ---------------------------------------------------------------------------
+add_executable(journal_selftest journal_selftest.cpp
+    $<TARGET_OBJECTS:base_component>
+    $<TARGET_OBJECTS:helpers_component>
+)
+set_target_properties(journal_selftest PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    OUTPUT_NAME "journal_selftest${_TEST_ARCH_SUFFIX}"
+)
+target_include_directories(journal_selftest PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src
+    ${NLOHMANN_JSON_INCLUDE_DIR}
+)
+target_compile_definitions(journal_selftest PRIVATE _WINDOWS UNICODE _UNICODE)
+# mpr — тимчасовий мережевий диск, advapi32 — тека без прав; самому журналу вони не потрібні.
+target_link_libraries(journal_selftest PRIVATE mpr advapi32)
+if(MSVC)
+    target_compile_options(journal_selftest PRIVATE /utf-8)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -65,11 +89,10 @@ set_target_properties(wire_selftest PROPERTIES
 target_include_directories(wire_selftest PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
-    ${SPDLOG_INCLUDE_DIR}
 )
 target_compile_definitions(wire_selftest PRIVATE _WINDOWS UNICODE _UNICODE)
 # ws2_32 — Winsock для TransportTCP із transport_component і для ProbeFreePort.
-target_link_libraries(wire_selftest PRIVATE spdlog::spdlog ws2_32)
+target_link_libraries(wire_selftest PRIVATE ws2_32)
 if(MSVC)
     target_compile_options(wire_selftest PRIVATE /utf-8)
 endif()
@@ -101,12 +124,11 @@ set_target_properties(ecr_privatjson_selftest PROPERTIES
 target_include_directories(ecr_privatjson_selftest PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
-    ${SPDLOG_INCLUDE_DIR}
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(ecr_privatjson_selftest PRIVATE _WINDOWS UNICODE _UNICODE)
 # ws2_32 — Winsock: TransportTCP із transport_component і TCP-емулятор термінала; dbghelp — дамп падіння (support/CrashDump.h).
-target_link_libraries(ecr_privatjson_selftest PRIVATE spdlog::spdlog ws2_32 dbghelp)
+target_link_libraries(ecr_privatjson_selftest PRIVATE ws2_32 dbghelp)
 if(MSVC)
     # PDB з іменами функцій: без нього дамп дає лише адреси (#123). /OPT - бо /DEBUG їх вимикає, а код має лишитись тим самим.
     target_link_options(ecr_privatjson_selftest PRIVATE /DEBUG /OPT:REF /OPT:ICF)
@@ -138,12 +160,11 @@ set_target_properties(ecr_ssijson_selftest PROPERTIES
 target_include_directories(ecr_ssijson_selftest PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
-    ${SPDLOG_INCLUDE_DIR}
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(ecr_ssijson_selftest PRIVATE _WINDOWS UNICODE _UNICODE
     SSI_LIVE_RUN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/ssi/live-20261218")
-target_link_libraries(ecr_ssijson_selftest PRIVATE spdlog::spdlog ws2_32)
+target_link_libraries(ecr_ssijson_selftest PRIVATE ws2_32)
 if(MSVC)
     target_compile_options(ecr_ssijson_selftest PRIVATE /utf-8)
 endif()
@@ -190,11 +211,10 @@ set_target_properties(acquiring_operation_selftest PROPERTIES
 target_include_directories(acquiring_operation_selftest PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
-    ${SPDLOG_INCLUDE_DIR}
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(acquiring_operation_selftest PRIVATE _WINDOWS UNICODE _UNICODE)
-target_link_libraries(acquiring_operation_selftest PRIVATE spdlog::spdlog ws2_32)
+target_link_libraries(acquiring_operation_selftest PRIVATE ws2_32)
 if(MSVC)
     target_compile_options(acquiring_operation_selftest PRIVATE /utf-8)
 endif()
@@ -219,7 +239,7 @@ target_sources(label_printer_selftest PRIVATE
 )
 target_include_directories(label_printer_selftest PRIVATE
     ${CMAKE_SOURCE_DIR}/include            # SDK 1С: ComponentBase.h/IMemoryManager.h (смоук фасаду)
-    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src ${SPDLOG_INCLUDE_DIR} ${NLOHMANN_JSON_INCLUDE_DIR})
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src ${NLOHMANN_JSON_INCLUDE_DIR})
 # _WINDOWS — критично: types.h саме за ним вмикає WCHAR_T=wchar_t і ADDIN_API=__stdcall;
 # об'єкти base_component/фасаду зібрані з _WINDOWS — ABI (vtable) мусить збігатися.
 target_compile_definitions(label_printer_selftest PRIVATE _WINDOWS UNICODE _UNICODE)
@@ -229,8 +249,8 @@ set_target_properties(label_printer_selftest PROPERTIES
     OUTPUT_NAME "label_printer_selftest${_TEST_ARCH_SUFFIX}"
 )
 # gdiplus — растр LabelRaster; ole32 — CreateStreamOnHGlobal; winspool — TransportSpoolerRaw;
-# ws2_32 — TransportTCP/COM із transport_component; spdlog — логери ServiceTools.
-target_link_libraries(label_printer_selftest PRIVATE gdiplus ole32 winspool ws2_32 spdlog::spdlog)
+# ws2_32 — TransportTCP/COM із transport_component.
+target_link_libraries(label_printer_selftest PRIVATE gdiplus ole32 winspool ws2_32)
 if(MSVC)
     target_compile_options(label_printer_selftest PRIVATE /utf-8)
 endif()

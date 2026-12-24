@@ -17,6 +17,7 @@
 
 #include "AddInNative.h"
 #include "../helpers/ServiceTools.h"
+#include "../platform/Journal.h"
 
 #ifdef _WINDOWS
 
@@ -72,7 +73,8 @@ std::map<std::u16string, CompFunction>& AddInNative::components() {
 	return registry;
 }
 
-AddInNative::AddInNative(void) : result(nullptr, this) {
+// Номер - до тіла: конструктори похідних класів уже логують.
+AddInNative::AddInNative(void) : result(nullptr, this), journalId_(Journal::NewObject()) {
 	AddProperty(u"Version", u"Версия", [&](VH var) { var = this->version(); });
 	// Общий для всех компонент включатель логирования (делегат в ServiceTools).
 	AddFunction(u"EnableLogging", u"ИспользоватьЛогирование",
@@ -87,6 +89,12 @@ AddInNative::AddInNative(void) : result(nullptr, this) {
 		// Явный тип: из-за перегрузки с vector<ParamSpec>
 		// braced-list без типа неоднозначен
 		MethDefaults{ {0, DefaultHelper(u"info")}, {1, DefaultHelper(u"")} });
+}
+
+// Єдине місце, де об'єкт зникає з журналу; разом з останнім об'єктом журнал закриває файл.
+AddInNative::~AddInNative()
+{
+	Journal::ObjectDone(journalId_);
 }
 
 std::string AddInNative::version()
@@ -366,6 +374,7 @@ AddInNative* AddInNative::CreateObject(const std::u16string& name) {
 	if (it == components().end()) return nullptr;
 	AddInNative* object = it->second();
 	object->name = name;
+	Journal::ObjectCreated(object->journalId_, ServiceTools::SafeWCHAR2MB(name), object->JournalProtocol());
 	return object;
 }
 

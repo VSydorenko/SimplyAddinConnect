@@ -9,22 +9,11 @@ set(NLOHMANN_JSON_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/extern/nlohmann_json/single_in
 add_library(nlohmann_json INTERFACE)
 target_include_directories(nlohmann_json INTERFACE ${NLOHMANN_JSON_INCLUDE_DIR})
 
-# Додаємо бібліотеку spdlog для логування
-set(SPDLOG_DIR ${CMAKE_SOURCE_DIR}/extern/spdlog)
-set(SPDLOG_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/extern/spdlog/include)
-# Отключаем сборку примеров, тестов и бенчмарков spdlog
-option(SPDLOG_BUILD_EXAMPLE "" OFF)
-option(SPDLOG_BUILD_TESTS "" OFF)
-option(SPDLOG_BUILD_BENCH "" OFF)
-option(SPDLOG_INSTALL "" OFF)
-# Подключаем spdlog через add_subdirectory
-add_subdirectory(${SPDLOG_DIR})
-
 # Тестовий HTTP-сервер — власний мінімальний (tests/support/MiniHttpServer.*): тримати
 # мережеву бібліотеку й умовний механізм її підключення заради одного тестового
 # HTTP-сервера дорожче, ніж мати цей сервер своїм.
 
-# Статичні бібліотеки для всього проєкту (spdlog, об'єктні цілі компонент).
+# Статичні бібліотеки для всього проєкту (об'єктні цілі компонент і залежності).
 # Глобальна змінна CMake, а не примха окремої залежності.
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared libraries" FORCE)
 
@@ -34,9 +23,9 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared libraries" FORCE)
 # вона вимагатиме встановленого VC++ Redistributable і 1С просто не завантажить
 # її («не вдалося підключити зовнішню компоненту»).
 #
-# ПОРЯДОК ВАЖЛИВИЙ: блок стоїть ПІСЛЯ add_subdirectory(spdlog). Не переставляти:
-# зміна порядку змінює, які цілі підхоплять прапорці, і ламається це МОВЧКИ —
-# лише на машині без Redistributable.
+# ПОРЯДОК ВАЖЛИВИЙ: блок стоїть ДО оголошення всіх цілей, що компілюються.
+# CMAKE_MSVC_RUNTIME_LIBRARY читається в мить створення цілі: ціль, оголошена
+# вище, лишиться з /MD, і ламається це МОВЧКИ — лише на машині без Redistributable.
 if(MSVC)
     # Статична багатопотокова бібліотека часу виконання
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

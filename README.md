@@ -89,10 +89,10 @@ powershell -ExecutionPolicy Bypass -File release.ps1 [-DryRun] [-SkipGate] [-Not
 
 - **`include/*.h`** — заголовки SDK зовнішніх компонент 1С:Підприємство. Власність фірми «1С»,
   включені для складання; жодних прав на них не заявляється.
-- **`extern/*`** — сабмодулі зі своїми ліцензіями: spdlog (MIT), nlohmann/json (MIT),
+- **`extern/*`** — сабмодулі зі своїми ліцензіями: nlohmann/json (MIT),
   pugixml (MIT), UAPKI (BSD 2-Clause). Повні тексти — [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 - **`docs/prro-dps/*`** — неофіційна копія документації ПРРО, опублікованої ДПС (tax.gov.ua);
   правовласник — ДПС. Під MIT лише конвеєр конвертації `docs/prro-dps/tools/`.
 
-UAPKI і spdlog лінкуються **статично**, тому `THIRD-PARTY-NOTICES.md` входить до архіву
+UAPKI лінкується **статично**, тому `THIRD-PARTY-NOTICES.md` входить до архіву
 поставки разом із DLL — вимога зберігати текст ліцензії стосується бінарника, не лише репозиторію.

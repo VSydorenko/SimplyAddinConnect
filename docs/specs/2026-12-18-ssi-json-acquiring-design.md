@@ -772,6 +772,7 @@ virtual bool StartRefund(double amount, const OriginalRef& orig);
 - Дані картки замінюються до запису на диск.
 - **Формат запису** — інтерфейс для B2, B5, B9: JSONL, подія на рядок; `ev` — `tx` (байти запиту hex), `rx` (тіло
   відповіді, довжина, LRC, шматки), `connect`, `close`, `answer` (підсумок кроку), `meta`; `t` — мс від старту кроку.
+  Опис формату події — [journal.md](../architecture/journal.md).
 
 ### 5.7 B7 Документація
 

@@ -376,6 +376,39 @@ static bool readFileText(const std::wstring& path, std::string& out) {
     out.assign(raw.begin(), raw.end());
     return true;
 }
+// Журнал компоненти (JSONL): сам файл і його частини .1 … .3.
+static std::vector<std::wstring> journalFiles(const std::wstring& path) {
+    return { path, path + L".1", path + L".2", path + L".3" };
+}
+static void removeJournal(const std::wstring& path) {
+    for (const auto& file : journalFiles(path)) DeleteFileW(file.c_str());
+}
+// Кожен рядок файла й частин мусить бути JSON-об'єктом. texts — поля text подій msg
+// (у них лапки вже не екрановані), raw — байти файлів як є.
+static bool readJournal(const std::wstring& path, std::vector<std::string>& texts, std::string& raw) {
+    for (const auto& file : journalFiles(path)) {
+        if (file != path && !pathExists(file)) continue;
+        std::string data;
+        if (!readFileText(file, data)) { printf("FAIL: журнал не прочитано: %s\n", w2u8(file).c_str()); return false; }
+        raw += data;
+        size_t line = 0;
+        for (size_t from = 0, to = 0; from < data.size(); from = to + 1) {
+            to = (std::min)(data.find('\n', from), data.size());
+            ++line;
+            const json event = json::parse(data.substr(from, to - from), nullptr, false);
+            if (!event.is_object()) {
+                printf("FAIL: рядок %zu журналу не є JSON: %s\n", line, w2u8(file).c_str());
+                return false;
+            }
+            if (event.value("ev", "") == "msg") texts.push_back(event.value("text", ""));
+        }
+    }
+    return true;
+}
+static size_t countTexts(const std::vector<std::string>& texts, const char* part) {
+    return (size_t)std::count_if(texts.begin(), texts.end(),
+        [part](const std::string& text) { return text.find(part) != std::string::npos; });
+}
 static std::string b64encode(const std::vector<unsigned char>& in) {
     static const char* T =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -852,7 +885,7 @@ static bool case5_crossValidatePrro(const std::wstring& binDir, const std::wstri
 // ========================================================================
 // КЕЙС 6 — пароль контейнера НЕ потрапляє у файл лога
 // ========================================================================
-// Логи пишуться через ИспользоватьЛогирование. Перевіряємо не наявність
+// Журнал вмикається через ИспользоватьЛогирование. Перевіряємо не наявність
 // маскування, а ВІДСУТНІСТЬ секрету: єдине, що справді має значення.
 static bool case6_passwordNotLogged(const std::wstring& binDir, const std::wstring& dataDir) {
     printf("== Case 6: пароль не потрапляє в лог ==\n");
@@ -862,9 +895,9 @@ static bool case6_passwordNotLogged(const std::wstring& binDir, const std::wstri
 
     wchar_t tmpDir[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tmpDir);
-    // PID у імені: паралельні прогони x86/x64 інакше затирали б лог одне одному.
+    // PID у імені: паралельні прогони x86/x64 інакше писали б в один журнал.
     std::wstring logPath = std::wstring(tmpDir) + L"sac_case6_" + std::to_wstring(GetCurrentProcessId()) + L".log";
-    DeleteFileW(logPath.c_str());
+    removeJournal(logPath);
 
     Component c;
     if (!c.load(binDir + L"\\" + dllName)) return false;
@@ -882,7 +915,7 @@ static bool case6_passwordNotLogged(const std::wstring& binDir, const std::wstri
     c.call("CLOSE", "");
 
     // Другий OPEN — плоским форматом. Окрема гілка розбору (ParseParamsString), і саме
-    // вона колись клала сирий рядок з паролем у лог; без цього прогону регресія
+    // вона колись клала сирий рядок з паролем у журнал; без цього прогону регресія
     // повернулася б непоміченою.
     r = c.call("OPEN", buildOpenFlat(p12));
     printf("  OPEN (плоский): %s\n", r.c_str());
@@ -890,17 +923,19 @@ static bool case6_passwordNotLogged(const std::wstring& binDir, const std::wstri
 
     c.call("CLOSE", "");
     c.call("DEINIT", "");
-    c.unload();                              // закрити лог перед читанням
+    c.unload();                              // закрити журнал перед читанням
 
-    std::string logText;
-    CHECK(readFileText(logPath, logText), "лог прочитано");
-    CHECK(!logText.empty(), "лог не порожній");
-    CHECK(logText.find("testpassword") == std::string::npos,
-          "пароль ВІДСУТНІЙ у лозі (обидва OPEN: JSON і плоский формат)");
-    CHECK(logText.find("\"password\":\"***\"") != std::string::npos ||
-          logText.find("\"password\": \"***\"") != std::string::npos,
-          "у лозі є замаскований password");
-    DeleteFileW(logPath.c_str());
+    std::vector<std::string> texts;
+    std::string raw;
+    CHECK(readJournal(logPath, texts, raw), "журнал прочитано, кожен рядок — JSON");
+    // Позитивний контроль: без подій про обидва OPEN «пароля немає» нічого не доводить.
+    CHECK(countTexts(texts, "Начало выполнения команды UAPKI: OPEN") == 2,
+          "у журналі є події про обидва OPEN");
+    CHECK(raw.find("testpassword") == std::string::npos && countTexts(texts, "testpassword") == 0,
+          "пароль ВІДСУТНІЙ у журналі (обидва OPEN: JSON і плоский формат)");
+    CHECK(countTexts(texts, "\"password\":\"***\"") + countTexts(texts, "\"password\": \"***\"") > 0,
+          "у журналі є замаскований password");
+    removeJournal(logPath);
     return true;
 }
 
@@ -1788,7 +1823,7 @@ static bool case14_zeroProvidersIsError(const std::wstring& binDir) {
     wchar_t tmpDir[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tmpDir);
     const std::wstring logPath = std::wstring(tmpDir) + L"sac_case14_" + std::to_wstring(GetCurrentProcessId()) + L".log";
-    DeleteFileW(logPath.c_str());
+    removeJournal(logPath);
     CHECK(c.enableLogging(L"Trace", logPath), "лог увімкнено");
 
     // Явний cmProviders вимикає автоінʼєкцію: компонента поважає непорожній dir як є.
@@ -1813,21 +1848,22 @@ static bool case14_zeroProvidersIsError(const std::wstring& binDir) {
           && j["uapkiResponse"]["result"]["countCmProviders"].get<long>() == 0,
           "uapkiResponse зберігає оригінальний countCmProviders == 0");
 
-    c.unload();                              // закрити лог перед читанням
-    std::string logText;
-    CHECK(readFileText(logPath, logText), "лог прочитано");
-    // Позитивний контроль ПЕРЕД перевіркою відсутності: доводить, що кодування логу й
+    c.unload();                              // закрити журнал перед читанням
+    std::vector<std::string> texts;
+    std::string raw;
+    CHECK(readJournal(logPath, texts, raw), "журнал прочитано, кожен рядок — JSON");
+    // Позитивний контроль ПЕРЕД перевіркою відсутності: доводить, що кодування журналу й
     // літерала збігаються. Без нього «рядка немає» зеленіло б і тоді, коли пошук
     // просто не вміє знайти кирилицю (testing-rules, правило 2).
     // Контроль кодування — рядок ProvidersLoadedOrFail, що пишеться НЕЗАЛЕЖНО від
     // порядку логування вердикту (і до виправлення, і після).
-    CHECK(logText.find("Провайдеры НКИ не загружены") != std::string::npos,
-          "у лозі є рядок ProvidersLoadedOrFail (позитивний контроль кодування)");
-    CHECK(logText.find("Команда UAPKI INIT завершилась с ошибкой") != std::string::npos,
-          "у лозі ЗАПИСАНО вердикт помилки INIT — 1С отримала 502");
-    CHECK(logText.find("Команда UAPKI INIT выполнена успешно") == std::string::npos,
-          "у лозі НЕМАЄ вердикту успіху INIT");
-    DeleteFileW(logPath.c_str());
+    CHECK(countTexts(texts, "Провайдеры НКИ не загружены") > 0,
+          "у журналі є рядок ProvidersLoadedOrFail (позитивний контроль кодування)");
+    CHECK(countTexts(texts, "Команда UAPKI INIT завершилась с ошибкой") > 0,
+          "у журналі ЗАПИСАНО вердикт помилки INIT — 1С отримала 502");
+    CHECK(countTexts(texts, "Команда UAPKI INIT выполнена успешно") == 0,
+          "у журналі НЕМАЄ вердикту успіху INIT");
+    removeJournal(logPath);
     return true;
 }
 
@@ -1846,7 +1882,7 @@ static bool case15_idempotentInit(const std::wstring& binDir) {
     wchar_t tmpDir[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tmpDir);
     const std::wstring logPath = std::wstring(tmpDir) + L"sac_case15_" + std::to_wstring(GetCurrentProcessId()) + L".log";
-    DeleteFileW(logPath.c_str());
+    removeJournal(logPath);
     CHECK(c.enableLogging(L"Trace", logPath), "лог увімкнено");
 
     std::string r1 = c.call("INIT", buildInit(true));
@@ -1874,17 +1910,18 @@ static bool case15_idempotentInit(const std::wstring& binDir) {
     long ecOpen = errCode(c.call("OPEN", op.dump()), jo);
     CHECK(ecOpen != 4102, "OPEN не дає 4102 UNKNOWN_PROVIDER");
 
-    c.unload();                              // закрити лог перед читанням
-    std::string logText;
-    CHECK(readFileText(logPath, logText), "лог прочитано");
-    // Позитивний контроль ПЕРЕД перевіркою відсутності: доводить, що кодування логу й
+    c.unload();                              // закрити журнал перед читанням
+    std::vector<std::string> texts;
+    std::string raw;
+    CHECK(readJournal(logPath, texts, raw), "журнал прочитано, кожен рядок — JSON");
+    // Позитивний контроль ПЕРЕД перевіркою відсутності: доводить, що кодування журналу й
     // літерала збігаються. Без нього «рядка немає» зеленіло б і тоді, коли пошук
     // просто не вміє знайти кирилицю (testing-rules, правило 2).
-    CHECK(logText.find("Команда UAPKI INIT выполнена успешно") != std::string::npos,
-          "у лозі є вердикт успіху INIT (позитивний контроль кодування)");
-    CHECK(logText.find("Команда UAPKI INIT завершилась с ошибкой") == std::string::npos,
-          "у лозі НЕМАЄ вердикту помилки INIT — лог каже те саме, що отримала 1С");
-    DeleteFileW(logPath.c_str());
+    CHECK(countTexts(texts, "Команда UAPKI INIT выполнена успешно") > 0,
+          "у журналі є вердикт успіху INIT (позитивний контроль кодування)");
+    CHECK(countTexts(texts, "Команда UAPKI INIT завершилась с ошибкой") == 0,
+          "у журналі НЕМАЄ вердикту помилки INIT — журнал каже те саме, що отримала 1С");
+    removeJournal(logPath);
     return true;
 }
 

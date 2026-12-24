@@ -16,20 +16,16 @@
 ///
 /// Нащадок реалізує гачки нижче й кличе RegisterSystemMethods() у своєму конструкторі.
 class BpoFacadeBase : public AddInNative {
-public:
-    virtual ~BpoFacadeBase();
-
 protected:
     BpoFacadeBase();
 
     /// ЗМІННА частина паспорта драйвера. Решту XML (версії, IntegrationComponent,
-    /// MainDriverInstalled, IsEmulator, LocalizationSupported, LogPath) складає база —
-    /// це контрактні поля, однакові для всіх фасадів (bpo-contract.md §4.2).
+    /// MainDriverInstalled, IsEmulator, LocalizationSupported, LogIsEnabled і LogPath зі стану
+    /// журналу) складає база — це контрактні поля, однакові для всіх фасадів (bpo-contract.md §4.2).
     struct DriverInfo {
         std::string name;            ///< DriverDescription@Name
         std::string description;     ///< @Description
         std::string equipmentType;   ///< @EquipmentType — рядок ІТС (POSTerminal / LabelPrinter)
-        bool logEnabled = false;     ///< @LogIsEnabled (ІТС вимагає true для ККТ і POSTerminal)
     };
 
     // ======================= гачки нащадка =======================
@@ -48,6 +44,7 @@ protected:
     /// ИДУстройства віддати: синтезований чи справжній id від драйвера.
     /// При невдачі САМ ставить lastError через SetError і повертає false.
     virtual bool OpenDevice(std::string& deviceIdOut) = 0;
+    /// У деструкторі пристрій закриває НАЩАДОК: з деструктора бази віртуальний виклик до нього вже не дійде.
     virtual void CloseDevice() = 0;
     /// Тіло ТестУстройства: перевірка ПАРАМЕТРІВ + досяжності обладнання.
     /// При невдачі сам ставить lastError; resultOut — текст для адміністратора.
@@ -110,7 +107,6 @@ protected:
     /// нуль замість суми пішов би на термінал.
     static std::optional<double> VariantToNumber(VH value);
 
-    static std::string XmlEscape(const std::string& s);
     static std::string ToUpperAscii(std::string s);
 
 private:

@@ -1,6 +1,7 @@
 #include "../core/pch.h"
 #include "AddinECRPrivatJSON.h"
 #include "../helpers/ServiceTools.h"
+#include "../platform/Journal.h"
 
 // Реєстрація компоненти через статичний член класу + анти-стрип reference.
 REGISTER_COMPONENT(u"ECRPrivatJSON", AddinECRPrivatJSON)
@@ -18,7 +19,6 @@ AddinECRPrivatJSON::AddinECRPrivatJSON() {
 AddinECRPrivatJSON::~AddinECRPrivatJSON() {
     REPORT_INFO("Завершення роботи компоненти ECRPrivatJSON");
     driver_.Disconnect();
-    ServiceTools::DisableComponentLogging(this);
 }
 
 void AddinECRPrivatJSON::RegisterMethods() {
@@ -156,6 +156,7 @@ void AddinECRPrivatJSON::RegisterMethods() {
         Ret([this](VH enable) -> bool {
             bool on = static_cast<bool>(enable);
             driver_.SetTrace(on);
+            Journal::SetLevel(on ? Journal::Level::Trace : Journal::Level::Off);   // Off - рівень останнього ввімкнення
             REPORT_INFO(std::string("Трасування ") + (on ? "увімкнено" : "вимкнено") + " (діє з наступного Connect)");
             return on;
         }),

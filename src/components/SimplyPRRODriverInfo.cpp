@@ -24,22 +24,6 @@ std::string OmittedAscii() {
     return s;
 }
 
-std::string XmlEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        switch (c) {
-        case '&':  out += "&amp;";  break;
-        case '<':  out += "&lt;";   break;
-        case '>':  out += "&gt;";   break;
-        case '"':  out += "&quot;"; break;
-        case '\'': out += "&apos;"; break;
-        default:   out += c;
-        }
-    }
-    return out;
-}
-
 } // namespace
 
 // Толерантне читання параметра в рядок: 1С передає значення ОГОЛОШЕНИМ типом (число, булеве),
@@ -63,10 +47,6 @@ SimplyPRRODriverInfo::SimplyPRRODriverInfo() {
     RegisterMethods();
 }
 
-SimplyPRRODriverInfo::~SimplyPRRODriverInfo() {
-    ServiceTools::DisableComponentLogging(this);
-}
-
 std::string SimplyPRRODriverInfo::DriverVersion() const {
     auto it = params_.find("DriverVersion");
     return (it == params_.end() || it->second.empty()) ? AddInNative::version() : it->second;
@@ -77,17 +57,16 @@ std::string SimplyPRRODriverInfo::DescriptionXml() const {
     // IntegrationComponentVersion порожній — інакше картка покаже версію двічі (#37).
     return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
            "<DriverDescription "
-           "Name=\"" + XmlEscape(kDriverName) + "\" "
-           "Description=\"" + XmlEscape(kDriverDescription) + "\" "
-           "EquipmentType=\"" + XmlEscape(kEquipmentType) + "\" "
+           "Name=\"" + ServiceTools::XmlEscape(kDriverName) + "\" "
+           "Description=\"" + ServiceTools::XmlEscape(kDriverDescription) + "\" "
+           "EquipmentType=\"" + ServiceTools::XmlEscape(kEquipmentType) + "\" "
            "IntegrationComponent=\"false\" "
            "MainDriverInstalled=\"true\" "
-           "DriverVersion=\"" + XmlEscape(DriverVersion()) + "\" "
+           "DriverVersion=\"" + ServiceTools::XmlEscape(DriverVersion()) + "\" "
            "IntegrationComponentVersion=\"\" "
            "IsEmulator=\"false\" "
            "LocalizationSupported=\"false\" "
-           "LogIsEnabled=\"false\" "
-           "LogPath=\"\"/>";
+           + ServiceTools::LogAttributesXml() + "/>";
 }
 
 void SimplyPRRODriverInfo::RegisterMethods() {

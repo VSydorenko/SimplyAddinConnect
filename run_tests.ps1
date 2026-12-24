@@ -13,7 +13,8 @@
             ComRoundtrip: потрібна пара com0com) — це НЕ FAIL.
         L0.9 — ssi_emulator_selftest.exe: емулятор термінала SSI проти еталона живого прогону.
         L0.10 — acquiring_operation_selftest.exe: життєвий цикл фінансової операції.
-        L0.11 — живі прогони терміналів (python, ОБОВ'ЯЗКОВИЙ: без нього FAIL, бо це єдина звірка консольних
+        L0.11 — journal_selftest.exe: файл журналу компоненти (місце, частини, чужі файли).
+        L0.12 — живі прогони терміналів (python, ОБОВ'ЯЗКОВИЙ: без нього FAIL, бо це єдина звірка консольних
             емуляторів із терміналом): самоперевірка порівняння й польові комплекти проти емуляторів, запис
             яких compare-live-run.py звіряє з еталоном. Три прогони йдуть одночасно.
       L2/L3 — native_host.exe: e2e поверх ГОЛОВНОЇ DLL через IComponentBase (кейси 1..4, 6
@@ -72,6 +73,7 @@ $EcrSelftestExe  = Join-Path $BinRelease ("ecr_privatjson_selftest" + $ArchSuffi
 $SsiSelftestExe  = Join-Path $BinRelease ("ecr_ssijson_selftest" + $ArchSuffix + ".exe")
 $SsiEmuSelftestExe = Join-Path $BinRelease ("ssi_emulator_selftest" + $ArchSuffix + ".exe")
 $OperationSelftestExe = Join-Path $BinRelease ("acquiring_operation_selftest" + $ArchSuffix + ".exe")
+$JournalSelftestExe = Join-Path $BinRelease ("journal_selftest" + $ArchSuffix + ".exe")
 $EcrNativeHostExe= Join-Path $BinRelease ("ecr_native_host" + $ArchSuffix + ".exe")
 $LabelSelftestExe = Join-Path $BinRelease ("label_printer_selftest" + $ArchSuffix + ".exe")
 $LabelNativeHostExe = Join-Path $BinRelease ("label_native_host" + $ArchSuffix + ".exe")
@@ -492,11 +494,41 @@ else {
 }
 
 # =====================================================================
-# ЕТАП 0.11 (L0.11): живі прогони терміналів — порівняння запису й емулятори проти еталонів.
+# ЕТАП 0.11 (L0.11): journal_selftest — файл журналу компоненти. Не залежить від UAPKI.
+# [SKIP] — немає прав на мережевий диск, символьне посилання чи заборону ACL; критерій — exit-код 0.
+# =====================================================================
+Section 'ЕТАП 0.11 (L0.11): journal_selftest журналу компоненти'
+
+if (-not (Test-Path $JournalSelftestExe)) {
+    Add-Result 'L0.11' 'journal_selftest' 'FAIL' `
+        "немає journal_selftest.exe: $JournalSelftestExe — зберіть з -WithTests (journal_selftest збирається завжди при BUILD_TESTS=ON, без UAPKI)"
+}
+else {
+    $outF = Join-Path ([System.IO.Path]::GetTempPath()) ("journal_selftest_" + [guid]::NewGuid().ToString('N').Substring(0,6) + '.out')
+    $p = Start-Process -FilePath $JournalSelftestExe `
+            -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outF -RedirectStandardError "$outF.err"
+    $txt = ''
+    if (Test-Path $outF) { $txt = Get-Content -Raw $outF }
+    $nSkipLines = ([regex]::Matches($txt, '\[SKIP\]')).Count
+    if ($p.ExitCode -eq 0) {
+        $lastLine = ($txt -split "`n" | Where-Object { $_ -match '===' } | Select-Object -Last 1)
+        $detail = "$lastLine".Trim()
+        if ($nSkipLines -gt 0) { $detail += "  (задокументованих SKIP: $nSkipLines)" }
+        Add-Result 'L0.11' 'journal_selftest' 'PASS' $detail
+    }
+    else {
+        $fails = ($txt -split "`n" | Where-Object { $_ -match '\[FAIL\]' }) -join ' | '
+        Add-Result 'L0.11' 'journal_selftest' 'FAIL' "exit=$($p.ExitCode) $fails"
+    }
+    Remove-Item $outF, "$outF.err" -ErrorAction SilentlyContinue
+}
+
+# =====================================================================
+# ЕТАП 0.12 (L0.12): живі прогони терміналів — порівняння запису й емулятори проти еталонів.
 # Польовий комплект проходить сценарій проти консольного емулятора, запис звіряється з прогоном
 # справжнього термінала: tools/check-kits.py. Не залежить від UAPKI. Критерій — exit-код 0.
 # =====================================================================
-Section 'ЕТАП 0.11 (L0.11): емулятори терміналів проти еталонів живих прогонів'
+Section 'ЕТАП 0.12 (L0.12): емулятори терміналів проти еталонів живих прогонів'
 
 $LiveRuns = @(
     @{ Name = 'live-run-selftest'; Exe = $null; Args = @('scripts/live-run-selftest.py') },
@@ -507,13 +539,13 @@ if (-not $livePython) { $livePython = (Get-Command py -ErrorAction SilentlyConti
 $liveStarted = @()
 foreach ($run in $LiveRuns) {
     if (-not $livePython) {
-        Add-Result 'L0.11' $run.Name 'FAIL' 'немає python у PATH: без нього нічим звірити емулятори терміналів з еталонами живих прогонів. Встановіть Python 3'
+        Add-Result 'L0.12' $run.Name 'FAIL' 'немає python у PATH: без нього нічим звірити емулятори терміналів з еталонами живих прогонів. Встановіть Python 3'
         continue
     }
     $liveArgs = $run.Args
     if ($run.Exe) {
         $exe = Join-Path $BinRelease $run.Exe
-        if (-not (Test-Path $exe)) { Add-Result 'L0.11' $run.Name 'FAIL' "немає $exe — зберіть з -WithTests"; continue }
+        if (-not (Test-Path $exe)) { Add-Result 'L0.12' $run.Name 'FAIL' "немає $exe — зберіть з -WithTests"; continue }
         $liveArgs = $liveArgs + "`"$exe`""
     }
     $outF = Join-Path ([System.IO.Path]::GetTempPath()) ('live_run_' + [guid]::NewGuid().ToString('N').Substring(0,6) + '.out')
@@ -526,12 +558,12 @@ foreach ($run in $liveStarted) {
     $run.Process.WaitForExit()
     $txt = "$(Get-Content -Raw -Encoding UTF8 $run.Out)"
     if ($run.Process.ExitCode -eq 0) {
-        Add-Result 'L0.11' $run.Name 'PASS' "усі перевірки пройшли (PASS: $(([regex]::Matches($txt, '(?m)^PASS ')).Count))"
+        Add-Result 'L0.12' $run.Name 'PASS' "усі перевірки пройшли (PASS: $(([regex]::Matches($txt, '(?m)^PASS ')).Count))"
         $txt -split "`n" | Where-Object { $_ -match '^(Немає еталона|Свідома відмінність)' } | ForEach-Object { Write-Host "      $_" -ForegroundColor DarkGray }
     }
     else {
         $fails = [regex]::Matches($txt, '(?ms)^FAIL .*?(?=^PASS |^FAIL |^ЗБОЇВ|\z)') | ForEach-Object { $_.Value.Trim() }
-        Add-Result 'L0.11' $run.Name 'FAIL' "exit=$($run.Process.ExitCode) $($fails -join ' | ') $(Get-Content -Raw -Encoding UTF8 "$($run.Out).err")"
+        Add-Result 'L0.12' $run.Name 'FAIL' "exit=$($run.Process.ExitCode) $($fails -join ' | ') $(Get-Content -Raw -Encoding UTF8 "$($run.Out).err")"
     }
     Remove-Item $run.Out, "$($run.Out).err" -ErrorAction SilentlyContinue
 }

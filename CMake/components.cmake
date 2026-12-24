@@ -35,6 +35,8 @@ set(HEADER_FILES
     src/components/AddinLabelPrinter.h
     src/platform/MoneyFormat.h
     src/platform/JsonDepth.h
+    src/platform/JournalFile.h
+    src/platform/Journal.h
     src/components/BpoFacadeBase.h
     src/drivers/IAcquiringDriver.h
     src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.h
@@ -56,10 +58,11 @@ set(SOURCE_FILES
     src/core/AddInNative.cpp
     src/TestComponent.cpp
     src/TestComponent_COM.cpp
-    src/helpers/ServiceTools.cpp
     src/helpers/ServiceTools_Conversion.cpp
     src/helpers/ServiceTools_Errors.cpp
     src/helpers/ServiceTools_Log.cpp
+    src/platform/JournalFile.cpp
+    src/platform/Journal.cpp
     src/transport/Transport_COM.cpp
     src/transport/Transport_TCP.cpp
     src/transport/Transport_SpoolerRaw.cpp
@@ -121,10 +124,14 @@ add_library(helpers_component OBJECT
 #     src/helpers/BPOS1Parser.h
 #     src/helpers/BPOS1Parser.cpp
     src/helpers/ServiceTools.h
-    src/helpers/ServiceTools.cpp
     src/helpers/ServiceTools_Conversion.cpp
     src/helpers/ServiceTools_Errors.cpp
     src/helpers/ServiceTools_Log.cpp
+    # Журнал - тут, а не в platform_component: цю ціль уже мають DLL і всі тести, що логують.
+    src/platform/JournalFile.h
+    src/platform/JournalFile.cpp
+    src/platform/Journal.h
+    src/platform/Journal.cpp
 )
 
 # add_library(ecrcommx_component OBJECT
@@ -175,11 +182,10 @@ target_include_directories(wire_component PRIVATE
     include
     ${CMAKE_SOURCE_DIR}
     src
-    ${SPDLOG_INCLUDE_DIR}
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(wire_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(wire_component base_component spdlog)
+add_dependencies(wire_component base_component)
 
 ## @var platform_component
 ## @brief Платформа-каркас драйверів обладнання (ResultEnvelope — єдиний JSON-конверт результату операції).
@@ -201,11 +207,10 @@ target_include_directories(platform_component PRIVATE
     include
     ${CMAKE_SOURCE_DIR}
     src
-    ${SPDLOG_INCLUDE_DIR}
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(platform_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(platform_component base_component spdlog nlohmann_json)
+add_dependencies(platform_component base_component nlohmann_json)
 
 ## @var driver_ecr_privatjson_component
 ## @brief Пілотний драйвер ECRPrivatJSON: кодек JSON, класифікатор кадрів, життєвий цикл.
@@ -229,11 +234,10 @@ target_include_directories(driver_ecr_privatjson_component PRIVATE
     include
     ${CMAKE_SOURCE_DIR}
     src
-    ${SPDLOG_INCLUDE_DIR}
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(driver_ecr_privatjson_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(driver_ecr_privatjson_component base_component spdlog nlohmann_json wire_component transport_component helpers_component)
+add_dependencies(driver_ecr_privatjson_component base_component nlohmann_json wire_component transport_component helpers_component)
 
 ## @var acquiring_operation_component
 ## @brief Життєвий цикл фінансової операції (AcquiringOperation), спільний для драйверів еквайрингу.
@@ -257,11 +261,10 @@ target_include_directories(acquiring_operation_component PRIVATE
     include
     ${CMAKE_SOURCE_DIR}
     src
-    ${SPDLOG_INCLUDE_DIR}
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(acquiring_operation_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(acquiring_operation_component base_component spdlog nlohmann_json platform_component helpers_component)
+add_dependencies(acquiring_operation_component base_component nlohmann_json platform_component helpers_component)
 
 ## @var driver_ecr_ssijson_component
 ## @brief Драйвер SSI ECR JSON: кадрувальник, кодек, класифікатор, суми, чек, вердикт, зв'язок, хід операції.
@@ -292,11 +295,10 @@ target_include_directories(driver_ecr_ssijson_component PRIVATE
     include
     ${CMAKE_SOURCE_DIR}
     src
-    ${SPDLOG_INCLUDE_DIR}
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(driver_ecr_ssijson_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(driver_ecr_ssijson_component base_component spdlog nlohmann_json wire_component transport_component helpers_component)
+add_dependencies(driver_ecr_ssijson_component base_component nlohmann_json wire_component transport_component helpers_component)
 
 ## @var driver_label_printer_component
 ## @brief Драйвер принтера етикеток (ZPL): модель/одиниці, генератор ZPL (LabelZplGenerator),
@@ -323,10 +325,10 @@ add_library(driver_label_printer_component OBJECT
 set_target_properties(driver_label_printer_component PROPERTIES
     POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
 target_include_directories(driver_label_printer_component PRIVATE
-    include ${CMAKE_SOURCE_DIR} src ${SPDLOG_INCLUDE_DIR} ${NLOHMANN_JSON_INCLUDE_DIR}
+    include ${CMAKE_SOURCE_DIR} src ${NLOHMANN_JSON_INCLUDE_DIR}
     ${CMAKE_SOURCE_DIR}/extern/pugixml/src)
 target_compile_definitions(driver_label_printer_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(driver_label_printer_component base_component spdlog nlohmann_json)
+add_dependencies(driver_label_printer_component base_component nlohmann_json)
 
 ## @var ecr_facade_component
 ## @brief 1С-фасад AddinECRPrivatJSON: реєстрація методів компоненти, делегування драйверу.
@@ -343,11 +345,10 @@ set_target_properties(ecr_facade_component PROPERTIES
 target_include_directories(ecr_facade_component PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
-    ${SPDLOG_INCLUDE_DIR}
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(ecr_facade_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(ecr_facade_component base_component spdlog nlohmann_json helpers_component driver_ecr_privatjson_component platform_component)
+add_dependencies(ecr_facade_component base_component nlohmann_json helpers_component driver_ecr_privatjson_component platform_component)
 
 ## @var label_facade_component
 ## @brief 1С-фасад AddinLabelPrinter: БПО-методи (системні+функціональні), XML I/O, GetLastError.
@@ -364,12 +365,11 @@ set_target_properties(label_facade_component PROPERTIES
 target_include_directories(label_facade_component PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
-    ${SPDLOG_INCLUDE_DIR}
     ${NLOHMANN_JSON_INCLUDE_DIR}
     ${CMAKE_SOURCE_DIR}/extern/pugixml/src
 )
 target_compile_definitions(label_facade_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(label_facade_component base_component spdlog nlohmann_json helpers_component driver_label_printer_component platform_component bpo_facade_component)
+add_dependencies(label_facade_component base_component nlohmann_json helpers_component driver_label_printer_component platform_component bpo_facade_component)
 
 ## @var bpo_facade_component
 ## @brief Спільна КОНТРАКТНА половина БПО-фасадів (BpoFacadeBase) — системні методи,
@@ -389,11 +389,10 @@ set_target_properties(bpo_facade_component PROPERTIES
 target_include_directories(bpo_facade_component PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
-    ${SPDLOG_INCLUDE_DIR}
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(bpo_facade_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(bpo_facade_component base_component spdlog nlohmann_json helpers_component
+add_dependencies(bpo_facade_component base_component nlohmann_json helpers_component
     platform_component)
 
 ## @var acquiring_facade_component
@@ -416,9 +415,9 @@ set_target_properties(acquiring_facade_component PROPERTIES
     POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_include_directories(acquiring_facade_component PRIVATE
     ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src
-    ${SPDLOG_INCLUDE_DIR} ${NLOHMANN_JSON_INCLUDE_DIR})
+    ${NLOHMANN_JSON_INCLUDE_DIR})
 target_compile_definitions(acquiring_facade_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(acquiring_facade_component base_component spdlog nlohmann_json
+add_dependencies(acquiring_facade_component base_component nlohmann_json
     helpers_component platform_component bpo_facade_component)
 
 ## @var ecr_bpo_facade_component
@@ -443,11 +442,10 @@ set_target_properties(ecr_bpo_facade_component PROPERTIES
 target_include_directories(ecr_bpo_facade_component PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
-    ${SPDLOG_INCLUDE_DIR}
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(ecr_bpo_facade_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(ecr_bpo_facade_component base_component spdlog nlohmann_json helpers_component
+add_dependencies(ecr_bpo_facade_component base_component nlohmann_json helpers_component
     driver_ecr_privatjson_component platform_component bpo_facade_component acquiring_facade_component)
 
 ## @var ecr_ssi_bpo_facade_component
@@ -471,11 +469,10 @@ set_target_properties(ecr_ssi_bpo_facade_component PROPERTIES
 target_include_directories(ecr_ssi_bpo_facade_component PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
-    ${SPDLOG_INCLUDE_DIR}
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(ecr_ssi_bpo_facade_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(ecr_ssi_bpo_facade_component base_component spdlog nlohmann_json helpers_component
+add_dependencies(ecr_ssi_bpo_facade_component base_component nlohmann_json helpers_component
     driver_ecr_ssijson_component acquiring_operation_component platform_component bpo_facade_component
     acquiring_facade_component)
 
@@ -490,9 +487,9 @@ set_target_properties(prro_driver_info_component PROPERTIES
     POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_include_directories(prro_driver_info_component PRIVATE
     ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src
-    ${SPDLOG_INCLUDE_DIR} ${NLOHMANN_JSON_INCLUDE_DIR})
+    ${NLOHMANN_JSON_INCLUDE_DIR})
 target_compile_definitions(prro_driver_info_component PRIVATE _WINDOWS UNICODE _UNICODE)
-add_dependencies(prro_driver_info_component base_component spdlog nlohmann_json helpers_component)
+add_dependencies(prro_driver_info_component base_component nlohmann_json helpers_component)
 
 ## @var uapki_helper_component
 ## @brief Вспомогательный компонент для работы с библиотекой UAPKI
@@ -510,7 +507,6 @@ if(BUILD_WITH_UAPKI)
         extern/uapki/library/uapkic/include
         extern/uapki/library/uapkif/include
         ${NLOHMANN_JSON_INCLUDE_DIR}
-        ${SPDLOG_INCLUDE_DIR}
     )
     target_compile_definitions(uapki_connect_helper_component PRIVATE WITH_UAPKI)
     set_target_properties(uapki_connect_helper_component PROPERTIES
@@ -532,7 +528,6 @@ if(BUILD_WITH_UAPKI)
         extern/uapki/library/uapkic/include
         extern/uapki/library/uapkif/include
         ${NLOHMANN_JSON_INCLUDE_DIR}
-        ${SPDLOG_INCLUDE_DIR}
     )
     target_compile_definitions(uapki_connect_component PRIVATE WITH_UAPKI)
     set_target_properties(uapki_connect_component PROPERTIES
@@ -542,23 +537,23 @@ if(BUILD_WITH_UAPKI)
     )
     
     # Устанавливаем зависимости для UAPKIConnect компонентов
-    add_dependencies(uapki_connect_helper_component base_component spdlog)
+    add_dependencies(uapki_connect_helper_component base_component)
     add_dependencies(uapki_connect_helper_component helpers_component)
     add_dependencies(uapki_connect_helper_component nlohmann_json)
-    add_dependencies(uapki_connect_component base_component spdlog)
+    add_dependencies(uapki_connect_component base_component)
     add_dependencies(uapki_connect_component helpers_component)
     add_dependencies(uapki_connect_component uapki_connect_helper_component)
-    target_link_libraries(uapki_connect_helper_component PRIVATE interfaces_component spdlog::spdlog nlohmann_json)
-    target_link_libraries(uapki_connect_component PRIVATE interfaces_component spdlog::spdlog)
+    target_link_libraries(uapki_connect_helper_component PRIVATE interfaces_component nlohmann_json)
+    target_link_libraries(uapki_connect_component PRIVATE interfaces_component)
 endif()
 
 # Встановлюємо явну залежність
-add_dependencies(test_component base_component spdlog)
-add_dependencies(helpers_component base_component spdlog)
-add_dependencies(transport_component base_component spdlog)
-# add_dependencies(ecrcommx_component base_component spdlog)
+add_dependencies(test_component base_component)
+add_dependencies(helpers_component base_component)
+add_dependencies(transport_component base_component)
+# add_dependencies(ecrcommx_component base_component)
 # add_dependencies(ecrcommx_component helpers_component)
-# add_dependencies(posapi_component base_component spdlog)
+# add_dependencies(posapi_component base_component)
 # add_dependencies(posapi_component helpers_component)
 
 # Настраиваем свойства для транспортного компонента
@@ -573,11 +568,10 @@ set_target_properties(transport_component PROPERTIES
 target_include_directories(transport_component PRIVATE
     include
     src
-    ${SPDLOG_INCLUDE_DIR}
 )
 
 # Подключаем зависимости к транспортному компоненту
-target_link_libraries(transport_component PRIVATE interfaces_component spdlog::spdlog)
+target_link_libraries(transport_component PRIVATE interfaces_component)
 
 ## @brief Збірка DLL в правильному порядку
 add_library(${TARGET} SHARED
@@ -608,10 +602,9 @@ add_library(${TARGET} SHARED
 )
 
 # Додаємо шляхи включення та визначення компілятора для фінальної DLL
-target_include_directories(${TARGET} PRIVATE include ${NLOHMANN_JSON_INCLUDE_DIR} ${SPDLOG_INCLUDE_DIR})
+target_include_directories(${TARGET} PRIVATE include ${NLOHMANN_JSON_INCLUDE_DIR})
 target_compile_definitions(${TARGET} PRIVATE UNICODE _UNICODE)
 target_link_libraries(${TARGET} PRIVATE nlohmann_json)
-target_link_libraries(${TARGET} PRIVATE spdlog::spdlog)
 # Драйвер принтера етикеток: TransportSpoolerRaw (winspool), растр LabelRaster (gdiplus),
 # CreateStreamOnHGlobal у декоді картинок (ole32). Лінк — на ФІНАЛЬНУ DLL, бо збірка через
 # $<TARGET_OBJECTS> не пропагує лінк-залежності OBJECT-бібліотек.
