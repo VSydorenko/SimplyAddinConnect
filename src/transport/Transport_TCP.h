@@ -35,6 +35,7 @@ public:
     // Реализация методов интерфейса ITransport
     bool Open() override;
     bool Close() override;
+    void CancelOpen() override { m_openCancelled = true; }
     bool IsOpen() const override;
     int Send(const std::vector<uint8_t>& data) override;
     void SetDataReceivedCallback(DataReceivedCallback callback) override;
@@ -99,6 +100,7 @@ private:
     int m_connectTimeoutMs;
     std::atomic<SOCKET> m_socket;
     std::atomic<bool> m_abortiveClose{false};
+    std::atomic<bool> m_openCancelled{false};
 
     // Флаги состояния
     std::atomic<bool> m_isOpen;
@@ -126,6 +128,8 @@ private:
     // Дедлайны (мс): неблокирующий connect и DNS-резолв.
     static constexpr int CONNECT_TIMEOUT_MS = 10000;
     static constexpr int DNS_TIMEOUT_MS = 5000;
+    // Крок очікування в Open: не довше за нього чекає той, хто кличе CancelOpen.
+    static constexpr int CANCEL_STEP_MS = 50;
     // Keepalive: перша проба через 10 с простою, далі кожну секунду. Кількість проб у
     // Windows фіксована (10), тож мертва лінія виявляється за ~20 с.
     static constexpr ULONG KEEPALIVE_IDLE_MS = 10000;

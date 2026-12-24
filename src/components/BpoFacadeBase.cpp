@@ -293,9 +293,13 @@ void BpoFacadeBase::RegisterSystemMethods() {
             try {
                 const std::string n = VariantToString(name);
                 const std::string v = VariantToString(value);
-                if (n == "EquipmentType" && !AcceptEquipmentType(v)) {
-                    SetError(CodeToInt("BAD_INPUT"), "Непідтримуваний тип обладнання: " + v);
-                    return false;
+                if (n == "EquipmentType") {
+                    if (!AcceptEquipmentType(v)) {
+                        SetError(CodeToInt("BAD_INPUT"), "Непідтримуваний тип обладнання: " + v);
+                        return false;
+                    }
+                    // Початок нової передачі: чого 1С не передасть, те типове, а не від попереднього пристрою (#138).
+                    params_.clear();
                 }
                 params_[n] = v;
                 ClearError();

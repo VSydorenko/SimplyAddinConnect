@@ -53,6 +53,8 @@ public:
     bool Connect(const std::string& connString);
     void Disconnect();
     bool IsConnected() const;
+    /// Сесія є: сокет відкритий або супервізор його перевідкриє. Кликати з потоку, що кличе Connect і Disconnect.
+    bool HasSession() const;
 
     /// «Термінал підтвердив готовність» - саме це бачить 1С у Подключен (ecrprivatjson.md §5.2).
     /// Внутрішній IsConnected() лишається «сокет відкритий».

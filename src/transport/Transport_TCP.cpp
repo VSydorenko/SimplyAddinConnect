@@ -3,6 +3,7 @@
 #include "Transport_TCP.h"
 #include "../helpers/ServiceTools.h"
 #include <mstcpip.h>   // tcp_keepalive / SIO_KEEPALIVE_VALS
+#include <algorithm>
 #include <cstring>
 
 TransportTCP::TransportTCP(const std::string& host, int port, int connectTimeoutMs)
@@ -119,7 +120,9 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
     }
     else if (rc == WSA_IO_PENDING)
     {
-        DWORD wr = WaitForSingleObject(overlapped.hEvent, DNS_TIMEOUT_MS);
+        DWORD wr = WAIT_TIMEOUT;
+        for (int left = DNS_TIMEOUT_MS; left > 0 && wr == WAIT_TIMEOUT && !m_openCancelled; left -= CANCEL_STEP_MS)
+            wr = WaitForSingleObject(overlapped.hEvent, CANCEL_STEP_MS);
         if (wr == WAIT_OBJECT_0)
         {
             int err = GetAddrInfoExOverlappedResult(&overlapped);
@@ -132,7 +135,7 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
             WaitForSingleObject(overlapped.hEvent, INFINITE);   // дождаться завершения отмены
             GetAddrInfoExOverlappedResult(&overlapped);
             NEUTRAL_REPORT_ERROR("TransportTCP",
-                                 "DNS-резолв превысил дедлайн для: " + m_host);
+                                 "DNS-резолв превысил дедлайн или прерван для: " + m_host);
         }
     }
 
@@ -175,6 +178,7 @@ bool TransportTCP::ConnectAsClient()
     SOCKET sock = INVALID_SOCKET;
     for (const ResolvedAddr& ra : addrs)
     {
+        if (m_openCancelled) break;
         sock = socket(ra.family, SOCK_STREAM, IPPROTO_TCP);
         if (sock == INVALID_SOCKET)
         {
@@ -196,14 +200,19 @@ bool TransportTCP::ConnectAsClient()
         else if (WSAGetLastError() == WSAEWOULDBLOCK)
         {
             // Ждём готовности к записи в пределах дедлайна.
+            // Короткими шагами: иначе CancelOpen ждал бы весь дедлайн выключенного терминала (#138).
             fd_set writeFds, exceptFds;
-            FD_ZERO(&writeFds); FD_SET(sock, &writeFds);
-            FD_ZERO(&exceptFds); FD_SET(sock, &exceptFds);
-            timeval tv;
-            tv.tv_sec = m_connectTimeoutMs / 1000;
-            tv.tv_usec = (m_connectTimeoutMs % 1000) * 1000;
-
-            int sel = select(0, nullptr, &writeFds, &exceptFds, &tv);
+            int sel = 0;
+            const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>((std::max)(m_connectTimeoutMs, 0));
+            do
+            {
+                FD_ZERO(&writeFds); FD_SET(sock, &writeFds);
+                FD_ZERO(&exceptFds); FD_SET(sock, &exceptFds);
+                const ULONGLONG now = GetTickCount64();
+                const long left = now < deadline ? static_cast<long>(deadline - now) : 0;
+                timeval tv{ 0, (std::min)(left, static_cast<long>(CANCEL_STEP_MS)) * 1000 };
+                sel = select(0, nullptr, &writeFds, &exceptFds, &tv);
+            } while (sel == 0 && !m_openCancelled && GetTickCount64() < deadline);
             if (sel > 0 && FD_ISSET(sock, &writeFds))
             {
                 int soErr = 0;

@@ -1,6 +1,6 @@
 #pragma once
 // Сценарії БПО-фасадів через головну DLL: ECRSSIBPO3004/4000 проти емулятора SSI (спека SSI §5.4.9) і
-// Отключить ПриватБанку після обриву (§5.4.1). Частина ecr_native_host.cpp: бере його HostConnect,
+// Отключить ПриватБанку після обриву (#138). Частина ecr_native_host.cpp: бере його HostConnect,
 // HostMemoryManager, конвертації й CHECK, тож підключається після них.
 #include <chrono>
 #include <functional>
@@ -403,20 +403,22 @@ static void TestSsiTerminalGone(GetClassObjectPtr create, DestroyObjectPtr destr
     CHECK(all, "L3-ssi-gone: знімок SSI має всі ключі знімка ПриватБанку");
 }
 
-/// ПриватБанк: після обриву Отключить не зупиняє фонового з'ясування. Повертає ключі його знімка.
+/// ПриватБанк: Отключить у паузі перепідключення звільняє термінал для іншої каси (#138). Повертає ключі його знімка.
 static std::set<std::string> TestPrivatDisconnectAfterDrop(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    std::atomic<bool> busy{ true };   // доки термінал зайнятий, долі не з'ясувати й після перепідключення
     TerminalEmulator emu;
     const auto fixed = [&](const char* method, const char* reply) {
         emu.OnRequest(method, [reply](const json&) { return std::string(reply); });
     };
     fixed("PingDevice", R"({"method":"PingDevice","params":{"responseCode":"0000"},"error":false})");
     fixed("GetReceiptInfo", R"({"method":"GetReceiptInfo","params":{"responseCode":"0000","invoiceNumber":"88","rrn":"555999000","amount":"3.00"},"error":false})");
-    emu.OnRequest("ServiceMessage", [](const json& q) -> std::string {
+    emu.OnRequest("ServiceMessage", [&busy](const json& q) -> std::string {
         const std::string type = q.contains("params") ? q["params"].value("msgType", std::string{}) : std::string{};
         if (type == "identify")
             return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
         if (type == "getLastStatMsgCode")
-            return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":"0"},"error":false})";
+            return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":")"
+                 + std::string(busy ? "10" : "0") + R"("},"error":false})";
         return "";
     });
     emu.OnRequest("Purchase", [&emu](const json&) -> std::string { emu.DropConnection(); return ""; });
@@ -432,22 +434,36 @@ static std::set<std::string> TestPrivatDisconnectAfterDrop(GetClassObjectPtr cre
     d.SetNumber("Port", port);
     CHECK(d.Connect(), "L3-drop: Подключить");
 
-    // Термінал зникає разом з обривом: доки він вимкнений, з'ясувати долю нічим. Старт асинхронний: драйвер
-    // забирає ідентифікатор у робочому потоці, тож фасад після старту його не гасить.
+    // Термінал на місці, розірвано лише зв'язок: супервізор повернувся б за секунду. Отключить іде саме в цю паузу.
     d.SetRequestId("async-1");
     CHECK(d.StartPurchase(3.00), "L3-drop: НачатьОплату");
     CHECK(WaitFor(10000, [&] { return d.Outcome().value("state", std::string{}) == "pending"; }),
           "L3-drop: обрив під час оплати -> «очікує»");
-    emu.Stop();
-    CHECK(d.Outcome().value("intent", json::object()).value("requestId", std::string{}) == "async-1",
+    // Паузу могли проспати на завантаженій машині: тоді обрив повторюємо, доля лишається «очікує».
+    json before = d.Outcome();
+    for (int i = 0; i < 5 && before.value("channelConnected", true); ++i) {
+        emu.DropConnection();
+        WaitFor(500, [&] { before = d.Outcome(); return !before.value("channelConnected", true); });
+    }
+    CHECK(before.value("state", std::string{}) == "pending" && !before.value("channelConnected", true),
+          "L3-drop: пауза перепідключення - каналу немає, доля «очікує»");
+    CHECK(before.value("intent", json::object()).value("requestId", std::string{}) == "async-1",
           "L3-drop: ідентифікатор асинхронної оплати дійшов до драйвера");
-    const bool down = WaitFor(10000, [&] { return !d.Outcome().value("channelConnected", true); });
-    const json before = d.Outcome();
-    CHECK(down && before.value("state", std::string{}) == "pending", "L3-drop: каналу немає, доля «очікує»");
     CHECK(d.Disconnect(), "L3-drop: Отключить");
-    CHECK(emu.Start(port), "L3-drop: термінал повернувся на той самий порт");
-    CHECK(WaitFor(60000, [&] { return d.Outcome().value("state", std::string{}) == "resolved"; }),
-          "L3-drop: Отключить після обриву не зупинив фонового з'ясування ПриватБанку");
+    const int connections = emu.Connections();
+    Sleep(2500);   // перша спроба супервізора - за 1 с
+    CHECK(emu.Connections() == connections, "L3-drop: після Отключить компонента з терміналом не з'єднується");
+
+    BpoDevice other(create, destroy, L"ECRPrivatBPO3004", 3004);
+    other.Set("EquipmentType", "ЭквайринговыйТерминал");
+    other.Set("TransportKind", "tcp");
+    other.Set("Host", "127.0.0.1");
+    other.SetNumber("Port", port);
+    CHECK(other.Connect(), "L3-drop: інша каса з'єднується з терміналом");
+    CHECK(other.Disconnect() && other.Disconnect(), "L3-drop: повторний Отключить безпечний");
+    busy = false;
+    CHECK(d.Connect() && WaitFor(10000, [&] { return d.Outcome().value("state", std::string{}) == "resolved"; }),
+          "L3-drop: Отключить не загубив операції: після Подключить її долю з'ясовано");
     std::set<std::string> keys;
     for (const auto& item : before.items()) keys.insert(item.key());
     return keys;

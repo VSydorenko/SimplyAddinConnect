@@ -20,6 +20,7 @@ struct PrivatTerminal {
     std::string       withdrawal = kWithdrawn;
     std::string       cancelledInvoice;         ///< номер чека останнього Withdrawal
     std::string       refundedRrn;              ///< RRN останнього Refund
+    std::string       merchant;                 ///< merchantId останньої Purchase
     std::string       receipt;
     TerminalEmulator  emu;                      ///< останнім: його потоки читають поля вище
 
@@ -36,10 +37,11 @@ struct PrivatTerminal {
                      + std::to_string(status.load()) + R"("},"error":false})";
             return "";
         });
-        emu.OnRequest("Purchase", [this](const json&) -> std::string {
+        emu.OnRequest("Purchase", [this](const json& q) -> std::string {
             ++purchases;
             if (dropPurchase.exchange(false)) { emu.DropConnection(); return ""; }
             std::lock_guard<std::mutex> lk(m);
+            merchant = q.contains("params") ? q["params"].value("merchantId", std::string{}) : std::string{};
             return purchase;
         });
         // Як N950 (tests/data/ecr_privat/live-n950-20260829/run.jsonl): повернення має RRN оплати із запиту й txnType 5.
@@ -1214,6 +1216,34 @@ static void TestSsiSameTerminal(GetClassObjectPtr create, DestroyObjectPtr destr
           "наступна оплата йде на підключений термінал, а не на перевірений");
 }
 
+/// EquipmentType починає нову передачу параметрів (#138): непереданий параметр дістає типове значення, а не значення
+/// попереднього пристрою. Відхилений тип нічого не змінює.
+static void TestParametersOfNewDevice(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-params: " + what).c_str()); };
+    PrivatTerminal t;
+    t.emu.OnRequest("GetTerminalInfo", [](const json&) {
+        return std::string(R"({"method":"GetTerminalInfo","params":{"responseCode":"0000"},"error":false})");
+    });
+    check(t.emu.Start(), "емулятор стартував");
+    const auto device = PrivatDevice(create, destroy, 3004, t.emu.Port());
+    if (!device->Created()) { check(false, "об'єкт створено"); return; }
+    BpoDevice& d = *device;
+    const auto merchant = [&] { std::lock_guard<std::mutex> lk(t.m); return t.merchant; };
+
+    d.Set("MerchantIndex", "2");
+    check(!d.Call(L"SetParameter", { "EquipmentType", "BarcodeScanner" }), "чужий тип обладнання відхилено");
+    check(d.Connect() && PayAs(d, "first") && merchant() == "2", "параметри пережили відхилений тип: мерчант 2 на дроті");
+    check(d.Disconnect(), "Отключить");
+
+    d.Set("EquipmentType", "ЭквайринговыйТерминал");
+    d.Set("TransportKind", "tcp");
+    d.Set("Host", "127.0.0.1");
+    d.SetNumber("Port", t.emu.Port());
+    check(d.Call(L"EquipmentTest", { "", "" }), "ТестУстройства після нової передачі");
+    check(d.Connect() && PayAs(d, "second") && merchant() == "0",
+          "другий пристрій без індексу мерчанта: на дроті типовий 0, а не 2, фактично " + merchant());
+}
+
 /// Версія контракту (§5.3.5): на БПО-фасадах без підключення й без сліду в ПолучитьОшибку.
 static void TestContractVersion(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     const struct { const wchar_t* cls; int rev; } rows[] = {
@@ -1267,5 +1297,6 @@ static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
         for (const bool late : { false, true }) all.emplace_back([=] { TestSsiSwitchTerminal(create, destroy, reversal, late); });
     all.emplace_back([=] { TestSsiSameTerminal(create, destroy); });
     all.emplace_back([=] { TestContractVersion(create, destroy); });
+    all.emplace_back([=] { TestParametersOfNewDevice(create, destroy); });
     for (auto& thread : all) thread.join();
 }

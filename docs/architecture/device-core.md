@@ -72,6 +72,7 @@ COM/TCP. У кожному протоколі повторюються одні 
 
 ```cpp
 bool Open();  bool Close();  bool IsOpen() const;
+void CancelOpen();                                      // перервати Open з іншого потоку, остаточно; кличе лише Stop сесії
 int  Send(const std::vector<uint8_t>& data);            // <0 — помилка відправки
 void SetDataReceivedCallback(DataReceivedCallback);     // асинхронний прийом (фоновий потік)
 void SetErrorCallback(ErrorCallback);

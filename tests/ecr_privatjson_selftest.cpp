@@ -1551,6 +1551,7 @@ public:
     ResultEnvelope Open(const std::map<std::string, std::string>&) override { return ResultEnvelope::Ok(); }
     void Close() override {}
     bool IsConnected() const override { return true; }
+    bool HasSomethingToClose() const override { return true; }
     std::string Vendor() const override { return "FAKE"; }
     std::string Model() const override { return "FAKE-1"; }
     std::string DriverName() const override { return "Фейковий драйвер"; }

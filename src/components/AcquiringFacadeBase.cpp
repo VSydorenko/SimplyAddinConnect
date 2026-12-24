@@ -576,7 +576,9 @@ bool AcquiringFacadeBase::OpenDevice(std::string& deviceIdOut) {
 }
 
 void AcquiringFacadeBase::CloseDevice() {
-    if (driver_ && driver_->HasSomethingToClose()) driver_->Close();
+    // Без умови: перевідкрити канал може й драйвер, який саме зараз його не має, і термінал лишився б зайнятим
+    // для інших кас (#138). Close без сесії - no-op.
+    if (driver_) driver_->Close();
 }
 
 ResultEnvelope AcquiringFacadeBase::RunOnTarget(
