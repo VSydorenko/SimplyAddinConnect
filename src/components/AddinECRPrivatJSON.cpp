@@ -128,7 +128,7 @@ void AddinECRPrivatJSON::RegisterMethods() {
             // Стан - ДО читання: операція, що завершилась між двома кроками, інакше віддала б старий синхронний
             // результат замість свого.
             const JobState state = driver_.OperationState();
-            ResultEnvelope out;
+            AcquiringReply out;
             if (driver_.TryGetOperationResult(out))
                 return out.ToJson().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
             // Поки операція йде, результату немає: попередній каса прочитала б як відповідь на неї.
@@ -189,7 +189,7 @@ void AddinECRPrivatJSON::RegisterMethods() {
 
     AddProcedure(u"SetRequestId", u"УстановитьИдентификаторЗапроса",
         MethFunction(std::function<void(VH)>([this](VH id) {
-            try { driver_.SetRequestId(static_cast<std::string>(id)); }
+            try { driver_.SetRequestId(static_cast<std::string>(id), false); }
             catch (const std::exception& e) { REPORT_ERROR(std::string("Помилка УстановитьИдентификаторЗапроса: ") + e.what()); }
         })),
         std::vector<ParamSpec>{ ParamSpec{ u"id", u"ИдентификаторЗапроса", /*required*/true, {} } });

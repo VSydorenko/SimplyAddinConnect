@@ -21,22 +21,24 @@ public:
     ResultEnvelope Probe() override;
     ResultEnvelope TerminalIdentity() override;
 
-    ResultEnvelope Purchase(double amount) override;
-    ResultEnvelope Refund(double amount, const OriginalRef& orig) override;
-    ResultEnvelope Void(double amount, const OriginalRef& orig) override;
-    ResultEnvelope CancelByReceipt(const std::string& invoiceNumber) override;
-    ResultEnvelope DayTotals() override;
+    AcquiringReply Purchase(double amount) override;
+    AcquiringReply Refund(double amount, const OriginalRef& orig) override;
+    AcquiringReply Void(double amount, const OriginalRef& orig) override;
+    AcquiringReply CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) override;
+    AcquiringReply DayTotals() override;
     ResultEnvelope Audit() override;
 
     bool StartPurchase(double amount) override;
     bool StartRefund(double amount, const OriginalRef& orig) override;
     int  OperationState() const override;
-    bool TryGetOperationResult(ResultEnvelope& out) const override;
+    bool TryGetOperationResult(AcquiringReply& out) const override;
     int  LastStatus() const override;
     void CancelOperation() override;
 
-    ResultEnvelope InquireLastOutcome() override;
-    void SetRequestId(const std::string& id) override;
+    std::string StuckOutcomeAdvice() const override;
+    AcquiringReply InquireLastOutcome() override;
+    std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) override;
+    void SetRequestId(const std::string& id, bool repeated) override;
 
 private:
     EcrSsiJsonDriver drv_;

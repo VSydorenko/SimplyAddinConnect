@@ -66,7 +66,7 @@ public:
     std::string Model() const;
 
     // Синхронні операції (start+wait). Повертають ResultEnvelope (ok/code/description/payload).
-    ResultEnvelope Execute(const std::string& method, const nlohmann::json& params, int timeoutMs);
+    AcquiringReply Execute(const std::string& method, const nlohmann::json& params, int timeoutMs);
 
     /// Розбір результату запиту у конверт (правило успіху й категорії, docs/architecture/ecrprivatjson.md §6.5).
     /// `method` потрібен лише для GetReceiptInfo (там responseCode - факт чека, а не результат методу).
@@ -78,12 +78,26 @@ public:
         Answer,    ///< відповідь на саму команду
         Receipt    ///< чек, дістаний фоновим з'ясуванням: останній на терміналі, можливо чужий
     };
-    /// Єдина точка «конверт -> розв'язка» (ADR-0020 п. 8, 10). nullopt - однозначна відмова: гроші не рухались,
-    /// і каса може її не прочитати. Решта відповідей, зокрема нерозібрана й суперечлива, гейт тримає.
+    /// Єдина точка «конверт -> розв'язка» (ADR-0020 п. 8, 10). nullopt - відмова: каса може її не прочитати,
+    /// гейт вона не тримає. Що гроші не рухались, вона доводить не завжди - див. AnswerOutcome. Решта відповідей, зокрема нерозібрана й суперечлива, гейт тримає.
     /// factsOk:true - результат можна зарахувати за таблицею 1С; для Answer це ще й збіг суми з intentAmount.
     /// Публічна для тесту матриці, як MapResult.
     static std::optional<AcquiringResolution> ResolutionOf(const ResultEnvelope& env, FactsOrigin origin,
                                                            const std::string& intentAmount, bool terminalIdle);
+
+    /// Відповідь на команду, що була на дроті -> підсумок для класу операції. Публічна для тесту таблиці вердиктів.
+    static AcquiringOutcome AnswerOutcome(ResultEnvelope env, const std::string& intentAmount);
+
+    /// Останній чек термінала, який знає компонента. Невідомий - команда рухала або могла рухати гроші, а чека не дала.
+    struct LastReceipt {
+        enum class State { None, Known, Unknown };
+        State       state = State::None;
+        std::string rrn, invoiceNumber;   ///< лише для Known
+    };
+    /// Вердикт за таблицями спеки стандарту §5.1.2-§5.1.3. Після обриву approved не буває: чек може бути чужий.
+    /// before - чек, відомий на СТАРТІ операції, а не тепер. Чиста функція; публічна для тесту таблиць.
+    static AcquiringJudgement JudgementOf(const AcquiringEvidence& evidence, const std::string& merchantCheck,
+                                          const LastReceipt& before);
 
     /// Увімкнути/вимкнути wire-трасування (діє з наступного Connect).
     void SetTrace(bool on) { traceEnabled_.store(on); }
@@ -93,17 +107,17 @@ public:
     using EventHandler = std::function<void(const std::string& event, const std::string& dataJson)>;
     void SetEventHandler(EventHandler h);
 
-    ResultEnvelope Purchase(const std::string& amount, const nlohmann::json& extra = {});
-    ResultEnvelope Refund(const std::string& amount, const std::string& rrn, const nlohmann::json& extra = {});
+    AcquiringReply Purchase(const std::string& amount, const nlohmann::json& extra = {});
+    AcquiringReply Refund(const std::string& amount, const std::string& rrn, const nlohmann::json& extra = {});
     /// Скасування за номером чека (протокол §5.3, docs/architecture/ecrprivatjson.md §6.8). Порожній номер -
     /// BAD_INPUT до дроту. НЕ фінансовий у сенсі IsFinancial (причина - коментар над IsFinancial у .cpp).
-    ResultEnvelope Withdrawal(const std::string& invoiceNumber);
+    AcquiringReply Withdrawal(const std::string& invoiceNumber);
     ResultEnvelope CheckConnection();
     ResultEnvelope GetReceiptInfo(const std::string& invoiceNumber);
     /// X-звіт (протокол §5.17 "Audit. Він же X-balance") — підсумки без вилучення.
     ResultEnvelope Audit(const std::string& merchantId = "0");
     /// Звірка / Загальний звіт (протокол §5.18 "Verify") — звірка підсумків із хостом.
-    ResultEnvelope Verify(const std::string& merchantId = "0");
+    AcquiringReply Verify(const std::string& merchantId = "0");
     /// Маски (TID) мерчантів термінала: ServiceMessage/getMaskList (протокол §6.5), СЛУЖБОВА доріжка.
     /// payload = params відповіді (ключі - індекси мерчантів, плюс msgType). Доріжку тримає poller
     /// чи з'ясування долі -> CONCURRENT; фінансових наслідків не має (docs/architecture/ecrprivatjson.md §7.2).
@@ -123,7 +137,7 @@ public:
     /// Стан і результат останньої асинхронної операції. Прочитаний або заміщений новою оплатою результат
     /// не повертається (Idle і false): інакше каса прочитала б старий ok:true як відповідь на нову команду.
     JobState OperationState() const;
-    bool TryGetOperationResult(ResultEnvelope& out) const;
+    bool TryGetOperationResult(AcquiringReply& out) const;
     void CancelOperation();   ///< те саме, що RequestInterrupt
 
     // Send-арбітр (ecrprivatjson.md §6.1): мін. інтервал 0.1с між ФАКТИЧНИМИ відправленнями.
@@ -131,11 +145,13 @@ public:
 
     /// Знімок долі останньої операції для 1С. Сам мережею не ходить, працює в будь-якому стані;
     /// самозцілення може розбудити recoveryJob_. Віддані тут факти відкривають гейт нової оплати.
-    ResultEnvelope InquireLastOutcome();
+    AcquiringReply InquireLastOutcome();
+    /// Те саме, але лише про операцію покоління generation; nullopt - знімок уже не її, нічого не змінено.
+    std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation);
 
     /// ИдентификаторЗапроса каси, що пройде у знімок прозорим рядком. Забирається
     /// одноразово на вході наступної фінансової операції.
-    void SetRequestId(std::string id);
+    void SetRequestId(std::string id, bool repeated);
 
     /// Ключ цілі (TargetKey фасаду), під яким драйвер тримає відповідність «(ключ, індекс мерчанта) ->
     /// номер мерчанта банку» (docs/architecture/ecrprivatjson.md §6.9). Ставить Open адаптера. Відповідність НЕ скидається
@@ -197,6 +213,7 @@ private:
     std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query, const AcquiringContext& ctx) override;
     void OnPending(std::uint64_t generation, const AcquiringIntent& intent) override;
     void OnAnswerReady(const AcquiringIntent& intent, const ResultEnvelope& envelope) override;
+    AcquiringJudgement Judge(const AcquiringEvidence& evidence) override;
     AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
     std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
     std::string UnknownOutcomeText(const AcquiringIntent& intent, const std::string& reason,
@@ -214,6 +231,14 @@ private:
     ResultEnvelope RunPlainCommand(const std::string& method, const nlohmann::json& params, int timeoutMs,
                                    const AcquiringContext& ctx);
     void EmitResult(const ResultEnvelope& env);
+
+    LastReceipt CurrentReceipt() const;
+    /// Команда йде на дріт: доки її чека немає, останній чек невідомий. Саме перед відправкою, а не після відповіді:
+    /// тоді виняток посередині не лишить старого чека.
+    void ForgetReceipt();
+    /// Відповідь на команду, що рухає гроші: відомий чек запам'ятати, після однозначної відмови повернути before.
+    void RememberAnswer(const ResultEnvelope& env, const LastReceipt& before);
+    void SetReceipt(LastReceipt receipt);
 
     /// Тіло закриття БЕЗ op_.Close: його кличуть дії Close з Connect і Disconnect, а Close із дії чекав би сам себе.
     void CloseSession();
@@ -281,8 +306,18 @@ private:
     /// (targetKey_, індекс мерчанта) -> номер мерчанта банку з params.merchant успішної Purchase
     /// (docs/architecture/ecrprivatjson.md §6.9). Живе стільки, скільки драйвер: не чиститься в Connect/Disconnect.
     std::map<std::pair<std::string, std::string>, std::string> merchantNames_;
+    /// match | mismatch | unknown (docs/architecture/ecrprivatjson.md §6.9).
+    std::string MerchantCheckOf(const AcquiringIntent& intent, const AcquiringResolution* resolution) const;
     /// Поповнити відповідність з успішної Purchase/StartPurchase; розбіжність видаляє запис (WARN).
     void LearnMerchant(const std::string& targetKey, const std::string& merchantIndex, const std::string& merchantName);
+
+    /// За чим судять чек після обриву. Пишуть потік операції, з'ясування й Connect; op_ під цим м'ютексом не кликати.
+    mutable std::mutex receiptMutex_;
+    LastReceipt        lastReceipt_;
+    std::uint64_t      receiptWrites_ = 0;   ///< запис чека з'ясуванням дійсний, лише доки команда його не випередила
+    /// Рядок підключення сесії. Не targetKey_: його Open міняє вже після Connect, а з'ясування стартує всередині.
+    std::string        sessionTarget_;
+    std::string        resolvingTarget_;     ///< sessionTarget_ на старті операції, яку з'ясовує resolving_
 
     /// Єдина точка зміни стану зв'язку. Пишуть три потоки: dispatcher-хук, фоновий джоб
     /// і потік 1С. reason - для події; epoch береться до участі ЛИШЕ для Ready: Ping зі

@@ -84,6 +84,8 @@ protected:
     /// текст називає код пристрою.
     void SetErrorFromEnv(const ResultEnvelope& env);
     void ClearError();
+    int LastErrorCode() const { return lastErrorCode_; }
+    const std::string& LastErrorText() const { return lastErrorDesc_; }
     /// Поточний lastError рядком JSON {code, name, source, deviceCode, description} (+ машинні
     /// поля 22/23/24). lastError НЕ чіпає - той самий інваріант, що в ИсходПоследнейОперацииJSON.
     std::string LastErrorJson() const;

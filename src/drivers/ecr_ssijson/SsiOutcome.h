@@ -1,7 +1,8 @@
 #pragma once
 // Вердикт за відповідями термінала SSI: чий це запис, яка категорія результату, які факти й текст
-// дістане каса. Лише чисті функції: без мережі, годинника й журналу; жодна не кидає на чужих типах
-// полів. Правила - docs/specs/2026-12-18-ssi-json-acquiring-design.md §5.3.4, §5.3.6, §5.3.7, §5.4.5, §6.1.
+// дістане каса. Лише чисті функції: без мережі й годинника; жодна не кидає на чужих типах полів. У журнал - лише
+// WARN про задовгий реквізит (AcquiringFields). Правила - docs/specs/2026-12-18-ssi-json-acquiring-design.md §5.3.4,
+// §5.3.6, §5.3.7, §5.4.5, §6.1; вердикт - docs/specs/2026-12-23-acquiring-standard-design.md §5.1.
 #include <optional>
 #include <string>
 #include <nlohmann/json.hpp>
@@ -62,6 +63,9 @@ AcquiringOutcome SsiOutcomeOf(const AcquiringIntent& intent, const SsiResponse& 
 /// Свій запис -> розв'язка для знімка; factsCode - та сама категорія, що дав би SsiOutcomeOf.
 AcquiringResolution SsiResolutionOf(const AcquiringIntent& intent, const SsiResponse& record,
                                     SsiAck ack);
+/// Вердикт операції. Відповідь на команду й запис після обриву судяться за тими самими фактами запису:
+/// свій запис доводить номер операції.
+AcquiringJudgement SsiJudgementOf(const AcquiringEvidence& evidence);
 /// Розв'язка без фактів: NOT_FOUND, а на іншій цілі - TARGET_CHANGED.
 AcquiringResolution SsiNotFoundResolution(bool sameTarget);
 /// Розв'язка без фактів: відповіді на пошук стало непридатні, code - код останньої.
@@ -71,6 +75,7 @@ AcquiringOutcome SsiUidTakenOutcome();
 
 /// Текст гейта про ПОПЕРЕДНЮ операцію; resolution == nullptr - ще невідомо.
 std::string SsiGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution);
+constexpr int kSsiNeedsZReport = 6;   ///< S06
 /// Текст гейта звірки: ті самі факти, але повторити просить звірку. terminalStatus - останній відомий стан
 /// термінала (S06 -> 6, -1 - невідомий): у S06 невідома доля сама не з'ясується (спека §5.3.9, §5.4.5).
 std::string SsiReportGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution,

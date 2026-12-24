@@ -1,7 +1,10 @@
 #pragma once
+#include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include "../platform/ResultEnvelope.h"
+#include "AcquiringJudgement.h"
 
 /// Що термінал і протокол РЕАЛЬНО вміють. Це властивість ОБЛАДНАННЯ, а не фасаду:
 /// саме тому прапорці живуть тут, а не захардкожені в ПараметрыТерминала.
@@ -113,22 +116,24 @@ public:
     virtual ResultEnvelope TerminalIdentity() { return AcquiringUnsupported("Серійний номер термінала"); }
 
     // ---- операції ----
-    virtual ResultEnvelope Purchase(double amount) {
+    virtual AcquiringReply Purchase(double amount) {
         (void)amount; return AcquiringUnsupported("Оплата");
     }
-    virtual ResultEnvelope Refund(double amount, const OriginalRef& orig) {
+    virtual AcquiringReply Refund(double amount, const OriginalRef& orig) {
         (void)amount; (void)orig; return AcquiringUnsupported("Повернення");
     }
     /// Власна операція скасування протоколу. Немає — фасад піде шляхом VoidAsRefund.
-    virtual ResultEnvelope Void(double amount, const OriginalRef& orig) {
+    virtual AcquiringReply Void(double amount, const OriginalRef& orig) {
         (void)amount; (void)orig; return AcquiringUnsupported("Скасування");
     }
     /// Скасування операції за номером чека термінала (invoiceNumber). Потрібне фасаду, щоб
-    /// скасувати часткове схвалення: протокол ПриватБанку вимагає для цього саме такий метод.
-    virtual ResultEnvelope CancelByReceipt(const std::string& invoiceNumber) {
-        (void)invoiceNumber; return AcquiringUnsupported("Скасування за чеком");
+    /// скасувати оплату, проведену на іншу суму: протокол ПриватБанку вимагає для цього саме такий метод.
+    /// rrn - скасовуваної операції, як його назвав термінал; порожній - не назвав. Протокол, що називає RRN у відповіді на
+    /// скасування, звіряє його: скасувати термінал міг не ту операцію.
+    virtual AcquiringReply CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) {
+        (void)invoiceNumber; (void)rrn; return AcquiringUnsupported("Скасування за чеком");
     }
-    virtual ResultEnvelope DayTotals()     { return AcquiringUnsupported("Підсумки дня по картах"); }
+    virtual AcquiringReply DayTotals()     { return AcquiringUnsupported("Підсумки дня по картах"); }
     virtual ResultEnvelope Audit()         { return AcquiringUnsupported("X-звіт"); }
     virtual ResultEnvelope EmergencyVoid() { return AcquiringUnsupported("Аварійне скасування"); }
 
@@ -139,15 +144,23 @@ public:
     }
     /// 0 Idle, 1 Running, 2 Interrupting, 3 Done, 4 Error (значення JobState).
     virtual int  OperationState() const { return 0; }
-    virtual bool TryGetOperationResult(ResultEnvelope& out) const { (void)out; return false; }
+    virtual bool TryGetOperationResult(AcquiringReply& out) const { (void)out; return false; }
     /// Онлайн-статус термінала, числа за протоколом драйвера; -1 = ще не було.
     virtual int  LastStatus() const { return -1; }
     virtual void CancelOperation() {}
 
     /// Доля останньої фінансової операції у вигляді конверта (ecrprivatjson.md §6.7). ПриватБанк мережею не
     /// ходить; SSI робить одну коротку спробу з'ясування. Дефолт - чесна відмова: драйвер, який цього не вміє, лишається чесним.
-    virtual ResultEnvelope InquireLastOutcome() { return AcquiringUnsupported("Доля останньої операції"); }
-    /// Correlation id каси (ИдентификаторЗапроса БПО), що має пройти у знімок прозорим
-    /// рядком. Дефолт - no-op: протокол, який його не носить, нічого не втрачає.
-    virtual void SetRequestId(const std::string& id) { (void)id; }
+    virtual AcquiringReply InquireLastOutcome() { return AcquiringUnsupported("Доля останньої операції"); }
+    /// Те саме, але лише про операцію покоління generation (AcquiringReply::generation). nullopt - доля вже не її:
+    /// нічого не змінено, і чужого незабраного результату касі не віддано.
+    virtual std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) {
+        (void)generation; return std::nullopt;
+    }
+    /// Що має зробити касир, коли доля операції в теперішньому стані термінала сама не з'ясується; порожньо - чекати.
+    virtual std::string StuckOutcomeAdvice() const { return {}; }
+    /// Correlation id каси (ИдентификаторЗапроса БПО), що має пройти у знімок прозорим рядком. repeated - каса ним
+    /// уже позначала операцію, яка могла рухати гроші: команда на дріт не йде (AcquiringOperation::SetRequestId).
+    /// Без типової реалізації: драйвер, що мовчки відкинув би repeated, списав би гроші вдруге.
+    virtual void SetRequestId(const std::string& id, bool repeated) = 0;
 };

@@ -2,6 +2,7 @@
 #include "SsiOutcome.h"
 #include "SsiLink.h"
 #include "SsiMoney.h"
+#include "../AcquiringFields.h"
 #include "../../platform/JsonDepth.h"
 
 #include <algorithm>
@@ -62,7 +63,13 @@ std::string RecordAmount(const SsiResponse& r) {
     return TrySsiAmountFromWire(Str(r.params, "transAmount"), out) ? out : std::string{};
 }
 
-enum class Match { Equal, Less, Other };
+/// Чи назвав термінал суму. Поле чужого типу - названо, хоч його й не розібрати.
+bool NamesAmount(const SsiResponse& r) {
+    const auto it = r.params.find("transAmount");
+    return it != r.params.end() && !(it->is_string() && it->get_ref<const std::string&>().empty());
+}
+
+enum class Match { Equal, OtherAmount, NotNamed, Other };
 
 /// Сума запису проти запитаної, для скасування - RRN проти вихідного.
 Match MatchIntent(const AcquiringIntent& intent, const SsiResponse& r) {
@@ -70,9 +77,10 @@ Match MatchIntent(const AcquiringIntent& intent, const SsiResponse& r) {
         const std::string rrn = Str(intent.fields, "rrn");
         return rrn.empty() || rrn == Str(r.params, "rrn") ? Match::Equal : Match::Other;
     }
+    if (!NamesAmount(r)) return Match::NotNamed;
     long long approved = 0, requested = 0;
     if (!TryKopecks(RecordAmount(r), approved) || !TryKopecks(intent.amount, requested)) return Match::Other;
-    return approved == requested ? Match::Equal : approved < requested ? Match::Less : Match::Other;
+    return approved == requested ? Match::Equal : Match::OtherAmount;
 }
 
 struct Verdict {
@@ -95,11 +103,12 @@ Verdict Judge(const AcquiringIntent& intent, const SsiResponse& r, SsiAck ack) {
     if (v.success) {
         v.deviceCode = rc;
         const Match match = MatchIntent(intent, r);
-        v.matched = match == Match::Equal;
+        // Без підтвердження номер міг належати вже проведеній операції на іншу суму, а не названа сума цього не покаже.
+        v.matched = match == Match::Equal || (match == Match::NotNamed && ack == SsiAck::Accepted);
         if (v.matched) {
             v.code = "OK";
             v.source = "bank";
-        } else if (match == Match::Less && ack == SsiAck::Accepted) {
+        } else if (match == Match::OtherAmount && ack == SsiAck::Accepted) {
             // Вмикає автоскасування у фасаді. Без підтвердження команди E22 не виключено, а тоді
             // номер належить уже проведеній операції, і скасували б її.
             v.code = "PARTIAL_APPROVED";
@@ -137,6 +146,19 @@ nlohmann::json RecordFields(const SsiResponse& r, const Verdict& v) {
         { "pan",            Str(r.params, "pan") } };
 }
 
+/// Слова термінала: подробиця точніша за загальний опис коду.
+std::string TerminalText(const SsiResponse& r, const char* fallback) {
+    const std::string details = Str(r.params, "errorDetails");
+    if (!details.empty()) return details;
+    return r.errorDescription.empty() ? std::string(fallback) : r.errorDescription;
+}
+
+const char* FallbackText(const std::string& code) {
+    if (code == "CANCELLED_ON_TERMINAL") return "Операцію скасовано на терміналі";
+    if (code == "BANK_DECLINED") return "Банк відхилив операцію";
+    return "Помилка термінала";
+}
+
 AcquiringResolution MakeResolution(const SsiResponse& r, const Verdict& v) {
     AcquiringResolution res;
     res.facts = RecordFields(r, v);
@@ -150,6 +172,10 @@ AcquiringResolution MakeResolution(const SsiResponse& r, const Verdict& v) {
     res.factsOk = true;
     res.factsCode = v.code;
     res.terminalIdle = true;   // запис шукають у S00; після E22 - без GetStatus, S00 бачили перед відправкою
+    // Те, чого facts не несуть, а вердикт потребує: форма facts - контракт із 1С.
+    res.portData = { { "terminalId", Str(r.params, "terminalId") }, { "amountNamed", NamesAmount(r) },
+                     { "deviceCode", v.deviceCode },
+                     { "refusal", v.success ? std::string{} : TerminalText(r, FallbackText(v.code)) } };
     return res;
 }
 
@@ -158,19 +184,6 @@ AcquiringResolution NoFacts(std::string code) {
     res.factsCode = std::move(code);
     res.terminalIdle = true;
     return res;
-}
-
-/// Слова термінала: подробиця точніша за загальний опис коду.
-std::string TerminalText(const SsiResponse& r, const char* fallback) {
-    const std::string details = Str(r.params, "errorDetails");
-    if (!details.empty()) return details;
-    return r.errorDescription.empty() ? std::string(fallback) : r.errorDescription;
-}
-
-const char* FallbackText(const std::string& code) {
-    if (code == "CANCELLED_ON_TERMINAL") return "Операцію скасовано на терміналі";
-    if (code == "BANK_DECLINED") return "Банк відхилив операцію";
-    return "Помилка термінала";
 }
 
 /// Назви операції для тексту касиру.
@@ -196,6 +209,9 @@ MethodWords WordsOf(const std::string& method) {
 std::string UnclearText(const AcquiringIntent& intent, const SsiResponse& r, const Verdict& v) {
     if (v.success && intent.method == kVoid)
         return "Скасовано операцію з іншим RRN - звірте з терміналом";
+    if (v.success && !NamesAmount(r))
+        return "Операцію з цим номером схвалено, але суму термінал не назвав; запитано " + intent.amount
+            + ". Перевірте операцію на терміналі, перш ніж повторювати";
     if (v.success) {
         const std::string amount = RecordAmount(r);
         return "Термінал схвалив операцію на іншу суму: "
@@ -282,6 +298,62 @@ void MaskNode(nlohmann::ordered_json& node, Mask mask) {
     } else if (mask != Mask::None && (node.is_string() || node.is_number())) {
         node = MaskText(node.is_string() ? node.get<std::string>() : node.dump(), mask);
     }
+}
+
+// ---- вердикт ----
+
+/// Однозначна відмова: операція не вдалась, і відповідь термінала собі не суперечить.
+bool IsCleanRefusal(const AcquiringResolution& resolution) {
+    const std::string& code = resolution.factsCode;
+    return (code == "CANCELLED_ON_TERMINAL" || code == "BANK_DECLINED" || code == "TERMINAL_ERROR")
+        && !(resolution.facts.is_object() && resolution.facts.contains("protocolViolation"));
+}
+
+/// Поля результату й реквізити посилання зі свого успішного запису.
+void FillResult(AcquiringJudgement& j, const AcquiringEvidence& evidence) {
+    const nlohmann::json& facts = evidence.resolution->facts;
+    const nlohmann::json& port = evidence.resolution->portData;
+    long long kopecks = 0;
+    if (TryKopecks(Str(facts, "amount"), kopecks)) j.amount = kopecks;
+    else if (!port.value("amountNamed", true)) j.amount = j.requested;
+    j.rrn = AcquiringRrn(Str(facts, "rrn"));
+    j.invoiceNumber = AcquiringInvoiceNumber(Str(facts, "invoiceNumber"));
+    j.approvalCode = Str(facts, "approvalCode");
+    j.pan = AcquiringMaskPan(Str(facts, "pan"));
+    j.dateTime = AcquiringDateTime(Str(facts, "date"), Str(facts, "time"));
+    j.terminalId = Str(port, "terminalId");
+    j.merchantId = Str(facts, "merchant");
+    // Після обриву чека не дочитуємо: вердикт мережею не ходить.
+    if (evidence.envelope) j.receiptText = Str(evidence.envelope->payload, "receiptText");
+    if (evidence.intent.method == "Purchase" && !j.approvalCode.empty() && !j.invoiceNumber.empty()
+        && !j.terminalId.empty())
+        j.reference = { j.rrn, j.approvalCode, j.invoiceNumber, j.terminalId };
+}
+
+/// Що сталось, коли вирішує оператор; далі йде порада.
+std::string ReviewText(const AcquiringEvidence& evidence, const std::string& code, const std::string& deviceCode,
+                       bool amountUnparsed) {
+    const nlohmann::json none;
+    const nlohmann::json& facts = evidence.resolution ? evidence.resolution->facts : none;
+    if (facts.is_object() && facts.value("partial", false)) {   // правило успіху виконано, та операція не та
+        if (evidence.intent.method == kVoid) return "Термінал скасував операцію з іншим RRN";
+        if (!evidence.resolution->portData.value("amountNamed", true))
+            return "Операцію з цим номером схвалено, але суму термінал не назвав; запитано " + evidence.intent.amount + " грн";
+        if (amountUnparsed)
+            return "Термінал схвалив операцію, але її суму не розпізнано; запитано " + evidence.intent.amount + " грн";
+        return "Операцію з цим номером термінал провів на " + Str(facts, "amount") + " грн замість "
+            + evidence.intent.amount + " грн";
+    }
+    if (code == "NOT_FOUND") return "Термінал не знає операції з цим номером";
+    if (code == "TARGET_CHANGED") return "Підключено інший термінал, і операції з цим номером він не знає";
+    if (evidence.resolution && !facts.is_object()) return "Термінал не віддав результату операції (код " + code + ")";
+    return "Термінал дав суперечливий результат операції"
+        + (deviceCode.empty() ? std::string{} : " (код " + deviceCode + ")");
+}
+
+std::string AdviceFor(const std::string& method) {
+    return std::string("перевірте операцію на терміналі, не повторюйте ")
+        + (method == "Refund" ? "повернення" : method == kVoid ? "скасування" : "оплату");
 }
 } // namespace
 
@@ -407,13 +479,65 @@ AcquiringOutcome SsiOutcomeOf(const AcquiringIntent& intent, const SsiResponse& 
         env.payload["requestedAmount"] = intent.amount;
     }
     // Однозначна відмова грошей не рухала: непрочитана, вона нової команди не зупиняє.
-    if (!v.success && !v.protocolViolation) return AcquiringOutcome::Known(std::move(env));
+    if (!v.success && !v.protocolViolation) return AcquiringOutcome::Refused(std::move(env));
     return AcquiringOutcome::Known(std::move(env), MakeResolution(record, v));
 }
 
 AcquiringResolution SsiResolutionOf(const AcquiringIntent& intent, const SsiResponse& record,
                                     SsiAck ack) {
     return MakeResolution(record, Judge(intent, record, ack));
+}
+
+AcquiringJudgement SsiJudgementOf(const AcquiringEvidence& evidence) {
+    const AcquiringIntent& intent = evidence.intent;
+    const ResultEnvelope* answer = evidence.envelope;
+    const AcquiringResolution* resolution = evidence.resolution;
+    const std::string code = answer ? answer->code : resolution ? resolution->factsCode : std::string{};
+    const std::string deviceCode = answer ? answer->deviceCode
+        : resolution ? Str(resolution->portData, "deviceCode") : std::string{};
+
+    AcquiringJudgement j = AcquiringCommonJudgement(evidence);
+    long long kopecks = 0;
+    if (TryKopecks(intent.amount, kopecks)) j.requested = kopecks;
+    if (answer) j.diagnostic["code"] = code;
+    if (!deviceCode.empty()) j.diagnostic["deviceCode"] = deviceCode;
+    if (resolution) j.diagnostic["factsCode"] = resolution->factsCode;
+
+    if (j.verdict == AcquiringVerdict::Pending) {
+        j.description = "Результат операції ще з'ясовується; " + AdviceFor(intent.method);
+        return j;
+    }
+    if (j.verdict == AcquiringVerdict::Rejected) {   // ознака класу; термінал міг і не відповідати
+        if (answer) j.description = answer->description;
+        if (intent.method == kVoid && code == "TERMINAL_ERROR")
+            j.description += " (можливо, цей чек скасували раніше)";
+        return j;
+    }
+
+    const bool hasRecord = resolution && resolution->facts.is_object();
+    if (hasRecord && code == "OK" && resolution->facts.value("approved", false)) {
+        j.verdict = AcquiringVerdict::Approved;
+        j.description = intent.method == "Refund" ? "Повернення проведено"
+                      : intent.method == kVoid    ? "Оплату скасовано" : "Оплату схвалено";
+        FillResult(j, evidence);
+        return j;
+    }
+    if (hasRecord && !answer && IsCleanRefusal(*resolution)) {
+        j.verdict = AcquiringVerdict::Rejected;
+        j.description = Str(resolution->portData, "refusal");
+        return j;
+    }
+    // PARTIAL_APPROVED - лише за підтвердженої команди (Judge): гроші списано саме за нею. Без підтвердження номер
+    // міг належати вже проведеній операції, тож чужі реквізити у вердикт не потрапляють.
+    if (hasRecord && code == "PARTIAL_APPROVED") {
+        FillResult(j, evidence);
+        j.otherAmountConfirmed = answer != nullptr;
+    } else if (hasRecord && intent.method != kVoid && resolution->facts.value("partial", false)) {
+        j.amountUnparsed = resolution->portData.value("amountNamed", true)
+            && !TryKopecks(Str(resolution->facts, "amount"), kopecks);
+    }
+    j.description = ReviewText(evidence, code, deviceCode, j.amountUnparsed) + "; " + AdviceFor(intent.method);
+    return j;
 }
 
 AcquiringResolution SsiNotFoundResolution(bool sameTarget) {
@@ -426,7 +550,7 @@ AcquiringOutcome SsiUidTakenOutcome() {
     ResultEnvelope env = ResultEnvelope::Fail("BAD_INPUT", "Номер операції вже використано іншою операцією");
     env.source = "terminal";
     env.deviceCode = "E22";
-    return AcquiringOutcome::Known(std::move(env));
+    return AcquiringOutcome::Refused(std::move(env));
 }
 
 namespace {
@@ -455,9 +579,7 @@ std::string GateTextWith(const AcquiringIntent& intent, const AcquiringResolutio
             + (invoice.empty() ? std::string{} : ", чек " + invoice)
             + ". " + endings.held;
     }
-    const bool failed = (code == "CANCELLED_ON_TERMINAL" || code == "BANK_DECLINED" || code == "TERMINAL_ERROR")
-        && !(resolution->facts.is_object() && resolution->facts.contains("protocolViolation"));
-    if (failed && words.failed) return std::string(words.failed) + ". " + endings.retry;
+    if (IsCleanRefusal(*resolution) && words.failed) return std::string(words.failed) + ". " + endings.retry;
     // Решта кодів, зокрема незнайомі: чи рухались гроші, не доведено.
     return std::string("Результат ") + words.genitive
         + " не підтверджено. Перевірте операцію на терміналі, " + endings.check;
@@ -470,8 +592,7 @@ std::string SsiGateText(const AcquiringIntent& intent, const AcquiringResolution
 
 std::string SsiReportGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution,
                               int terminalStatus) {
-    constexpr int kNeedsZReport = 6;   // S06
-    if (!resolution && terminalStatus == kNeedsZReport)
+    if (!resolution && terminalStatus == kSsiNeedsZReport)
         return "Доля попередньої операції невідома. Перевірте її на терміналі, "
                "потім зробіть Z-звіт на терміналі й повторіть звірку";
     return GateTextWith(intent, resolution, kReportGate);

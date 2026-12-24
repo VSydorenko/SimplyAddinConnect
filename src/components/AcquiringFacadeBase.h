@@ -1,4 +1,5 @@
 #pragma once
+#include "AcquiringMemory.h"
 #include "BpoFacadeBase.h"
 #include "../drivers/IAcquiringDriver.h"
 #include <functional>
@@ -31,25 +32,45 @@ protected:
     /// RegisterSystemMethods() і ПЕРЕД своїми платіжними методами.
     void RegisterAcquiringMethods();
 
-    // ---- операції для платіжних методів ревізійного шару ----
-    ResultEnvelope RunPurchase(double amount);
-    ResultEnvelope RunRefund(double amount, const OriginalRef& orig);
+    // ---- платіжна команда ревізійного шару ----
+    /// Що просить 1С. Ревізія лише розкладає сюди параметри своєї сигнатури.
+    struct PaymentCommand {
+        enum class Kind { Sale, SaleWithCash, Refund, Void };
+        Kind        kind = Kind::Sale;
+        std::string deviceId;
+        double      amount = 0.0;
+        OriginalRef original{};             ///< повернення й скасування: вхідні СсылочныйНомер, КодАвторизации, НомерЧека
+        double      originalAmount = 0.0;   ///< скасування 4000: СуммаОригинальнойОперации; > 0 - часткове
+    };
+    /// Заповнення OUT-параметрів; кличеться лише за Истина. Суму брати з judgement.amount, а не з payload:
+    /// "10050" термінала - це 100.50 (спека стандарту §5.2.4).
+    using FillOut = std::function<void(const AcquiringReply&)>;
+    /// ЄДИНИЙ вхід платіжних методів 1С обох ревізій: пам'ять операцій (спека стандарту §5.2), відмови до драйвера,
+    /// команда, lastError. Повертає Истина лише за вердикту approved.
+    bool RunPayment(const PaymentCommand& command, const FillOut& fillOut);
+    /// Підсумок операції рядком JSON (§5.2.2). lastError НЕ чіпає, винятків не кидає.
+    std::string OperationSummary(const std::string& requestId);
+
+    AcquiringReply RunPurchase(double amount);
+    AcquiringReply RunRefund(double amount, const OriginalRef& orig);
     /// Скасування. Якщо протокол має ВЛАСНУ операцію void — вона й правильна.
     /// Немає — за параметром `VoidAsRefund` (дефолт увімкнено) скасування виконується
     /// ПОВЕРНЕННЯМ з тим самим OriginalRef; вимкнений параметр → чесна відмова (§2.3.1 контракту).
     /// ⚠️ void і refund мають різну банківську семантику: void скасовує до звірки й
     /// сліду не лишає, refund створює зворотну транзакцію. Тому це видиме
     /// налаштування, а не зашите рішення.
-    ResultEnvelope RunVoid(double amount, const OriginalRef& orig);
+    AcquiringReply RunVoid(double amount, const OriginalRef& orig);
 
-    /// ИдентификаторЗапроса живе одну команду (ADR-0007): його гасить КОЖЕН вихід фінансового методу, і тоді,
-    /// коли команда до драйвера не дійшла, - інакше він прилип би до чужої. Ставити другим рядком, після
-    /// TakeOriginalRef. Асинхронний метод після успішного старту кличе Release: драйвер забрав
-    /// ідентифікатор на вході, у потоці викликача.
+    /// ИдентификаторЗапроса живе одну команду (ADR-0007). До драйвера він потрапляє безпосередньо перед нею, а
+    /// гасить його КОЖЕН вихід, і тоді, коли драйвер його не забрав, - інакше він прилип би до чужої команди.
+    /// Асинхронний метод після успішного старту кличе Release: драйвер забрав ідентифікатор на вході,
+    /// у потоці викликача.
     class RequestIdGuard {
     public:
-        explicit RequestIdGuard(IAcquiringDriver& driver) : driver_(&driver) {}
-        ~RequestIdGuard() { if (driver_) driver_->SetRequestId(std::string()); }
+        RequestIdGuard(IAcquiringDriver& driver, const std::string& id, bool repeated) : driver_(&driver) {
+            driver.SetRequestId(id, repeated);
+        }
+        ~RequestIdGuard() { if (driver_) driver_->SetRequestId(std::string(), false); }
         RequestIdGuard(const RequestIdGuard&) = delete;
         RequestIdGuard& operator=(const RequestIdGuard&) = delete;
         void Release() { driver_ = nullptr; }
@@ -58,16 +79,17 @@ protected:
         IAcquiringDriver* driver_;
     };
 
-    // ---- вихідні реквізити (ADR-0017) ----
-    /// Забрати значення сеттера УстановитьРеквизитыИсходнойОперации. Кличе КОЖЕН фінансовий метод
-    /// ПЕРШИМ рядком, до CheckDeviceId: відбита команда теж спалює значення. Інакше воно дожило б до
-    /// чужої команди й скасувало б не ту операцію.
+    // ---- значення сеттерів для однієї команди (ADR-0007, ADR-0017) ----
+    /// Забрати реквізити УстановитьРеквизитыИсходнойОперации й ИдентификаторЗапроса. Кличе КОЖЕН фінансовий
+    /// метод ПЕРШИМИ рядками, до CheckDeviceId: відбита команда теж спалює значення. Інакше вони дожили б до
+    /// чужої команди й скасували б не ту операцію.
     OriginalRef TakeOriginalRef();
+    std::string TakeRequestId();
     /// Звести сеттер із вхідними параметрами команди: порожнє поле береться з іншого джерела. Обидва
     /// непорожні й різні - false і BAD_INPUT у lastError: каса не знає, на яку операцію посилається.
     bool ResolveOriginalRef(const OriginalRef& fromSetter, OriginalRef fromCommand, OriginalRef& out);
     ResultEnvelope RunEmergencyVoid();
-    ResultEnvelope RunDayTotals();
+    AcquiringReply RunDayTotals();
     /// Відмова «операція не підтримується обладнанням» у формі, якої вимагає ІТС §1.3.
     ResultEnvelope Unsupported(const std::string& method);
 
@@ -83,6 +105,20 @@ protected:
 
 private:
     void RegisterAsyncExtensions();
+    /// Відмови до драйвера й сама команда. Запису в пам'яті не чіпає.
+    AcquiringReply ConductPayment(const PaymentCommand& command, const OriginalRef& fromSetter,
+                                  const std::string& requestId, bool repeated);
+    /// lastError і запис за відповіддю команди; record == nullptr - повтор ідентифікатора, запис належить першій
+    /// операції. ЄДИНЕ місце, де відповідь стає Истина чи Ложь.
+    bool ConcludePayment(const PaymentCommand& command, const AcquiringReply& reply,
+                         const AcquiringMemory::Ptr& record);
+    /// Гейт тримає автоскасування, про яке каса не знає: текст драйвера про «попереднє скасування» замінити текстом про
+    /// оплату, якій воно належить. Кличеться після Observe. notDone, retry - що не виконано і що повторити.
+    void ExplainHeldReversal(AcquiringReply& reply, const char* notDone, const char* retry) const;
+    /// lastError уже поставлено, до драйвера не дійшло: те саме відповіддю з вердиктом rejected.
+    AcquiringReply RefusedByLastError() const;
+    /// Одна спроба з'ясувати долю операції, що досі pending; для решти вердиктів драйвера не питає.
+    void RefreshPending(AcquiringRecord& record);
     /// Короткий нефінансовий запит до ЦІЛІ з поточних параметрів форми, без Подключить і без
     /// шкоди живому каналу: та сама ціль, що в активного з'єднання, - запит іде по ньому; інша
     /// (або з'єднання немає) - окремим тимчасовим драйвером, який тут же закривається.
@@ -90,9 +126,13 @@ private:
     /// openFailed = true - тимчасовий драйвер не відкрився, повернуто конверт Open.
     ResultEnvelope RunOnTarget(const std::function<ResultEnvelope(IAcquiringDriver&)>& op,
                                bool& openFailed);
-    /// Автоскасування часткового схвалення синхронної оплати (docs/architecture/bpo-contract.md §4.3):
-    /// одна спроба CancelByReceipt, результат - конверт 22/23/24 з машинними полями.
-    ResultEnvelope CancelPartialApproval(const ResultEnvelope& partial, double amount);
+    /// Автоскасування синхронної оплати, проведеної на іншу суму (docs/architecture/bpo-contract.md §4.3):
+    /// одна спроба CancelByReceipt, результат - конверт 22/23/24 з машинними полями й вердикт ОПЛАТИ. generation
+    /// відповіді, коли він є, - знімка скасування.
+    AcquiringReply CancelPartialApproval(const AcquiringReply& payment, double amount);
+    static ResultEnvelope PartialEnvelope(const char* category, const std::string& text, const AcquiringReply& answer,
+                                          double amount, const std::string& cancelCode);
+    static std::string ActualAmount(const AcquiringReply& answer);
     bool VoidAsRefundEnabled() const { return ParamBool("VoidAsRefund", true); }
 
     mutable std::unique_ptr<IAcquiringDriver> driver_;   ///< лінива ініціалізація, див. Driver()
@@ -102,4 +142,6 @@ private:
     /// обладнання». Порожній = підключення не було.
     std::string activeTarget_;
     OriginalRef pendingOriginalRef_;   ///< від сеттера до входу наступного фінансового методу
+    std::string pendingRequestId_;     ///< так само ИдентификаторЗапроса
+    AcquiringMemory memory_;           ///< переживає Отключить, Подключить і зміну налаштувань
 };

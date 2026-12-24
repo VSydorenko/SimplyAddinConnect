@@ -105,8 +105,12 @@ target_include_directories(ecr_privatjson_selftest PRIVATE
     ${NLOHMANN_JSON_INCLUDE_DIR}
 )
 target_compile_definitions(ecr_privatjson_selftest PRIVATE _WINDOWS UNICODE _UNICODE)
-# ws2_32 — Winsock: TransportTCP із transport_component і TCP-емулятор термінала.
-target_link_libraries(ecr_privatjson_selftest PRIVATE spdlog::spdlog ws2_32)
+# ws2_32 — Winsock: TransportTCP із transport_component і TCP-емулятор термінала; dbghelp — дамп падіння (support/CrashDump.h).
+target_link_libraries(ecr_privatjson_selftest PRIVATE spdlog::spdlog ws2_32 dbghelp)
+if(MSVC)
+    # PDB з іменами функцій: без нього дамп дає лише адреси (#123). /OPT - бо /DEBUG їх вимикає, а код має лишитись тим самим.
+    target_link_options(ecr_privatjson_selftest PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+endif()
 if(MSVC)
     target_compile_options(ecr_privatjson_selftest PRIVATE /utf-8)
 endif()
@@ -251,7 +255,7 @@ endif()
 # викликає компоненту через IComponentBase (Подключить/Оплата). Термінал —
 # in-process TerminalEmulator. Не залежить від UAPKI — тому ДО гейта нижче.
 # ---------------------------------------------------------------------------
-add_executable(ecr_native_host ecr_native_host.cpp ecr_native_host_ssi.h support/TerminalEmulator.cpp
+add_executable(ecr_native_host ecr_native_host.cpp ecr_native_host_ssi.h ecr_native_host_standard.h support/TerminalEmulator.cpp
     support/SsiTerminalEmulator.cpp support/TestTcpServer.cpp)
 set_target_properties(ecr_native_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     OUTPUT_NAME "ecr_native_host${_TEST_ARCH_SUFFIX}")

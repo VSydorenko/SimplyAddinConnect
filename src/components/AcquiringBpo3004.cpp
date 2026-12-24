@@ -1,6 +1,5 @@
 #include "../core/pch.h"
 #include "AcquiringBpo3004.h"
-#include "../platform/MoneyFormat.h"   // TryMoneyFromString — пара до MoneyToString
 #include "../helpers/ServiceTools.h"
 
 AcquiringBpo3004::AcquiringBpo3004() {
@@ -26,10 +25,9 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
         ParamSpec{ u"SlipText",      u"ТекстСлипЧека",  false, {} },
     };
 
-    // Заповнення OUT-частини після успішної операції. Суму перетираємо ЛИШЕ якщо
-    // термінал повернув розбірне значення: при частковому схваленні воно відрізняється
-    // від запитаного, і саме тому конфігурація читає її назад.
-    auto fillOut = [](const ResultEnvelope& env,
+    // Заповнення OUT-частини після успішної операції. Сума - з вердикту, а не з payload: сирий рядок термінала може
+    // бути й у копійках (спека стандарту §5.2.4).
+    auto fillOut = [](const AcquiringReply& env,
                       VH cardNo, VH amount, VH receiptNo, VH rrn, VH authCode, VH slip) {
         // Протокол ПриватБанк називає це поле "pan" (§5.1 успішна відповідь Purchase,
         // §5.30 GetReceiptInfo). "cardPAN" у специфікації НЕ зустрічається ЖОДНОГО разу:
@@ -41,8 +39,7 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
         const std::string pan = PayloadStr(env, "pan");
         if (!pan.empty()) cardNo = pan;
 
-        double actual = 0.0;
-        if (TryMoneyFromString(PayloadStr(env, "amount"), actual)) amount = actual;
+        if (env.judgement.amount) amount = static_cast<double>(*env.judgement.amount) / 100.0;
 
         const std::string invoice = PayloadStr(env, "invoiceNumber");
         if (!invoice.empty()) receiptNo = invoice;
@@ -58,34 +55,28 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
         slip = PayloadStr(env, "receiptText");
     };
 
+    using Kind = PaymentCommand::Kind;
+    // Вхідні НомерЧека/СсылочныйНомер/КодАвторизации повернення й скасування - реквізити ВИХІДНОЇ операції; на тих
+    // самих позиціях повертаються реквізити нової.
+    auto run = [this, fillOut](Kind kind, VH deviceId, VH cardNo, VH amount, VH receiptNo,
+                               VH rrn, VH authCode, VH slip) -> bool {
+        PaymentCommand command{ kind, VariantToString(deviceId), VariantToDouble(amount) };
+        if (kind != Kind::Sale)
+            command.original = { VariantToString(rrn), VariantToString(authCode), VariantToString(receiptNo) };
+        return RunPayment(command, [&](const AcquiringReply& reply) {
+            fillOut(reply, cardNo, amount, receiptNo, rrn, authCode, slip);
+        });
+    };
+
     AddFunction(u"PayByPaymentCard", u"ОплатитьПлатежнойКартой",
-        Ret([this, fillOut](VH deviceId, VH cardNo, VH amount, VH receiptNo,
-                            VH rrn, VH authCode, VH slip) -> bool {
-            TakeOriginalRef();   // оплаті не потрібні, але до наступної команди дожити не сміють
-            const RequestIdGuard requestId(Driver());
-            if (!CheckDeviceId(VariantToString(deviceId))) return false;
-            const ResultEnvelope env = RunPurchase(VariantToDouble(amount));
-            if (!MapEnvToBool(env)) return false;
-            fillOut(env, cardNo, amount, receiptNo, rrn, authCode, slip);
-            return true;
+        Ret([run](VH deviceId, VH cardNo, VH amount, VH receiptNo, VH rrn, VH authCode, VH slip) -> bool {
+            return run(Kind::Sale, deviceId, cardNo, amount, receiptNo, rrn, authCode, slip);
         }),
         seven);
 
     AddFunction(u"ReturnPaymentByPaymentCard", u"ВернутьПлатежПоПлатежнойКарте",
-        Ret([this, fillOut](VH deviceId, VH cardNo, VH amount, VH receiptNo,
-                            VH rrn, VH authCode, VH slip) -> bool {
-            const OriginalRef fromSetter = TakeOriginalRef();
-            const RequestIdGuard requestId(Driver());
-            if (!CheckDeviceId(VariantToString(deviceId))) return false;
-            // Вхідні НомерЧека/СсылочныйНомер/КодАвторизации - реквізити ВИХІДНОЇ операції; на тих
-            // самих позиціях повертаються реквізити нової.
-            OriginalRef orig;
-            if (!ResolveOriginalRef(fromSetter, OriginalRef{ VariantToString(rrn), VariantToString(authCode),
-                                                             VariantToString(receiptNo) }, orig)) return false;
-            const ResultEnvelope env = RunRefund(VariantToDouble(amount), orig);
-            if (!MapEnvToBool(env)) return false;
-            fillOut(env, cardNo, amount, receiptNo, rrn, authCode, slip);
-            return true;
+        Ret([run](VH deviceId, VH cardNo, VH amount, VH receiptNo, VH rrn, VH authCode, VH slip) -> bool {
+            return run(Kind::Refund, deviceId, cardNo, amount, receiptNo, rrn, authCode, slip);
         }),
         seven);
 
@@ -100,18 +91,8 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
     // гроші вдруге.
     // На 3004 прапорця перед викликом немає, тож обидві гілки досяжні.
     AddFunction(u"CancelPaymentByPaymentCard", u"ОтменитьПлатежПоПлатежнойКарте",
-        Ret([this, fillOut](VH deviceId, VH cardNo, VH amount, VH receiptNo,
-                            VH rrn, VH authCode, VH slip) -> bool {
-            const OriginalRef fromSetter = TakeOriginalRef();
-            const RequestIdGuard requestId(Driver());
-            if (!CheckDeviceId(VariantToString(deviceId))) return false;
-            OriginalRef orig;
-            if (!ResolveOriginalRef(fromSetter, OriginalRef{ VariantToString(rrn), VariantToString(authCode),
-                                                             VariantToString(receiptNo) }, orig)) return false;
-            const ResultEnvelope env = RunVoid(VariantToDouble(amount), orig);
-            if (!MapEnvToBool(env)) return false;
-            fillOut(env, cardNo, amount, receiptNo, rrn, authCode, slip);
-            return true;
+        Ret([run](VH deviceId, VH cardNo, VH amount, VH receiptNo, VH rrn, VH authCode, VH slip) -> bool {
+            return run(Kind::Void, deviceId, cardNo, amount, receiptNo, rrn, authCode, slip);
         }),
         seven);
 
