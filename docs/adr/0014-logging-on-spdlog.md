@@ -1,6 +1,6 @@
 # ADR-0014: Логування лишається на spdlog
 
-Status: accepted 2026-12-11
+Status: superseded by ADR-0026 (2026-12-24)
 Decided by: owner
 Spec: docs/architecture/core.md §5.1
 
