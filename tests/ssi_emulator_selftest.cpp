@@ -218,7 +218,9 @@ static void Replay(SsiTerminalEmulator& t, const LiveRun::Step& scenario, Number
             const Json& expected = step["json"];
             const std::string want = Str(expected, "status");
             if (want == "S01" && ShortAt(previous, NextStatus(steps, i, "S01"))) {
-                if (primary.Receive(frame) != "frame") failure = where + "відповіді немає";
+                const std::string next = NextStatus(steps, i, "S01");
+                const std::string got = primary.Receive(frame) == "frame" ? Str(Client::Data(frame), "status") : "відповіді немає";
+                if (got != "S01" && got != previous && got != next) failure = where + "стан " + got + " замість S01, " + previous + " чи " + next;
                 continue;
             }
             // Перед самим S00 термінал раз віддав S01 без busyCause: звіряємо лише стан.

@@ -241,6 +241,8 @@ rc, o = k4("Witness", "-Op", 2, "-Fate", "notpaid"); rc2, o2 = k4("Status"); che
 rc, o = k4("Witness", "-Op", 2, "-Fate", "paid"); rc2, o2 = k4("Status"); check("згодні обидва: борг закрито", "РОЗБІЖНІСТЬ" not in o + o2 and "треба скасувати: немає" in o2, o + o2)
 k4("C1"); t4.mode = "decline"; rc, o = k4("Cancel", "-Op", 3); t4.mode = "approve"
 rc, o = k4("Witness", "-Op", 4, "-Fate", "paid"); rc2, o2 = k4("Status"); check("людина каже «скасовано», термінал - ні: борг лишився", "РОЗБІЖНІСТЬ" in o and "треба скасувати: №3" in o2, o + o2)
+rc, o = k4("Witness", "-Op", 4, "-Fate", "notpaid"); rc, o = k4("Cancel", "-Op", 3); rc, o = k4("Witness", "-Op", 4, "-Fate", "notpaid"); rc2, o2 = k4("Status")
+check("оплату скасовано з другої спроби: свідчення про першу боргу не повертає", "треба скасувати: немає" in o2, o + o2)
 t3 = Term(); k3 = Kit(t3); k3.a1(); k3("C1")
 with open(k3.dir + "/ledger.jsonl", "a", encoding="utf-8") as f:
     for i in range(2, 31): f.write(json.dumps({"op": i, "case": "B2", "method": "Purchase", "uid": "u%d" % i, "fate": "notpaid"}) + "\n")

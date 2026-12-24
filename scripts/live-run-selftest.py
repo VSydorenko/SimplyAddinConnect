@@ -75,6 +75,8 @@ def compare_cases(tmp):
 
     def more(ev):
         e = next(e for e in ev if e["ev"] == "rx" and e["case"] == "C1" and "repeat" in e); e["repeat"] += 40
+    red("станів операції немає зовсім: 1", lambda ev: ev.__setitem__(slice(None), [e for e in ev if not (e.get("case") == "C5" and (e.get("json") or {}).get("params", {}).get("msgType") == "getLastStatMsgCode")]),
+        "C5 №1: стани операції лише в еталоні: 3>9>3>10>5")
     red("більше опитувань того самого стану: 0, названо у звіті", more, "кількість опитувань стану", 0)
     red("крок без еталона: 3", lambda ev: ev.extend(dict(copy.deepcopy(e), case="C6", run=99) for e in base if e.get("run") == 1), "крок C6: немає в еталоні", 3)
     whole = lambda ev: [e.update(state="frame", json=copy.deepcopy(rx(base, "Refund"))) for e in ev if e.get("state") == "incomplete"]

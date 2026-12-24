@@ -37,7 +37,7 @@ def compare(proto, etalon, new):
             where = case if len(b) == 1 else "%s №%d" % (case, i + 1)
             Step(proto, r, links, where, used[j], blind, names).run(*recalled(proto, r, where, a[j], y))
             used[j] += 1
-        if len(a) > len(b): r.skip("крок %s: зайві виконання в еталоні" % case, len(a) - len(b))
+        if 0 in used: r.skip("крок %s: зайві виконання в еталоні" % case, used.count(0))
     links.report(r)
     return r
 
@@ -184,8 +184,12 @@ class Step:
                 self._uncovered(a[i1:i2])
                 for k in kb[j1:j2]: self.r.missing.append("%s: немає з чим порівняти %s" % (self.where, k))
                 continue
-            if self.p.name == "privat" and set(ka[i1:i2] + kb[j1:j2]) == {"стани"}:      # відповідь прийшла раніше за опитування
-                self.r.skip("%s: стани опитано лише з одного боку" % self.where); continue
+            if self.p.name == "privat" and set(ka[i1:i2] + kb[j1:j2]) == {"стани"}:
+                one = (a[i1:i2] + b[j1:j2])[0]["seq"]
+                # Один стан: відповідь могла випередити опитування. Кілька станів - це хід операції, якого інший бік не має.
+                if len(one) == 1: self.r.skip("%s: стани опитано лише з одного боку" % self.where)
+                else: self.r.diff(self.where, "стани операції лише %s: %s" % ("в еталоні" if i1 < i2 else "у записі", ">".join(one)))
+                continue
             for k in ka[i1:i2]: self.r.diff(self.where, "немає на своєму місці: " + k)
             for k in kb[j1:j2]: self.r.diff(self.where, "зайве на цьому місці: " + k)
 

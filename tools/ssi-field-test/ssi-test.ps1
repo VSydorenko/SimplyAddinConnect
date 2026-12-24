@@ -390,7 +390,11 @@ $main = {
             $r.conflict = $true; $back = $false; $r.fate = if ($x.target) { 'notpaid' } else { 'paid' }
             Add-Answer 'РОЗБІЖНІСТЬ' "термінал: $t, людина: $Fate. Зупиніться й опишіть це у звіті."
         }
-        if ($x.target) { Set-Ledger @{ op = $x.target; compensated = $back } }
+        if ($x.target) {
+            # Борг могла закрити й інша операція: повторне скасування чи повернення тієї самої оплати.
+            $closed = @((Get-Ledger).Values | Where-Object { $_.target -eq $x.target -and $_.op -ne $Op -and $_.fate -eq 'paid' -and -not $_.conflict }).Count -gt 0
+            Set-Ledger @{ op = $x.target; compensated = ($back -or $closed) }
+        }
         Set-Ledger $r; Add-Answer "Свідчення для №$Op" "$Fate $(Hide-CardRuns $Note)"; return
     }
     if ($Case -eq 'Pack') {
