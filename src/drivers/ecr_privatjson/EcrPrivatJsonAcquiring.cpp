@@ -155,8 +155,7 @@ AcquiringCapabilities EcrPrivatJsonAcquiring::Capabilities() const {
     // вимагає двох запитів (TerminalIdentity) - ПараметрыТерминала їх не робить. Тут модель як
     // стабільне значення без мережі; що 1С робить із TerminalID - у цьому репо неперевірюване.
     c.terminalId = drv_.Model();
-    c.printSlipOnTerminal = true;   // N950 друкує квитанції сам; 1С не проситиме друк на ЧПУ
-    // Решта лишається false: часткове скасування, видача готівки, Consumer-Presented QR,
+    // Решта лишається типовою: друк забезпечено; часткове скасування, видача готівки, Consumer-Presented QR,
     // електронні сертифікати й список операцій протокол/термінал не вміють
     // (docs/architecture/ecrprivatjson.md §8). Конфігурація відсіє їх ДО виклику драйвера.
     return c;

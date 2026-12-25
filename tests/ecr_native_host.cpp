@@ -342,13 +342,13 @@ int main(int argc, char** argv) {
     emu.OnRequest("Purchase", [](const json&) {
         return std::string(R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"77",)"
                            R"("rrn":"555000111","approvalCode":"A12345","pan":"444455**1234",)"
-                           R"("amount":"100.50","receiptText":"СЛІП\nрядок 2"},"error":false})");
+                           R"("amount":"100.50","receipt":"СЛІП\nрядок 2"},"error":false})");
     });
     // Потрібен для перевірки скасування-через-повернення (VoidAsRefund).
     emu.OnRequest("Refund", [](const json&) {
         return std::string(R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"78",)"
                            R"("rrn":"555000222","approvalCode":"B67890","pan":"444455**1234",)"
-                           R"("amount":"100.50","receiptText":"ПОВЕРНЕННЯ"},"error":false})");
+                           R"("amount":"100.50","receipt":"ПОВЕРНЕННЯ"},"error":false})");
     });
     // Скасування часткового схвалення (Withdrawal) і звіти (Audit/Verify). Ключі реєструємо ДО
     // Start: тести нижче лише міняють відповідь на наявному ключі, а не додають нові на ходу.
@@ -898,7 +898,7 @@ int main(int argc, char** argv) {
                 emu.OnRequest("Purchase", [](const json&) {
                     return std::string(R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"77",)"
                                        R"("rrn":"555000111","approvalCode":"A12345","pan":"444455**1234",)"
-                                       R"("amount":"100.50","receiptText":"СЛІП\nрядок 2"},"error":false})");
+                                       R"("amount":"100.50","receipt":"СЛІП\nрядок 2"},"error":false})");
                 });
                 emu.OnRequest("Withdrawal", [](const json&) {
                     return std::string(R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"91"},"error":false})");
@@ -950,7 +950,7 @@ int main(int argc, char** argv) {
                 emu.OnRequest("Refund", [](const json&) {
                     return std::string(R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"78",)"
                                        R"("rrn":"555000222","approvalCode":"B67890","pan":"444455**1234",)"
-                                       R"("amount":"100.50","receiptText":"ПОВЕРНЕННЯ"},"error":false})");
+                                       R"("amount":"100.50","receipt":"ПОВЕРНЕННЯ"},"error":false})");
                 });
 
                 // ---- Мерчант (#34, docs/architecture/ecrprivatjson.md §6.9): merchantId на дроті для п'яти шляхів ----
@@ -969,10 +969,10 @@ int main(int argc, char** argv) {
                     };
                     record("Purchase", R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"77",)"
                                        R"("rrn":"555000111","approvalCode":"A12345","pan":"444455**1234",)"
-                                       R"("amount":"100.50","receiptText":"СЛІП\nрядок 2"},"error":false})");
+                                       R"("amount":"100.50","receipt":"СЛІП\nрядок 2"},"error":false})");
                     record("Refund", R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"78",)"
                                      R"("rrn":"555000222","approvalCode":"B67890","pan":"444455**1234",)"
-                                     R"("amount":"100.50","receiptText":"ПОВЕРНЕННЯ"},"error":false})");
+                                     R"("amount":"100.50","receipt":"ПОВЕРНЕННЯ"},"error":false})");
                     record("Audit", R"({"method":"Audit","params":{"responseCode":"0000","receipt":"X"},"error":false})");
                     record("Verify", R"({"method":"Verify","params":{"responseCode":"0000","receipt":"Z"},"error":false})");
                     auto seenOf = [&](const char* method) {
@@ -1057,12 +1057,12 @@ int main(int argc, char** argv) {
                     emu.OnRequest("Purchase", [](const json&) {
                         return std::string(R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"77",)"
                                            R"("rrn":"555000111","approvalCode":"A12345","pan":"444455**1234",)"
-                                           R"("amount":"100.50","receiptText":"СЛІП\nрядок 2"},"error":false})");
+                                           R"("amount":"100.50","receipt":"СЛІП\nрядок 2"},"error":false})");
                     });
                     emu.OnRequest("Refund", [](const json&) {
                         return std::string(R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"78",)"
                                            R"("rrn":"555000222","approvalCode":"B67890","pan":"444455**1234",)"
-                                           R"("amount":"100.50","receiptText":"ПОВЕРНЕННЯ"},"error":false})");
+                                           R"("amount":"100.50","receipt":"ПОВЕРНЕННЯ"},"error":false})");
                     });
                     emu.OnRequest("Audit", [](const json&) {
                         return std::string(R"({"method":"Audit","params":{"responseCode":"0000","receipt":"X"},"error":false})");
@@ -1144,7 +1144,7 @@ int main(int argc, char** argv) {
                 emu.OnRequest("Purchase", [](const json&) {
                     return std::string(R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"77",)"
                                        R"("rrn":"555000111","approvalCode":"A12345","pan":"444455**1234",)"
-                                       R"("amount":"100.50","receiptText":"СЛІП\nрядок 2"},"error":false})");
+                                       R"("amount":"100.50","receipt":"СЛІП\nрядок 2"},"error":false})");
                 });
             }
 

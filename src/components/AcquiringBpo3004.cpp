@@ -52,7 +52,7 @@ void AcquiringBpo3004::RegisterPaymentMethods() {
 
         // ТекстСлипЧека додатково лягає в ПодключаемоеОборудование.ПоследнийСлипЧек —
         // звідти працює команда «Надрукувати останній сліп-чек».
-        slip = PayloadStr(env, "receiptText");
+        slip = env.judgement.receiptText;   // чистий текст; payload несе чек таким, як його дав термінал
     };
 
     using Kind = PaymentCommand::Kind;

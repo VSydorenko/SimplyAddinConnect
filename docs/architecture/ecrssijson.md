@@ -149,6 +149,7 @@ E06, не E22.
 `GetLastReceipt.params.receipt` — рядок із JSON-масивом елементів (виміряно): `TextItem` (`text`, дві колонки через
 `||`, `alignAttribute`), `NewLinetItem` (порожній рядок), `DynamicImageItem` (логотип). Паперового чека в режимі каси
 термінал не друкує, кришка принтера E18 не викликає: обидва факти — свідчення людини, не дріт.
+`printSlipOnTerminal` попри це типове `true` ([bpo-contract.md](bpo-contract.md) §2.6).
 
 ## 3. Кодек
 

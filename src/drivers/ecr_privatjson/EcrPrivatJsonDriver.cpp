@@ -2,6 +2,7 @@
 #include "EcrPrivatJsonDriver.h"
 #include "EcrJsonCodec.h"
 #include "EcrPrivatJsonClassifier.h"
+#include "PrivatReceipt.h"
 #include "../../transport/DeviceSession.h"
 #include "../../transport/RequestTypes.h"
 #include "../../transport/NullTerminatedFramer.h"
@@ -247,6 +248,16 @@ std::string LocalTime(std::chrono::system_clock::time_point tp) {
 
 const std::string kUnproven = std::string("; ") + kAcquiringUnproven;
 
+/// Чистий текст чека. Збій перетворення результату операції не міняє: чек порожній, причина й довжина - у журналі.
+std::string SlipText(const std::string& receipt) {
+    const char* fault = nullptr;
+    std::string text = PrivatReceiptToText(receipt, fault);
+    if (fault)
+        NEUTRAL_REPORT_WARN("ECRPrivatJSON", "Чек термінала не розібрано, текст порожній: " + std::string(fault) + ", довжина "
+            + std::to_string(receipt.size()));
+    return text;
+}
+
 /// Поля результату з відповіді чи схожого чека.
 void FillResult(AcquiringJudgement& j, const AcquiringIntent& intent, const nlohmann::json& facts,
                 const TerminalAmount& amount) {
@@ -259,8 +270,7 @@ void FillResult(AcquiringJudgement& j, const AcquiringIntent& intent, const nloh
     j.dateTime = AcquiringDateTime(FactText(facts, "date"), FactText(facts, "time"));
     j.terminalId = FactText(facts, "terminalId");
     j.merchantId = FactText(facts, "merchant");
-    j.receiptText = FactText(facts, "receiptText");
-    if (j.receiptText.empty()) j.receiptText = FactText(facts, "receipt");
+    j.receiptText = SlipText(FactText(facts, "receipt"));
     // Повернення й скасування (воно теж повернення) беруть лише RRN; terminalId відповіді - номер на хості, звірити його
     // нема з чим.
     if (intent.method == "Purchase" && !AcquiringTrim(j.rrn).empty()) j.reference.rrn = j.rrn;
@@ -1511,7 +1521,10 @@ ResultEnvelope EcrPrivatJsonDriver::Audit(const std::string& merchantId) {
 AcquiringReply EcrPrivatJsonDriver::Verify(const std::string& merchantId) {
     // §5.18: Звірка (Загальний звіт) — підсумки на хост для звірки; йде до хоста,
     // тож таймаут операційний, як у Purchase.
-    return Execute("Verify", {{"merchantId", merchantId}}, kOperationTimeoutMs);
+    AcquiringReply reply = Execute("Verify", {{"merchantId", merchantId}}, kOperationTimeoutMs);
+    if (reply.payload.is_object() && reply.payload.contains("receipt"))
+        reply.payload["receipt"] = SlipText(FactText(reply.payload, "receipt"));
+    return reply;
 }
 
 ResultEnvelope EcrPrivatJsonDriver::GetMaskList() {
