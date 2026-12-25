@@ -58,10 +58,20 @@ bool TransportTCP::Open()
     return ConnectAsClient();
 }
 
-bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
+bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out, ULONGLONG deadline)
 {
     out.clear();
     std::string portStr = std::to_string(m_port);
+
+    for (const sockaddr_in& a : m_testAddrs)
+    {
+        ResolvedAddr ra{};
+        std::memcpy(&ra.addr, &a, sizeof(a));
+        ra.addrlen = static_cast<int>(sizeof(a));
+        ra.family = AF_INET;
+        out.push_back(ra);
+    }
+    if (!out.empty()) return true;
 
     // 1) Быстрый numeric-путь (без DNS, мгновенно) — не блокирует поток.
     {
@@ -121,8 +131,10 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
     else if (rc == WSA_IO_PENDING)
     {
         DWORD wr = WAIT_TIMEOUT;
-        for (int left = DNS_TIMEOUT_MS; left > 0 && wr == WAIT_TIMEOUT && !m_openCancelled; left -= CANCEL_STEP_MS)
-            wr = WaitForSingleObject(overlapped.hEvent, CANCEL_STEP_MS);
+        // За годинником, а не лічбою кроків: кожне очікування триває довше за крок, і похибка накопичувалась би.
+        for (ULONGLONG now = GetTickCount64(); now < deadline && wr == WAIT_TIMEOUT && !m_openCancelled; now = GetTickCount64())
+            wr = WaitForSingleObject(overlapped.hEvent,
+                                     static_cast<DWORD>((std::min)(deadline - now, static_cast<ULONGLONG>(CANCEL_STEP_MS))));
         if (wr == WAIT_OBJECT_0)
         {
             int err = GetAddrInfoExOverlappedResult(&overlapped);
@@ -169,15 +181,22 @@ bool TransportTCP::ConnectAsClient()
     std::string portStr = std::to_string(m_port);
     NEUTRAL_REPORT_INFO("TransportTCP", "Подключение к " + ServiceTools::WorkAddress(m_host) + ":" + portStr);
 
+    // Одна межа на весь Open: пошук імені й усі адреси разом (#151).
+    const ULONGLONG openStart = GetTickCount64();
+    const ULONGLONG openDeadline = openStart + static_cast<ULONGLONG>((std::max)(m_connectTimeoutMs, 0));
+    const ULONGLONG dnsDeadline = m_connectTimeoutMs > 0 ? (std::min)(openDeadline, openStart + DNS_TIMEOUT_MS)
+                                                         : openStart + DNS_TIMEOUT_MS;
+
     std::vector<ResolvedAddr> addrs;
-    if (!ResolveWithDeadline(addrs))
+    if (!ResolveWithDeadline(addrs, dnsDeadline))
     {
         return false;   // сообщение об ошибке уже выдано
     }
 
     SOCKET sock = INVALID_SOCKET;
-    for (const ResolvedAddr& ra : addrs)
+    for (size_t i = 0; i < addrs.size(); ++i)
     {
+        const ResolvedAddr& ra = addrs[i];
         if (m_openCancelled) break;
         sock = socket(ra.family, SOCK_STREAM, IPPROTO_TCP);
         if (sock == INVALID_SOCKET)
@@ -203,7 +222,9 @@ bool TransportTCP::ConnectAsClient()
             // Короткими шагами: иначе CancelOpen ждал бы весь дедлайн выключенного терминала (#138).
             fd_set writeFds, exceptFds;
             int sel = 0;
-            const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>((std::max)(m_connectTimeoutMs, 0));
+            // Залишок ділимо на адреси, що лишились: мертва перша не з'їдає час решти.
+            const ULONGLONG start = GetTickCount64();
+            const ULONGLONG deadline = start + (start < openDeadline ? (openDeadline - start) / (addrs.size() - i) : 0);
             do
             {
                 FD_ZERO(&writeFds); FD_SET(sock, &writeFds);
@@ -248,8 +269,6 @@ bool TransportTCP::ConnectAsClient()
         return false;
     }
 
-    m_socket = sock;
-
     // TCP keepalive - ЗАВЖДИ, без опції (docs/architecture/ecrprivatjson.md §5.2). Протокол вимагає тримати з'єднання
     // відкритим (еталонна схема, крок 6 «keepalive»), а тихий обрив інакше не виявити:
     // ні FIN, ні RST не буде, reader висітиме в recv. Нуль протокольного трафіку - термінал
@@ -279,6 +298,14 @@ bool TransportTCP::ConnectAsClient()
     // (его EmitStateDown завершится ДО возврата join), поэтому m_upDelivered ниже
     // выставляется поверх уже потреблённого прошлого значения — без гонки.
     StopReadThread();
+
+    // Після розриву без Close тут ще лежить старий сокет: закриваємо, інакше він живе до кінця процесу (#151).
+    // Reader уже приєднано, тож закритий дескриптор у його recv не потрапить.
+    {
+        std::lock_guard<std::mutex> lock(m_sendMutex);
+        const SOCKET old = m_socket.exchange(sock);
+        if (old != INVALID_SOCKET) closesocket(old);
+    }
 
     m_isOpen = true;
     m_upAnnounced = false;
