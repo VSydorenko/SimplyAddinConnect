@@ -64,5 +64,5 @@ private:
 /// не міняє, завершене пише власний. factsCode - код розв'язки скасування, якщо його завершено зі знімка.
 void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal, const std::string& factsCode = {});
 
-/// Чому доля невідома - зі знімка у відповіді; порожньо - знімка немає.
+/// Чому доля невідома; порожньо - одразу з'ясовано або результат відомий.
 std::string AcquiringOutcomeReason(const AcquiringReply& reply);

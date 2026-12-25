@@ -153,10 +153,13 @@ public:
     /// InquireOf і PeekOutcome слота не чекають.
     /// resolution == nullptr - доля ще не з'ясована.
     virtual AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) = 0;
-    /// Текст гейта для касира про ПОПЕРЕДНЮ операцію; resolution == nullptr - ще невідомо.
-    virtual std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) = 0;
+    /// Клас цього не кличе; зникає в задачі 4.
+    virtual std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) {
+        (void)intent; (void)resolution;
+        return {};
+    }
     /// Текст конверта 17; "" - загальний текст класу. Порожній reason - долю з'ясовано одразу.
-    /// AcquiringOutcome::description і GateText мають перевагу. Може йти паралельно з Perform.
+    /// AcquiringOutcome::description має перевагу. Може йти паралельно з Perform.
     virtual std::string UnknownOutcomeText(const AcquiringIntent& intent, const std::string& reason,
                                            const AcquiringResolution* resolution) {
         (void)intent; (void)reason; (void)resolution;
@@ -166,13 +169,12 @@ public:
 
 /// Скільки триває одна спроба з'ясування.
 struct AcquiringLimits {
-    std::chrono::milliseconds gate{ 8000 };      ///< на гейті нової команди, разом із відкриттям зв'язку
     std::chrono::milliseconds inquire{ 3000 };   ///< в InquireOf, на запити; відкриття зв'язку драйвер додає сам
 };
 
 /// Життєвий цикл фінансової операції, спільний для драйверів еквайрингу: один зайнятий слот,
-/// одноразовий ідентифікатор запиту, гейт нової команди, покоління й знімок долі (ADR-0020,
-/// docs/specs/2026-12-18-ssi-json-acquiring-design.md §5.3.10).
+/// одноразовий ідентифікатор запиту, покоління й перелік операцій з невідомою долею (ADR-0020). Попередня операція
+/// нової команди НЕ зупиняє: клас з'ясовує долі, а чи продавати далі, вирішує 1С.
 ///
 /// Порт мусить пережити об'єкт. Фонову роботу, запущену з OnPending, драйвер зупиняє сам і до знищення
 /// об'єкта: інакше її Complete прийшов би в уже знищений клас. Викликачів може бути кілька потоків.
@@ -183,35 +185,37 @@ public:
     AcquiringOperation(const AcquiringOperation&) = delete;
     AcquiringOperation& operator=(const AcquiringOperation&) = delete;
 
-    /// Ідентифікатор запиту для наступної фінансової команди. repeated - каса його вже вживала: гейт таку команду
-    /// перевіряє, як і всі, а далі клас відмовляє, і на дріт вона не йде. Діє один раз, разом з ідентифікатором.
+    /// Ідентифікатор запиту для наступної фінансової команди. repeated - каса його вже вживала: клас відмовляє, і на
+    /// дріт команда не йде. Діє один раз, разом з ідентифікатором.
     void SetRequestId(std::string id, bool repeated);
 
     /// Фінансова команда.
     AcquiringReply Run(AcquiringIntent intent);
-    /// Текст гейта про попередню операцію; resolution == nullptr - ще невідомо.
-    using GateTextFn = std::function<std::string(const AcquiringIntent&, const AcquiringResolution*)>;
     /// Дія звичайної команди. Довга дія питає ctx.StopRequested(): Close чекає її завершення.
     using PlainFn = std::function<ResultEnvelope(const AcquiringContext& ctx)>;
-    /// Звичайна команда: займає слот, знімка не пише. Із gateText - команда з гейтом, як фінансова: доки доля
-    /// невідома чи не віддана касі, відповідь - 17 зі знімком і цим текстом, а command не кличеться.
-    /// За command порт не судить: вердикт є лише в CONCURRENT (rejected) і в команди, яку зупинив гейт.
-    AcquiringReply RunPlain(const PlainFn& command, const GateTextFn& gateText = {});
+    /// Звичайна команда: займає слот, у перелік операцій не пише. За command порт не судить: вердикт є лише в
+    /// CONCURRENT (rejected).
+    AcquiringReply RunPlain(const PlainFn& command);
 
     /// Слот зайнятий просто зараз - для питання «чи є що закривати». Допуску команди за ним не вирішувати:
     /// відповідь застаріває одразу, а перевірку й зайняття одним кроком роблять Run і RunPlain.
     bool Busy() const;
 
-    /// Знімок долі операції покоління generation, віддається касі. Слот вільний і доля невідома - ще й одна спроба
-    /// з'ясування. Завершену через Abandon читають і тоді, коли знімок уже замінено. nullopt - знімок уже не її: нічого
-    /// не змінено, відданим не позначено, тож наступну команду зупинить гейт.
+    /// Стільки операцій з невідомою долею клас пам'ятає. Нова витісняє найстаршу, чию долю вже з'ясовано, а коли таких
+    /// немає - найстаршу.
+    static constexpr std::size_t kRemembered = 20;
+
+    /// Доля операції покоління generation, хоч би скільки команд пройшло після неї. Слот вільний і доля невідома - ще й
+    /// одна спроба з'ясувати саме її; слот зайнято - теперішній стан без чекання. nullopt - такої операції клас не
+    /// пам'ятає: витіснено або не було.
     std::optional<AcquiringReply> InquireOf(std::uint64_t generation);
 
-    /// Знімок тієї самої форми, що payload.outcome, лише для читання: нічого не з'ясовує, слота не бере і
-    /// «віддано касі» не ставить. З будь-якого потоку.
+    /// Знімок ОСТАННЬОЇ операції тієї самої форми, що payload.outcome, лише для читання: нічого не з'ясовує, слота не
+    /// бере. З будь-якого потоку. Про названу операцію питати InquireOf.
     nlohmann::json PeekOutcome() const;
 
-    /// Факти з фонового з'ясування. false - відкинуто: інше покоління або доля вже відома.
+    /// Факти з фонового з'ясування про будь-яку з операцій, що їх клас пам'ятає. false - відкинуто: операції немає або її
+    /// доля вже відома. Із двох одночасних завершень діє перше.
     /// sameTarget - драйвер певен, що факти дала ціль операції: слота фонова робота не тримає, тож клас сам цього
     /// не знає.
     bool Complete(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget = false);
@@ -222,11 +226,8 @@ public:
     /// Close не можна: він чекав би слота, який тримає сам.
     void Close(const std::function<void()>& exclusive = {});
 
-    /// Ціль міняють, і долі «очікує» вже не з'ясувати: resolution стає її розв'язкою, одразу відданою, тож гейт за нею
-    /// не тримає. Покоління те саме: підсумок операції каса далі читає за ним. Решти не чіпає: з'ясоване, але не
-    /// віддане каса ще мусить побачити.
-    /// Кликати ЛИШЕ з дії Close(exclusive): без слота цю долю могли б саме з'ясовувати.
-    void Abandon(AcquiringResolution resolution);
+    /// Нічого не робить: зміна цілі операцій не завершує. Зникає в задачі 4.
+    void Abandon(const AcquiringResolution& resolution) { (void)resolution; }
 
 private:
     friend class AcquiringContext;
@@ -239,43 +240,33 @@ private:
         std::string         reason;
         AcquiringIntent     intent;
         AcquiringResolution resolution;   ///< поза Resolved - порожня
-        /// Винесено раз, разом із fate. Пізніше порт судив би вже за іншою пам'яттю про попередні операції.
+        /// Винесено раз, разом із fate. Пізніше порт судив би вже за іншою пам'яттю про попередні чеки.
         AcquiringJudgement  judgement;
         const AcquiringResolution* Known() const { return fate == Fate::Resolved ? &resolution : nullptr; }
-    };
-    /// Відповідь разом із поколінням розв'язки, яку вона несе касі (0 - не несе).
-    struct Reply {
-        AcquiringReply envelope;
-        std::uint64_t  delivers = 0;
     };
 
     bool AcquireSlot();
     /// Вхід фінансової команди: забрати ідентифікатор, зайняти слот.
     bool EnterFinancial(AcquiringIntent& intent);
 
-    /// Єдина перевірка гейта. Порожньо - команда проходить; інакше відповідь замість неї.
-    std::optional<Reply> HoldAtGate(const std::string& currentTarget, const GateTextFn& gateText);
-    Reply Execute(AcquiringIntent& intent);
-    /// Команда після гейта: Perform і остаточна відповідь за його підсумком.
-    Reply Conduct(AcquiringIntent& intent);
-    /// Відмова на повтор ідентифікатора: гейт пройдено, до порту команда не дійшла.
-    Reply RefuseRepeat(const AcquiringIntent& intent);
+    /// Perform і остаточна відповідь за його підсумком.
+    AcquiringReply Conduct(AcquiringIntent& intent);
+    /// Відмова на повтор ідентифікатора: до порту команда не дійшла.
+    AcquiringReply RefuseRepeat(const AcquiringIntent& intent);
     /// Вердикт порту; його виняток - review.
     AcquiringJudgement SafeJudge(const AcquiringEvidence& evidence);
     /// Відповідь команди, що до Perform не дійшла або скінчилась у ньому до відправки.
     AcquiringReply Untouched(const AcquiringIntent& intent, ResultEnvelope envelope);
     void NotifyPending(std::uint64_t generation, const AcquiringIntent& intent);
-    void ResolveOnce(const std::string& currentTarget, std::chrono::milliseconds limit);
     /// Спроба з'ясування для InquireOf: лише коли доля невідома й слот вільний.
-    void ResolveIfFree();
-    /// delivered - фактів каса не чекає: гейт за цією операцією не тримає.
-    bool ApplyResolution(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget, bool delivered = false);
-    Snapshot CopySnapshot() const;
+    void ResolveIfFree(std::uint64_t generation);
+    /// Внести операцію під новим поколінням, витіснивши зайву.
+    std::uint64_t Remember(Snapshot s);
+    /// Копія операції для роботи без m_; порожньо - такої немає.
+    std::optional<Snapshot> Find(std::uint64_t generation) const;
     nlohmann::json OutcomeJson(const Snapshot& s) const;
-    Reply DescribeOutcome(const Snapshot& s);
+    AcquiringReply DescribeOutcome(const Snapshot& s);
     std::string UnknownText(const Snapshot& s);
-    std::string SafeGateText(const Snapshot& s, const GateTextFn& gateText);
-    void MarkDelivered(std::uint64_t generation) const;
 
     IAcquiringPort&       port_;
     const AcquiringLimits limits_;
@@ -286,12 +277,8 @@ private:
     std::atomic<int>        stopping_{ 0 };       ///< скільки Close чекають або виконують exclusive
     std::string             pendingRequestId_;
     bool                    pendingRepeated_ = false;
-    Snapshot                snapshot_;
-    /// Чи дістала каса розв'язку snapshot_. Доки ні, гейт закритий: інакше фонове Complete
-    /// зняло б його мовчки, і каса провела б другу оплату, не дізнавшись про першу.
-    mutable bool            delivered_ = false;
-    /// Завершені через Abandon. Знімок замінить операція іншої цілі, а підсумок мусить і далі слати на попередній термінал.
-    /// Стільки операцій пам'ятає фасад.
-    static constexpr std::size_t kAbandonedKept = 2;
-    std::vector<Snapshot>   abandoned_;
+    std::uint64_t           lastGeneration_ = 0;
+    /// Лише операції, чия доля була невідома; за зростанням покоління. Додає й витісняє тільки власник слота, а
+    /// «очікує» на «з'ясовано» міняє будь-який потік.
+    std::vector<Snapshot>   operations_;
 };

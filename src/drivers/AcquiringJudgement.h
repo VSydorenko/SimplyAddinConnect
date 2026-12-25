@@ -61,7 +61,7 @@ struct AcquiringJudgement {
 
 /// Факти про КОМАНДУ, яких конверт не несе. Ставить лише AcquiringOperation.
 struct AcquiringMarks {
-    bool heldByGate = false;       ///< зупинив гейт попередньої операції
+    bool heldByGate = false;       ///< не ставить ніхто; зникає в задачі 4
     bool moneyUntouched = false;   ///< доведено: команда грошей не рухала
     bool repeatRefused = false;    ///< каса повторила ідентифікатор, команда на дріт не пішла
     bool Any() const { return heldByGate || moneyUntouched || repeatRefused; }
@@ -76,9 +76,9 @@ struct AcquiringReply : ResultEnvelope {
     AcquiringReply(ResultEnvelope envelope) : ResultEnvelope(std::move(envelope)) {}
 
     AcquiringMarks     marks;
-    /// Покоління знімка, про операцію якого judgement; 0 - вердикт про саму команду. Команда, яку зупинив гейт,
-    /// несе покоління й вердикт ПОПЕРЕДНЬОЇ операції.
+    /// Покоління операції, доля якої була невідома: за ним питають про неї далі. 0 - результат відомий одразу.
     std::uint64_t      generation = 0;
+    std::string        reason;           ///< чому доля невідома; порожньо - одразу з'ясовано або результат відомий
     AcquiringJudgement judgement;
 };
 
@@ -86,6 +86,5 @@ struct AcquiringReply : ResultEnvelope {
 /// де термінал суми не назвав (спека §5.2.4). Суми рівні - пояснення про часткове схвалення.
 std::string AcquiringAmountsText(const AcquiringJudgement& judgement);
 
-/// Термінал підтвердив саме цю команду, але не суму, рівну запитаній. Відповідь гейта несе вердикт ПОПЕРЕДНЬОЇ операції:
-/// за ним скасували б чужу оплату або приписали б новій команді чужі гроші.
+/// Термінал підтвердив саме цю команду, але не суму, рівну запитаній.
 bool AcquiringChargedOtherAmount(const AcquiringReply& reply);

@@ -132,7 +132,7 @@ bool ReadyForReport(const std::string& status) { return status == kIdle || statu
 
 EcrSsiJsonDriver::EcrSsiJsonDriver(EcrSsiTimings timings)
     : timings_(timings), link_(timings.link),
-      op_(*this, AcquiringLimits{ Ms(timings.gateMs), Ms(timings.inquireMs) }) {}
+      op_(*this, AcquiringLimits{ Ms(timings.inquireMs) }) {}
 
 EcrSsiJsonDriver::~EcrSsiJsonDriver() { Close(); }
 
@@ -151,8 +151,6 @@ ResultEnvelope EcrSsiJsonDriver::Open(const std::string& host, int port) {
     op_.Close([&] {
         CloseLink();
         if (target != target_) {
-            // До з'єднання: і тоді, коли нова адреса не відповість. Інший термінал про цю операцію нічого не доведе
-            // (ADR-0023).
             op_.Abandon(SsiNotFoundResolution(/*sameTarget=*/false));
             lastStatus_ = -1;
         }
@@ -357,7 +355,7 @@ std::optional<AcquiringResolution> EcrSsiJsonDriver::TryResolve(const AcquiringQ
     const Clock::time_point started = Clock::now();
     NoteCommandSession();
     if (!link_.EnsureSession()) return std::nullopt;
-    // Ліміт - на запити; гейт обмежує ще й усе разом зі з'єднанням, для InquireOf ця межа недосяжна.
+    // Ліміт - на запити; gateMs обмежує все разом зі з'єднанням.
     const Clock::time_point deadline = (std::min)(Clock::now() + query.limit, started + Ms(timings_.gateMs));
     Watch watch{ ctx, deadline, deadline, /*breakable=*/true, /*single=*/true,
                  started + Ms(timings_.gateMs - timings_.link.connectMs) };
@@ -365,7 +363,7 @@ std::optional<AcquiringResolution> EcrSsiJsonDriver::TryResolve(const AcquiringQ
     const std::string status = AskStatus(watch);
     if (status.empty()) return std::nullopt;
     if (status != kIdle) {
-        // Запобіжник: зміна цілі в Open завершує «очікує», а стан іншого термінала про нашу команду не каже нічого.
+        // Стан іншого термінала про нашу команду не каже нічого.
         if (query.sameTarget) trail_.leftIdle = true;
         return std::nullopt;
     }
@@ -551,13 +549,10 @@ ResultEnvelope EcrSsiJsonDriver::Audit() {
     return op_.RunPlain([this](const AcquiringContext& ctx) { return RunAudit(ctx); });
 }
 
-/// Гейт: чи знаходить термінал операцію за номером після Z-звіту - (unverified), тож звірка під невідомою
-/// долею могла б знищити доказ списаної оплати (§5.3.9).
+/// Чи знаходить термінал операцію за номером після Z-звіту - (unverified). Звірка під невідомою долею однаково йде:
+/// чи робити її, вирішує 1С.
 AcquiringReply EcrSsiJsonDriver::DayTotals() {
-    return op_.RunPlain([this](const AcquiringContext& ctx) { return RunZReport(ctx); },
-                        [this](const AcquiringIntent& intent, const AcquiringResolution* resolution) {
-                            return SsiReportGateText(intent, resolution, lastStatus_);
-                        });
+    return op_.RunPlain([this](const AcquiringContext& ctx) { return RunZReport(ctx); });
 }
 
 ResultEnvelope EcrSsiJsonDriver::RunAudit(const AcquiringContext& ctx) {

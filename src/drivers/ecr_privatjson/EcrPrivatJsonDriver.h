@@ -33,7 +33,7 @@ enum class LinkState { Disconnected, Connecting, Ready };
 
 /// Пілотний драйвер ECRPrivatJSON: розбір підключення, фабрика транспорту, життєвий
 /// цикл за еталонною схемою протоколу, операції (ecrprivatjson.md §6).
-/// Життєвий цикл фінансової операції (слот, ідентифікатор, гейт, знімок долі) веде AcquiringOperation
+/// Життєвий цикл фінансової операції (слот, ідентифікатор, операції з невідомою долею) веде AcquiringOperation
 /// (ADR-0020); драйвер - її порт із фоновим з'ясуванням.
 class EcrPrivatJsonDriver : private IAcquiringPort {
 public:
@@ -80,8 +80,8 @@ public:
         Answer,    ///< відповідь на саму команду
         Receipt    ///< чек, дістаний фоновим з'ясуванням: останній на терміналі, можливо чужий
     };
-    /// Єдина точка «конверт -> розв'язка» (ADR-0020 п. 8, 10). nullopt - відмова: каса може її не прочитати,
-    /// гейт вона не тримає. Що гроші не рухались, вона доводить не завжди - див. AnswerOutcome. Решта відповідей, зокрема нерозібрана й суперечлива, гейт тримає.
+    /// Єдина точка «конверт -> розв'язка» (ADR-0020 п. 8, 10). nullopt - відмова.
+    /// Що гроші не рухались, вона доводить не завжди - див. AnswerOutcome.
     /// Публічна для тесту матриці, як MapResult.
     static std::optional<AcquiringResolution> ResolutionOf(const ResultEnvelope& env, FactsOrigin origin,
                                                            bool terminalIdle);
@@ -117,8 +117,8 @@ public:
     // Send-арбітр (ecrprivatjson.md §6.1): мін. інтервал 0.1с між ФАКТИЧНИМИ відправленнями.
     void GateSend();   // блокує до дозволеного моменту, оновлює мітку
 
-    /// Знімок долі операції покоління generation; nullopt - знімок уже не її, нічого не змінено. Сам мережею не ходить,
-    /// працює в будь-якому стані; самозцілення може розбудити recoveryJob_. Віддані тут факти відкривають гейт нової оплати.
+    /// Знімок долі операції покоління generation; nullopt - клас її не пам'ятає. Сам мережею не ходить,
+    /// працює в будь-якому стані; самозцілення може розбудити recoveryJob_.
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation);
 
     /// ИдентификаторЗапроса каси, що пройде у знімок прозорим рядком. Забирається
@@ -139,7 +139,6 @@ public:
     /// тесту Ping-backoff, щоб джоб гарантовано ДІЙШОВ до backoff-сну, а не стояв у чеканні відповіді.
     void SetOutcomeTimingForTest(int idleWaitMs, int syncWaitMs, int pingTimeoutMs = -1);
     /// Зафіксувати намір БЕЗ старту джоба - модель вікна «Pending без виконавця» (ecrprivatjson.md §6.6).
-    /// Іде через клас, тож під закритим гейтом нічого не фіксує.
     /// Повертає відповідь класу: її generation - покоління наміру.
     AcquiringReply MarkPendingForTest(const std::string& method, const std::string& amount, const std::string& reason,
                                       const std::string& merchantIndex = std::string{});
@@ -181,7 +180,7 @@ private:
     // IAcquiringPort
     std::string TargetKey() override;
     AcquiringOutcome Perform(AcquiringIntent& intent, AcquiringContext& ctx) override;
-    /// Лише будить фонове з'ясування: гейт відповідає одразу, а не тримає касу до ліміту класу.
+    /// Лише будить фонове з'ясування: каса дістає відповідь одразу, а не чекає до ліміту класу.
     std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query, const AcquiringContext& ctx) override;
     void OnPending(std::uint64_t generation, const AcquiringIntent& intent) override;
     AcquiringJudgement Judge(const AcquiringEvidence& evidence) override;
@@ -218,7 +217,7 @@ private:
     ResultEnvelope RequestReceiptFacts(const std::string& invoiceNumber);
 
     /// Єдина точка старту фонового відновлення (ecrprivatjson.md §6.6). Ідемпотентна: якщо джоб іде -
-    /// нічого не робить. Кличуть: OnPending, dispatcher-хук (up=true), гейт нової оплати (TryResolve),
+    /// нічого не робить. Кличуть: OnPending, dispatcher-хук (up=true), TryResolve,
     /// InquireOutcomeOf, команда під RECONNECTING, Connect() після старту сесії.
     void EnsureRecoveryRunning();
     /// Тіло фонового джоба: крок 0 - готовність (Ping), крок 1 - з'ясування долі.
@@ -259,7 +258,7 @@ private:
     static constexpr int kReconnectDelayMs    = 1000;
     static constexpr int kReconnectMaxDelayMs = 15000;
 
-    static bool IsFinancial(const std::string& method);   ///< WHITELIST {Purchase, Refund}: гейт нової оплати + requestId + тригер «доля невідома»; новий фінансовий метод — сюди, інакше тихо випаде; Withdrawal свідомо поза ним (див. .cpp)
+    static bool IsFinancial(const std::string& method);   ///< WHITELIST {Purchase, Refund}: requestId + тригер «доля невідома»; новий фінансовий метод — сюди, інакше тихо випаде; Withdrawal свідомо поза ним (див. .cpp)
 
     /// Назва поточного стану зв'язку ("disconnected"|"connecting"|"ready") для поля linkState
     /// у знімку (ecrprivatjson.md §6.7). Бере linkMutex_, тому кличеться ЛИШЕ ПОЗА merchantMutex_:

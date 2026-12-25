@@ -764,7 +764,6 @@ void EcrPrivatJsonDriver::PollerLoop(std::atomic<bool>& stop) {
 AcquiringReply EcrPrivatJsonDriver::Execute(const std::string& method,
                                             const nlohmann::json& params, int timeoutMs) {
     if (IsFinancial(method)) return op_.Run(MakeIntent(method, params, timeoutMs));
-    // Без тексту гейта: Сверка, ХОтчет і Withdrawal під невідомою долею оплати дозволені.
     return op_.RunPlain([&](const AcquiringContext&) { return RunPlainCommand(method, params, timeoutMs); });
 }
 
@@ -778,8 +777,7 @@ AcquiringIntent EcrPrivatJsonDriver::MakeIntent(const std::string& method, const
 }
 
 std::optional<ResultEnvelope> EcrPrivatJsonDriver::RefuseByLink() {
-    // Різні стани - різні коди, саме в цій послідовності (ecrprivatjson.md §6.5). Гейт із 17 - раніше за обидва,
-    // його тримає клас: при незавершеному намірі касир має бачити 17 із поясненням.
+    // Різні стани - різні коди, саме в цій послідовності (ecrprivatjson.md §6.5).
     // !IsReady() без IsConnected() перед ним перекрив би NOT_CONNECTED для всіх викликів
     // до Connect() і після Отключить - каса чекала б реконекту, якого нікому робити.
     if (!IsConnected()) return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не підключено");
@@ -1062,8 +1060,8 @@ bool EcrPrivatJsonDriver::EnsureReady() {
             GateSend();
             // ПЕРЕД КОЖНИМ Ping знімаємо desync (ecrprivatjson.md §5.2): після таймауту
             // primary DoRequest відбиває будь-який primary до дроту (DeviceSession::DoRequest) - Ping
-            // теж, а Timeout самого Ping ставить desync знову. Гроші тут не захищає desync, а гейт
-            // нової оплати (§6.7): «очікує» вже записано, фінансові виклики отримують 17, нефінансові - 18.
+            // теж, а Timeout самого Ping ставить desync знову. Нової команди до відповіді на Ping не пустить
+            // RefuseByLink: стан ще не Ready.
             session_->MarkSynchronized();
             // Той самий Ping, що в Connect: провідний 0x00 «закриває» півкадр, що міг лишитись
             // у буфері термінала після обриву посеред передачі (протокол, процедура хендшейку).
@@ -1114,7 +1112,7 @@ void EcrPrivatJsonDriver::CaptureOutcome(std::uint64_t generation) {
     }
 
     // Канал відкриваємо в ОБОХ випадках: після спокою - штатно; після вичерпання ліміту -
-    // бо лишити desync назавжди нікому було б зняти (гейт після віддання фактів касі не діє), а нова
+    // бо лишити desync назавжди нікому було б зняти, а нова
     // операція чесно отримає deviceBusy/Timeout від самого термінала. Різниця видима
     // у знімку: terminalIdle і factsCode.
     if (session_) session_->MarkSynchronized();
@@ -1137,7 +1135,7 @@ void EcrPrivatJsonDriver::CaptureOutcome(std::uint64_t generation) {
     const auto finished = [this](std::uint64_t mine) { resolving_.compare_exchange_strong(mine, 0); };
     if (!op_.Complete(generation, *ResolutionOf(facts, FactsOrigin::Receipt, idle), sameTarget)) {
         finished(generation);
-        return;   // знімок належить іншому поколінню
+        return;   // долю вже записано або операцію забуто
     }
     // Лише після вердикту: чек, показаний касі, стає попереднім для НАСТУПНОЇ операції. Чек іншого термінала
     // цієї операції не з'ясовує, тож для нього останній чек лишається невідомим.
@@ -1150,9 +1148,11 @@ void EcrPrivatJsonDriver::CaptureOutcome(std::uint64_t generation) {
             ++receiptWrites_;
         }
     }
-    // Читання без «віддано»: рядок журналу - не доказ, що каса факти отримала, і гейта він не відкриває.
-    const nlohmann::json outcome = op_.PeekOutcome();
-    // Єдиний слід знімка, якщо каса його не забрала, а наступний Pending затер (ecrprivatjson.md §6.6
+    // За поколінням, а не PeekOutcome: останньою вже може бути інша операція. Доля відома, тож порт про неї не питають.
+    const std::optional<AcquiringReply> settled = op_.InquireOf(generation);
+    const nlohmann::json outcome = settled ? settled->payload.value("outcome", nlohmann::json::object())
+                                           : nlohmann::json::object();
+    // Єдиний слід фактів, якщо каса про операцію так і не спитала (ecrprivatjson.md §6.6
     // крок 6). БЕЗ pan і без тексту чека. Конкатенація, без printf-стилю (AGENTS.md). Обидва часи -
     // startedAt і capturedAt - на прохання боку 1С: спільний якір із їхнім реєстром при розборі.
     {
@@ -1195,10 +1195,10 @@ ResultEnvelope EcrPrivatJsonDriver::RequestReceiptFacts(const std::string& invoi
     return MapResult(r, "GetReceiptInfo");
 }
 
-// ⚠️ WHITELIST фінансових методів - на нього спираються і гейт нової оплати, і наскрізний requestId,
-// і сам тригер «доля невідома». Метод драйвера, що рухає гроші й не доданий сюди, ТИХО випаде з усіх
-// трьох: жодної помилки збірки, а дефект - про гроші. Це НЕ гіпотетично: протокол ПриватБанку
-// вже описує фінансові методи, яких драйвер поки не реалізує - Cashback (§5.16),
+// ⚠️ WHITELIST фінансових методів - на нього спираються і наскрізний requestId, і сам тригер
+// «доля невідома». Метод драйвера, що рухає гроші й не доданий сюди, ТИХО випаде з обох:
+// жодної помилки збірки, а дефект - про гроші. Це НЕ гіпотетично: протокол ПриватБанку вже
+// описує фінансові методи, яких драйвер поки не реалізує - Cashback (§5.16),
 // Preauthorization (§5.26), SaleCompletion (§5.27), WithdrawalPartly, ServiceRefund,
 // ServicePbP/ServiceRefPbP (docs/ECR_Privat_JSON_Protokol.md). Реалізуєш будь-який - додай сюди
 // й у тести тригера.

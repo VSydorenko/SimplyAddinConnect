@@ -44,7 +44,7 @@ void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict rever
 }
 
 std::string AcquiringOutcomeReason(const AcquiringReply& reply) {
-    return OutcomeText(reply, nlohmann::json::json_pointer("/outcome/reason"));
+    return reply.reason;
 }
 
 AcquiringMemory::Ptr AcquiringMemory::Find(const std::string& requestId) const {

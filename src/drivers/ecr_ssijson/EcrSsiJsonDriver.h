@@ -1,7 +1,7 @@
 #pragma once
 // Драйвер термінала SSI JSON: хід фінансової команди й з'ясування її долі. Правила -
 // docs/specs/2026-12-18-ssi-json-acquiring-design.md §5.3.3-§5.3.5, §5.3.10. Рішення про гроші тут не
-// дублюються: чий запис і яка категорія - SsiOutcome; гейт, слот, покоління, знімок - AcquiringOperation.
+// дублюються: чий запис і яка категорія - SsiOutcome; слот, покоління, операції з невідомою долею - AcquiringOperation.
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -23,7 +23,7 @@ struct EcrSsiTimings {
     int firstPollMs = 500;      ///< від підтвердження команди до першого GetStatus
     int pollMs = 300;           ///< між наступними GetStatus
     int reconnectMs = 700;      ///< між спробами після запиту без відповіді
-    int gateMs = 8000;          ///< з'ясування на гейті, разом із відкриттям зв'язку
+    int gateMs = 8000;          ///< з'ясування разом із відкриттям зв'язку
     int inquireMs = 3000;       ///< з'ясування в InquireOutcomeOf, без відкриття зв'язку
     int reportMs = 15000;       ///< Audit: від XReport до зміни відповіді GetLastReport
 };
@@ -37,8 +37,7 @@ public:
     EcrSsiJsonDriver& operator=(const EcrSsiJsonDriver&) = delete;
 
     /// Спершу як Close, потім нова ціль, з'єднання й PingDevice. Невдача ціль не скасовує: наступна команда чи
-    /// InquireOutcomeOf відкриє зв'язок сама. Та сама ціль - знімок долі лишається. Інша - «очікує» завершується
-    /// як TARGET_CHANGED і гейта не тримає, навіть коли нова адреса не відповіла (ADR-0023).
+    /// InquireOutcomeOf відкриє зв'язок сама. Операцій з невідомою долею зміна цілі не завершує.
     ResultEnvelope Open(const std::string& host, int port);
     /// Чекає активну операцію; перепідключення, з'ясування й очікування звіту перериває (§5.3.10 п. 8).
     void Close();
@@ -60,11 +59,11 @@ public:
     AcquiringReply CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn);
 
     int LastStatus() const;   ///< номер стану термінала: S00 -> 0; -1 - ще не було
-    /// Доля операції покоління generation з однією спробою з'ясування; nullopt - знімок уже не її, нічого не змінено.
+    /// Доля операції покоління generation з однією спробою з'ясування; nullopt - клас її не пам'ятає.
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation);
     void SetTrace(bool on);
 
-    // Звичайні команди (§5.3.9): слот займають (інакше CONCURRENT), знімка не пишуть. Гейт має лише DayTotals.
+    // Звичайні команди (§5.3.9): слот займають (інакше CONCURRENT), операцій не запам'ятовують.
     ResultEnvelope Probe();              ///< ok, description - «на зв'язку, стан Sxx»
     ResultEnvelope TerminalIdentity();   ///< payload {serialNumber, version}; порожній номер - термінал його не дав
     ResultEnvelope MerchantList();       ///< payload {merchants: [{merchantId, terminalId, merchantName}]}
@@ -92,7 +91,7 @@ private:
         Clock::time_point silentUntil;   ///< рухає кожна відповідь
         bool breakable = false;          ///< зупинка перериває й на живому зв'язку: з'ясування і очікування звіту
         bool single = false;             ///< одна спроба: після запиту без відповіді далі не йти
-        Clock::time_point reopenUntil{}; ///< лише single: пізніше сесії не перевідкривати - з'єднання вийшло б за межу гейта
+        Clock::time_point reopenUntil{}; ///< лише single: пізніше сесії не перевідкривати - з'єднання вийшло б за gateMs
         bool answered = true;            ///< останній запит дістав відповідь, хоч би й непридатну
         int LeftMs() const;
         /// Фінансову операцію, що отримує відповіді, зупинка не перериває.
