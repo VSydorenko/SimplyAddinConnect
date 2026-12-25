@@ -167,9 +167,9 @@ def privat_rest(b):
     b.step("звірка", "Verify", "C16")
 
 
-# Тривалості S02 і S04 мають перевищувати паузу між опитуваннями скрипта, а на завантаженій машині вона сягає секунд:
-# проґавлений стан - інший порядок станів, ніж в еталоні.
-def read_ssi(b, step="step 4000 2500"):
+# Картка (S02) триває довше за паузу між опитуваннями скрипта: на завантаженій машині пауза сягає секунд, а проґавлений
+# стан - інший порядок станів, ніж в еталоні. Банк разом із S01 вкладається у 3 с: стільки C8 чекає після розриву.
+def read_ssi(b, step="step 4000 1200"):
     b.tell(step); b.tell("merchants AA0000000000001"); b.step("читання", "Мерчант", "A1", "-Ip", "127.0.0.1", "-Port", b.port)
 
 
@@ -184,20 +184,20 @@ def ssi_basic(b):
 def ssi_nocard(b):
     # 20 с на картку - лише межа: B3, B5-B7 перериває скрипт. Коротшої на завантаженій машині бракує, і оплата проходить.
     read_ssi(b)
-    b.tell("cardtimeout"); b.tell("step 4000 2500"); b.step("без картки", "НЕ проведена", "B2")
+    b.tell("cardtimeout"); b.tell("step 4000 1200"); b.step("без картки", "НЕ проведена", "B2")
     b.tell("approve"); b.tell("step 20000 1200"); b.step("перервано", "НЕ проведена", "B3")
-    b.tell("cancel"); b.tell("step 4000 2500"); b.step("скасування на терміналі", "НЕ проведена", "B4")
+    b.tell("cancel"); b.tell("step 4000 1200"); b.step("скасування на терміналі", "НЕ проведена", "B4")
     b.tell("approve"); b.tell("step 20000 1200")
     for c in ("B5", "B6", "B7"): b.step("перервано", "НЕ проведена", c)
 
 
 def ssi_money(b):
-    read_ssi(b)
+    read_ssi(b, "step 4000 1500")
     b.step("оплата", "УСПІШНА", "C1"); b.step("повтор uid", "E22", "C2"); b.step("скасування", "УСПІШНА", "C3")
     b.tell("card 2"); b.step("оплата, uid - GUID", "УСПІШНА", "C4"); b.step("повернення за RRN", "C5", "C5")
     if [x for x in b.ledger().values() if x["case"] == "C4"][-1].get("compensated") is not True:
         b.step("повернення за кодом авторизації", "УСПІШНА", "Refund", "-By", "auth")
-    b.tell("card 1"); b.tell("decline"); b.tell("step 4000 2500"); b.step("відмова банку", "ДОЛЯ операції", "C6")
+    b.tell("card 1"); b.tell("decline"); b.tell("step 4000 1200"); b.step("відмова банку", "ДОЛЯ операції", "C6")
     for n, x in b.ledger().items():
         if x["fate"] == "unknown": b.step("свідчення людини", "notpaid", "Witness", "-Op", n, "-Fate", "notpaid")
 
@@ -211,8 +211,8 @@ def ssi_breaks(b):
 
 def ssi_rest(b):
     read_ssi(b)
-    b.tell("nobank"); b.tell("step 4000 2500"); b.step("без інтернету", "НЕ проведена", "C10")
-    b.tell("approve"); b.tell("step 4000 2500"); b.step("після збою", "УСПІШНА", "C11"); b.step("вимкнення", "УСПІШНА", "C15")
+    b.tell("nobank"); b.tell("step 4000 1200"); b.step("без інтернету", "НЕ проведена", "C10")
+    b.tell("approve"); b.tell("step 4000 1200"); b.step("після збою", "УСПІШНА", "C11"); b.step("вимкнення", "УСПІШНА", "C15")
     b.step("старі операції", "uid операції", "C12"); b.step("Echo", "Echo", "C13"); b.refund_all()
     b.step("X-звіт", "XReport", "C14"); b.step("Z-звіт", "ZReport", "C16")
 
