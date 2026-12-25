@@ -468,6 +468,34 @@ bool AreZplParameters(std::string_view text) {
     }
 }
 
+/// Частка чорного в ^GFA: "0", "<1", далі відсоток, округлений угору до кратного 5. header - "A,байтів,усього,у рядку,".
+/// Порожньо - растр не шістнадцятковий або його довжина не та, що в заголовку. Точної кількості точок назовні не
+/// віддавати: малюнок відтворюється з тексту етикетки, і вона підтверджувала б здогад про нього.
+std::string BlackShare(std::string_view header, std::string_view raster) {
+    if (!StartsWith(header, "A,")) return {};
+    uint64_t numbers[3] = {};
+    const char* at = header.data() + 2;
+    const char* const end = header.data() + header.size();
+    for (uint64_t& number : numbers) {
+        const auto [next, error] = std::from_chars(at, end, number);
+        if (error != std::errc() || next == end || *next != ',') return {};
+        at = next + 1;
+    }
+    const auto [bytes, total, row] = numbers;
+    if (at != end || bytes != total || total == 0 || row == 0 || total % row != 0) return {};
+    if (raster.size() % 2 != 0 || raster.size() / 2 != total) return {};
+    uint64_t black = 0;
+    for (const char c : raster) {
+        const char upper = c >= 'a' && c <= 'f' ? static_cast<char>(c - 'a' + 'A') : c;
+        if (!IsDigit(upper) && !(upper >= 'A' && upper <= 'F')) return {};
+        black += "0112122312232334"[IsDigit(upper) ? upper - '0' : upper - 'A' + 10] - '0';     // одиниць у цифрі
+    }
+    const uint64_t dots = total * 8;       // total - половина довжини рядка в пам'яті, тож без переповнення
+    if (black == 0) return "0";
+    if (black * 100 < dots) return "<1";
+    return std::to_string((black * 20 + dots - 1) / dots * 5);
+}
+
 void AddZplCommand(Json& out, std::string_view command) {
     static const std::vector<std::string> kNumeric = {
         "^XA", "^XZ", "^PW", "^LL", "^LH", "^MD", "^PR", "^PQ", "^FO", "^FS", "^BY",
@@ -483,8 +511,11 @@ void AddZplCommand(Json& out, std::string_view command) {
         size_t comma = 0;
         for (int i = 0; i < 4 && comma != std::string_view::npos; ++i) comma = rest.find(',', i ? comma + 1 : 0);
         if (comma != std::string_view::npos && comma <= 40 && AreZplParameters(rest.substr(0, comma))) {
-            out.push_back(name + std::string(rest.substr(0, comma + 1)));
-            out.push_back(Mark(std::string(rest.substr(comma + 1)), true));
+            const std::string_view header = rest.substr(0, comma + 1), raster = rest.substr(comma + 1);
+            const std::string black = BlackShare(header, raster);
+            out.push_back(name + std::string(header));
+            out.push_back(black.empty() ? Mark(std::string(raster), true)
+                                        : Json{ { kMark, "raster" }, { "len", raster.size() }, { "black", black } });
             return;
         }
     }
@@ -731,6 +762,15 @@ const Rule& PrintQueue() {
     return rule;
 }
 } // namespace Device
+
+const Rule& FieldName() {
+    static const Rule rule = [] {
+        const std::string letter = "(?:[A-Za-z]|\xD0.|\xD1.|\xD2.)";   // другі-треті байти UTF-8 - кирилиця
+        const std::string tail = "(?:" + letter + "|_)*";
+        return Rule::Pattern(letter + tail + "(?:[0-9]{1,4}_*" + letter + tail + ")*[0-9]{0,4}");
+    }();
+    return rule;
+}
 
 const Rule& LogLevel() {
     static const Rule rule = Rule::Words({ "off", "error", "warn", "info", "debug", "trace",

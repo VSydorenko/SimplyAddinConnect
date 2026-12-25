@@ -7,6 +7,7 @@
 #include <vector>
 #include <functional>
 #include <cstdint>
+#include "../../platform/ExchangeJournal.h"
 #include "../../platform/ResultEnvelope.h"
 #include "LabelModel.h"
 #include "LabelRaster.h"
@@ -26,7 +27,8 @@ namespace labelprinter {
 //   "last"           — після друку очищає кеш формату.
 class LabelPrinterDriver {
 public:
-    LabelPrinterDriver();
+    // journalObject — номер об'єкта компоненти в журналі; 0 — події обміну нічиї.
+    explicit LabelPrinterDriver(unsigned journalObject = 0);
     ~LabelPrinterDriver();
 
     LabelPrinterDriver(const LabelPrinterDriver&) = delete;
@@ -46,6 +48,11 @@ public:
 
     // Знімає реєстрацію пристрою й закриває його транспорт (best-effort).
     void Disconnect(const std::string& deviceId);
+
+    // Дописує в журнал події обміну всіх пристроїв, чекаючи не довше ExchangeJournal::kFlushLimit. Окремо від
+    // Disconnect: той знімає ще й старий пристрій повторного Подключить і тимчасовий пристрій ТестУстройства, а вони
+    // чекати на диск і починати серію невдалих connect заново не мають.
+    void FlushExchange() noexcept { exchange_.Flush(); }
 
     // true, якщо DeviceID зареєстровано.
     bool IsConnected(const std::string& deviceId) const;
@@ -67,6 +74,7 @@ private:
     // не блокуючи інші пристрої (registryMutex_ тримається лише навколо map).
     struct DeviceContext {
         std::unique_ptr<ITransport> transport;
+        bool linked = false;   // канал відкрили ми, і його закриття ще не в журналі
         std::optional<LabelFormatting> cachedFormatting;
         DeviceProfile profile;
         std::mutex m;
@@ -80,13 +88,22 @@ private:
     std::shared_ptr<DeviceContext> Lookup(const std::string& deviceId) const;
 
     // Забезпечує відкритий транспорт і надсилає всі байти (all-or-error).
-    static ResultEnvelope SendBytes(DeviceContext& ctx, const std::vector<uint8_t>& bytes);
+    ResultEnvelope SendBytes(DeviceContext& ctx, const std::vector<uint8_t>& bytes);
+
+    // Дії з каналом разом з їхніми подіями журналу. Кликати під ctx.m: порядок подій пристрою — порядок дій.
+    bool OpenChannel(DeviceContext& ctx);
+    void CloseChannel(DeviceContext& ctx);
+    // Канал закрився без нас (другий бік або сам транспорт після невдалого Send) — подія close, by = peer.
+    void NoteLostChannel(DeviceContext& ctx);
 
     // GDI+ живе весь час життя драйвера (= час життя компоненти, конструюється поза DllMain),
     // тож растровий шар LabelRaster::Render у продакшн-шляху BuildLabel завжди має ініціалізований
     // GDI+ — без цього члена растр (текст/картинки/рамки) тихо випадав би, лишаючи самі штрихкоди.
     // Перший член: конструюється до реєстру, руйнується після нього.
     GdiplusRuntime gdiplus_;
+
+    // До реєстру: руйнується після пристроїв і в деструкторі дописує їхні останні події.
+    ExchangeJournal exchange_;
 
     mutable std::mutex registryMutex_;                            // лише навколо devices_/nextId_
     std::map<std::string, std::shared_ptr<DeviceContext>> devices_;

@@ -1,6 +1,7 @@
 // journal_selftest — L0.11-харнес журналу компоненти без 1С і без UAPKI.
 // Другий процес — цей самий exe: --open <шлях> | --probe <шлях> | --kill <шлях>.
 // УВАГА: pch.h тут НЕ підключається (правило tests/).
+#include "../src/platform/ExchangeJournal.h"
 #include "../src/platform/Journal.h"
 #include <windows.h>
 #include <aclapi.h>
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -549,6 +551,95 @@ static void TestSlowWrite() {
     Journal::SetParams({});
 }
 
+// ---- Обмін: власний потік запису (#129 B3) ----
+
+/// Події обміну одного виду за порядком у файлі.
+static std::vector<nlohmann::json> Events(const fs::path& path, const std::string& ev) {
+    std::vector<nlohmann::json> found;
+    for (const auto& line : Lines(path)) if (line.is_object() && line.value("ev", "") == ev) found.push_back(line);
+    return found;
+}
+
+static void TestExchange() {
+    TempDir dir;
+    const fs::path path = dir.path / L"j.log";
+    std::atomic<int> delay{ 0 };
+    std::atomic<bool> inside{ false };
+    const std::thread::id author = std::this_thread::get_id();
+    Journal::Params params;
+    params.limit = std::chrono::milliseconds(10000);      // повільний запис тут журналу не закриває
+    params.file.beforeWrite = [&] {
+        if (std::this_thread::get_id() == author || delay == 0) return;
+        inside = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        inside = false;
+    };
+    Journal::SetParams(params);
+    TestObject object;
+    CHECK(Journal::Enable(object.id, Level::Info, path) && WritesTo(path), "обмін: журнал відкрито");
+    const auto number = [](int n) { return [n] { return ExchangeJournal::Json{ { "n", n } }; }; };
+
+    {   // Кожен запис повільний, а дописування повертається, коли у файлі все.
+        ExchangeJournal exchange(object.id);
+        delay = 100;
+        for (int n = 0; n < 5; ++n) exchange.Put("tx", number(n));
+        exchange.Flush();
+        const auto lines = Events(path, "tx");
+        bool ordered = lines.size() == 5;
+        for (int n = 0; ordered && n < 5; ++n) ordered = lines[n]["n"] == n && lines[n]["obj"] == object.id;
+        CHECK(ordered, "обмін: після дописування у файлі всі події, за порядком");
+
+        // І8: виняток приховування до автора не доходить, а втрачене пораховано.
+        exchange.Put("bad", []() -> ExchangeJournal::Json { throw std::runtime_error("hiding"); });
+        exchange.Put("rx", number(1));
+        exchange.Flush();
+        const auto next = Events(path, "rx");
+        CHECK(Events(path, "bad").empty() && next.size() == 1 && next[0].value("lost", 0) == 1,
+              "обмін: виняток приховування не вийшов назовні, наступна подія несе lost");
+        for (int n = 5; n < 8; ++n) exchange.Put("tx", number(n));
+    }
+    CHECK(Events(path, "tx").size() == 8, "обмін: деструктор дописав чергу");
+    delay = 0;
+
+    {   // І7: серія невдалих connect не переходить у новий файл, пропущене у старому пораховано.
+        const fs::path next = dir.path / L"next.log";
+        ExchangeJournal exchange(object.id);
+        const auto fail = [&](int times) {
+            for (int i = 0; i < times; ++i)
+                exchange.PutConnect([] { return ExchangeJournal::Json{ { "addr", "10.0.0.1" }, { "ms", 5 }, { "error", "refused" } }; });
+        };
+        fail(3);
+        for (int i = 0; i < 200 && Events(path, "connect").empty(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const bool switched = Journal::Enable(object.id, Level::Info, next);
+        fail(3);
+        exchange.Flush();
+        const auto lines = Events(next, "connect");
+        CHECK(switched && Events(path, "connect").size() == 1 && lines.size() == 2
+                  && lines[0].value("lost", 0) == 2 && !lines[0].contains("same")
+                  && lines[1].value("same", 0) == 1 && !lines[1].contains("lost"),
+              "обмін: журнал перемкнуто посеред серії - перша невдача в новому файлі є, пропущене в lost");
+        Journal::Enable(object.id, Level::Info, path);
+    }
+
+    // І8: знищення під час запису, довшого за межу дописування.
+    {
+        ExchangeJournal exchange(object.id);
+        delay = 3000;
+        for (int n = 0; n < 3; ++n) exchange.Put("close", number(n));
+        for (int i = 0; i < 200 && !inside; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(inside, "обмін: запис триває, об'єкт знищуємо");
+    }
+    const bool stillWrites = inside;
+    CHECK(!stillWrites, "обмін: деструктор дочекався запису, що тривав");
+    if (stillWrites) std::_Exit(1);      // потік живий, а об'єкта вже немає: далі поведінка невизначена
+    delay = 0;
+    const std::string before = ReadAll(path);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(Events(path, "close").size() == 1 && ReadAll(path) == before, "обмін: після знищення записів немає");
+    Journal::Disable(object.id);
+    Journal::SetParams({});
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wstring(argv[1]) == L"--probe") return ChildProbe(argv[2]);
     if (argc == 3 && std::wstring(argv[1]) == L"--open") return ChildOpen(argv[2]);
@@ -569,6 +660,7 @@ int wmain(int argc, wchar_t** argv) {
         TestPartsUnderThreads();
         TestKilledProcess();
         TestSlowWrite();
+        TestExchange();
     } catch (const std::exception& e) {
         std::printf("[FAIL] виняток у тесті: %s\n", e.what());
         ++g_failed;

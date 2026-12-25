@@ -14,6 +14,7 @@ struct GenResult {
     std::vector<uint8_t> zpl;
     std::string errCode;
     std::string errDesc;
+    std::vector<FieldIssue> issues;   // пропущені поля, зокрема коли ok==false
 };
 
 // Гібридний генератор ZPL: растр (текст/картинка/рамка) одним ^GF + нативні штрихкоди.

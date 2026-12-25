@@ -39,6 +39,17 @@ struct LabelRecord { std::string fieldName; std::optional<std::string> value; };
 struct LabelInstance { int quantity=1; std::vector<LabelRecord> records; };      // Image record.value — Base64
 struct LabelBatch { std::optional<LabelFormatting> formatting; std::vector<LabelInstance> labels; };
 
+/// Поле, яке друк пропустив: дані для попередження в журналі. number - номер серед елементів свого виду в розмітці,
+/// від 1.
+struct FieldIssue {
+    enum class Element { Text, Image, Barcode };
+    enum class Reason { EmptyValue, BadImage, NoFont };
+    Element element;
+    size_t number;
+    std::string name;
+    Reason reason;
+};
+
 struct DeviceProfile {
     enum class Transport { Spooler, Tcp } transport = Transport::Spooler;
     std::string printerName;                                         // spooler

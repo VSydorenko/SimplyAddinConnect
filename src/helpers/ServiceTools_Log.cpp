@@ -241,4 +241,21 @@ std::string LogAttributesXml() {
         + XmlEscape(SafeWCHAR2MB(path)) + "\"";
 }
 
+std::string LogSettingsGroupXml() {
+    return
+        "<Group Caption=\"Журналювання\">"
+        "<Parameter Name=\"LogLevel\" Caption=\"Рівень деталізації\" TypeValue=\"String\" DefaultValue=\"Info\">"
+        "<ChoiceList>"
+        "<Item Value=\"Error\">Лише помилки</Item>"
+        "<Item Value=\"Warn\">Попередження</Item>"
+        "<Item Value=\"Info\">Звичайний, з обміном</Item>"
+        "<Item Value=\"Debug\">Детальний</Item>"
+        "<Item Value=\"Trace\">Повний, з кожним опитуванням</Item>"
+        "</ChoiceList>"
+        "</Parameter>"
+        "<Parameter Name=\"LogPath\" Caption=\"Файл журналу (порожньо — журнал не ведеться)\""
+        " TypeValue=\"String\" DefaultValue=\"\"/>"
+        "</Group>";
+}
+
 } // namespace ServiceTools

@@ -75,10 +75,11 @@ private:
     };
 
     // Клиентское подключение (неблокирующий connect + select + SO_ERROR).
-    bool ConnectAsClient();
+    // Причину невдачі дає failure; скасування поверх неї ставить Open.
+    bool ConnectAsClient(TransportFailure& failure);
     // Резолв адреса без бесконечной блокировки: numeric (мгновенно) либо
     // GetAddrInfoExW до deadline (значення GetTickCount64, cancellable). Заполняет out.
-    bool ResolveWithDeadline(std::vector<ResolvedAddr>& out, ULONGLONG deadline);
+    bool ResolveWithDeadline(std::vector<ResolvedAddr>& out, ULONGLONG deadline, TransportFailure& failure);
 
     // Методы для чтения
     void ReadThreadFunction();
