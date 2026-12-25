@@ -26,6 +26,7 @@ struct EcrSsiTimings {
     int inquireMs = 3000;       ///< увесь InquireOutcomeOf разом із відкриттям зв'язку: доти форма 1С не відповідає
     int reportMs = 15000;       ///< Audit: від XReport до зміни відповіді GetLastReport
 };
+static_assert(EcrSsiTimings{}.inquireMs <= 3000, "контракт §4.1: ИтогОперацииJSON SSI - не довше 3 с");
 
 /// Публічні методи можна кликати з різних потоків: команди розводить слот AcquiringOperation.
 class EcrSsiJsonDriver : private IAcquiringPort {

@@ -50,5 +50,5 @@ Spec: docs/architecture/ecrprivatjson.md §5.2, §6.5
 Гейта немає ([ADR-0028](0028-component-does-not-decide.md)): пункт 1 порядку (`UNKNOWN_OUTCOME` за `Pending`) і
 посилання на гейт вище не діють. `NOT_CONNECTED` і `RECONNECTING` лишаються. Виняток із «не чекаємо»: команда після
 команди без відповіді спершу чекає, доки термінал звільниться (стан 0 і відповідь на первинний запит), не довше за межу
-`ecrprivatjson.md` §6.7; не дочекалась — `DEVICE_BUSY`, `RECONNECTING` чи `NOT_CONNECTED`. Без такої команди 18
+`ecrprivatjson.md` §6.6; не дочекалась — `DEVICE_BUSY`, `RECONNECTING` чи `NOT_CONNECTED`. Без такої команди 18
 повертається негайно.

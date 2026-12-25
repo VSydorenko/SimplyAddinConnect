@@ -720,8 +720,8 @@ return Fail("DEVICE_BUSY", …);                         // 2: бар'єра н�
 `EcrPrivatJsonAcquiring` (`src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.{h,cpp}`, ціль
 `driver_ecr_privatjson_component`). Адаптер перевизначає лише те, що протокол справді вміє: зв'язок, ідентичність,
 `Probe`, `TerminalIdentity`, `Purchase`, `Refund`, `CancelByReceipt`, `DayTotals`, `Audit`, `InquireOutcomeOf`,
-`SetRequestId`. `Void` і `EmergencyVoid` лишаються дефолтною чесною відмовою — власних операцій протокол не має,
-і скасування фасад робить поверненням за RRN.
+`SetRequestId` і `Void`. Власного скасування протокол не має: `Void` без RRN дає `BAD_INPUT`, інакше `UNSUPPORTED`, і
+фасад робить скасування поверненням за RRN. `EmergencyVoid` лишається дефолтною чесною відмовою.
 
 Він же віддає `AcquiringCapabilities`: `terminalId` = `Model()` (маска мерчанта в протоколі своя в кожного
 мерчанта, а серійний номер вимагає двох запитів — його віддає окремий метод, §7.2), `printSlipOnTerminal = true`
