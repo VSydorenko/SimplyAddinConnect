@@ -711,6 +711,12 @@ static void TestSummaryCommon(BpoDevice& d, int rev, const std::string& tag, con
               && paid["diagnostic"].is_object(),
           "підсумок оплати - approved, усі ключі й лише вони: " + paid.dump());
 
+    // false змусив би базу друкувати чек самій: невдалий друк - аварійна відміна вже схваленої оплати.
+    std::vector<std::string> can;
+    check(d.Call(L"ПечатьКвитанцийНаТерминале", {}) && d.Call(L"ПараметрыТерминала", { d.Id(), "" }, &can)
+              && can[1].find("PrintSlipOnTerminal=\"true\"") != std::string::npos,
+          "друк чека забезпечено: базі не друкувати");
+
     check(!d.Call(L"АварийнаяОтменаОперации", { d.Id() }) && d.Error() == 3, "АварийнаяОтменаОперации -> 3");
     const bool same = Summary(d, "paid") == paid;
     const bool unknown = Str(Summary(d, "nobody"), "status") == "unknown_request";

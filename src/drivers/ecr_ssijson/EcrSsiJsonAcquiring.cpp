@@ -176,7 +176,7 @@ std::string EcrSsiJsonAcquiring::SettingsXml() const {
         "</Settings>");
 }
 
-// Друк на терміналі, часткове скасування та інші можливості лишаються false (спека SSI §5.4.2).
+// Друк чека забезпечено типово; часткове скасування та інші можливості лишаються false (спека SSI §5.4.2).
 AcquiringCapabilities EcrSsiJsonAcquiring::Capabilities() const {
     AcquiringCapabilities c;
     c.terminalId = terminalId_;
