@@ -518,7 +518,7 @@ if (!IsReady()) { EnsureRecoveryRunning(); return Fail("RECONNECTING", …); } /
 `CANCELLED_ON_TERMINAL`; `TERMINAL_ERROR` з кодом ≥ 1000, крім 1008; `DEVICE_BUSY`, `UNSUPPORTED`, `CONCURRENT`;
 відмови до дроту. Решта відповідей на команду, зокрема нерозібрана й суперечлива, гейт тримає: вони не
 доводять, що гроші не рухались. Виняток — `UNSUPPORTED` після відправки (`AnswerOutcome`): запізніла відмова на
-опитування статусу приходить так само (#122), тож гейт за ним не тримає, але ознаки «гроші не рухались» клас не
+опитування статусу, що прийшла вже після карантину service, виглядає так само (#122), тож гейт за ним не тримає, але ознаки «гроші не рухались» клас не
 ставить і вердикт — `review`.
 
 Для чека фону `factsCode` — категорія запиту чека, а чек із кодом 10 дає `PARTIAL_APPROVED`.
@@ -631,7 +631,9 @@ if (!IsReady()) { EnsureRecoveryRunning(); return Fail("RECONNECTING", …); } /
 `RejectBoth` (§4): primary отримує `Unsupported`, хоча кадр міг відхиляти лише poller, а `Withdrawal` уже
 був на дроті. `UNSUPPORTED` фасад читає як «скасування однозначно не пройшло» (`23`, «X списано»), тож
 `RunPlainCommand` при desync і статусі, відмінному від `Response`, віддає для `Withdrawal` `DESYNC` (`24`,
-доля невідома). Однозначний `RejectPrimary` desync не ставить і лишається `UNSUPPORTED`.
+доля невідома). Однозначний `RejectPrimary` desync не ставить і лишається `UNSUPPORTED`,
+але лише поза карантином service. У карантині відмову проковтнуто, і `Withdrawal` дістає свою відповідь або тайм-аут
+(`24`, доля невідома) - [device-core.md §5.6](device-core.md), п. 5.
 
 **Вікно desync після `Withdrawal` закривається окремо.** Без `IsFinancial` ніхто не веде знімка, тож при
 `Timeout`/desync `Withdrawal` сам ставить `Connecting` і **одразу** викликає `EnsureRecoveryRunning()`, як

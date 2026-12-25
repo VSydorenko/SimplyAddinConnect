@@ -844,7 +844,7 @@ ResultEnvelope EcrPrivatJsonDriver::RunPlainCommand(const std::string& method, c
     // хоча кадр міг відхиляти лише poller, а Withdrawal уже був на дроті. UNSUPPORTED тут фасад
     // прочитав би як «скасування однозначно не пройшло» (23, «X списано»), а чесне - 24
     // (docs/architecture/bpo-contract.md §4.3). Однозначний RejectPrimary desync не ставить і
-    // лишається UNSUPPORTED.
+    // лишається UNSUPPORTED (поза карантином service: у ньому відмову проковтнуто, device-core.md §5.6 п. 5).
     ResultEnvelope env = method == "Withdrawal" && desync && r.status != RequestStatus::Response
         ? ResultEnvelope::Fail("DESYNC", "Потрібне відновлення зв'язку; доля скасування невідома")
         : MapResult(r, method);
