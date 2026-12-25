@@ -107,6 +107,7 @@ private:
         bool done = false;                   ///< результат уже виставлено (одним джерелом)
         std::vector<uint8_t> payload;        ///< payload для матчингу класифікатором
         std::uint64_t epoch = 0;             ///< генерація на момент резервації (stale-guard)
+        bool lateSwallowed = false;          ///< за життя цього service карантин проковтнув кадр
         RequestResult result{};              ///< зібраний результат
     };
 
@@ -129,9 +130,17 @@ private:
     bool reconnectGaveUp_ = false;    ///< латч: реконект вичерпав reconnectMaxTries
     bool desiredUp_ = false;          ///< сесія хоче бути на зв'язку (Start..Stop)
     bool expectedClose_ = false;      ///< супервізор навмисне Close (не трактувати як обрив)
-    int  serviceQuarantine_ = 0;      ///< скільки наступних service-кадрів проковтнути (bounded)
-    std::chrono::steady_clock::time_point serviceQuarantineDeadline_{};  ///< вікно карантину
-    std::uint64_t serviceQuarantineEpoch_ = 0;   ///< генерація, до якої прив'язаний карантин
+    // Карантин таймаутнутого service (device-core.md §5.6 п. 5): скільки пізніх кадрів ще ковтати, доки й у якій
+    // генерації. Відповіді й відмови рахуються окремо: ціна помилки в них різна.
+    struct Quarantine {
+        int count = 0;
+        std::chrono::steady_clock::time_point deadline{};
+        std::uint64_t epoch = 0;
+    };
+    void AddQuarantineLocked(Quarantine& q);    ///< борг +1, вікно - один serviceTimeoutMs від зараз
+    bool TakeQuarantineLocked(Quarantine& q);   ///< true - кадр належить боргу, проковтнути
+    Quarantine lateResponses_;
+    Quarantine lateRejects_;
     std::uint64_t epoch_ = 0;         ///< генерація з'єднання (guard проти stale-кадрів)
 
     std::condition_variable supervisorCv_;   ///< будильник супервізора реконекту (під m_)
