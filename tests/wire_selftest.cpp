@@ -1633,6 +1633,30 @@ static void TestTcpStateUpGate() {
     CHECK(downs.load() == 0, "TcpStateUpGate: state(false) не зʼявився і після деструкції");
 }
 
+// Другий бік закрив з'єднання одразу (#137): state(false) не губиться й не випереджає state(true). Обробник навмисно
+// повільний: доки він віддає state(true), розрив уже стався.
+static void TestTcpImmediateCloseAfterUp() {
+    TestTcpServer server;
+    CHECK(server.Start(0, [](TestTcpConnection&) {}), "TcpImmediateClose: слухач стартував");   // прийняв і закрив
+    std::mutex m;
+    std::string seen;
+    TransportTCP transport("127.0.0.1", server.Port());
+    transport.SetConnectionStateCallback([&](bool up) {
+        if (up) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::lock_guard<std::mutex> lock(m);
+        seen += up ? "up " : "down ";
+    });
+    const bool opened = transport.Open();
+    bool down = false;
+    for (int i = 0; i < 300 && !down; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::lock_guard<std::mutex> lock(m);
+        down = seen.find("down") != std::string::npos;
+    }
+    std::lock_guard<std::mutex> lock(m);
+    CHECK(opened && seen == "up down ", ("TcpImmediateClose: порядок станів - " + seen).c_str());
+}
+
 // Stop не чекає спроби з'єднання, що вже триває: термінал вимкнено, а Отключить тримав би потік 1С (#138).
 // Порт без слухача: Windows повторює SYN, і Open триває близько 2 с.
 static void TestTcpStopCancelsConnect() {
@@ -1715,6 +1739,7 @@ int main(){ std::printf("=== wire_selftest ===\n"); TestNullTerminatedFramer();
     RunGuarded("TestTcpReopenReaderReset", TestTcpReopenReaderReset);
     RunGuarded("TestTcpCleanCloseNoPhantomError", TestTcpCleanCloseNoPhantomError);
     RunGuarded("TestTcpStateUpGate", TestTcpStateUpGate);
+    RunGuarded("TestTcpImmediateCloseAfterUp", TestTcpImmediateCloseAfterUp);
     RunGuarded("TestTcpKeepAliveEnabled", TestTcpKeepAliveEnabled);
     RunGuarded("TestTcpStopCancelsConnect", TestTcpStopCancelsConnect);
     RunGuarded("TestComSendAllOrError", TestComSendAllOrError);

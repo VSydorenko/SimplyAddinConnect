@@ -110,6 +110,7 @@ private:
     // доставлен (exchange даёт и гейт, и exactly-once). Неудачный Open/reader-fail
     // (без state(true)) не даёт фантомный state(false).
     std::atomic<bool> m_upDelivered;
+    std::atomic<bool> m_upAnnounced{false};   ///< обработчик state(true) отработал: reader может читать
 
     // Потоки и синхронизация
     std::thread m_readThread;

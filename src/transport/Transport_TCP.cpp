@@ -281,24 +281,26 @@ bool TransportTCP::ConnectAsClient()
     StopReadThread();
 
     m_isOpen = true;
+    m_upAnnounced = false;
+
+    // Запускаем поток чтения. Читать он начнёт после доставки state(true) (m_upAnnounced).
+    if (!StartReadThread())
+    {
+        NEUTRAL_REPORT_ERROR("TransportTCP", "Не удалось запустить поток чтения");
+        Close();
+        return false;
+    }
+
     NEUTRAL_REPORT_INFO("TransportTCP", "Успешно подключено к: " + m_host + ":" + portStr);
 
-    // state(true) - ДО старта reader. Другая сторона может закрыть соединение сразу: reader, запущенный раньше,
-    // завершился бы без state(false) либо выдал бы его прежде state(true), и сессия навсегда считала бы мёртвый
-    // сокет живым (#137). Пометка «up доставлен» - ровно перед доставкой: EmitStateDown эмитит парный state(false)
-    // только для реально поднятого соединения.
+    // Помечаем «up доставлен» РОВНО перед доставкой state(true), чтобы EmitStateDown эмитил парный state(false)
+    // только для реально поднятого соединения: неудачный старт reader выше ушёл в Close ещё до пометки.
     m_upDelivered = true;
     if (m_connectionStateCallback)
     {
         m_connectionStateCallback(true);
     }
-
-    if (!StartReadThread())
-    {
-        NEUTRAL_REPORT_ERROR("TransportTCP", "Не удалось запустить поток чтения");
-        Close();   // парный state(false)
-        return false;
-    }
+    m_upAnnounced = true;
 
     return true;
 }
@@ -563,7 +565,11 @@ void TransportTCP::StopReadThread()
 void TransportTCP::ReadThreadFunction()
 {
     std::vector<char> buffer(READ_BUFFER_SIZE);
-    
+
+    // Разрыв может случиться сразу после подключения. Не дождавшись доставки state(true), reader завершился бы без
+    // state(false) или выдал бы его раньше, и сессия считала бы мёртвое соединение живым (#137).
+    while (!m_upAnnounced && m_readThreadRunning) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
     while (m_readThreadRunning && m_isOpen && m_socket != INVALID_SOCKET)
     {
         int bytesReceived = recv(m_socket, buffer.data(), static_cast<int>(buffer.size()), 0);
