@@ -1,6 +1,6 @@
 #pragma once
-// Адаптер драйвера SSI JSON до IAcquiringDriver (спека SSI §5.4). Правил про гроші тут немає: їх веде
-// EcrSsiJsonDriver. Тут - параметри пристрою, вибір мерчанта й обрізання рядків 1С.
+// Адаптер драйвера SSI JSON до IAcquiringDriver (спека SSI §5.4). Хід і вердикт операції веде EcrSsiJsonDriver.
+// Тут - параметри пристрою, вибір мерчанта, обрізання рядків 1С і чим скасовувати оплату (Void).
 #include "../IAcquiringDriver.h"
 #include "EcrSsiJsonDriver.h"
 
@@ -24,6 +24,8 @@ public:
 
     AcquiringReply Purchase(double amount) override;
     AcquiringReply Refund(double amount, const OriginalRef& orig) override;
+    /// Термінал скасовує лише всю оплату й лише свою. Власне скасування - коли посилання це доводить; решта - UNSUPPORTED
+    /// (повернення за кодом авторизації) або BAD_INPUT, обидва до дроту.
     AcquiringReply Void(double amount, const OriginalRef& orig) override;
     AcquiringReply CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) override;
     AcquiringReply DayTotals() override;

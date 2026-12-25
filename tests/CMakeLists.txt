@@ -168,6 +168,7 @@ endif()
 # прогону (tests/data/ssi/live-*), зв'язок SsiLink на loopback і хід операції EcrSsiJsonDriver проти емулятора термінала (без UAPKI).
 # ---------------------------------------------------------------------------
 add_executable(ecr_ssijson_selftest ecr_ssijson_selftest.cpp
+    ${CMAKE_SOURCE_DIR}/src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.cpp   # адаптер: чим скасовувати; його ціль тягне фасади
     support/SsiTerminalEmulator.cpp
     support/TestTcpServer.cpp
     $<TARGET_OBJECTS:driver_ecr_ssijson_component>

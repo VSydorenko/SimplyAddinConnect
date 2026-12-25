@@ -683,6 +683,15 @@ int main(int argc, char** argv) {
                     if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
             }
 
+            // Параметр пристрою діє з наступного Подключить.
+            auto connectWith = [&](const char* name, const std::string& value) -> bool {
+                setParam(name, value);
+                tVariant p, ret; tVarInit(&p); tVarInit(&ret);
+                bpo->CallAsFunc(idxBpoConnect, &ret, &p, 1);
+                if (p.vt == VTYPE_PWSTR && p.pwstrVal) free(p.pwstrVal);
+                return ret.vt == VTYPE_BOOL && ret.bVal;
+            };
+
             // Скасування (сторно). Власної операції void термінал не має, тож за
             // дефолтним VoidAsRefund воно має піти ПОВЕРНЕННЯМ за RRN і вдатися;
             // зі знятим параметром — чесно відмовити.
@@ -720,10 +729,7 @@ int main(int argc, char** argv) {
                 CHECK(!rbEmpty, "L3-bpo: скасування без RRN відхилено");
 
                 // Вимикаємо VoidAsRefund → має спрацювати чесна відмова (ІТС §1.3).
-                if (idxSetParam >= 0) {
-                    bool sb = false; std::string ss; bool sg = false;
-                    callFunc(bpo, idxSetParam, { "VoidAsRefund", "false" }, sb, ss, sg);
-                }
+                CHECK(connectWith("VoidAsRefund", "false"), "L3-bpo: Подключить зі знятим VoidAsRefund");
                 bool rbOff = false; std::string slipOff;
                 callVoid("555000111", rbOff, slipOff);
                 CHECK(!rbOff, "L3-bpo: зі знятим VoidAsRefund скасування відмовило");
@@ -916,11 +922,10 @@ int main(int argc, char** argv) {
                 });
                 CHECK(!refund(100.50, "555000111") && lastErr() == 23, "L3-bpo: Возврат з 0010 -> 23");
                 {
-                    bool sb = false; std::string ss; bool sg = false;
-                    callFunc(bpo, idxSetParam, { "VoidAsRefund", "true" }, sb, ss, sg);
+                    const bool connected = connectWith("VoidAsRefund", "true");
                     bool rb = false; std::string slip;
                     callVoid("555000111", rb, slip);
-                    CHECK(!rb && lastErr() == 23, "L3-bpo: Отмена (відкат на Refund) з 0010 -> 23");
+                    CHECK(connected && !rb && lastErr() == 23, "L3-bpo: Отмена (відкат на Refund) з 0010 -> 23");
                 }
                 // Запобіжник MapEnvToBool: часткова відповідь не з оплати/повернення -> 24, не успіх.
                 emu.OnRequest("Verify", [](const json&) {

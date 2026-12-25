@@ -263,6 +263,14 @@ AcquiringReply EcrPrivatJsonAcquiring::Refund(double amount, const OriginalRef& 
     }
 }
 
+AcquiringReply EcrPrivatJsonAcquiring::Void(double, const OriginalRef& orig) {
+    // Скасування посилається на конкретну оплату: без RRN повернення пішло б «ні за чим».
+    if (AcquiringTrim(orig.rrn).empty())
+        return AcquiringRefused(ResultEnvelope::Fail("BAD_INPUT",
+            "Скасування виконується поверненням за RRN, але СсылочныйНомер порожній"));
+    return AcquiringUnsupported("Скасування");
+}
+
 AcquiringReply EcrPrivatJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber, const std::string&) {
     try { return drv_.Withdrawal(AcquiringTrim(invoiceNumber)); }
     catch (const std::exception& e) {

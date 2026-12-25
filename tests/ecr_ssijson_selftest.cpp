@@ -16,6 +16,7 @@
 #include "../src/drivers/ecr_ssijson/SsiOutcome.h"
 #include "../src/drivers/ecr_ssijson/SsiLink.h"
 #include "../src/drivers/ecr_ssijson/EcrSsiJsonDriver.h"
+#include "../src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.h"
 #include "../src/drivers/AcquiringFields.h"
 #include "support/LiveRun.h"
 #include "support/SsiTerminalEmulator.h"
@@ -587,7 +588,7 @@ static bool NoFields(const AcquiringJudgement& j) {
                                   &j.merchantId, &j.receiptText, &j.reference.rrn, &j.reference.approvalCode,
                                   &j.reference.invoiceNumber, &j.reference.terminalId })
         if (!s->empty()) return false;
-    return !j.amount;
+    return !j.amount && !j.reference.amount;
 }
 
 /// Таблиці §5.1.2 і §5.1.3 спеки стандарту для SSI.
@@ -680,7 +681,8 @@ static void TestJudgement(const LiveRun& run) {
                 && j.receiptText == (row.path == Answer ? "чек" : "")
                 && j.reference.rrn == (isSale ? j.rrn : "") && j.reference.approvalCode == (isSale ? j.approvalCode : "")
                 && j.reference.invoiceNumber == (isSale ? j.invoiceNumber : "")
-                && j.reference.terminalId == (isSale ? j.terminalId : "");
+                && j.reference.terminalId == (isSale ? j.terminalId : "")
+                && j.reference.amount == (isSale ? j.amount : std::nullopt);
         const std::string& time = row.command.dateTime;
         const bool named = row.verdict != Approved || j.description.find(": 1.00 грн, чек " + j.invoiceNumber + ", "
             + time.substr(0, 10) + " " + time.substr(11)) != std::string::npos;
@@ -1143,6 +1145,46 @@ static void TestRefusedAndInput() {
           "О22: скасування без номера чека лишає ідентифікатор поверненню");
     CHECK(rig.driver.Refund(1.0, {}).code == "BAD_INPUT" && rig.emulator.Count("Refund") == 1,
           "О16: повернення без коду авторизації не йде на дріт");
+}
+
+/// І7: чим скасовувати, вирішує адаптер. Оплата SSI - 100.00 на TERM0001.
+static void TestVoidDecision() {
+    SsiTerminalEmulator emulator;
+    emulator.SetStepMs(20, 20);
+    EcrSsiJsonAcquiring adapter;
+    const bool open = emulator.Start()
+        && adapter.Open({ { "Host", kHost }, { "Port", std::to_string(emulator.Port()) } }).ok;
+    const AcquiringReply paid = adapter.Purchase(100.0);
+    const AcquiringJudgement::Reference& r = paid.judgement.reference;
+    CHECK(open && paid.ok && r.amount == 10000 && !r.rrn.empty() && !r.approvalCode.empty() && !r.invoiceNumber.empty()
+          && r.terminalId == "TERM0001", "І7: оплата дає посилання із сумою");
+
+    using Change = void (*)(OriginalRef&);
+    const Change same = [](OriginalRef&) {};
+    const struct { const char* name; double amount; Change change; const char* code; int voids; } rows[] = {
+        { "сума більша", 100.01, same, "BAD_INPUT", 0 },
+        { "сума менша", 40.0, same, "UNSUPPORTED", 0 },
+        { "сума менша на копійку", 99.99, same, "UNSUPPORTED", 0 },
+        { "сума невідома", 100.0, [](OriginalRef& o) { o.amount.reset(); }, "UNSUPPORTED", 0 },
+        { "RRN немає", 100.0, [](OriginalRef& o) { o.rrn = " "; }, "UNSUPPORTED", 0 },
+        { "термінал інший", 100.0, [](OriginalRef& o) { o.terminalId = "TERM0002"; }, "UNSUPPORTED", 0 },
+        { "термінал оплати невідомий", 100.0, [](OriginalRef& o) { o.terminalId.clear(); }, "UNSUPPORTED", 0 },
+        { "сума більша, інший термінал", 100.01, [](OriginalRef& o) { o.terminalId = "TERM0002"; }, "BAD_INPUT", 0 },
+        { "сума менша, коду авторизації немає", 40.0, [](OriginalRef& o) { o.approvalCode = " "; }, "BAD_INPUT", 0 },
+        { "лише номер чека й RRN", 100.0, [](OriginalRef& o) { o = { o.rrn, "", o.invoiceNumber }; }, "BAD_INPUT", 0 },
+        { "усе збіглось", 100.0, same, "OK", 1 },   // останнім: оплату скасовано
+    };
+    for (const auto& row : rows) {
+        OriginalRef orig{ r.rrn, r.approvalCode, r.invoiceNumber, r.amount, r.terminalId };
+        row.change(orig);
+        const std::size_t before = emulator.Received().size();
+        const AcquiringReply reply = adapter.Void(row.amount, orig);
+        const bool refusal = std::string(row.code) == "BAD_INPUT";
+        CHECK(reply.code == row.code && emulator.Count("Void") == row.voids
+              && (row.voids || emulator.Received().size() == before)
+              && (!refusal || (reply.judgement.verdict == AcquiringVerdict::Rejected && !reply.judgement.description.empty())),
+              std::string("І7: ") + row.name + " -> " + row.code + ": " + reply.code + " " + reply.description);
+    }
 }
 
 static void TestLostReply() {
@@ -1894,6 +1936,7 @@ int main() {
     auto oldReport = std::async(std::launch::async, RunSlow, 42);
     TestPurchase();
     TestRefusedAndInput();
+    TestVoidDecision();
     TestLostReply();
     TestNotFound();
     TestDuplicate();

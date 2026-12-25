@@ -119,6 +119,22 @@ static bool Empty(const json& s) {
 }
 static const char* const kRepeatText = "уже виконували";
 
+static void SetReference(BpoDevice& d, const std::string& reference) {
+    d.Call(L"УстановитьРеквизитыИсходнойОперации", { json{ { "reference", reference } }.dump() });
+}
+/// Те саме посилання з іншою сумою (копійки) і правильною контрольною сумою. CRC-32 свій: кодека головної DLL тест не лінкує.
+static std::string WithAmount(const std::string& reference, const std::string& kopecks) {
+    const std::string body = reference.substr(0, reference.rfind(".s=")) + ".s=" + kopecks;
+    unsigned crc = 0xFFFFFFFFu;
+    for (const char c : body) {
+        crc ^= static_cast<unsigned char>(c);
+        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
+    }
+    char tail[10];
+    std::snprintf(tail, sizeof(tail), ".%08X", ~crc);
+    return body + tail;
+}
+
 /// Сценарії 2, 3, 4: дві однакові оплати й обрив; обрив із чеком, що збігся; повтор після review. І обрив повернення.
 static void TestPrivatLostPayment(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-lost: " + what).c_str()); };
@@ -421,7 +437,8 @@ static void TestAmountTypes(GetClassObjectPtr create, DestroyObjectPtr destroy, 
         CHECK(privat->Command(BpoDevice::Void, 100.50, cancel) && t.refunds == refunds + 1,
               (tag + "(ПриватБанк): СуммаОригинальнойОперации 0 (" + type + ") - скасування на дроті").c_str());
         BpoDevice::Slots paid;
-        const bool sold = ssi->Command(BpoDevice::Pay, 5.00, paid);
+        const bool sold = PayAs(*ssi, "zero-" + type, 5.00);
+        SetReference(*ssi, Str(Summary(*ssi, "zero-" + type), "reference"));
         paid.originalAs = zero;
         const int voids = emu.Count("Void");
         CHECK(sold && ssi->Command(BpoDevice::Void, 5.00, paid) && emu.Count("Void") == voids + 1,
@@ -545,7 +562,7 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
 }
 
 /// SSI: суму, якої термінал не підтвердив рівною запитаній, скасовано раз; повернення й скасування - без зворотної команди
-/// (§5.2.4). Запис скасування несе суму вихідної оплати, 9.00.
+/// (§5.2.4). Запис скасування несе суму вихідної оплати, 9.00; рядок «на меншу суму» дає посилання, де вона інша.
 static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-ssi-amount: " + what).c_str()); };
     using D = BpoDevice;
@@ -581,19 +598,21 @@ static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destro
         { "скасування на меншу суму", D::Void, "9.00", 23, "review",
           "Скасовано 9.00 замість 4.00 (чек 000114), розберіть вручну, НЕ повторюйте скасування", nullptr, 4.00 },
         { "скасування в точну суму", D::Void, "9.00", 0, "approved", "" },
-        { "скасування без RRN оплати", D::Void, "", 12, "rejected", "Оформіть повернення", nullptr, 9.00, false },
+        { "скасування без RRN оплати - повернення", D::Void, "900", 0, "approved", "", nullptr, 9.00, false },
     };
     for (const auto& row : rows) {
         D::Slots slots;
         if (row.kind == D::Void) {
             emu.SetRecordAmount(std::nullopt);
-            emu.SetRrnNamed(true);
-            check(d.Command(D::Pay, 9.00, slots), std::string(row.what) + ": вихідна оплата");
-            if (!row.rrn) slots.rrn = "   ";
+            emu.SetRrnNamed(row.rrn);
+            const std::string id = std::string("оплата, ") + row.what;
+            check(PayAs(d, id, 9.00), std::string(row.what) + ": вихідна оплата");
+            const std::string reference = Str(Summary(d, id), "reference");
+            SetReference(d, row.sum == 9.00 ? reference : WithAmount(reference, "400"));
         }
         emu.SetRecordAmount(row.amount);
         emu.SetRrnNamed(row.rrn);
-        const int before = emu.Count("Void");
+        const int before = emu.Count("Void"), refunds = emu.Count("Refund");
         if (row.kind == D::Refund) { slots.rrn = sale.rrn; slots.auth = sale.auth; }
         if (row.kind == D::Pay && row.number == 23) emu.RejectNext("Void", row.cancelCode == std::string("DEVICE_BUSY") ? "E06" : "E07");
         d.SetRequestId(row.what);
@@ -604,12 +623,12 @@ static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destro
         std::string text;
         const long number = d.Error(&text);
         const json s = Summary(d, row.what);
-        const bool sent = row.number != 12, voided = row.kind == D::Void && sent;
+        const bool cancel = row.kind == D::Void, refund = row.kind == D::Refund || (cancel && !row.rrn);
         check(ok == (row.number == 0) && number == row.number && Str(s, "verdict") == row.verdict
-                  && (voided ? s["amount"] == 9.00 : s["amount"].is_null())
+                  && (cancel ? s["amount"] == 9.00 : s["amount"].is_null())
                   && (row.number < 22 ? text.find(row.text) != std::string::npos
                       : text == row.text && Str(s["diagnostic"], "cancelCode") == (row.cancelCode ? row.cancelCode : "<немає>"))
-                  && emu.Count("Void") == before + (row.kind != D::Refund && sent ? 1 : 0),
+                  && emu.Count("Void") == before + (refund ? 0 : 1) && emu.Count("Refund") == refunds + (refund ? 1 : 0),
               std::string(row.what) + " -> " + std::to_string(row.number) + ": " + text + " " + s.dump());
     }
 }
@@ -858,7 +877,7 @@ static void TestSsiReversalWrongRrn(GetClassObjectPtr create, DestroyObjectPtr d
 
 /// Команда, у якої з реквізитів лише посилання.
 static bool ByReference(BpoDevice& d, const std::string& requestId, BpoDevice::Kind kind, const std::string& reference, double amount) {
-    d.Call(L"УстановитьРеквизитыИсходнойОперации", { json{ { "reference", reference } }.dump() });
+    SetReference(d, reference);
     d.SetRequestId(requestId);
     return d.Command(kind, amount);
 }
@@ -907,7 +926,7 @@ static void TestReferenceRefusals(BpoDevice& d, const std::string& tag, const st
 
 // Посилання чужих банків - еталони формату 1 (ecr_privatjson_selftest, TestReferenceCodec).
 static const char* const kPrivatReference = "SA1.privat.r=555000111.185D539D";
-static const char* const kSsiReference = "SA1.ssi.r=900000000001.a=A00001.i=000101.t=TERM0001.EC01EB17";
+static const char* const kSsiReference = "SA1.ssi.r=900000000001.a=A00001.i=000101.t=TERM0001.EC01EB17";   // без суми
 
 /// Повернення й скасування самим reference (§5.3).
 static void TestPrivatReference(GetClassObjectPtr create, DestroyObjectPtr destroy) {
@@ -958,6 +977,7 @@ static void TestSsiReference(GetClassObjectPtr create, DestroyObjectPtr destroy)
     const auto check = [&](bool ok, const std::string& what) { CHECK(ok, (tag + what).c_str()); };
     using D = BpoDevice;
     SsiTerminalEmulator emu;
+    emu.SetFirstInvoice(101);   // перша оплата - та, яку називає kSsiReference
     check(emu.Start(), "емулятор стартував");
     const auto device = SsiDevice(create, destroy, 4000, emu.Port());
     check(device->Created() && device->Connect(), "Подключить");
@@ -968,35 +988,58 @@ static void TestSsiReference(GetClassObjectPtr create, DestroyObjectPtr destroy)
     const json paid = Summary(d, "sale");
     const std::string reference = Str(paid, "reference");
     check(d.Disconnect() && Summary(d, "sale") == paid && d.Connect(), "після Отключить підсумок і reference ті самі");
-    check(!reference.empty() && ByReference(d, "back", D::Refund, reference, 4.00)
+    const std::string old = kSsiReference;
+    check(reference.rfind(old.substr(0, old.rfind('.')) + ".s=900.", 0) == 0 && ByReference(d, "back", D::Refund, reference, 4.00)
               && LastParam(emu, "Refund", "authCode") == Str(paid, "approvalCode"),
           "повернення самим reference -> Refund з кодом авторизації оплати: " + paid.dump());
 
     TestReferenceRefusals(d, tag, reference, kPrivatReference, [&] { return static_cast<int>(emu.Received().size()); });
 
-    // Номер чека діє лише на своєму терміналі: оплата - TERM0001, підключено TERM0002.
-    std::string text;
-    const auto refusedVoid = [&](const char* id, const char* why) {
-        const std::size_t before = emu.Received().size();
-        const bool ok = ByReference(d, id, D::Void, reference, 9.00);
-        return !ok && d.Error(&text) == 12 && text.find(why) != std::string::npos && emu.Received().size() == before;
+    // Власне скасування - лише коли посилання доводить, що термінал зніме рівно запитане; решта - повернення.
+    const auto refundedVoid = [&](const char* id, const std::string& original, double amount, const std::string& kopecks) {
+        const int before = emu.Count("Refund");
+        const bool ok = ByReference(d, id, D::Void, original, amount);
+        const json s = Summary(d, id);
+        check(ok && emu.Count("Refund") == before + 1 && emu.Count("Void") == 0
+                  && LastParam(emu, "Refund", "transAmount") == kopecks && LastParam(emu, "Refund", "transactionUid") == id
+                  && Str(s, "verdict") == "approved" && Str(s, "operation") == "void" && s["amount"] == amount,
+              std::string("скасування, ") + id + " -> Refund на " + kopecks + ", жодного Void: " + s.dump());
     };
+    check(PayAs(d, "hundred", 100.00), "оплата на 100.00 проходить");
+    refundedVoid("40-of-100", Str(Summary(d, "hundred"), "reference"), 40.00, "4000");   // І7
+    refundedVoid("no-amount", kSsiReference, 9.00, "900");   // І8: та сама перша оплата, посилання без суми
     emu.SetMerchants({ "MERCHANT0000001", "MERCHANT0000002" });
     d.Set("MerchantId", "MERCHANT0000002");
-    const bool other = d.Connect() && refusedVoid("other", "на іншому терміналі");
-    check(other, "скасування на іншому терміналі -> 12, на дроті нічого: " + text);
+    check(d.Connect(), "Подключить до іншого термінала");
+    refundedVoid("other", reference, 9.00, "900");
     check(ByReference(d, "other-back", D::Refund, reference, 1.00) && LastParam(emu, "Refund", "merchantId") == "MERCHANT0000002",
           "повернення на іншому терміналі дозволено");
     d.Set("MerchantId", "MERCHANT0000001");
     emu.SetTerminalNamed(false);
-    const bool unnamed = d.Connect() && refusedVoid("unnamed", "не назвав");
-    check(unnamed, "термінал не назвав свого номера -> 12, на дроті нічого: " + text);
+    check(d.Connect(), "Подключить, термінал не назвав свого номера");
+    refundedVoid("unnamed", reference, 9.00, "900");
     emu.SetTerminalNamed(true);
     check(d.Connect(), "Подключить до свого термінала");
 
     check(ByReference(d, "void", D::Void, reference, 9.00) && emu.Count("Void") == 1
               && LastParam(emu, "Void", "invoiceNum") == Str(paid, "invoiceNumber") && Str(Summary(d, "void"), "reference").empty(),
           "скасування самим reference -> Void за чеком оплати");
+
+    // І12: 1С читає опис і параметри, поставивши лише EquipmentType на підключеному пристрої.
+    d.Set("VoidAsRefund", "false");
+    check(d.Connect(), "Подключить з VoidAsRefund = ні");
+    const auto refusedVoid = [&](const char* id, const std::string& what) {
+        const std::size_t before = emu.Received().size();
+        const bool ok = ByReference(d, id, D::Void, kSsiReference, 9.00);
+        check(!ok && d.Error() == 3 && emu.Received().size() == before && Str(Summary(d, id), "verdict") == "rejected",
+              what + " -> скасування дає 3, rejected, на дроті нічого");
+    };
+    d.Set("EquipmentType", "ЭквайринговыйТерминал");
+    std::vector<std::string> description;
+    check(d.Call(L"GetDescription", { "" }, &description) && d.Call(L"GetParameters", { "" }, &description), "опис прочитано");
+    refusedVoid("described", "І12: опис прочитано на підключеному пристрої");
+    check(!d.Connect() && d.Error() == 12, "Подключить без адреси -> 12, попередній зв'язок лишився");
+    refusedVoid("failed-connect", "І12: невдалий Подключить");
 
     // Порожнє посилання - окремі ключі, як до стандарту.
     d.Call(L"УстановитьРеквизитыИсходнойОперации", { R"({"reference":" ","approvalCode":"A77777"})" });

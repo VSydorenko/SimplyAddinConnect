@@ -3,6 +3,7 @@
 #include "../AcquiringFields.h"
 #include "../../helpers/ServiceTools.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string_view>
@@ -16,10 +17,11 @@ namespace {
 constexpr const char* kTag = "EcrSsiJsonAcquiring";
 constexpr int kDefaultPort = 3000;
 
-/// Рядки 1С бувають доповнені пробілами: пробіл у RRN дав би 17 після вдалого скасування, а номер чека з
-/// самих пробілів обійшов би UNSUPPORTED.
+/// Рядки 1С бувають доповнені пробілами: пробіл у RRN дав би 17 після вдалого скасування, а код авторизації з самих
+/// пробілів пішов би на термінал.
 OriginalRef Trim(const OriginalRef& orig) {
-    return { AcquiringTrim(orig.rrn), AcquiringTrim(orig.approvalCode), AcquiringTrim(orig.invoiceNumber) };
+    return { AcquiringTrim(orig.rrn), AcquiringTrim(orig.approvalCode), AcquiringTrim(orig.invoiceNumber), orig.amount,
+             AcquiringTrim(orig.terminalId) };
 }
 
 std::string Get(const std::map<std::string, std::string>& params, const char* name) {
@@ -152,10 +154,10 @@ std::string EcrSsiJsonAcquiring::SettingsXml() const {
         " Description=\"Порожньо - якщо на терміналі один мерчант. Якщо кілька, підключення покаже перелік\"/>"
         "</Group>"
         "<Group Caption=\"Поведінка операцій\">"
-        "<Parameter Name=\"VoidAsRefund\" Caption=\"Скасування без номера чека виконувати поверненням\""
+        "<Parameter Name=\"VoidAsRefund\" Caption=\"Дозволити скасування поверненням\""
         " TypeValue=\"Boolean\" DefaultValue=\"true\""
-        " Description=\"Без номера чека термінал не скасовує. Увімкнено - скасування виконується поверненням"
-        " за RRN і кодом авторизації (зворотна транзакція). Вимкнено - операція відхиляється\"/>"
+        " Description=\"Термінал скасовує лише всю оплату, проведену на ньому самому. Решту скасувань, зокрема часткове,"
+        " увімкнено - виконує повернення за кодом авторизації (зворотна транзакція), вимкнено - відхилено\"/>"
         "</Group>"
         "<Group Caption=\"Журналювання\">"
         "<Parameter Name=\"LogLevel\" Caption=\"Рівень деталізації\" TypeValue=\"String\" DefaultValue=\"Info\">"
@@ -201,8 +203,23 @@ AcquiringReply EcrSsiJsonAcquiring::Purchase(double amount) {
 AcquiringReply EcrSsiJsonAcquiring::Refund(double amount, const OriginalRef& orig) {
     return Guarded("Refund", [&] { return drv_.Refund(amount, Trim(orig)); });
 }
-AcquiringReply EcrSsiJsonAcquiring::Void(double amount, const OriginalRef& orig) {
-    return Guarded("Void", [&] { return drv_.Void(amount, Trim(orig)); });
+AcquiringReply EcrSsiJsonAcquiring::Void(double amount, const OriginalRef& original) {
+    const OriginalRef orig = Trim(original);
+    const long long kopecks = std::llround(amount * 100.0);
+    if (orig.amount && kopecks > *orig.amount)
+        return AcquiringRefused(ResultEnvelope::Fail("BAD_INPUT", "Сума скасування " + MoneyToString(amount)
+            + " більша за суму оплати " + MoneyToString(static_cast<double>(*orig.amount) / 100.0)));
+
+    // Команда Void суми не несе: термінал зняв би всю оплату з цим номером чека, а номер діє лише на своєму терміналі.
+    // Тож невідома сума чи термінал - не рівні.
+    const bool whole = orig.amount && *orig.amount == kopecks;
+    const bool sameTerminal = !orig.terminalId.empty() && orig.terminalId == AcquiringTrim(terminalId_);
+    if (whole && sameTerminal && !orig.rrn.empty() && !orig.invoiceNumber.empty())
+        return Guarded("Void", [&] { return drv_.Void(amount, orig); });
+
+    // До входу в драйвер: ідентифікатор каси мусить дістатись відкатному Refund.
+    if (!orig.approvalCode.empty()) return AcquiringUnsupported("Скасування");
+    return AcquiringRefused(ResultEnvelope::Fail("BAD_INPUT", "Немає коду авторизації оплати, скасувати її нічим"));
 }
 AcquiringReply EcrSsiJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) {
     // rrn - слова термінала, порівняють його з ними ж: не обрізаємо.

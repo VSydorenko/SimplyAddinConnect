@@ -36,12 +36,13 @@ public:
     AcquiringReply Purchase(double amount) override;
     /// На дріт іде лише orig.rrn. Порожній теж: протокол §5.2 його обов'язковим не називає.
     AcquiringReply Refund(double amount, const OriginalRef& orig) override;
+    /// Власного скасування протокол не має: UNSUPPORTED, і фасад повертає за RRN; без RRN - BAD_INPUT.
+    AcquiringReply Void(double amount, const OriginalRef& orig) override;
     AcquiringReply CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) override;   ///< -> Withdrawal драйвера
     AcquiringReply DayTotals() override;
     ResultEnvelope Audit() override;
     std::string ReferenceProtocol() const override;
-    // Void/EmergencyVoid НЕ перевизначені: власних операцій протокол не має,
-    // працює дефолтна чесна відмова (скасування фасад робить поверненням за RRN).
+    // EmergencyVoid НЕ перевизначено: власної операції протокол не має, працює дефолтна чесна відмова.
 
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) override;
     void SetRequestId(const std::string& id, bool repeated) override;

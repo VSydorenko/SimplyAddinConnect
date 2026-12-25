@@ -3,6 +3,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include "../platform/MoneyFormat.h"
 #include "../platform/ResultEnvelope.h"
 #include "AcquiringJudgement.h"
@@ -31,6 +32,9 @@ struct OriginalRef {
     std::string rrn;            ///< СсылочныйНомер
     std::string approvalCode;   ///< КодАвторизации
     std::string invoiceNumber;  ///< НомерЧека - номер чека ТЕРМІНАЛА
+    // Лише з посилання на оплату: сама 1С їх не передає.
+    std::optional<long long> amount;   ///< фактична сума оплати, копійки; порожньо - невідома
+    std::string terminalId;            ///< термінал оплати; порожньо - невідомий
 };
 
 /// Чесна відмова у формі, якої вимагає ІТС §1.3: в описі помилки має бути прямо
@@ -38,6 +42,14 @@ struct OriginalRef {
 inline ResultEnvelope AcquiringUnsupported(const std::string& method) {
     return ResultEnvelope::Fail("UNSUPPORTED",
         "Операція \"" + method + "\" не підтримується обладнанням");
+}
+
+/// Відмова до дроту. Відповідь без вердикту - review, тож rejected треба назвати явно.
+inline AcquiringReply AcquiringRefused(ResultEnvelope envelope) {
+    AcquiringReply reply = std::move(envelope);
+    reply.judgement.verdict = AcquiringVerdict::Rejected;
+    reply.judgement.description = reply.description;
+    return reply;
 }
 
 /// Запитана сума мусить дорівнювати переданій (спека стандарту §5.2.4): частку копійки відхиляємо, а не округлюємо.
@@ -135,7 +147,8 @@ public:
     virtual AcquiringReply Refund(double amount, const OriginalRef& orig) {
         (void)amount; (void)orig; return AcquiringUnsupported("Повернення");
     }
-    /// Власна операція скасування протоколу. Немає — фасад піде шляхом VoidAsRefund.
+    /// Власна операція скасування протоколу. UNSUPPORTED - сам скасувати не може, але за orig можна повернути amount:
+    /// фасад піде шляхом VoidAsRefund. Лише до дроту (ADR-0004). Інша відмова до дроту - через AcquiringRefused.
     virtual AcquiringReply Void(double amount, const OriginalRef& orig) {
         (void)amount; (void)orig; return AcquiringUnsupported("Скасування");
     }

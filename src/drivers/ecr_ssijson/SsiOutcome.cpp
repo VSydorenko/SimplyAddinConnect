@@ -306,7 +306,7 @@ void FillResult(AcquiringJudgement& j, const AcquiringEvidence& evidence) {
     if (evidence.envelope) j.receiptText = Str(evidence.envelope->payload, "receiptText");
     if (evidence.intent.method == "Purchase" && !AcquiringTrim(j.approvalCode).empty()
         && !AcquiringTrim(j.invoiceNumber).empty() && !AcquiringTrim(j.terminalId).empty())
-        j.reference = { j.rrn, j.approvalCode, j.invoiceNumber, j.terminalId };
+        j.reference = { j.rrn, j.approvalCode, j.invoiceNumber, j.terminalId, j.amount };
 }
 
 /// Сума, номер чека й час зі свого запису: лише те, що термінал назвав.

@@ -58,6 +58,7 @@ struct AcquiringJudgement {
         std::string approvalCode;
         std::string invoiceNumber;
         std::string terminalId;
+        std::optional<long long> amount;   ///< фактична сума оплати, копійки; порожньо - невідома
     } reference;
 };
 

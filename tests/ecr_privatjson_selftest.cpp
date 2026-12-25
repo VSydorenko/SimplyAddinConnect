@@ -1564,12 +1564,11 @@ static void TestResolveOriginalRef() {
     FakeAcquiringState st;
     VoidProbeFacade f(&st);
     OriginalRef out;
-    using Command = VoidProbeFacade::PaymentCommand;
-    CHECK(f.ResolveOriginalRef(Command::Kind::Refund, { { "", "A1", "77" } }, { "R1", "", "77 " }, out)
+    CHECK(f.ResolveOriginalRef({ { "", "A1", "77" } }, { "R1", "", "77 " }, out)
               && out.rrn == "R1" && out.approvalCode == "A1" && out.invoiceNumber == "77 ",
           "реквізити: порожні поля доповнено, крайні пробіли - не суперечність");
     out = OriginalRef{};
-    CHECK(!f.ResolveOriginalRef(Command::Kind::Refund, { { "R2", "", "" } }, { "R1", "", "" }, out) && out.rrn.empty(),
+    CHECK(!f.ResolveOriginalRef({ { "R2", "", "" } }, { "R1", "", "" }, out) && out.rrn.empty(),
           "реквізити: різні непорожні значення - відмова");
 }
 
@@ -1578,15 +1577,18 @@ static void TestReferenceCodec() {
     using R = AcquiringJudgement::Reference;
     using Status = AcquiringDecodedReference::Status;
     const auto same = [](const R& a, const R& b) {
-        return a.rrn == b.rrn && a.approvalCode == b.approvalCode && a.invoiceNumber == b.invoiceNumber && a.terminalId == b.terminalId;
+        return a.rrn == b.rrn && a.approvalCode == b.approvalCode && a.invoiceNumber == b.invoiceNumber && a.terminalId == b.terminalId
+            && a.amount == b.amount;
     };
 
-    // ⚠️ Перші два рядки - еталони: такі лежать у базах 1С. Розійшлись - зламано формат, а не тест.
+    // ⚠️ Перші три рядки - еталони: такі лежать у базах 1С. Розійшлись - зламано формат, а не тест.
     const std::string privat = "SA1.privat.r=555000111.185D539D";
     const std::string ssi = "SA1.ssi.r=900000000001.a=A00001.i=000101.t=TERM0001.EC01EB17";
     const struct { const char* what; const char* protocol; R requisites; std::string text; } valid[] = {
         { "еталон ПриватБанку", "privat", { "555000111", "", "", "" }, privat },
-        { "еталон SSI", "ssi", { "900000000001", "A00001", "000101", "TERM0001" }, ssi },
+        { "еталон SSI без суми", "ssi", { "900000000001", "A00001", "000101", "TERM0001" }, ssi },
+        { "еталон SSI", "ssi", { "900000000001", "A00001", "000101", "TERM0001", 10050 },
+          "SA1.ssi.r=900000000001.a=A00001.i=000101.t=TERM0001.s=10050.71F23C71" },
         { "крапка, пробіл, кирилиця, коса риска", "ssi", { "a.b ї", "", "x/y", "" }, "SA1.ssi.r=a%2Eb%20%D1%97.i=x%2Fy.04AC7994" },
     };
     for (const auto& v : valid) {
@@ -1612,6 +1614,11 @@ static void TestReferenceCodec() {
         { "невідомий ключ", "SA1.ssi.x=1.CB38CB26", Status::Damaged },
         { "повторений ключ", "SA1.ssi.r=1.r=2.3319D3DF", Status::Damaged },
         { "порожнє значення", "SA1.ssi.r=.ACFD322D", Status::Damaged },
+        { "сума нуль", "SA1.ssi.a=A1.s=0.85653EF2", Status::Damaged },
+        { "сума від'ємна", "SA1.ssi.a=A1.s=-100.4B59F639", Status::Damaged },
+        { "сума не число", "SA1.ssi.a=A1.s=1a.A29A790C", Status::Damaged },
+        { "сума задовга", "SA1.ssi.a=A1.s=9999999999999999999.4ECF9AF1", Status::Damaged },
+        { "повторена сума", "SA1.ssi.a=A1.s=1.s=2.2F831F6D", Status::Damaged },
         { "немає реквізитів", "SA1.ssi.F1329966", Status::Damaged },
         { "%X наприкінці", "SA1.ssi.r=%4.6063913F", Status::Damaged },
         { "%XX не цифри", "SA1.ssi.r=%4g.B7D255DA", Status::Damaged },

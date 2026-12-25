@@ -7,14 +7,6 @@
 #include <utility>
 
 namespace {
-/// Відмова фасаду до дроту. Відповідь без вердикту - review, тож rejected треба назвати явно.
-AcquiringReply Refused(ResultEnvelope envelope) {
-    AcquiringReply reply = std::move(envelope);
-    reply.judgement.verdict = AcquiringVerdict::Rejected;
-    reply.judgement.description = reply.description;
-    return reply;
-}
-
 double Hryvnias(long long kopecks) { return static_cast<double>(kopecks) / 100.0; }
 
 const char* VerdictName(AcquiringVerdict verdict) {
@@ -216,7 +208,7 @@ AcquiringReply AcquiringFacadeBase::RunRefund(double amount, const OriginalRef& 
 }
 
 AcquiringReply AcquiringFacadeBase::RunVoid(double amount, const OriginalRef& orig) {
-    // Є власна операція скасування — вона й правильна.
+    // Чи скасує протокол цю оплату сам, вирішує драйвер.
     AcquiringReply env = Driver().Void(amount, orig);
     // ⚠️⚠️ ВІДКАТ НА ПОВЕРНЕННЯ — ТІЛЬКИ при UNSUPPORTED. Це про гроші.
     // TIMEOUT/DISCONNECTED/DESYNC/SEND_FAILED означають «НЕВІДОМО, чи виконалось»:
@@ -226,12 +218,8 @@ AcquiringReply AcquiringFacadeBase::RunVoid(double amount, const OriginalRef& or
     // Під тестом: TestVoidFallbackOnlyOnUnsupported у ecr_privatjson_selftest.
     if (env.code != "UNSUPPORTED") return AcquiringChargedOtherAmount(env) ? NotReversible(env) : env;
 
-    if (!VoidAsRefundEnabled())
-        return Refused(Unsupported("ОтменитьПлатежПоПлатежнойКарте"));
-    // Скасування посилається на конкретну оплату: без RRN повернення пішло б «ні за чим».
-    if (orig.rrn.empty())
-        return Refused(ResultEnvelope::Fail("BAD_INPUT",
-            "Скасування виконується поверненням за RRN, але СсылочныйНомер порожній"));
+    if (!voidAsRefund_)
+        return AcquiringRefused(Unsupported("ОтменитьПлатежПоПлатежнойКарте"));
     REPORT_INFO("Скасування виконується поверненням (VoidAsRefund), RRN " + orig.rrn);
     return RunRefund(amount, orig);
 }
@@ -274,18 +262,18 @@ AcquiringReply AcquiringFacadeBase::ConductPayment(const PaymentCommand& command
                                                    const std::string& requestId, bool repeated) {
     using Kind = PaymentCommand::Kind;
     if (!CheckDeviceId(command.deviceId)) return RefusedByLastError();
-    if (command.kind == Kind::SaleWithCash) return Refused(Unsupported("ОплатитьПлатежнойКартойCВыдачейНаличных"));
-    if (!command.originalAmount) return Refused(ResultEnvelope::Fail("BAD_INPUT", "СуммаОригинальнойОперации має бути числом"));
+    if (command.kind == Kind::SaleWithCash) return AcquiringRefused(Unsupported("ОплатитьПлатежнойКартойCВыдачейНаличных"));
+    if (!command.originalAmount) return AcquiringRefused(ResultEnvelope::Fail("BAD_INPUT", "СуммаОригинальнойОперации має бути числом"));
     // Конфігурація мала б відсіяти часткове скасування ДО драйвера за прапорцем PartialCancellation, але якщо
     // виклик усе-таки дійшов (інша гілка, інша збірка) - відмовляємо явно, а не скасовуємо на іншу суму.
     if (*command.originalAmount > 0.0 && !Capabilities().partialCancellation)
-        return Refused(Unsupported("Часткове скасування"));
+        return AcquiringRefused(Unsupported("Часткове скасування"));
     if (!AcceptAmount(command.amount)) return RefusedByLastError();
     // Одна перевірка для власного скасування й відкату на повернення; решту сум судить драйвер.
     if (command.kind == Kind::Void && std::llround(*command.amount * 100.0) <= 0)
-        return Refused(ResultEnvelope::Fail("BAD_INPUT", "Некоректна сума операції"));
+        return AcquiringRefused(ResultEnvelope::Fail("BAD_INPUT", "Некоректна сума операції"));
     OriginalRef orig;
-    if (command.kind != Kind::Sale && !ResolveOriginalRef(command.kind, fromSetter, command.original, orig))
+    if (command.kind != Kind::Sale && !ResolveOriginalRef(fromSetter, command.original, orig))
         return RefusedByLastError();
 
     const RequestIdGuard guard(Driver(), requestId, repeated);
@@ -332,7 +320,7 @@ bool AcquiringFacadeBase::AcceptAmount(const std::optional<double>& amount) {
 }
 
 AcquiringReply AcquiringFacadeBase::RefusedByLastError() const {
-    return Refused(ResultEnvelope::Fail(CodeName(LastErrorCode()), LastErrorText()));
+    return AcquiringRefused(ResultEnvelope::Fail(CodeName(LastErrorCode()), LastErrorText()));
 }
 
 // ---------------------------- підсумок операції ----------------------------
@@ -387,8 +375,7 @@ AcquiringFacadeBase::SetterRef AcquiringFacadeBase::TakeOriginalRef() {
 
 std::string AcquiringFacadeBase::TakeRequestId() { return std::exchange(pendingRequestId_, std::string{}); }
 
-std::string AcquiringFacadeBase::ReadReference(PaymentCommand::Kind kind, const SetterRef& fromSetter,
-                                               OriginalRef& out) const {
+std::string AcquiringFacadeBase::ReadReference(const SetterRef& fromSetter, OriginalRef& out) const {
     using Status = AcquiringDecodedReference::Status;
     if (fromSetter.unreadable) return "Реквізити вихідної операції передано з помилкою, операцію виконати не можна";
     const AcquiringDecodedReference decoded = AcquiringDecodeReference(fromSetter.reference);
@@ -400,23 +387,14 @@ std::string AcquiringFacadeBase::ReadReference(PaymentCommand::Kind kind, const 
     if (decoded.protocol != Driver().ReferenceProtocol())
         return "Вихідну оплату проведено через термінал іншого банку. Оберіть термінал, яким її проводили";
 
-    // Номер чека діє лише на своєму терміналі: на чужому він скасував би іншу оплату. Повернення йде не за ним.
-    if (kind == PaymentCommand::Kind::Void && !decoded.requisites.terminalId.empty()) {
-        const std::string connected = AcquiringTrim(Capabilities().terminalId);
-        if (connected.empty())
-            return "Підключений термінал не назвав свого номера, і не доведено, що оплату проведено на ньому. "
-                   "Оформіть повернення";
-        if (connected != AcquiringTrim(decoded.requisites.terminalId))
-            return "Вихідну оплату проведено на іншому терміналі. Скасуйте її на ньому або оформіть повернення";
-    }
-    out = { decoded.requisites.rrn, decoded.requisites.approvalCode, decoded.requisites.invoiceNumber };
+    const AcquiringJudgement::Reference& known = decoded.requisites;
+    out = { known.rrn, known.approvalCode, known.invoiceNumber, known.amount, known.terminalId };
     return {};
 }
 
-bool AcquiringFacadeBase::ResolveOriginalRef(PaymentCommand::Kind kind, const SetterRef& fromSetter,
-                                             OriginalRef fromCommand, OriginalRef& out) {
+bool AcquiringFacadeBase::ResolveOriginalRef(const SetterRef& fromSetter, OriginalRef fromCommand, OriginalRef& out) {
     OriginalRef fromReference;
-    std::string refusal = ReadReference(kind, fromSetter, fromReference);
+    std::string refusal = ReadReference(fromSetter, fromReference);
 
     // Порівняння без крайніх пробілів: доповнений пробілами рядок 1С - не суперечність.
     const auto merge = [&](std::string OriginalRef::* field, const char* name) {
@@ -438,6 +416,8 @@ bool AcquiringFacadeBase::ResolveOriginalRef(PaymentCommand::Kind kind, const Se
         SetErrorFromEnv(ResultEnvelope::Fail("BAD_INPUT", refusal));
         return false;
     }
+    fromCommand.amount = fromReference.amount;
+    fromCommand.terminalId = std::move(fromReference.terminalId);
     out = std::move(fromCommand);
     return true;
 }
@@ -493,14 +473,16 @@ bool AcquiringFacadeBase::AcceptEquipmentType(const std::string& value) const {
 }
 
 bool AcquiringFacadeBase::OpenDevice(std::string& deviceIdOut) {
+    const bool voidAsRefund = ParamBool("VoidAsRefund", true);
     const ResultEnvelope env = Driver().Open(Params());
-    if (!env.ok) {
+    if (!env.ok) {   // канал міг лишитись попередній, і його voidAsRefund_ теж
         // Відмова могла закрити й попередній канал: тоді ТестУстройства не має питати закритий драйвер.
         if (!Driver().HasSomethingToClose()) activeTarget_.clear();
         SetErrorFromEnv(env);
         return false;
     }
     activeTarget_ = Driver().TargetKey(Params());   // ціль живого каналу — її ж перевіряє ТестУстройства
+    voidAsRefund_ = voidAsRefund;
     deviceIdOut = Driver().DeviceIdentity();
     return true;
 }
