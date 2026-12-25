@@ -412,7 +412,8 @@ static std::string ReceiptFrame(const char* method, const std::string& amount, c
 // Термінал, що відповідає на первинні запити по черзі й пам'ятає останній чек. fates - що станеться з кожною оплатою.
 struct QueueTerminal {
     enum class Fate { Paid, Lost, Unsupported, Busy };   // Lost і Unsupported термінал проводить, але відповіді не дає
-    enum class ReceiptMode { Gives, Unsupported, Busy, Silent, Held };
+    /// UntilService - на запит чека мовчить, доки не прийде службовий запит, якого термінал не вміє; далі чек дає.
+    enum class ReceiptMode { Gives, Unsupported, Busy, Silent, Held, UntilService };
     enum class LateAt { Never, StatusPoll, NextPrimary, NextPurchase };   // коли прийде відповідь утраченої оплати
 
     TerminalEmulator emu;
@@ -430,6 +431,10 @@ struct QueueTerminal {
             const auto mt = q.contains("params") ? q["params"].value("msgType", std::string{}) : std::string{};
             if (mt == "identify")
                 return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
+            if (mt == "getMaskList" && receiptMode == ReceiptMode::UntilService) {
+                receiptMode = ReceiptMode::Gives;
+                return kNotImplemented;
+            }
             if (mt != "getLastStatMsgCode") return "";
             st.statusPolls.fetch_add(1);
             if (lateAt == LateAt::StatusPoll) FlushLate();
@@ -444,7 +449,8 @@ struct QueueTerminal {
             switch (receiptMode.load()) {
                 case ReceiptMode::Unsupported: return kNotImplemented;
                 case ReceiptMode::Busy:        return kDeviceBusy;
-                case ReceiptMode::Silent:      return "";
+                case ReceiptMode::Silent:
+                case ReceiptMode::UntilService: return "";
                 default:                       break;
             }
             std::lock_guard<std::mutex> lk(m_);
@@ -1354,7 +1360,6 @@ struct FakeAcquiringState {
     std::function<AcquiringReply()> command;   ///< відповідь оплати, а якщо задано - і скасування
     std::function<AcquiringReply()> reversal;  ///< відповідь автоскасування
     int inquiries = 0;
-    bool repeated = false;               ///< ознака повтору, з якою прийшов останній ідентифікатор
 };
 
 class FakeAcquiring : public IAcquiringDriver {
@@ -1389,7 +1394,7 @@ public:
     AcquiringReply Purchase(double) override { return s_->command(); }
     AcquiringReply CancelByReceipt(const std::string&, const std::string&) override { return s_->reversal(); }
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t) override { ++s_->inquiries; return std::nullopt; }
-    void SetRequestId(const std::string& id, bool repeated) override { if (!id.empty()) s_->repeated = repeated; }
+    void SetRequestId(const std::string&) override {}
 private:
     FakeAcquiringState* s_;
 };
@@ -1520,11 +1525,12 @@ static void TestPaymentEntryVerdicts() {
               && s.value("amount", 0.0) == 100.50 && s.value("rrn", "") == "555000333",
           "вхід: факти встигли в тій самій відповіді 17 -> підсумок читає їх і драйвера не питає");
 
-    // 24 зі знімком скасування: з'ясованим одразу або потім заміненим іншим (драйвер віддає nullopt).
+    // 24: долю скасування з'ясовано одразу або драйвер операції вже не пам'ятає (nullopt). Далі той самий ідентифікатор
+    // з командою, відхиленою до дроту: відмову пам'ять бере лише замість rejected.
     const struct { const char* what; AcquiringVerdict reversal; const char* verdict; int inquiries; } settled[] = {
         { "скасування одразу підтверджено", AcquiringVerdict::Approved, "rejected", 0 },
         { "скасування одразу відхилено", AcquiringVerdict::Rejected, "review", 0 },
-        { "знімок скасування зник", AcquiringVerdict::Pending, "review", 1 },
+        { "скасування драйвер уже не пам'ятає", AcquiringVerdict::Pending, "review", 1 },
     };
     for (const auto& row : settled) {
         FakeAcquiringState state;
@@ -1553,9 +1559,13 @@ static void TestPaymentEntryVerdicts() {
                   && summary["amount"].is_null() == rejected
                   && summary.value("rrn", "") == (rejected ? "" : "555000333"),
               (std::string("вхід: 24, ") + row.what + " -> " + row.verdict + ": " + summary.dump()).c_str());
+        state.command = [] { return AcquiringRefused(ResultEnvelope::Fail("DEVICE_BUSY", "зайнято")); };
         facade.SetId("id-3");
-        facade.RunPayment({ Command::Kind::Sale, facade.DeviceId(), 100.50 }, [](const AcquiringReply&) {});
-        CHECK(state.repeated, (std::string("вхід: 24, ") + row.what + ": повтор ідентифікатора позначено").c_str());
+        const bool again = facade.RunPayment({ Command::Kind::Sale, facade.DeviceId(), 100.50 }, [](const AcquiringReply&) {});
+        const nlohmann::json after = facade.Summary("id-3");
+        CHECK(!again && facade.LastErrorCode() == 2 && (rejected ? after.value("description", "") == "зайнято" : after == summary),
+              (std::string("вхід: 24, ") + row.what + ", повтор відхилено -> підсумок " + (rejected ? "новий: " : "попередній: ")
+               + after.dump()).c_str());
     }
 }
 
@@ -1842,7 +1852,7 @@ static void TestConnectingSelfHeals() {
 static void TestMerchantCheck() {
     struct Shared { std::mutex m; std::string purchaseMerchant = "TSTTTTTT"; std::string factsMerchant = "TSTTTTTT"; } sh;
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
-    std::atomic<bool> silentPurchase{ false };   // Purchase мовчить -> Timeout -> знімок долі зі справжнім наміром
+    std::atomic<bool> silentPurchase{ false };   // Purchase мовчить -> Timeout -> доля невідома, намір справжній
     emu.OnRequest("Purchase", [&sh, &silentPurchase](const nlohmann::json&) {
         if (silentPurchase.load()) return std::string{};
         std::lock_guard<std::mutex> lk(sh.m);
@@ -2666,6 +2676,30 @@ static void TestNoReceiptDoesNotStop() {
     }
 }
 
+// Відмова на службовий запит поруч не означає, що чека термінал не дає: кадр відмови методу не називає, тож драйвер
+// перепідключається й питає чек ще раз.
+static void TestServiceRefusalIsNotNoReceipt() {
+    QueueTerminal t;
+    t.fates = { Fate::Lost };
+    t.receiptMode = ReceiptMode::UntilService;
+    EcrPrivatJsonDriver drv;
+    drv.SetOutcomeTimingForTest(/*idleWaitMs=*/120000, /*syncWaitMs=*/0, /*pingTimeoutMs=*/-1, /*inquireWaitMs=*/0,
+                                /*receiptTimeoutMs=*/60000);
+    CHECK(t.emu.Start() && drv.Connect(EmuConn(t.emu)) && IsPending(drv.Purchase("100.50")), "Відмова сусіда: стан - pending");
+    CHECK(WaitFor([&]{ return t.st.receipts.load() == 1; }), "Відмова сусіда: стан - запит чека на дроті, відповіді немає");
+    const int connections = t.emu.Connections();
+    const std::string masks = drv.GetMaskList().code;
+    CHECK(masks == "UNSUPPORTED" && WaitFor([&]{ return t.emu.Connections() == connections + 1; }),
+          ("Відмова сусіда: стан - службовий запит відхилено, зв'язок перевідкрито: " + masks).c_str());
+    const bool settled = WaitFateKnown(drv);
+    const AcquiringReply first = Inquired(drv);
+    CHECK(settled && first.judgement.rrn == QueueTerminal::Rrn(1) && t.st.receipts.load() == 2,
+          ("Відмова сусіда: чек запитано ще раз, долю з'ясовано за ним: запитів " + std::to_string(t.st.receipts.load()) + ", "
+           + first.judgement.description).c_str());
+    drv.Disconnect();
+    t.emu.Stop();
+}
+
 // ==================== Транскрипт дроту (план #100, задача 1) ====================
 //
 // Еталон кадрів: для кас, що вже працюють, це доказ, що на дроті нічого не змінилось ненавмисно. Рядки: "W cN" - кадр драйвера (байти повністю) у N-му з'єднанні,
@@ -2880,7 +2914,7 @@ static void TestWirePurchaseAndRefund() {
     });
     t.emu.OnRequest("Refund", Reply(R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"43","rrn":"123457"},"error":false})"));
     CHECK(t.Connect(), "Wire[pay]: Connect");
-    t.drv.SetRequestId("req-1", false);
+    t.drv.SetRequestId("req-1");
     t.Returned("Purchase", t.drv.Purchase("100.51"));
     t.Returned("Refund", t.drv.Refund("50.00", "123456"));
     t.CheckPollStep("pay");
@@ -2935,7 +2969,7 @@ static void TestWireDropAndReconnect() {
         return "";
     });
     CHECK(t.Connect(), "Wire[drop]: Connect");
-    t.drv.SetRequestId("req-drop", false);                   // наскрізний ключ каси в надрукованому intent
+    t.drv.SetRequestId("req-drop");                   // наскрізний ключ каси в надрукованому intent
     t.Returned("Purchase", t.drv.Purchase("100.51"));
     CHECK(WaitSettled(t.drv, t.st.pings, 2) && t.st.receipts.load() == 1, "Wire[drop]: джоб з'ясування вийшов");
     CHECK(IsSettled(Inquired(t.drv)), "Wire[drop]: клас прийняв факти чека");
@@ -3041,6 +3075,7 @@ static void RunLost() {
     RUN(TestBusyReceiptKeepsPending);
     RUN(TestInquiryIsBounded);
     RUN(TestNoReceiptDoesNotStop);
+    RUN(TestServiceRefusalIsNotNoReceipt);
 }
 
 static void RunMoney() {

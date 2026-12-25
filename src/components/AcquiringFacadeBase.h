@@ -67,10 +67,10 @@ protected:
     /// гасить його КОЖЕН вихід, і тоді, коли драйвер його не забрав, - інакше він прилип би до чужої команди.
     class RequestIdGuard {
     public:
-        RequestIdGuard(IAcquiringDriver& driver, const std::string& id, bool repeated) : driver_(driver) {
-            driver.SetRequestId(id, repeated);
+        RequestIdGuard(IAcquiringDriver& driver, const std::string& id) : driver_(driver) {
+            driver.SetRequestId(id);
         }
-        ~RequestIdGuard() { driver_.SetRequestId(std::string(), false); }
+        ~RequestIdGuard() { driver_.SetRequestId(std::string()); }
         RequestIdGuard(const RequestIdGuard&) = delete;
         RequestIdGuard& operator=(const RequestIdGuard&) = delete;
 
@@ -117,15 +117,13 @@ private:
     void RegisterStandardMethods();
     /// Відмови до драйвера й сама команда. Запису в пам'яті не чіпає.
     AcquiringReply ConductPayment(const PaymentCommand& command, const SetterRef& fromSetter,
-                                  const std::string& requestId, bool repeated);
+                                  const std::string& requestId);
     /// Сума без частки копійки; інакше false і BAD_INPUT у lastError. ЄДИНА перевірка для всіх команд.
     bool AcceptAmount(const std::optional<double>& amount);
     /// Реквізити з посилання; порожнє посилання - порожні. Непорожній рядок - текст відмови касиру, без вмісту посилання.
     std::string ReadReference(const SetterRef& fromSetter, OriginalRef& out) const;
-    /// lastError і запис за відповіддю команди; record == nullptr - повтор ідентифікатора, запис належить першій
-    /// операції. ЄДИНЕ місце, де відповідь стає Истина чи Ложь.
-    bool ConcludePayment(const PaymentCommand& command, const AcquiringReply& reply,
-                         const AcquiringMemory::Ptr& record);
+    /// lastError і запис за відповіддю команди. ЄДИНЕ місце, де відповідь стає Истина чи Ложь.
+    bool ConcludePayment(const AcquiringReply& reply, AcquiringRecord& record);
     /// lastError уже поставлено, до драйвера не дійшло: те саме відповіддю з вердиктом rejected.
     AcquiringReply RefusedByLastError() const;
     /// Одна спроба з'ясувати долю операції, що досі pending; для решти вердиктів драйвера не питає.

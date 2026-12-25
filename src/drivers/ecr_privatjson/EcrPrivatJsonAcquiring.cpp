@@ -268,7 +268,7 @@ AcquiringReply EcrPrivatJsonAcquiring::Void(double, const OriginalRef& orig) {
     if (AcquiringTrim(orig.rrn).empty())
         return AcquiringRefused(ResultEnvelope::Fail("BAD_INPUT",
             "Скасування виконується поверненням за RRN, але СсылочныйНомер порожній"));
-    return AcquiringUnsupported("Скасування");
+    return ResultEnvelope::Fail("UNSUPPORTED", "протокол не має власного скасування");
 }
 
 AcquiringReply EcrPrivatJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber, const std::string&) {
@@ -306,4 +306,4 @@ std::optional<AcquiringReply> EcrPrivatJsonAcquiring::InquireOutcomeOf(std::uint
     }
 }
 
-void EcrPrivatJsonAcquiring::SetRequestId(const std::string& id, bool repeated) { drv_.SetRequestId(id, repeated); }
+void EcrPrivatJsonAcquiring::SetRequestId(const std::string& id) { drv_.SetRequestId(id); }

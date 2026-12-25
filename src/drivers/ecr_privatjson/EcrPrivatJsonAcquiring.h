@@ -45,7 +45,7 @@ public:
     // EmergencyVoid НЕ перевизначено: власної операції протокол не має, працює дефолтна чесна відмова.
 
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) override;
-    void SetRequestId(const std::string& id, bool repeated) override;
+    void SetRequestId(const std::string& id) override;
 
 private:
     static std::string BuildConnectionString(const std::map<std::string, std::string>& params);

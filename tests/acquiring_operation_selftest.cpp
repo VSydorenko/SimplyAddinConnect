@@ -309,11 +309,11 @@ static void TestRequestIdIsOneShot(bool background) {   // п. 2
     Hold hold;
     AcquiringOperation op(port);
     port.perform = [&](AcquiringIntent&, AcquiringContext& ctx) { hold.Stand(ctx); return Success(); };
-    op.SetRequestId("own", false);
+    op.SetRequestId("own");
     std::future<AcquiringReply> running = RunAside(op);
     CHECK(WaitFor([&] { return hold.entered.load(); }), "п. 2: операція йде");
 
-    op.SetRequestId("burnt-by-run", false);
+    op.SetRequestId("burnt-by-run");
     const ResultEnvelope run = op.Run(Payment());
     hold.release = true;
     running.get();
@@ -659,8 +659,7 @@ static void TestMarks(bool background) {
         AcquiringOperation op(port);
         port.perform = [&](AcquiringIntent&, AcquiringContext& ctx) { return c.perform(ctx); };
         const AcquiringReply reply = op.Run(Payment());
-        CHECK(reply.judgement.verdict == c.verdict && reply.marks.moneyUntouched == c.untouched
-              && !reply.marks.repeatRefused,
+        CHECK(reply.judgement.verdict == c.verdict && reply.marks.moneyUntouched == c.untouched,
               std::string("Ознака: ") + c.name);
     }
 }
@@ -675,25 +674,15 @@ static void JudgeBySource(FakePort& port, const std::atomic<AcquiringVerdict>& a
     };
 }
 
-// Повтор ідентифікатора відбиває клас; ознака діє один раз.
-static void TestRepeat(bool background) {
+static void TestLostVerdict(bool background) {
     FakePort port(background);
     AcquiringOperation op(port);
     port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
     AcquiringIntent refund = Payment();
     refund.method = "Refund";
-    op.SetRequestId("first", false);
     const AcquiringReply lost = op.Run(refund);
     CHECK(lost.judgement.verdict == AcquiringVerdict::Pending && lost.judgement.operation == "refund"
-          && lost.generation == 1 && !lost.marks.Any(), "Вердикт: доля невідома - pending");
-
-    port.perform = [](AcquiringIntent&, AcquiringContext&) { return Success(); };
-    op.SetRequestId("first", true);
-    const AcquiringReply repeat = op.Run(Payment());
-    CHECK(repeat.code == "UNKNOWN_OUTCOME" && repeat.marks.repeatRefused
-          && repeat.marks.moneyUntouched && repeat.generation == 0 && port.performs == 1,
-          "Повтор: 17 без покоління, команди на порту немає");
-    CHECK(op.Run(Payment()).ok && port.performs == 2, "Повтор: ознака діє один раз");
+          && lost.generation == 1 && !lost.marks.moneyUntouched, "Вердикт: доля невідома - pending");
 }
 
 // Винесений вердикт не змінюється, хоч би що порт сказав би тепер.
@@ -737,7 +726,7 @@ int main() {
         TestTarget(background);
         TestPortDataAndText(background);
         TestMarks(background);
-        TestRepeat(background);
+        TestLostVerdict(background);
         TestStableVerdict(background);
     }
     std::printf("\n%s (FAIL: %d)\n", g_failed ? "FAILED" : "OK", g_failed.load());

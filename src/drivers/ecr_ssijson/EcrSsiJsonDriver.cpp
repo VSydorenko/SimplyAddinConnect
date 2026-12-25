@@ -52,7 +52,7 @@ std::optional<ResultEnvelope> RefuseInput(const AcquiringIntent& intent, bool re
         if (Field(intent, "invoiceNumber").empty())
             return ResultEnvelope::Fail("BAD_INPUT", "Для скасування потрібен номер чека оплати");
         if (!reversal && Field(intent, "rrn").empty())
-            return ResultEnvelope::Fail("BAD_INPUT", "Немає RRN вихідної оплати, звірити скасування нічим. Оформіть повернення");
+            return ResultEnvelope::Fail("BAD_INPUT", "Немає RRN вихідної оплати, звірити скасування нічим");
         return std::nullopt;
     }
     if (WireAmount(intent).empty()) return ResultEnvelope::Fail("BAD_INPUT", "Некоректна сума операції");
@@ -109,7 +109,7 @@ std::string Text(const nlohmann::ordered_json& object, const char* key) {
 
 /// Команда звірки закриває зміну: після її відправки без повтору, лише «невідомо». Від причини лишаються коди.
 ResultEnvelope ZReportUnknown(ResultEnvelope cause) {
-    cause.description = "Результат звірки невідомий, перевірте на терміналі";
+    cause.description = "Результат звірки невідомий";
     return cause;
 }
 
@@ -169,7 +169,6 @@ void EcrSsiJsonDriver::CloseLink() {
 void EcrSsiJsonDriver::SetTarget(const std::string& target) {
     // Непридатні відповіді по різні боки паузи не доводять, що вони сталі.
     for (auto& known : trails_) known.second.unusableSince.reset();
-    lastStatus_ = -1;
     std::lock_guard<std::mutex> lock(targetMutex_);
     target_ = target;
 }
@@ -182,7 +181,6 @@ bool EcrSsiJsonDriver::IsElsewhere(std::uint64_t generation) const {
 
 bool EcrSsiJsonDriver::IsReady() const { return link_.LastAnswered(); }
 void EcrSsiJsonDriver::SetTrace(bool on) { link_.SetTrace(on); }
-int EcrSsiJsonDriver::LastStatus() const { return lastStatus_; }
 
 void EcrSsiJsonDriver::SetMerchant(const std::string& merchantId) {
     std::lock_guard<std::mutex> lock(merchantMutex_);
@@ -208,7 +206,7 @@ AcquiringIntent EcrSsiJsonDriver::MakeIntent(const char* method, double amount, 
     return intent;
 }
 
-void EcrSsiJsonDriver::SetRequestId(const std::string& id, bool repeated) { op_.SetRequestId(id, repeated); }
+void EcrSsiJsonDriver::SetRequestId(const std::string& id) { op_.SetRequestId(id); }
 
 AcquiringReply EcrSsiJsonDriver::Purchase(double amount) { return op_.Run(MakeIntent("Purchase", amount)); }
 
@@ -217,8 +215,6 @@ AcquiringReply EcrSsiJsonDriver::Refund(double amount, const OriginalRef& orig) 
 }
 
 AcquiringReply EcrSsiJsonDriver::Void(double amount, const OriginalRef& orig) {
-    // До входу в клас: ідентифікатор мусить дістатись відкатному Refund.
-    if (orig.invoiceNumber.empty()) return AcquiringUnsupported("Скасування без номера чека");
     AcquiringIntent intent = MakeIntent("Void", amount, orig);
     // Порожня сума - ознака автоскасування, і її не звіряють: суму поза межами протоколу назвати однаково треба.
     if (intent.amount.empty()) intent.amount = MoneyToString(amount);
@@ -485,13 +481,7 @@ SsiAskResult EcrSsiJsonDriver::Request(Watch& watch, const std::string& method, 
 std::string EcrSsiJsonDriver::AskStatus(Watch& watch) {
     const SsiAskResult reply = Request(watch, "GetStatus");
     if (reply.status != SsiAskStatus::Answer || reply.response.error) return {};
-    NoteStatus(reply.response.status);
     return reply.response.status;
-}
-
-void EcrSsiJsonDriver::NoteStatus(const std::string& status) {
-    if (status.size() == 3 && status[0] == 'S' && status[1] == '0' && status[2] >= '0' && status[2] <= '9')
-        lastStatus_ = status[2] - '0';
 }
 
 void EcrSsiJsonDriver::Pause(const Watch& watch, int ms) const {
@@ -536,7 +526,6 @@ ResultEnvelope EcrSsiJsonDriver::Probe() {
         if (auto failure = AskPlain("PingDevice", response)) return *failure;
         if (auto failure = AskPlain("GetStatus", response)) return *failure;
         if (response.status.empty()) return BadReply();
-        NoteStatus(response.status);
         ResultEnvelope env = ResultEnvelope::Ok();
         env.description = "на зв'язку, стан " + response.status;
         return env;
@@ -686,7 +675,6 @@ std::optional<ResultEnvelope> EcrSsiJsonDriver::RefuseReport() {
     if (reply->response.error) return PlainFailure(*reply);
     const std::string& status = reply->response.status;
     if (status.empty()) return NotConnected();
-    NoteStatus(status);
     if (ReadyForReport(status)) return std::nullopt;
     ResultEnvelope busy = ResultEnvelope::Fail("DEVICE_BUSY", "Термінал зайнятий іншою операцією (стан " + status + ")");
     return busy;

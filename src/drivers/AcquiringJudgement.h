@@ -18,8 +18,7 @@ enum class AcquiringVerdict {
 /// Автоскасування оплати, проведеної на іншу суму (§5.2.4). Веде його лише фасад, драйвер про нього не знає.
 enum class AcquiringReversal {
     None,
-    Pending,   ///< долю скасування ще з'ясовують: покоління запису належить скасуванню, а не оплаті
-    Done       ///< проведено й скасовано: вердикт rejected, а повторювати ідентифікатор однаково не можна
+    Pending    ///< долю скасування ще з'ясовують: покоління запису належить скасуванню, а не оплаті
 };
 
 /// Стан за замовчуванням - review, вирішує оператор: забути заповнити безпечно.
@@ -40,7 +39,7 @@ struct AcquiringJudgement {
     std::string merchantId;
     std::string receiptText;
 
-    std::string    description;                             ///< готовий текст касиру
+    std::string    description;                             ///< готовий текст касиру: лише факти, без вказівок, що робити
     nlohmann::json diagnostic = nlohmann::json::object();   ///< для журналу 1С; рішень за ним не ухвалюють
 
     /// Термінал підтвердив саме цю команду, але не суму, рівну запитаній: назвав іншу, нерозбірливу або жодної. Лише у
@@ -65,8 +64,6 @@ struct AcquiringJudgement {
 /// Факти про КОМАНДУ, яких конверт не несе. Ставить лише AcquiringOperation.
 struct AcquiringMarks {
     bool moneyUntouched = false;   ///< доведено: команда грошей не рухала
-    bool repeatRefused = false;    ///< каса повторила ідентифікатор, команда на дріт не пішла
-    bool Any() const { return moneyUntouched || repeatRefused; }
 };
 
 /// Конверт разом із вердиктом.
@@ -84,9 +81,14 @@ struct AcquiringReply : ResultEnvelope {
     AcquiringJudgement judgement;
 };
 
+/// Чому вердикт review, коли решта тексту цього не каже: сам лише факт «чека немає» читається як «не проведено».
+inline constexpr const char* kAcquiringUnproven = "чи проведено операцію, не доведено";
+
 /// «X замість Y» для тексту касиру. Рядок «не названу терміналом суму» сталий: за ним у журналі шукають операції,
 /// де термінал суми не назвав (спека §5.2.4). Суми рівні - пояснення про часткове схвалення.
 std::string AcquiringAmountsText(const AcquiringJudgement& judgement);
+/// Номер чека для тексту 22-24 або факт, що термінал його не назвав.
+std::string AcquiringReceiptText(const std::string& invoiceNumber);
 
 /// Термінал підтвердив саме цю команду, але не суму, рівну запитаній.
 bool AcquiringChargedOtherAmount(const AcquiringReply& reply);

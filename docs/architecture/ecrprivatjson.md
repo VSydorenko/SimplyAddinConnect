@@ -855,6 +855,7 @@ approval** (`0010`) віддається з категорією `PARTIAL_APPROV
 | `deviceBusy` на запит чека | `TestBusyReceiptKeepsPending` | `pending`, доки термінал не звільниться |
 | Чекання підсумку обмежене | `TestInquiryIsBounded` | перше питання — до межі, друге й відома доля — одразу |
 | Термінал не дає чека | `TestNoReceiptDoesNotStop` | команда йде; не вміє чека, не вміє стану, мовчить; `GetTerminalInfo` і звірка бар'єра не повторюють |
+| Відмова на службовий запит поруч із запитом чека | `TestServiceRefusalIsNotNoReceipt` | це не «чека не дає»: після перепідключення чек запитано ще раз |
 | `SendFailed` при живому з'єднанні | `TestSendFailedResolvesInline` | доля в тому ж виклику, сокет живий |
 | Термінал не виходить із «зайнятий» до ліміту | `TestTerminalBusyUntilLimit` | доля лишається `pending`, команда — `DEVICE_BUSY`; звільнився — з'ясовано |
 | `Disconnect()` посеред `Pending` | `TestDisconnectDuringPending` | без `terminate`/UAF; операція переживає повторний `Connect()` |

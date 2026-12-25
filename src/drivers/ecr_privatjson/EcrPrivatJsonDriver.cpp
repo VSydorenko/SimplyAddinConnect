@@ -99,7 +99,7 @@ constexpr const char* kSuperseded  = "SUPERSEDED";     // код долі: че�
 
 ResultEnvelope NotConnected() { return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не підключено"); }
 ResultEnvelope Reconnecting() {
-    return ResultEnvelope::Fail("RECONNECTING", "Зв'язок з терміналом відновлюється, повторіть за мить");
+    return ResultEnvelope::Fail("RECONNECTING", "Зв'язок з терміналом відновлюється");
 }
 
 /// Кадр команди на дріт не пішов: це відмова, а не невідома доля.
@@ -227,7 +227,7 @@ std::string RecordText(const nlohmann::json& facts, const TerminalAmount& amount
                                AcquiringDateTime(FactText(facts, "date"), FactText(facts, "time")));
 }
 
-/// Той самий запис там, де він пояснює, чому вирішує людина.
+/// Той самий запис там, де вердикт - review.
 std::string NamedRecord(const std::string& record) {
     return record.empty() ? std::string{} : "; запис термінала: " + record;
 }
@@ -243,12 +243,7 @@ std::string LocalTime(std::chrono::system_clock::time_point tp) {
     return std::string(buf);
 }
 
-const char* CommandWord(const AcquiringIntent& intent) { return intent.method == "Refund" ? "повернення" : "оплату"; }
-
-/// Вирішує оператор: каса повторювати не сміє.
-std::string OperatorAdvice(const AcquiringIntent& intent) {
-    return std::string("; перевірте операцію на терміналі, не повторюйте ") + CommandWord(intent);
-}
+const std::string kUnproven = std::string("; ") + kAcquiringUnproven;
 
 /// Поля результату з відповіді чи схожого чека.
 void FillResult(AcquiringJudgement& j, const AcquiringIntent& intent, const nlohmann::json& facts,
@@ -274,7 +269,7 @@ void JudgeAnswer(AcquiringJudgement& j, const AcquiringIntent& intent, const Res
     if (answer.code != "OK" && !partial) {
         j.description = "Термінал не дав однозначної відповіді на операцію"
             + (answer.deviceCode.empty() ? std::string{} : " (код " + AcquiringPrintable(answer.deviceCode) + ")")
-            + OperatorAdvice(intent);
+            + kUnproven;
         return;
     }
     const TerminalAmount amount = ReadAmount(answer.payload, j.requested);
@@ -288,11 +283,11 @@ void JudgeAnswer(AcquiringJudgement& j, const AcquiringIntent& intent, const Res
         j.otherAmountConfirmed = true;
         j.description = amount.is == AmountIs::Requested
             ? "Банк повідомив про часткове схвалення, хоч назвав повну суму: " + Hryvnias(*amount.kopecks)
-                + NamedRecord(record) + OperatorAdvice(intent)
+                + NamedRecord(record)
             : (partial ? "Банк схвалив операцію частково: " : "Термінал не підтвердив запитаної суми: ")
             + (amount.kopecks ? Hryvnias(*amount.kopecks)
                : amount.raw.empty() ? std::string("суму не названо") : "суму не розпізнано («" + amount.raw + "»)")
-            + ", " + requested + NamedRecord(record) + OperatorAdvice(intent);
+            + ", " + requested + NamedRecord(record);
         return;
     }
     j.verdict = AcquiringVerdict::Approved;
@@ -360,7 +355,7 @@ void JudgeReceipt(AcquiringJudgement& j, const AcquiringEvidence& evidence, cons
     const std::string factsCode = evidence.resolution ? evidence.resolution->factsCode : std::string{};
     if (factsCode == kSuperseded) {
         j.description = lost + "Після операції на термінал надіслано іншу команду, тож чека цієї операції вже не дізнатись"
-            + OperatorAdvice(intent);
+            + kUnproven;
         return;
     }
     const TerminalAmount amount = ReadAmount(facts, j.requested);
@@ -368,7 +363,7 @@ void JudgeReceipt(AcquiringJudgement& j, const AcquiringEvidence& evidence, cons
     const bool read = partial || (factsCode == "OK" && (amount.is != AmountIs::NotNamed
                                                         || ReceiptOf(facts).state == LastReceipt::State::Known));
     if (!read) {
-        j.description = lost + "Чека операції термінал не віддав" + OperatorAdvice(intent);
+        j.description = lost + "Чека операції термінал не віддав" + kUnproven;
         return;
     }
 
@@ -391,7 +386,7 @@ void JudgeReceipt(AcquiringJudgement& j, const AcquiringEvidence& evidence, cons
         : merchantCheck == "mismatch" ? "Останній чек термінала належить іншому мерчанту"
                                       : "Не доведено, що останній чек термінала належить нашому мерчанту";
     if (unproven) {
-        j.description = lost + unproven + NamedRecord(record) + time + OperatorAdvice(intent);
+        j.description = lost + unproven + NamedRecord(record) + time + kUnproven;
         return;
     }
 
@@ -407,7 +402,7 @@ void JudgeReceipt(AcquiringJudgement& j, const AcquiringEvidence& evidence, cons
         if (doubts.previousUnknown) list += std::string(", ") + kPrevious;
         j.description = lost + "Останній чек термінала не схожий на цю операцію: " + list + NamedRecord(record);
     }
-    j.description += time + "; перевірте операцію на терміналі, перш ніж повторювати";
+    j.description += time + kUnproven;
 }
 }
 
@@ -768,7 +763,7 @@ AcquiringJudgement EcrPrivatJsonDriver::JudgementOf(const AcquiringEvidence& evi
     j.diagnostic["merchantCheck"] = merchantCheck;
 
     if (j.verdict == AcquiringVerdict::Pending)
-        j.description = "Результат операції ще з'ясовується" + OperatorAdvice(evidence.intent);
+        j.description = "Результат операції ще з'ясовується";
     else if (j.verdict == AcquiringVerdict::Rejected)
         j.description = answer ? answer->description : std::string{};
     else if (answer)
@@ -1360,7 +1355,7 @@ bool EcrPrivatJsonDriver::IsFinancial(const std::string& method) {
     return method == "Purchase" || method == "Refund";
 }
 
-void EcrPrivatJsonDriver::SetRequestId(std::string id, bool repeated) { op_.SetRequestId(std::move(id), repeated); }
+void EcrPrivatJsonDriver::SetRequestId(std::string id) { op_.SetRequestId(std::move(id)); }
 
 void EcrPrivatJsonDriver::SetTargetKey(std::string key) {
     std::lock_guard<std::mutex> lk(merchantMutex_);

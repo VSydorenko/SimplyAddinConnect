@@ -78,7 +78,7 @@ ResultEnvelope EcrSsiJsonAcquiring::Open(const std::map<std::string, std::string
     Target target;
     if (!ReadTarget(params, target))   // ціль та сама, живий зв'язок лишається
         return ResultEnvelope::Fail("BAD_INPUT",
-            "Задайте IP-адресу термінала (Host) і порт (Port) від 1 до 65535");
+            "IP-адреси термінала (Host) не задано, або порт (Port) не число від 1 до 65535");
 
     ResultEnvelope result = Guarded("Open", [&]() -> ResultEnvelope {
         drv_.SetTrace(IsTrace(Get(params, "LogLevel")));
@@ -104,7 +104,7 @@ ResultEnvelope EcrSsiJsonAcquiring::Open(const std::map<std::string, std::string
         }
         if (!chosen) {
             const std::string text = merchants.empty() ? std::string("Термінал не повернув жодного мерчанта")
-                : wanted.empty() ? "На терміналі кілька мерчантів, задайте параметр MerchantId: " + known
+                : wanted.empty() ? "На терміналі кілька мерчантів, а параметр MerchantId порожній: " + known
                                  : "Мерчанта " + wanted + " на терміналі немає. Є: " + known;
             return ResultEnvelope::Fail("BAD_INPUT", text);
         }
@@ -212,13 +212,17 @@ AcquiringReply EcrSsiJsonAcquiring::Void(double amount, const OriginalRef& origi
 
     // Команда Void суми не несе: термінал зняв би всю оплату з цим номером чека, а номер діє лише на своєму терміналі.
     // Тож невідома сума чи термінал - не рівні.
-    const bool whole = orig.amount && *orig.amount == kopecks;
-    const bool sameTerminal = !orig.terminalId.empty() && orig.terminalId == AcquiringTrim(terminalId_);
-    if (whole && sameTerminal && !orig.rrn.empty() && !orig.invoiceNumber.empty())
-        return Guarded("Void", [&] { return drv_.Void(amount, orig); });
+    const std::string current = AcquiringTrim(terminalId_);
+    const char* const why =
+        !orig.amount                                       ? "сума оплати невідома, посилання її не несе"
+        : kopecks < *orig.amount                           ? "сума менша за суму оплати"
+        : orig.terminalId.empty() || current.empty()       ? "термінал оплати або поточний невідомий"
+        : orig.terminalId != current                       ? "оплату проведено на іншому терміналі"
+        : orig.rrn.empty() || orig.invoiceNumber.empty()   ? "немає RRN або номера чека оплати" : nullptr;
+    if (!why) return Guarded("Void", [&] { return drv_.Void(amount, orig); });
 
     // До входу в драйвер: ідентифікатор каси мусить дістатись відкатному Refund.
-    if (!orig.approvalCode.empty()) return AcquiringUnsupported("Скасування");
+    if (!orig.approvalCode.empty()) return ResultEnvelope::Fail("UNSUPPORTED", why);
     return AcquiringRefused(ResultEnvelope::Fail("BAD_INPUT", "Немає коду авторизації оплати, скасувати її нічим"));
 }
 AcquiringReply EcrSsiJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn) {
@@ -237,4 +241,4 @@ std::string EcrSsiJsonAcquiring::ReferenceProtocol() const { return "ssi"; }
 std::optional<AcquiringReply> EcrSsiJsonAcquiring::InquireOutcomeOf(std::uint64_t generation) {
     return Guarded("InquireOutcomeOf", [&] { return drv_.InquireOutcomeOf(generation); });
 }
-void EcrSsiJsonAcquiring::SetRequestId(const std::string& id, bool repeated) { drv_.SetRequestId(id, repeated); }
+void EcrSsiJsonAcquiring::SetRequestId(const std::string& id) { drv_.SetRequestId(id); }

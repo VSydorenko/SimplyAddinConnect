@@ -22,13 +22,6 @@ struct AcquiringRecord {
     std::string category;       ///< його категорія
     std::string reason;         ///< чому доля була невідома
 
-    /// Каса повторила ідентифікатор, і клас операції відмовив: текст відмови. Підсумок далі - error.
-    std::optional<std::string> repeatRefusal;
-
-    /// Чи відбити нову команду з цим ідентифікатором.
-    bool ForbidsRepeat() const {
-        return judgement.verdict != AcquiringVerdict::Rejected || judgement.reversal == AcquiringReversal::Done;
-    }
     /// Свіжа відповідь драйвера про долю: змінює лише pending і лише свого покоління. Доля досі невідома - оновлює текст:
     /// драйвер називає факт на мить питання.
     void Observe(const AcquiringReply& reply);
@@ -42,9 +35,11 @@ public:
 
     /// Порожній ідентифікатор не знаходить нічого.
     Ptr Find(const std::string& requestId) const;
-    /// Новий запис. Попередній із тим самим ідентифікатором забувається: він сховав би новий. Запису без ідентифікатора
-    /// пам'ять не тримає: спитати про нього нічим, а місце він забрав би.
-    Ptr Open(std::string requestId, std::string operation, std::optional<long long> requested);
+    /// Запис завершеної команди. Попередній із тим самим ідентифікатором він заміщає, крім одного випадку: команду
+    /// відхилено (rejected, байдуже ким), а попередню - ні. Тоді пам'ять лишається про попередню операцію: rejected
+    /// сховав би гроші, які вона могла рухати. Запису без ідентифікатора не тримає: спитати про нього нічим.
+    /// Повернутий запис фасад дописує, хоч би пам'ять його й не взяла.
+    Ptr Remember(AcquiringRecord fresh);
 
 private:
     std::vector<Ptr> records_;   ///< за порядком команд; ідентифікатори різні

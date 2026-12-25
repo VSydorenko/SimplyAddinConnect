@@ -108,13 +108,13 @@ void BpoFacadeBase::SetErrorFromEnv(const ResultEnvelope& env) {
 bool BpoFacadeBase::MapEnvToBool(const ResultEnvelope& env) {
     // Запобіжник: PARTIAL_APPROVED має ok:true, але БПО-фасад успіхом його не віддає ніколи.
     // Оплату й повернення розбирає AcquiringFacadeBase (22/23/24); сюди він доходить лише з
-    // іншої операції. Там стан грошей неоднозначний, тож 24 («звірте чек»), а не 23 («X списано»).
+    // іншої операції. Там стан грошей неоднозначний, тож 24 («результат скасування невідомий»), а не 23 («X списано»).
     if (env.code == "PARTIAL_APPROVED") {
         const std::string invoice = PayloadStr(env, "invoiceNumber");
         const std::string amount = PayloadStr(env, "amount");
         const std::string text = "Термінал несподівано відповів частковим схваленням (код "
             + FromDevice(env.deviceCode) + ", сума " + FromDevice(amount) + ", чек " + FromDevice(invoice)
-            + "). Перевірте останній чек на терміналі";
+            + "), результату операції не доведено";
         REPORT_ERROR(text);
         SetError(CodeToInt("PARTIAL_REVERSAL_UNKNOWN"), text);
         return false;

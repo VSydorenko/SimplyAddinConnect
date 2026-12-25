@@ -16,6 +16,10 @@ std::string AcquiringAmountsText(const AcquiringJudgement& judgement) {
         + " замість " + (judgement.requested ? Money(*judgement.requested) : std::string("запитаної"));
 }
 
+std::string AcquiringReceiptText(const std::string& invoiceNumber) {
+    return invoiceNumber.empty() ? std::string("номера чека термінал не назвав") : "чек " + invoiceNumber;
+}
+
 bool AcquiringChargedOtherAmount(const AcquiringReply& reply) {
     return reply.judgement.otherAmountConfirmed;
 }

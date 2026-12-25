@@ -123,7 +123,7 @@ public:
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation);
 
     /// ИдентификаторЗапроса каси. Забирається одноразово на вході наступної фінансової операції.
-    void SetRequestId(std::string id, bool repeated);
+    void SetRequestId(std::string id);
 
     /// Ключ цілі (TargetKey фасаду), під яким драйвер тримає відповідність «(ключ, індекс мерчанта) ->
     /// номер мерчанта банку» (docs/architecture/ecrprivatjson.md §6.9). Ставить Open адаптера. Відповідність НЕ скидається

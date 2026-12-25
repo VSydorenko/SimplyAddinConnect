@@ -2,7 +2,6 @@
 // Драйвер термінала SSI JSON: хід фінансової команди й з'ясування її долі. Правила -
 // docs/specs/2026-12-18-ssi-json-acquiring-design.md §5.3.3-§5.3.5, §5.3.10. Рішення про гроші тут не
 // дублюються: чий запис і яка категорія - SsiOutcome; слот, покоління, операції з невідомою долею - AcquiringOperation.
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <map>
@@ -50,16 +49,16 @@ public:
 
     /// Мерчант наступних команд. Уже проведених не стосується: merchantCheck звіряє запис із мерчантом операції.
     void SetMerchant(const std::string& merchantId);
-    void SetRequestId(const std::string& id, bool repeated);
+    void SetRequestId(const std::string& id);
 
     AcquiringReply Purchase(double amount);
     AcquiringReply Refund(double amount, const OriginalRef& orig);   ///< обов'язковий approvalCode
-    /// Без invoiceNumber - UNSUPPORTED, і ідентифікатор запиту лишається відкатному Refund (§5.3.3).
+    /// Власна операція Void, на дріт іде лише номер чека; без нього чи без rrn - BAD_INPUT. Чи нею скасовувати, вирішує
+    /// адаптер (EcrSsiJsonAcquiring::Void).
     AcquiringReply Void(double amount, const OriginalRef& orig);
     /// Скасувати оплату, проведену на іншу суму: номер операції завжди новий, ідентифікатор каси не вживається.
     AcquiringReply CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn);
 
-    int LastStatus() const;   ///< номер стану термінала: S00 -> 0; -1 - ще не було
     /// Доля операції покоління generation з однією спробою з'ясування; nullopt - клас її не пам'ятає. Операція іншого
     /// термінала - «очікує» одразу: на дріт не йде нічого.
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation);
@@ -130,7 +129,6 @@ private:
     SsiAskResult Request(Watch& watch, const std::string& method, const nlohmann::ordered_json& params = nullptr);
     std::string AskStatus(Watch& watch);   ///< порожньо - стану не дізнались
     void Pause(const Watch& watch, int ms) const;
-    void NoteStatus(const std::string& status);
     /// Закриту сесію врахувати в усіх операціях, чия команда нею пішла.
     void NoteCommandSession();
     /// Кликати перед відправкою команди на target_: зайнятий стан термінала попереднім уже не належить.
@@ -166,7 +164,6 @@ private:
 
     const EcrSsiTimings timings_;
     SsiLink link_;
-    std::atomic<int> lastStatus_{ -1 };   ///< стан термінала target_: інша ціль його скидає
     mutable std::mutex merchantMutex_;
     std::string merchant_;
     /// Змінює target_ і склад trails_ лише власник слота, під замком; сам він читає без замка, решта потоків - під ним.

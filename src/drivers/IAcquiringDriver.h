@@ -148,7 +148,8 @@ public:
         (void)amount; (void)orig; return AcquiringUnsupported("Повернення");
     }
     /// Власна операція скасування протоколу. UNSUPPORTED - сам скасувати не може, але за orig можна повернути amount:
-    /// фасад піде шляхом VoidAsRefund. Лише до дроту (ADR-0004). Інша відмова до дроту - через AcquiringRefused.
+    /// фасад піде шляхом VoidAsRefund, а description - чому не сам - напише в журнал. Лише до дроту (ADR-0004). Інша
+    /// відмова до дроту - через AcquiringRefused.
     virtual AcquiringReply Void(double amount, const OriginalRef& orig) {
         (void)amount; (void)orig; return AcquiringUnsupported("Скасування");
     }
@@ -174,8 +175,8 @@ public:
     virtual std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) {
         (void)generation; return std::nullopt;
     }
-    /// Correlation id каси (ИдентификаторЗапроса БПО), прозорим рядком. repeated - каса ним
-    /// уже позначала операцію, яка могла рухати гроші: команда на дріт не йде (AcquiringOperation::SetRequestId).
-    /// Без типової реалізації: драйвер, що мовчки відкинув би repeated, списав би гроші вдруге.
-    virtual void SetRequestId(const std::string& id, bool repeated) = 0;
+    /// Correlation id каси (ИдентификаторЗапроса БПО), прозорим рядком, на одну наступну фінансову команду. Драйвер, чий
+    /// протокол має номер операції, бере його номером: повтор на тому самому терміналі дає результат тієї самої операції.
+    /// Без типової реалізації: без цього номера термінал SSI провів би повтор удруге.
+    virtual void SetRequestId(const std::string& id) = 0;
 };

@@ -64,10 +64,9 @@ AcquiringOperation::AcquiringOperation(IAcquiringPort& port, AcquiringLimits lim
 
 AcquiringOperation::~AcquiringOperation() { Close(); }
 
-void AcquiringOperation::SetRequestId(std::string id, bool repeated) {
+void AcquiringOperation::SetRequestId(std::string id) {
     std::lock_guard<std::mutex> lk(m_);
     pendingRequestId_ = std::move(id);
-    pendingRepeated_ = repeated;
 }
 
 bool AcquiringOperation::AcquireSlot() {
@@ -81,7 +80,6 @@ bool AcquiringOperation::EnterFinancial(AcquiringIntent& intent) {
     std::lock_guard<std::mutex> lk(m_);
     // Ідентифікатор забираємо ДО відмови: інакше він прилип би до наступної, чужої команди.
     intent.requestId = std::exchange(pendingRequestId_, std::string{});
-    intent.repeated  = std::exchange(pendingRepeated_, false);
     intent.startedAt = std::chrono::system_clock::now();
     if (busy_ || stopping_.load() > 0) return false;
     busy_ = true;
@@ -96,7 +94,7 @@ AcquiringReply AcquiringOperation::Run(AcquiringIntent intent) {
     } catch (const std::exception& e) {
         return Untouched(intent, ExceptionEnvelope(e.what(), intent.method));
     }
-    return intent.repeated ? RefuseRepeat(intent) : Conduct(intent);
+    return Conduct(intent);
 }
 
 AcquiringReply AcquiringOperation::RunPlain(const PlainFn& command) {
@@ -184,20 +182,6 @@ void AcquiringOperation::Close(const std::function<void()>& exclusive) {
     }
     SlotLease lease(*this, /*closing=*/true);
     if (exclusive) exclusive();
-}
-
-AcquiringReply AcquiringOperation::RefuseRepeat(const AcquiringIntent& intent) {
-    NEUTRAL_REPORT_WARN(kLog, "Команду не пущено: каса повторила ідентифікатор запиту " + intent.requestId
-                        + ", " + intent.method + ", сума " + intent.amount);
-    // Число 17, а не відмова: на відмову каса зняла б намір ПЕРШОЇ операції з цим номером.
-    AcquiringReply reply = ResultEnvelope::Fail("UNKNOWN_OUTCOME",
-        "Операцію з цим номером уже виконували. Нову команду не виконано; перевірте операцію на терміналі, "
-        "перш ніж повторювати");
-    reply.marks.repeatRefused = true;
-    reply.marks.moneyUntouched = true;
-    reply.judgement = SafeJudge({ AcquiringEvidence::Source::Answer, intent, &reply, nullptr, reply.marks,
-                                  /*sameTarget=*/true });
-    return reply;
 }
 
 AcquiringReply AcquiringOperation::Untouched(const AcquiringIntent& intent, ResultEnvelope envelope) {
@@ -328,7 +312,7 @@ std::string AcquiringOperation::UnknownText(const Snapshot& s) {
         NEUTRAL_REPORT_WARN(kLog, "Текст порту про невідому долю недоступний");
     }
     if (!text.empty()) return text;
-    return !s.Known() ? "Зв'язок із терміналом обірвався під час операції; доля невідома"
-           : s.resolution.facts.is_object() ? "Операція завершилась; звірте її факти, перш ніж повторювати"
-                                            : "Операція завершилась без однозначної відповіді; перевірте її, перш ніж повторювати";
+    return !s.Known() ? std::string("Зв'язок із терміналом обірвався під час операції; доля невідома")
+           : s.resolution.facts.is_object() ? std::string("Відповіді на команду немає, результат операції з'ясовано окремо")
+                                            : std::string("Однозначної відповіді на команду немає; ") + kAcquiringUnproven;
 }

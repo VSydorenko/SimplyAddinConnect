@@ -33,7 +33,7 @@ public:
     std::string ReferenceProtocol() const override;
 
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) override;
-    void SetRequestId(const std::string& id, bool repeated) override;
+    void SetRequestId(const std::string& id) override;
 
 private:
     EcrSsiJsonDriver drv_;

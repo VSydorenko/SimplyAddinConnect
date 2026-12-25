@@ -1,6 +1,7 @@
 #include "../core/pch.h"
 #include "AcquiringMemory.h"
 #include "../drivers/AcquiringOperation.h"
+#include "../helpers/ServiceTools.h"
 #include "../platform/MoneyFormat.h"
 #include <algorithm>
 #include <utility>
@@ -21,21 +22,19 @@ void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict rever
     if (reversal == AcquiringVerdict::Approved) {
         AcquiringJudgement settled;   // rejected полів результату не має; що саме скасовано - у diagnostic
         settled.verdict = AcquiringVerdict::Rejected;
-        settled.reversal = AcquiringReversal::Done;
         settled.operation = payment.operation;
         settled.requested = payment.requested;
         settled.diagnostic = payment.diagnostic;
         const std::string amount = payment.amount ? MoneyToString(static_cast<double>(*payment.amount) / 100.0) : std::string();
         settled.diagnostic["reversed"] = { { "amount", amount },
                                            { "invoiceNumber", payment.invoiceNumber }, { "rrn", payment.rrn } };
-        settled.description = what + ", операцію скасовано. Оберіть інший спосіб оплати";
+        settled.description = what + ", операцію скасовано (" + AcquiringReceiptText(payment.invoiceNumber) + ")";
         payment = std::move(settled);
         return;
     }
     payment.verdict = AcquiringVerdict::Review;
     payment.reversal = AcquiringReversal::None;
-    payment.description = what + ", скасування не підтверджено (чек " + payment.invoiceNumber
-        + "). Розберіть операцію вручну, НЕ повторюйте оплату карткою";
+    payment.description = what + ", скасування не підтверджено (" + AcquiringReceiptText(payment.invoiceNumber) + ")";
 }
 
 void AcquiringRecord::Observe(const AcquiringReply& reply) {
@@ -53,18 +52,24 @@ AcquiringMemory::Ptr AcquiringMemory::Find(const std::string& requestId) const {
     return nullptr;
 }
 
-AcquiringMemory::Ptr AcquiringMemory::Open(std::string requestId, std::string operation, std::optional<long long> requested) {
-    auto record = std::make_shared<AcquiringRecord>();
-    record->requestId = std::move(requestId);
-    record->operation = std::move(operation);
-    record->requested = requested;
+AcquiringMemory::Ptr AcquiringMemory::Remember(AcquiringRecord fresh) {
+    const Ptr record = std::make_shared<AcquiringRecord>(std::move(fresh));
     if (record->requestId.empty()) return record;
+    const Ptr first = Find(record->requestId);
+    if (first && record->judgement.verdict == AcquiringVerdict::Rejected
+        && first->judgement.verdict != AcquiringVerdict::Rejected) return record;
 
-    records_.erase(std::remove(records_.begin(), records_.end(), Find(record->requestId)), records_.end());
+    records_.erase(std::remove(records_.begin(), records_.end(), first), records_.end());
     if (records_.size() >= AcquiringOperation::kRemembered) {
-        const auto known = std::find_if(records_.begin(), records_.end(),
+        auto oldest = std::find_if(records_.begin(), records_.end(),
             [](const Ptr& old) { return old->judgement.verdict != AcquiringVerdict::Pending; });
-        records_.erase(known == records_.end() ? records_.begin() : known);
+        if (oldest == records_.end()) {
+            oldest = records_.begin();
+            // Номер дала 1С: видно лише вигляд робочого номера, зокрема UUID.
+            NEUTRAL_REPORT_WARN("AcquiringMemory", "Операцію забуто, долі не з'ясовано: ідентифікатор запиту "
+                                + ServiceTools::WorkAddress((*oldest)->requestId));
+        }
+        records_.erase(oldest);
     }
     records_.push_back(record);
     return record;

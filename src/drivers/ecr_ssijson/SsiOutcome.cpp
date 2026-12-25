@@ -187,19 +187,17 @@ AcquiringResolution NoFacts(std::string code) {
 /// Текст команди, чий свій запис не дав однозначного результату.
 std::string UnclearText(const AcquiringIntent& intent, const SsiResponse& r, const Verdict& v) {
     if (v.success && VoidedOther(intent, Str(r.params, "rrn")))
-        return "Скасовано операцію з іншим RRN - звірте з терміналом";
+        return "Скасовано операцію з іншим RRN";
     if (v.success && !NamesAmount(r))
-        return "Операцію з цим номером схвалено, але суму термінал не назвав; запитано " + intent.amount
-            + ". Перевірте операцію на терміналі, перш ніж повторювати";
+        return "Операцію з цим номером схвалено, але суму термінал не назвав; запитано " + intent.amount;
     if (v.success) {
         const std::string amount = RecordAmount(r);
         return "Термінал схвалив операцію на іншу суму: "
-            + (amount.empty() ? std::string("не розпізнано") : amount) + " замість " + intent.amount
-            + ". Перевірте операцію на терміналі, перш ніж повторювати";
+            + (amount.empty() ? std::string("не розпізнано") : amount) + " замість " + intent.amount;
     }
     return "Термінал дав суперечливий результат"
         + (v.deviceCode.empty() ? std::string{} : " (код " + v.deviceCode + ")")
-        + ". Перевірте операцію на терміналі, перш ніж повторювати";
+        + "; " + kAcquiringUnproven;
 }
 
 // ---- маскування ----
@@ -315,7 +313,7 @@ std::string RecordText(const nlohmann::json& facts) {
                                AcquiringDateTime(Str(facts, "date"), Str(facts, "time")));
 }
 
-/// Що сталось, коли вирішує оператор; далі йде порада.
+/// Що сталось, коли вердикт - review.
 std::string ReviewText(const AcquiringEvidence& evidence, const std::string& code, const std::string& deviceCode) {
     const nlohmann::json none;
     const nlohmann::json& facts = evidence.resolution ? evidence.resolution->facts : none;
@@ -333,11 +331,6 @@ std::string ReviewText(const AcquiringEvidence& evidence, const std::string& cod
     if (evidence.resolution && !facts.is_object()) return "Термінал не віддав результату операції (код " + code + ")";
     return "Термінал дав суперечливий результат операції"
         + (deviceCode.empty() ? std::string{} : " (код " + deviceCode + ")");
-}
-
-std::string AdviceFor(const std::string& method) {
-    return std::string("перевірте операцію на терміналі, не повторюйте ")
-        + (method == "Refund" ? "повернення" : method == kVoid ? "скасування" : "оплату");
 }
 } // namespace
 
@@ -481,7 +474,7 @@ AcquiringJudgement SsiJudgementOf(const AcquiringEvidence& evidence) {
     if (resolution) j.diagnostic["factsCode"] = resolution->factsCode;
 
     if (j.verdict == AcquiringVerdict::Pending) {
-        j.description = "Результат операції ще з'ясовується; " + AdviceFor(intent.method);
+        j.description = "Результат операції ще з'ясовується";
         return j;
     }
     if (j.verdict == AcquiringVerdict::Rejected) {   // ознака класу; термінал міг і не відповідати
@@ -513,8 +506,10 @@ AcquiringJudgement SsiJudgementOf(const AcquiringEvidence& evidence) {
         j.otherAmountConfirmed = answer != nullptr;
     }
     const std::string named = hasRecord ? RecordText(resolution->facts) : std::string{};
+    const bool conducted = hasRecord && resolution->facts.value("partial", false);   // проведено, та не те, що просили
     j.description = ReviewText(evidence, code, deviceCode)
-        + (named.empty() ? std::string{} : "; запис термінала: " + named) + "; " + AdviceFor(intent.method);
+        + (named.empty() ? std::string{} : "; запис термінала: " + named)
+        + (conducted ? std::string{} : std::string("; ") + kAcquiringUnproven);
     return j;
 }
 

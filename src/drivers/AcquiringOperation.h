@@ -21,7 +21,6 @@ struct AcquiringIntent {
     std::string amount;
     std::string requestId;                                ///< ідентифікатор запиту каси; "" - не задано
     std::chrono::system_clock::time_point startedAt{};
-    bool repeated = false;                                ///< каса цей ідентифікатор уже вживала
     std::string targetKey;                                ///< ціль на старті операції
     nlohmann::json fields = nlohmann::json::object();     ///< поля протоколу
     nlohmann::json portData = nullptr;                    ///< власні дані порту для Perform; у журнал не писати
@@ -106,7 +105,7 @@ struct AcquiringEvidence {
 /// Решта - review; далі її уточнює таблиця протоколу.
 inline AcquiringJudgement AcquiringCommonJudgement(const AcquiringEvidence& evidence) {
     AcquiringJudgement judgement;
-    if (evidence.marks.Any()) judgement.verdict = AcquiringVerdict::Rejected;
+    if (evidence.marks.moneyUntouched) judgement.verdict = AcquiringVerdict::Rejected;
     else if (evidence.source == AcquiringEvidence::Source::Pending) judgement.verdict = AcquiringVerdict::Pending;
     return judgement;
 }
@@ -176,9 +175,8 @@ public:
     AcquiringOperation(const AcquiringOperation&) = delete;
     AcquiringOperation& operator=(const AcquiringOperation&) = delete;
 
-    /// Ідентифікатор запиту для наступної фінансової команди. repeated - каса його вже вживала: клас відмовляє, і на
-    /// дріт команда не йде. Діє один раз, разом з ідентифікатором.
-    void SetRequestId(std::string id, bool repeated);
+    /// Ідентифікатор запиту для наступної фінансової команди; діє один раз. Повторів клас не відрізняє.
+    void SetRequestId(std::string id);
 
     /// Фінансова команда.
     AcquiringReply Run(AcquiringIntent intent);
@@ -238,8 +236,6 @@ private:
 
     /// Perform і остаточна відповідь за його підсумком.
     AcquiringReply Conduct(AcquiringIntent& intent);
-    /// Відмова на повтор ідентифікатора: до порту команда не дійшла.
-    AcquiringReply RefuseRepeat(const AcquiringIntent& intent);
     /// Вердикт порту; його виняток - review.
     AcquiringJudgement SafeJudge(const AcquiringEvidence& evidence);
     /// Відповідь команди, що до Perform не дійшла або скінчилась у ньому до відправки.
@@ -262,7 +258,6 @@ private:
     bool                    busy_ = false;        ///< слот зайнято
     std::atomic<int>        stopping_{ 0 };       ///< скільки Close чекають або виконують exclusive
     std::string             pendingRequestId_;
-    bool                    pendingRepeated_ = false;
     std::uint64_t           lastGeneration_ = 0;
     /// Лише операції, чия доля була невідома; за зростанням покоління. Додає й витісняє тільки власник слота, а
     /// «очікує» на «з'ясовано» міняє будь-який потік.

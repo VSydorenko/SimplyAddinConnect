@@ -117,7 +117,6 @@ static bool Empty(const json& s) {
     return s.contains("amount") && s["amount"].is_null() && Str(s, "rrn").empty() && Str(s, "invoiceNumber").empty()
         && Str(s, "approvalCode").empty() && Str(s, "receiptText").empty() && Str(s, "reference").empty();
 }
-static const char* const kRepeatText = "уже виконували";
 
 static void SetReference(BpoDevice& d, const std::string& reference) {
     d.Call(L"УстановитьРеквизитыИсходнойОперации", { json{ { "reference", reference } }.dump() });
@@ -135,7 +134,7 @@ static std::string WithAmount(const std::string& reference, const std::string& k
     return body + tail;
 }
 
-/// Сценарії 2, 3, 4: дві однакові оплати й обрив; обрив із чеком, що збігся; повтор після review. І обрив повернення.
+/// Сценарії 2, 3, 4: дві однакові оплати й обрив; обрив із чеком, що збігся; повтор ідентифікатора після review. І обрив повернення.
 static void TestPrivatLostPayment(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-lost: " + what).c_str()); };
     PrivatTerminal t;
@@ -164,10 +163,10 @@ static void TestPrivatLostPayment(GetClassObjectPtr create, DestroyObjectPtr des
               && !Str(s, "reference").empty(),
           "чек з усіма збігами -> review, поля й reference заповнено: " + s.dump());
 
-    check(!PayAs(d, "lost") && d.Error() == 17 && t.purchases == 3, "повтор після review -> 17, на дріт не йде");
+    const bool again = PayAs(d, "lost");
     s = Summary(d, "lost");
-    check(Str(s, "status") == "error" && Str(s, "description").find(kRepeatText) != std::string::npos && !s.contains("verdict"),
-          "підсумок повтореного ідентифікатора -> error: " + s.dump());
+    check(again && t.purchases == 4 && Str(s, "verdict") == "approved" && Str(s, "rrn") == "555000111",
+          "повтор ідентифікатора після review іде на дріт, підсумок - про нову оплату: " + s.dump());
 
     check(PayAs(d, "sold"), "оплата, яку повернуть, проходить");
     t.SetReceipt("555000111", "1234567890", PrivatTerminal::kRefundType);   // RRN той самий, що в оплати 77
@@ -215,6 +214,9 @@ static void TestPrivatPrevious(GetClassObjectPtr create, DestroyObjectPtr destro
     json s = Summary(d, "next");
     check(!paid && number == 2 && t.purchases == 1 && Str(s, "verdict") == "rejected" && Empty(s) && verdict("held") == "pending",
           "І2: термінал зайнятий -> нова оплата 2, rejected, на дроті нічого; попередня pending: " + s.dump());
+    const bool again = PayAs(d, "held");
+    check(!again && d.Error() == 2 && t.purchases == 1 && verdict("held") == "pending",
+          "І9: повтор ідентифікатора, термінал зайнятий -> 2, підсумок першої досі pending");
 
     // Р-138-2: відомих доль забагато - забуто найстаршу з них, а не ту, що з'ясовується.
     BpoDevice::Slots none;
@@ -249,7 +251,7 @@ static void TestPrivatPrevious(GetClassObjectPtr create, DestroyObjectPtr destro
           "І5: чек нової оплати попередній не приписано: " + s.dump());
 }
 
-/// Істина лише з approved (інваріант 2); повтор після 22 (інваріант 3); непрочитана доля обірваної оплати наступної не
+/// Істина лише з approved (інваріант 2); повтор ідентифікатора після 22; непрочитана доля обірваної оплати наступної не
 /// зупиняє (І3).
 static void TestPrivatOneEntry(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-entry: " + what).c_str()); };
@@ -270,7 +272,7 @@ static void TestPrivatOneEntry(GetClassObjectPtr create, DestroyObjectPtr destro
     t.SetPurchase(PrivatTerminal::Answer("0010", "30.00", "555000555", "91"));
     check(!PayAs(d, "part") && d.Error() == 22, "часткове схвалення скасовано -> 22");
     const int before = t.purchases;
-    check(!PayAs(d, "part") && d.Error() == 17 && t.purchases == before, "повтор після 22 на дріт не йде");
+    check(!PayAs(d, "part") && d.Error() == 22 && t.purchases == before + 1, "повтор ідентифікатора після 22 іде на дріт");
 
     t.SetPurchase(PrivatTerminal::Answer("0000", "100.50", "555000666", "92"));
     check(PayAs(d, "sync"), "оплата проходить");
@@ -471,10 +473,11 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         R"({"method":"Withdrawal","params":{"responseCode":"0005"},"error":true,"errorDescription":"Declined"})";
     // Повні тексти ПолучитьОшибку: заміна однієї із сум чи номера чека валить рядок.
     const std::string charged = "Банк провів оплату на ";
-    const std::string reversed = ", операцію скасовано. Оберіть інший спосіб оплати";
-    const std::string kept = ", скасувати не вдалося (чек 94, код 0005). Розберіть операцію вручну, НЕ повторюйте оплату карткою";
+    const std::string reversed = ", операцію скасовано (чек 94)";
+    const std::string kept = ", скасувати не вдалося (чек 94, код 0005)";
+    const std::string unnamed = ", скасувати не вдалося (номера чека термінал не назвав, код BAD_INPUT)";
     const std::string full = " (банк повідомив про часткове схвалення, хоч назвав повну суму)";
-    const std::string backed = " (чек 94), розберіть вручну, НЕ повторюйте повернення";
+    const std::string backed = " (чек 94), зворотної операції не проведено";
     const struct {
         const char* what; BpoDevice::Kind kind; const char* code; const char* amount; const char* withdrawal;
         long number; const char* verdict; const char* operation; std::string text; const char* cancelCode;
@@ -501,13 +504,11 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
         { "суму не названо", BpoDevice::Pay, "0000", "", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
           charged + "не названу терміналом суму замість 100.50" + reversed, "OK" },
         { "не названо ні суми, ні номера чека", BpoDevice::Pay, "0000", "", PrivatTerminal::kWithdrawn, 23, "review", "sale",
-          charged + "не названу терміналом суму замість 100.50, номера чека немає. Перевірте операцію на терміналі, "
-          "НЕ повторюйте оплату карткою. Термінал має надсилати касі повні дані, це налаштовує банк", "BAD_INPUT", true, "" },
+          charged + "не названу терміналом суму замість 100.50" + unnamed, "BAD_INPUT", true, "" },
         { "суму не названо, скасування відхилено", BpoDevice::Pay, "0000", "", declined, 23, "review", "sale",
           charged + "не названу терміналом суму замість 100.50" + kept, "BANK_DECLINED", true },
         { "номер чека із самих пробілів", BpoDevice::Pay, "0000", "60.00", PrivatTerminal::kWithdrawn, 23, "review", "sale",
-          charged + "60.00 замість 100.50, скасувати не вдалося (чек , код BAD_INPUT). "
-          "Розберіть операцію вручну, НЕ повторюйте оплату карткою", "BAD_INPUT", false, "   " },
+          charged + "60.00 замість 100.50" + unnamed, "BAD_INPUT", false, "   " },
         { "число з часткою копійки", BpoDevice::Pay, "0000", "100.504", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
           charged + "нерозпізнану суму («100.504») замість 100.50" + reversed, "OK", true, "94", true },
         { "0010, число з часткою копійки", BpoDevice::Pay, "0010", "100.504", PrivatTerminal::kWithdrawn, 22, "rejected", "sale",
@@ -575,8 +576,8 @@ static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destro
     D::Slots sale;
     check(d.Command(D::Pay, 9.00, sale), "звичайна оплата проходить");
     const std::string charged = "Банк провів оплату на ";
-    const std::string reversed = ", операцію скасовано. Оберіть інший спосіб оплати";
-    const std::string refunded = "), розберіть вручну, НЕ повторюйте повернення";
+    const std::string reversed = ", операцію скасовано (чек 0001";
+    const std::string refunded = "), зворотної операції не проведено";
     const struct { const char* what; D::Kind kind; const char* amount; long number; const char* verdict; std::string text;
                    const char* cancelCode = nullptr; double sum = 9.00; bool rrn = true; } rows[] = {
         { "суму не розібрано", D::Pay, "4,50", 22, "rejected",
@@ -588,15 +589,13 @@ static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destro
         { "повернення, суму не названо", D::Refund, "", 23, "review",
           "Повернено не названу терміналом суму замість 9.00 (чек 000108" + refunded },
         { "суму не названо, скасування відхилено", D::Pay, "", 23, "review",
-          charged + "не названу терміналом суму замість 9.00, скасувати не вдалося (чек 000109, код E07). "
-          "Розберіть операцію вручну, НЕ повторюйте оплату карткою", "BAD_INPUT" },
+          charged + "не названу терміналом суму замість 9.00, скасувати не вдалося (чек 000109, код E07)", "BAD_INPUT" },
         { "суму не названо, термінал скасування не взяв", D::Pay, "", 23, "review",
-          charged + "не названу терміналом суму замість 9.00, скасувати не вдалося (чек 000110, код E06). "
-          "Розберіть операцію вручну, НЕ повторюйте оплату карткою", "DEVICE_BUSY" },
+          charged + "не названу терміналом суму замість 9.00, скасувати не вдалося (чек 000110, код E06)", "DEVICE_BUSY" },
         { "оплата без RRN", D::Pay, "4,50", 22, "rejected",
           charged + "нерозпізнану суму («4,50») замість 9.00" + reversed, "OK", 9.00, false },
         { "скасування на меншу суму", D::Void, "9.00", 23, "review",
-          "Скасовано 9.00 замість 4.00 (чек 000114), розберіть вручну, НЕ повторюйте скасування", nullptr, 4.00 },
+          "Скасовано 9.00 замість 4.00 (чек 000114), зворотної операції не проведено", nullptr, 4.00 },
         { "скасування в точну суму", D::Void, "9.00", 0, "approved", "" },
         { "скасування без RRN оплати - повернення", D::Void, "900", 0, "approved", "", nullptr, 9.00, false },
     };
@@ -626,8 +625,8 @@ static void TestSsiOtherAmount(GetClassObjectPtr create, DestroyObjectPtr destro
         const bool cancel = row.kind == D::Void, refund = row.kind == D::Refund || (cancel && !row.rrn);
         check(ok == (row.number == 0) && number == row.number && Str(s, "verdict") == row.verdict
                   && (cancel ? s["amount"] == 9.00 : s["amount"].is_null())
-                  && (row.number < 22 ? text.find(row.text) != std::string::npos
-                      : text == row.text && Str(s["diagnostic"], "cancelCode") == (row.cancelCode ? row.cancelCode : "<немає>"))
+                  && text.find(row.text) != std::string::npos
+                  && (row.number < 22 || Str(s["diagnostic"], "cancelCode") == (row.cancelCode ? row.cancelCode : "<немає>"))
                   && emu.Count("Void") == before + (refund ? 0 : 1) && emu.Count("Refund") == refunds + (refund ? 1 : 0),
               std::string(row.what) + " -> " + std::to_string(row.number) + ": " + text + " " + s.dump());
     }
@@ -783,6 +782,10 @@ static void TestSsiPrevious(GetClassObjectPtr create, DestroyObjectPtr destroy) 
     const long number = d.Error();
     check(!taken && number == 2 && verdict("busy") == "rejected" && verdict("first") == "pending",
           "І2: термінал зайнятий -> нова оплата 2, rejected; попередня pending");
+    emu.RejectNext("Purchase", "E06");
+    const bool again = PayAs(d, "first", 9.00);
+    check(!again && d.Error() == 2 && verdict("first") == "pending",
+          "І9: повтор ідентифікатора, термінал зайнятий -> 2, підсумок першої досі pending");
     check(d.Disconnect() && verdict("first") == "pending" && d.Connect() && verdict("first") == "pending",
           "І6: Отключить і Подключить, результату ще не видно -> pending");
     HideResults(emu, false);
@@ -825,7 +828,7 @@ static void TestSsiReversalUnknown(GetClassObjectPtr create, DestroyObjectPtr de
     cut.join();
     std::string text;
     check(!paid && d.Error(&text) == 24 && emu.Count("Void") == 1
-              && text == charged + "результат скасування невідомий (чек 000102). Перевірте останній чек на терміналі, НЕ повторюйте оплату карткою",
+              && text == charged + "результат скасування невідомий (чек 000102)",
           "обрив на автоскасуванні -> 24: " + text);
     json s = Summary(d, "sale");
     check(Str(s, "verdict") == "pending" && Str(s, "description") == text && Str(s, "operation") == "sale" && s["requestedAmount"] == 9.00
@@ -841,18 +844,18 @@ static void TestSsiReversalUnknown(GetClassObjectPtr create, DestroyObjectPtr de
     const bool settled = WaitFor(30000, [&] { s = Summary(d, "sale"); return Str(s, "verdict") != "pending"; });
     if (reversed)
         check(settled && Str(s, "verdict") == "rejected" && Empty(s) && s["requestedAmount"] == 9.00
-                  && Str(s, "description") == charged + "операцію скасовано. Оберіть інший спосіб оплати",
+                  && Str(s, "description") == charged + "операцію скасовано (чек 000102)",
               "оплата - rejected, поля порожні: " + s.dump());
     else
         check(settled && Str(s, "verdict") == "review" && s["amount"] == 4.50 && !Str(s, "rrn").empty()
-                  && Str(s, "description") == charged + "скасування не підтверджено (чек 000102). Розберіть операцію вручну, НЕ повторюйте оплату карткою",
+                  && Str(s, "description") == charged + "скасування не підтверджено (чек 000102)",
               "оплата - review, поля оплати: " + s.dump());
     emu.SetOutcome(Outcome::Approve);
     check(PayAs(d, "next", 9.00) && emu.Count("Purchase") == 2 && Summary(d, "sale") == s, "наступна оплата проходить, підсумок попередньої той самий");
-    const bool repeated = PayAs(d, "sale", 9.00);
+    const bool again = PayAs(d, "sale", 9.00);
     const long number = d.Error(&text);
-    check(!repeated && number == 17 && text.find(kRepeatText) != std::string::npos && emu.Count("Purchase") == 2,
-          "повтор ідентифікатора оплати на дріт не йде: " + text);
+    check(!again && number == 17 && emu.Count("Purchase") == 3 && emu.Count("Void") == 1 && Str(Summary(d, "sale"), "verdict") == "review",
+          "повтор ідентифікатора: E22, запис на іншу суму -> 17, review, вдруге не скасовано: " + text);
 }
 
 /// Термінал скасував не ту операцію: це не 22, хоч скасування й успішне.
@@ -892,7 +895,7 @@ static void TestReferenceRefusals(BpoDevice& d, const std::string& tag, const st
         { "ключ сеттера інший", json{ { "reference", own }, { "rrn", "R-OTHER" } }.dump(), "", "СсылочныйНомер не збігається з посиланням" },
         { "інший банк", json{ { "reference", foreign } }.dump(), "", "іншого банку" },
         { "обрізане", json{ { "reference", own.substr(0, own.size() - 1) } }.dump(), "", "пошкоджене" },
-        { "новіша версія", R"({"reference":"SA2.ssi.r=900000000001.F0C3B220"})", "", "Оновіть компоненту" },
+        { "новіша версія", R"({"reference":"SA2.ssi.r=900000000001.F0C3B220"})", "", "новішою версією" },
         { "reference не рядок", R"({"reference":123})", "", "передано з помилкою", false },
         { "обрізаний JSON", json{ { "reference", own } }.dump().substr(0, 20), "", "передано з помилкою", false },
         { "JSON не об'єкт", json(own).dump(), "", "передано з помилкою", false },
