@@ -150,26 +150,14 @@ std::string EcrSsiJsonAcquiring::SettingsXml() const {
         " Description=\"Порожньо - якщо на терміналі один мерчант. Якщо кілька, підключення покаже перелік\"/>"
         "</Group>"
         "<Group Caption=\"Поведінка операцій\">"
-        "<Parameter Name=\"VoidAsRefund\" Caption=\"Дозволити скасування поверненням\""
+        "<Parameter Name=\"VoidAsRefund\" Caption=\"Дозволити скасування поверненням, коли власне скасування неможливе\""
         " TypeValue=\"Boolean\" DefaultValue=\"true\""
         " Description=\"Термінал скасовує лише всю оплату, проведену на ньому самому. Решту скасувань, зокрема часткове,"
         " увімкнено - виконує повернення за кодом авторизації (зворотна транзакція), вимкнено - відхилено\"/>"
         "</Group>"
-        "<Group Caption=\"Журналювання\">"
-        "<Parameter Name=\"LogLevel\" Caption=\"Рівень деталізації\" TypeValue=\"String\" DefaultValue=\"Info\">"
-        "<ChoiceList>"
-        "<Item Value=\"Error\">Лише помилки</Item>"
-        "<Item Value=\"Warn\">Попередження</Item>"
-        "<Item Value=\"Info\">Звичайний</Item>"
-        "<Item Value=\"Debug\">Детальний</Item>"
-        "<Item Value=\"Trace\">Повний, з обміном</Item>"
-        "</ChoiceList>"
-        "</Parameter>"
-        "<Parameter Name=\"LogPath\" Caption=\"Файл журналу\" TypeValue=\"String\" DefaultValue=\"\""
-        " Description=\"Порожньо - журнал не пишеться у файл\"/>"
-        "</Group>"
+        ) + ServiceTools::LogSettingsGroupXml() +
         "</Page>"
-        "</Settings>");
+        "</Settings>";
 }
 
 // Друк чека забезпечено типово; часткове скасування та інші можливості лишаються false (спека SSI §5.4.2).

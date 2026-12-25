@@ -445,15 +445,47 @@ static void TestJournalPayments(GetClassObjectPtr create, DestroyObjectPtr destr
     check(code == 19 && text == "Банк відхилив операцію (код 0005)"
               && Str(Summary(*banks[0].device, "declined"), "description") == text,
           "текст відмови для 1С без номера картки: " + text);
+    // Відмова й обрив другим боком: у журналі від них лишаються rx відмови, rx closed і close.
+    ssi.RejectNext("Purchase", "E09");
+    check(!PayAs(*banks[1].device, "refused"), "відмова SSI");
+    privat.SetReceipt("555000333", "79");
+    privat.dropPurchase = true;
+    ssi.DropAfter("Purchase", true);
+    for (Bank& bank : banks) {
+        const bool proved = PayAs(*bank.device, std::string("lost-") + bank.name);
+        check(proved == (&bank == &banks[1]), std::string(bank.name) + ": обрив під час оплати, долю в тому ж виклику доводить лише SSI");
+        check(bank.device->Disconnect(), std::string(bank.name) + ": Отключить після обриву");
+    }
     for (Bank& bank : banks) bank.device.reset();     // останній фасад закриває файл
 
     std::ifstream file(path, std::ios::binary);
     std::string all;
     std::map<std::string, json> summaries;            // requestId -> результат ИтогОперацииJSON у журналі
     int payments = 0;
+    std::map<int, unsigned> objects;                  // порт термінала -> obj
+    std::map<unsigned, std::map<std::string, int>> exchange;
     for (std::string line; std::getline(file, line);) {
         all += line + '\n';
         const json j = json::parse(line, nullptr, false);
+        if (j.is_object()) {
+            const std::string ev = Str(j, "ev");
+            auto& seen = exchange[j.value("obj", 0u)];
+            const json body = j.contains("json") && j["json"].is_object() ? j["json"] : json::object();
+            const json params = body.contains("params") && body["params"].is_object() ? body["params"] : json::object();
+            if (ev == "connect" && j["error"].is_null() && Str(j, "addr") == "127.0.0.1") {
+                objects[j.value("port", 0)] = j.value("obj", 0u);
+                ++seen["connect"];
+            }
+            if (ev == "tx" && Str(body, "method") == "Purchase"
+                && (Str(params, "amount") == "100.50" || (Str(params, "transAmount") == "100" && Str(params, "transactionUid") == "pay-ssi")))
+                ++seen["tx"];
+            if (ev == "rx" && Str(j, "state") == "frame" && Str(body, "method") == "Purchase") {
+                ++seen["rx"];
+                if (body.value("error", false)) ++seen["refused"];
+            }
+            if (ev == "rx" && Str(j, "state") == "closed") ++seen["closed"];
+            if (ev == "close") ++seen["close-" + Str(j, "by")];
+        }
         if (!j.is_object() || j.value("ev", "") != "ret") continue;
         if (j.value("m", "") == "PayByPaymentCard" && j.value("ok", false) && j.contains("out") && j["out"].contains("RRN")
             && j["out"]["RRN"].is_string() && j["out"].contains("SlipText") && j["out"]["SlipText"].is_object()) ++payments;
@@ -461,7 +493,14 @@ static void TestJournalPayments(GetClassObjectPtr create, DestroyObjectPtr destr
             summaries[j["result"]["json"].value("requestId", "")] = j["result"]["json"];
     }
     file.close();
-    check(payments == 2, "ret обох оплат: RRN видно, чек - позначка");
+    check(payments == 3, "ret обох оплат і доведеної після обриву: RRN видно, чек - позначка");
+    for (const auto& [name, port] : { std::pair<const char*, int>{ "privat", privat.emu.Port() }, { "ssi", ssi.Port() } }) {
+        const auto& seen = exchange[objects[port]];
+        std::string missing;
+        for (const char* what : { "connect", "tx", "rx", "refused", "closed", "close-peer", "close-component" })
+            if (!seen.count(what)) missing += std::string(" ") + what;
+        check(missing.empty(), std::string(name) + ": обмін оплати, відмови й обриву в журналі; немає:" + missing);
+    }
     for (const Bank& bank : banks) {
         const json& s = summaries[std::string("pay-") + bank.name];
         check(s.is_object() && Str(s, "verdict") == "approved" && s.value("amount", 0.0) == bank.amount
