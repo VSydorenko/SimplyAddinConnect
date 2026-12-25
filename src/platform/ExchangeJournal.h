@@ -11,6 +11,8 @@
 /// Обмін одного драйвера з пристроєм у журналі: автор ставить подію в чергу, на диск її пише власний потік.
 /// Публічні методи потокобезпечні, крім деструктора, винятків не мають, диска не торкаються.
 /// Власник - драйвер чи об'єкт компоненти, ніколи статичний об'єкт: деструктор приєднує потік (ADR-0025 п. 4).
+/// Межі лічби: подія, яку журнал відкинув уже під час запису (його закрили чи перемкнули, поки вона стояла в черзі), у
+/// lost не йде; втрата, після якої подій більше не було, у файл не потрапляє.
 class ExchangeJournal {
 public:
     using Json = nlohmann::ordered_json;
@@ -33,12 +35,14 @@ public:
 
     /// Кінець спроби з'єднання: ms і error (null - успіх), решта полів - адреса. Однакові поспіль невдачі, крім першої,
     /// нижче Trace не пишуться. Останню з них, із same = скільки не записано перед нею, віддає кінець серії: інша
-    /// невдача, успіх, Flush, деструктор.
+    /// невдача, успіх, Flush, деструктор. Серія належить одному відкриттю журналу: у новому файлі перша невдача пишеться,
+    /// а не записане у старий іде в lost.
     template <typename Build>
     void PutConnect(Build&& build) noexcept {
         if (!Journal::Enabled(Journal::Level::Info)) return ForgetSeries();
+        const uint64_t opening = Journal::Opening();   // до моменту: подія не буде старша за своє відкриття
         const Journal::Moment at = Journal::Now();
-        try { AcceptConnect(at, build()); } catch (...) { Lose(); }
+        try { AcceptConnect(opening, at, build()); } catch (...) { Lose(); }
     }
 
     static constexpr std::chrono::milliseconds kFlushLimit{ 2000 };
@@ -60,7 +64,7 @@ private:
 
     Items One(const char* ev, const Journal::Moment& at, Json&& fields) const;
     void Accept(const char* ev, const Journal::Moment& at, Json&& fields);
-    void AcceptConnect(const Journal::Moment& at, Json&& fields);
+    void AcceptConnect(uint64_t opening, const Journal::Moment& at, Json&& fields);
     void Lose() noexcept;
     void ForgetSeries() noexcept;
     // ---- Під mutex_ ----
@@ -83,6 +87,7 @@ private:
     bool stop_ = false;
 
     Json series_;                        // адреса й причина останньої невдачі; null - серії немає
+    uint64_t opening_ = 0;               // відкриття журналу, до якого серія належить
     Items pending_;                      // остання непоставлена подія серії
     uint64_t skipped_ = 0;               // скільки подій серії не писали, разом із pending_
 

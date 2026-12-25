@@ -599,6 +599,27 @@ static void TestExchange() {
         for (int n = 5; n < 8; ++n) exchange.Put("tx", number(n));
     }
     CHECK(Events(path, "tx").size() == 8, "обмін: деструктор дописав чергу");
+    delay = 0;
+
+    {   // І7: серія невдалих connect не переходить у новий файл, пропущене у старому пораховано.
+        const fs::path next = dir.path / L"next.log";
+        ExchangeJournal exchange(object.id);
+        const auto fail = [&](int times) {
+            for (int i = 0; i < times; ++i)
+                exchange.PutConnect([] { return ExchangeJournal::Json{ { "addr", "10.0.0.1" }, { "ms", 5 }, { "error", "refused" } }; });
+        };
+        fail(3);
+        for (int i = 0; i < 200 && Events(path, "connect").empty(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const bool switched = Journal::Enable(object.id, Level::Info, next);
+        fail(3);
+        exchange.Flush();
+        const auto lines = Events(next, "connect");
+        CHECK(switched && Events(path, "connect").size() == 1 && lines.size() == 2
+                  && lines[0].value("lost", 0) == 2 && !lines[0].contains("same")
+                  && lines[1].value("same", 0) == 1 && !lines[1].contains("lost"),
+              "обмін: журнал перемкнуто посеред серії - перша невдача в новому файлі є, пропущене в lost");
+        Journal::Enable(object.id, Level::Info, path);
+    }
 
     // І8: знищення під час запису, довшого за межу дописування.
     {

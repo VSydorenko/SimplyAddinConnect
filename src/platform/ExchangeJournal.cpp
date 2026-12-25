@@ -23,7 +23,7 @@ void ExchangeJournal::Accept(const char* ev, const Journal::Moment& at, Json&& f
     Enqueue(one);
 }
 
-void ExchangeJournal::AcceptConnect(const Journal::Moment& at, Json&& fields) {
+void ExchangeJournal::AcceptConnect(uint64_t opening, const Journal::Moment& at, Json&& fields) {
     const bool failed = !fields.at("error").is_null();
     Json series = fields;
     series.erase("ms");
@@ -31,12 +31,17 @@ void ExchangeJournal::AcceptConnect(const Journal::Moment& at, Json&& fields) {
     const bool everyAttempt = Journal::Enabled(Journal::Level::Trace);
 
     std::lock_guard<std::mutex> lock(mutex_);
-    if (failed && !everyAttempt && series == series_) {
+    if (opening < opening_) {   // інший потік уже почав серію в новішому журналі, а цю подію він не прийме
+        ++lost_;
+        return;
+    }
+    if (failed && !everyAttempt && opening == opening_ && series == series_) {
         pending_.swap(one);   // попередня зникає вже поза замком
         ++skipped_;
         return;
     }
     EndSeries();
+    opening_ = opening;
     if (Enqueue(one) && failed) series_.swap(series);
 }
 
@@ -46,7 +51,7 @@ void ExchangeJournal::Flush(std::chrono::milliseconds limit) noexcept {
     EndSeries();
     const uint64_t target = accepted_;
     if (written_.wait_until(lock, deadline, [&] { return finished_ >= target; })) return;
-    for (const Item& item : queue_) lost_ += 1 + item.lost;   // lost відкинутої події інакше не дійшов би до файла
+    for (const Item& item : queue_) lost_ += 1 + item.same + item.lost;   // її лічильники до файла вже не дійдуть
     finished_ += queue_.size();
     queue_.clear();
 }
@@ -63,7 +68,7 @@ void ExchangeJournal::ForgetSeries() noexcept {
 
 bool ExchangeJournal::Enqueue(Items& one) noexcept {
     if (queue_.size() >= kQueueLimit || !StartWriter()) {
-        ++lost_;
+        lost_ += 1 + one.front().same;
         return false;
     }
     one.front().lost = std::exchange(lost_, 0);
@@ -75,8 +80,13 @@ bool ExchangeJournal::Enqueue(Items& one) noexcept {
 
 void ExchangeJournal::PutPending() noexcept {
     if (pending_.empty()) return;
-    pending_.front().same = std::exchange(skipped_, 0) - 1;   // себе не рахує: спроб = рядків + сума same
-    Enqueue(pending_);
+    const uint64_t skipped = std::exchange(skipped_, 0);
+    if (Journal::Opening() == opening_ && Journal::Enabled(Journal::Level::Info)) {
+        pending_.front().same = skipped - 1;   // себе не рахує: спроб = рядків + сума same
+        Enqueue(pending_);
+    } else {
+        lost_ += skipped;   // журнал, до якого серія належить, події вже не прийме
+    }
     pending_.clear();
 }
 

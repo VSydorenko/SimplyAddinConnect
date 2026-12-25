@@ -131,10 +131,11 @@ bool LabelPrinterDriver::OpenChannel(DeviceContext& ctx) {
 
 void LabelPrinterDriver::CloseChannel(DeviceContext& ctx) {
     // Стан питаємо раз: між двома запитами потік читання може побачити розрив, і події не було б жодної.
-    if (!ctx.transport->IsOpen()) return NoteLostChannel(ctx);
-    ctx.transport->Close();
+    const bool open = ctx.transport->IsOpen();
+    if (!open && !ctx.linked) return;
+    ctx.transport->Close();   // і після розриву другим боком: сокет і потік читання звільняє лише Close
     ctx.linked = false;
-    exchange_.Put("close", [] { return Hiding::Json{ { "by", "component" } }; });
+    exchange_.Put("close", [&] { return Hiding::Json{ { "by", open ? "component" : "peer" } }; });
 }
 
 ResultEnvelope LabelPrinterDriver::SendBytes(DeviceContext& ctx, const std::vector<uint8_t>& bytes) {

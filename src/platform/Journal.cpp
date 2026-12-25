@@ -235,6 +235,8 @@ bool Enabled(Level level) noexcept {
     return current != Level::Off && level <= current;
 }
 
+uint64_t Opening() noexcept { return NumberOf(active.load()); }
+
 void Write(const Event& event) noexcept {
     if (!Enabled(event.level)) return;
     FileLock lock;
