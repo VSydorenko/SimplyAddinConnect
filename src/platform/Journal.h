@@ -49,8 +49,6 @@ void ObjectDone(unsigned object) noexcept;
 bool Enable(unsigned object, Level level, const std::wstring& path) noexcept;
 /// Закриває журнал, якщо об'єкт його вмикав, і знімає ознаку; інакше нічого.
 void Disable(unsigned object) noexcept;
-/// Рівень процесу; Off - повернути рівень останнього ввімкнення.
-void SetLevel(Level level) noexcept;
 
 struct Status {
     bool open = false;

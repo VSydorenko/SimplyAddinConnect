@@ -9,15 +9,11 @@ struct ResultEnvelope {
     std::string description;   ///< людиночитний опис
     nlohmann::json payload = nlohmann::json::object();  ///< корисне навантаження операції
     std::string deviceCode;    ///< сирий код пристрою як прийшов ("0005", "1001"); порожній, коли результат дала компонента
-    std::string source;        ///< звідки результат: "bank" / "terminal" / "component"; Ok()/Fail() ставлять "component"
-    /// У description є чужий текст (ServiceTools::Foreign): журнал пише замість усього description позначку. У JSON не йде.
+    /// У description є чужий текст (ServiceTools::Foreign): журнал пише замість усього description позначку.
     bool foreign = false;
 
-    /// Серіалізація для 1С (РезультатОперацииJSON): {ok, code, description, payload, deviceCode, source}.
-    nlohmann::json ToJson() const;
-
     static ResultEnvelope Ok(nlohmann::json payload = nlohmann::json::object()) {
-        return ResultEnvelope{ true, "OK", "", std::move(payload), "", "component" };
+        return ResultEnvelope{ true, "OK", "", std::move(payload), "" };
     }
     /// description може мати фрагменти ServiceTools::Foreign: у конверт іде чистий текст і ознака foreign.
     static ResultEnvelope Fail(std::string code, const std::string& description);

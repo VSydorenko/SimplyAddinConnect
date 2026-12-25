@@ -2,7 +2,7 @@
 
 Status: accepted 2026-09-05
 Decided by: architect
-Amended: 2026-12-23, ідентифікатор забирає `AcquiringOperation` (#100)
+Amended: 2026-12-23, ідентифікатор забирає `AcquiringOperation` (#100); 2026-12-24, прямого API й знімка для 1С немає (ADR-0027)
 Spec: docs/architecture/ecrprivatjson.md §6.7, §7.0
 
 ## Context
@@ -25,7 +25,7 @@ Spec: docs/architecture/ecrprivatjson.md §6.7, §7.0
   `TestRequestIdIsOneShot` у `tests/ecr_privatjson_selftest.cpp`.
 - `requestId` відповідає на питання «про який намір знімок», але не на «чи `facts` — саме ця операція»: `facts` —
   останній чек пакета термінала, тож цю другу відповідь дає збіг суми, типу й часу
-  (`docs/integration-1c/ecr-privatjson.md` §8, п. 6).
+  (`docs/integration-1c/ecr-privatjson.md` §3.6; у редакції до ADR-0027 — §8, п. 6).
 
 ## Rejected
 - Передавати id у сигнатурі БПО-команди — там немає для нього місця.
@@ -43,3 +43,7 @@ API компоненти з розширення 1С; сеттер і коман
 - `EcrPrivatJsonDriver::SetRequestId` передає значення класу, а забирає його вхід фінансової команди в потоці
   викликача, до всіх відмов, зокрема `CONCURRENT`, гейта й перевірок зв'язку.
 - Гейт тримає не лише невідому долю, а й з'ясовану, але не віддану касі; відбитий ним виклик свій id так само споживає.
+
+## Amendment 2026-12-24 (#130)
+Прямий клас і знімок долі для 1С прибрано ([ADR-0027](0027-one-acquiring-exit.md)). Рішення про сеттер чинне.
+- Метод реєструє лише `AcquiringFacadeBase`; за ідентифікатором 1С читає підсумок (`ИтогОперацииJSON`).

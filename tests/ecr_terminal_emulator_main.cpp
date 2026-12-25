@@ -5,7 +5,7 @@
 // Два призначення, які тримають форму цього файлу:
 //  1) відлуння чека — те, що емулятор віддає в GetReceiptInfo, мусить збігатися з тим, що
 //     він «провів» останнім Purchase, інакше каса, звіряючи facts зі своїм наміром
-//     (docs/integration-1c/ecr-privatjson.md §5.5), детерміновано вирішує про гроші навпаки;
+//     (docs/integration-1c/ecr-privatjson.md §3.6), детерміновано вирішує про гроші навпаки;
 //  2) керування режимами з консолі — обрив, мовчання, відмова, зайнятість — щоб тестувальник
 //     з 1С відтворював аварійні гілки без перезапуску інструмента.
 #include "support/ConsoleLine.h"
@@ -26,8 +26,7 @@
 // Код відмови для режиму `reject`. Узято з протоколу: §5.1.2 окремо каже, що за деяких
 // responseCode (наприклад 05, 96) чек на касу ПЕРЕДАЄТЬСЯ, лише без частини атрибутів, —
 // тобто це відмова хоста, а не аварія термінала. Саме така відмова й потрібна, щоб із 1С
-// дістати другий рядок таблиці рішень (інструкція для 1С §5.5): «facts наші, responseCode <> 0000 → операція
-// відхилена». Коди 10xx (error:true, скорочена відповідь) дали б натомість factsOk:false.
+// дістати відмову банку, а разом з обривом - чек із кодом відмови: вердикт review (інструкція для 1С §6.5). Коди 10xx (error:true, скорочена відповідь) - це вже помилка термінала, а не відмова банку.
 static const char* const kDeclineCode = "05";           // стара пара для reject-soft (error:false + "05")
 static const char* const kProtocolDeclineCode = "0005"; // типовий код `reject` за протоколом (зразок, рядки 452-463)
 static const char* const kWithdrawFailCode = "1000";    // типовий код `withdraw-fail`: error:true, доля невідома
@@ -54,9 +53,9 @@ struct Receipt {
 };
 
 // Спільний стан емулятора: прогрес статусу операції, переривання, режими з консолі
-// й останній чек. Дає змогу тестувати poller (СтатусТерминала), interrupt (ПрерватьОперацию)
+// й останній чек. Дає змогу тестувати опитування статусу, interrupt
 // та аварійні гілки — на відміну від миттєвих відповідей, коли операція завершується
-// раніше, ніж встигаєш її перервати.
+// раніше, ніж касир чи тест встигне щось побачити.
 struct EmuState {
     std::atomic<int>  statusCode{0};       // поточний getLastStatMsgCode (0 = спокій)
     std::atomic<bool> interruptFlag{false};
@@ -259,8 +258,8 @@ static void PrintHelp() {
         "                  Ping-ом, і при silent on підключення просто не відбудеться.\n"
         "                  Код 18 видно після реконекту, тобто зв'язка: silent on -> drop\n"
         "  reject [код]    відмова хоста ЗА ПРОТОКОЛОМ (типово %s): Purchase/Refund -> error:true,\n"
-        "                  responseCode, чек, errorDescription; ПолучитьЧек -> error:false + той\n"
-        "                  самий код (інструкція для 1С §5.5, рядок 2). Код, напр. 0017 - перевірка колізії з 1С\n"
+        "                  responseCode, чек, errorDescription; GetReceiptInfo -> error:false + той\n"
+        "                  самий код (з drop - вердикт review, інструкція для 1С §6.5). Код, напр. 0017 - перевірка колізії з 1С\n"
         "  reject off      зняти відмову (reject on = reject без коду)\n"
         "  reject-soft on|off  стара пара error:false + \"%s\" у Purchase/Refund: НАВМИСНЕ порушення\n"
         "                  протоколу, щоб побачити protocolViolation у компоненті\n"
@@ -351,8 +350,8 @@ int main(int argc, char** argv) {
     emu.OnRequest("CheckConnection", [](const nlohmann::json&){ return R"({"method":"CheckConnection","step":0,"params":{"code":"00","responseCode":"0000"},"error":false,"errorDescription":""})"; });
     // version - приклад протоколу §5.8: «ПЗ» + «маска мерчанта + с/н» (серійний номер - 00CT22927302).
     emu.OnRequest("GetTerminalInfo", [](const nlohmann::json&){ return R"({"method":"GetTerminalInfo","step":0,"params":{"version":"TE7E132 TESTKKM000CT22927302"},"error":false,"errorDescription":""})"; });
-    // Хід операції на екрані термінала: стани N950, переривається interrupt-ом. Дає вікно для НачатьОплату→ПрерватьОперацию
-    // і для poller-а (СтатусТерминала). false - перервано; тоді термінал ще трохи показує 9, далі 10, і лише потім відповідає.
+    // Хід операції на екрані термінала: стани N950, переривається interrupt-ом. Дає вікно для опитування статусу
+    // й запиту interrupt. false - перервано; тоді термінал ще трохи показує 9, далі 10, і лише потім відповідає.
     const auto show = [&st](std::initializer_list<int> states) {
         const auto hold = [&st](int code, int ms, bool breakable) {
             st.statusCode.store(code);

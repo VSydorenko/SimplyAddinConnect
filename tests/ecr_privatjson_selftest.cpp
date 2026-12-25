@@ -28,21 +28,26 @@
 #include <regex>
 #include <mutex>
 #include <functional>
+#include <future>
 
 static int g_failed = 0;
 #define CHECK(c,n) do{ if(c){std::printf("[PASS] %s\n",n);} else {std::printf("[FAIL] %s\n",n);++g_failed;} }while(0)
 
 static std::vector<uint8_t> Bytes(const std::string& s){ return {s.begin(), s.end()}; }
 
+/// Конверт одним рядком - для повідомлень і транскрипту.
+static std::string Dump(const ResultEnvelope& env) {
+    return nlohmann::json{ { "ok", env.ok }, { "code", env.code }, { "description", env.description },
+                           { "payload", env.payload }, { "deviceCode", env.deviceCode } }.dump();
+}
+
 static void TestResultEnvelope() {
     auto ok = ResultEnvelope::Ok({{"invoiceNumber", "42"}});
-    auto j = ok.ToJson();
-    CHECK(j["ok"] == true && j["code"] == "OK" && j["payload"]["invoiceNumber"] == "42",
+    CHECK(ok.ok && ok.code == "OK" && ok.payload["invoiceNumber"] == "42",
           "ResultEnvelope::Ok → {ok:true, code:OK, payload}");
 
     auto fail = ResultEnvelope::Fail("TIMEOUT", "Немає відповіді термінала");
-    auto jf = fail.ToJson();
-    CHECK(jf["ok"] == false && jf["code"] == "TIMEOUT" && jf["description"] == "Немає відповіді термінала",
+    CHECK(!fail.ok && fail.code == "TIMEOUT" && fail.description == "Немає відповіді термінала",
           "ResultEnvelope::Fail → {ok:false, code, description}");
 }
 
@@ -220,25 +225,21 @@ static void TestJobEngine() {
     CHECK(eng.State() == JobState::Idle, "JobEngine: стартовий стан Idle");
 
     std::atomic<bool> release{false};
-    bool started = eng.Start([&]() -> ResultEnvelope {
+    std::atomic<bool> done{false};
+    bool started = eng.Start([&] {
         while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        return ResultEnvelope::Ok({{"done", true}});
+        done.store(true);
     });
     CHECK(started && eng.State() == JobState::Running, "JobEngine: Start → Running");
-    CHECK(eng.Start([]{ return ResultEnvelope::Ok(); }) == false, "JobEngine: повторний Start під час Running → false");
-
-    eng.RequestCancel();
-    CHECK(eng.CancelRequested(), "JobEngine: RequestCancel виставляє прапорець");
+    CHECK(eng.Start([]{}) == false, "JobEngine: повторний Start під час Running → false");
 
     release.store(true);
     eng.Join();
-    CHECK(eng.State() == JobState::Done, "JobEngine: після завершення op → Done");
-    ResultEnvelope out;
-    CHECK(eng.TryGetResult(out) && out.ok && out.payload["done"] == true, "JobEngine: результат op збережено");
+    CHECK(eng.State() == JobState::Done && done.load(), "JobEngine: після завершення op → Done");
 
     // op кидає → Error
     JobEngine eng2;
-    eng2.Start([]() -> ResultEnvelope { throw std::runtime_error("boom"); });
+    eng2.Start([] { throw std::runtime_error("boom"); });
     eng2.Join();
     CHECK(eng2.State() == JobState::Error, "JobEngine: виняток у op → Error");
 }
@@ -249,9 +250,8 @@ static void TestJobEngine() {
 static void TestJobEngineStartRace() {
     for (int iter = 0; iter < 100; ++iter) {
         JobEngine eng;
-        eng.Start([]{ return ResultEnvelope::Ok(); });
+        eng.Start([]{});
         eng.Join();                      // джоб завершений; Join() уже приєднав worker_
-        eng.ResetToIdle();
         // Гонка, яку ловить цей сценарій: обидва потоки проходять перевірку стану під m_,
         // обидва доходять до worker_ = std::thread(...) — присвоєння в уже-joinable потік
         // (другий переможець) дає std::terminate. Подвійний join покриває сценарій нижче.
@@ -259,8 +259,8 @@ static void TestJobEngineStartRace() {
         std::atomic<int> wins{ 0 };
         std::atomic<bool> go{ false };
         // release тримає worker переможця в Running, доки ОБИДВА racer-и не віддали вердикт:
-        // Start() лишає легітимний повторний запуск із Done (не лише з Idle/Error), тож
-        // миттєвий op ([]{ return Ok(); }) міг би завершитись і перевести стан назад у Done
+        // Start() дозволяє повторний запуск із Done, тож
+        // миттєвий op ([]{}) міг би завершитись і перевести стан назад у Done
         // ще ДО виклику Start() другим потоком - другий Start() тоді теж чесно повернув би
         // true (це не гонка double-join, а звичайний послідовний рестарт) і wins==2 без
         // жодного terminate. Блокуючи op до release, тримаємо стан Running на весь час
@@ -270,7 +270,6 @@ static void TestJobEngineStartRace() {
             while (!go.load()) std::this_thread::yield();
             if (eng.Start([&release]{
                     while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    return ResultEnvelope::Ok();
                 })) wins.fetch_add(1);
         };
         std::thread t1(racer), t2(racer);
@@ -289,9 +288,8 @@ static void TestJobEngineStartRace() {
     // тож без startMutex_ обидва потоки роблять join(worker_) того самого потоку (теж terminate).
     for (int iter = 0; iter < 100; ++iter) {
         JobEngine eng;
-        eng.Start([]{ return ResultEnvelope::Ok(); });
+        eng.Start([]{});
         while (eng.State() == JobState::Running) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        eng.ResetToIdle();               // Done -> Idle, worker_ НЕ приєднано
 
         std::atomic<int> wins{ 0 };
         std::atomic<bool> go{ false };
@@ -303,7 +301,6 @@ static void TestJobEngineStartRace() {
             while (!go.load()) std::this_thread::yield();
             if (eng.Start([&release]{
                     while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    return ResultEnvelope::Ok();
                 })) wins.fetch_add(1);
         };
         std::thread t1(racer), t2(racer);
@@ -375,9 +372,22 @@ static nlohmann::json OutcomeObj(const ResultEnvelope& env) {
                ? env.payload["outcome"] : nlohmann::json::object();
 }
 
-// Знімок долі як JSON-об'єкт outcome.
-static nlohmann::json OutcomeOf(EcrPrivatJsonDriver& drv) {
-    return OutcomeObj(drv.InquireLastOutcome());
+// Питання каси про операцію покоління generation; порожня відповідь - знімок не її. Типове 1 - перша за життя
+// драйвера операція з невідомою долею.
+static AcquiringReply Inquired(EcrPrivatJsonDriver& drv, std::uint64_t generation = 1) {
+    return drv.InquireOutcomeOf(generation).value_or(AcquiringReply{});
+}
+
+// Знімок її долі як JSON-об'єкт outcome.
+static nlohmann::json OutcomeOf(EcrPrivatJsonDriver& drv, std::uint64_t generation = 1) {
+    return OutcomeObj(Inquired(drv, generation));
+}
+
+// Новий Ping прийнято, зв'язок Ready і джоб відновлення вийшов. Знімка не читає, тож фактів касі не віддає й гейта
+// не відкриває. Що клас прийняв факти, це не доводить: джоб виходить і з ABORTED - це перевіряє читання знімка.
+static bool WaitSettled(EcrPrivatJsonDriver& drv, const std::atomic<int>& pings, int minPings) {
+    return WaitFor([&]{ return pings.load() >= minPings && drv.IsReady(); }, 20000)
+        && WaitFor([&]{ return drv.RecoveryJobStateForTest() == JobState::Done; }, 20000);
 }
 
 // Після реконекту Ready дає лише протокольний Ping, а не відкритий сокет.
@@ -386,14 +396,6 @@ static void TestPingAfterReconnect() {
     CHECK(emu.Start(), "PingReconnect: емулятор стартував");
 
     EcrPrivatJsonDriver drv;
-    std::mutex evMutex; std::vector<std::string> states;
-    drv.SetEventHandler([&](const std::string& ev, const std::string& data) {
-        if (ev != "connection") return;
-        auto j = nlohmann::json::parse(data, nullptr, false);
-        if (j.is_discarded()) return;
-        std::lock_guard<std::mutex> lk(evMutex);
-        states.push_back(j.value("state", std::string{}));
-    });
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "PingReconnect: Connect");
     const int pingsAfterConnect = st.pings.load();
 
@@ -404,11 +406,6 @@ static void TestPingAfterReconnect() {
           "PingReconnect: рівно один PingDevice на новому з'єднанні");
 
     drv.Disconnect();
-    std::lock_guard<std::mutex> lk(evMutex);
-    // ready(Connect) -> connecting(dropped) -> ready(Ping) -> disconnected(closed)
-    CHECK(states.size() >= 4 && states[0] == "ready" && states[1] == "connecting" &&
-          states[2] == "ready" && states.back() == "disconnected",
-          "PingReconnect: послідовність подій connection правильна");
     emu.Stop();
 }
 
@@ -521,14 +518,6 @@ static void TestLinkEpochRejectsStaleReady() {
     CHECK(emu.Start(), "LinkEpoch: емулятор стартував");
 
     EcrPrivatJsonDriver drv;
-    std::mutex evMutex; std::vector<std::string> states;
-    drv.SetEventHandler([&](const std::string& ev, const std::string& data) {
-        if (ev != "connection") return;
-        auto j = nlohmann::json::parse(data, nullptr, false);
-        if (j.is_discarded()) return;
-        std::lock_guard<std::mutex> lk(evMutex);
-        states.push_back(j.value("state", std::string{}));
-    });
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "LinkEpoch: Connect");
     const int pingsAfterConnect = st.pings.load();
 
@@ -545,16 +534,6 @@ static void TestLinkEpochRejectsStaleReady() {
     CHECK(st.pings.load() >= pingsAfterConnect + 2,
           "LinkEpoch: фінальний ready настав після ДРУГОГО PingDevice, не першого (мертвий сокет)");
 
-    // Інваріант - те, що ГАРАНТУЄ серіалізація linkEmitMutex_ (ecrprivatjson.md §6.1): порядок
-    // подій connection = порядок переходів, тож стан ОСТАННЬОЇ отриманої події відповідає
-    // ПОТОЧНОМУ стану - інверсія журналу (ready останнім при фактичному Connecting) неможлива.
-    // Негативна верифікація (без linkEmitMutex_) - імовірнісна.
-    {
-        std::lock_guard<std::mutex> lk(evMutex);
-        CHECK(!states.empty() && ((states.back() == "ready") == drv.IsReady()),
-              "LinkEpoch: стан останньої події connection відповідає IsReady() (без інверсії журналу)");
-    }
-
     drv.Disconnect();
     emu.Stop();
 }
@@ -565,7 +544,7 @@ static void TestLinkEpochRejectsStaleReady() {
 // Connecting РАНІШЕ за джоб Ready» - це один із ДВОХ легальних порядків, тест його не контролює
 // (негативна верифікація дефекту давала лише частину червоних прогонів). Тут переплетення
 // ПРИМУШУЄМО хуком: SetBeforeReadyHookForTest кличеться в EnsureReady МІЖ отриманням Response на
-// Ping і SetLinkState(Ready, "", epoch) - точнісінько у вікні, де код без інкременту епохи
+// Ping і SetLinkState(Ready, epoch) - точнісінько у вікні, де код без інкременту епохи
 // на транзиції Connecting->Connecting пропустив би застарілий Ready.
 static void TestLinkEpochStaleReadyDeterministic() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
@@ -582,9 +561,8 @@ static void TestLinkEpochStaleReadyDeterministic() {
 
     // Хук: точно в момент, коли відновлювальний Ping ЩОЙНО отримав відповідь (стан УСЕ ЩЕ
     // Connecting - SetLinkState(Ready, epoch) іще не викликано), тест сам рве з'єднання ЗНОВУ.
-    // Це друга, дефектна транзиція: Connecting -> Connecting (стан не змінюється, подія не
-    // емітується - тому спостерігати її напряму через events нічим, лише через побічний ефект
-    // на epoch).
+    // Це друга, дефектна транзиція: Connecting -> Connecting (стан не змінюється, тож спостерігати
+    // її можна лише через побічний ефект на epoch).
     //
     // ⚠️ Чекаємо ЗМІНИ drv.LinkEpoch() - ТОГО САМОГО значення, яке guard у SetLinkState
     // звіряє - а НЕ !drv.IsConnected() (інакше в детермінізмі лишається щілина).
@@ -703,7 +681,7 @@ static void TestTerminalBusyUntilLimit() {
     emu.Stop();
 }
 
-// Самозцілення - намір є, джоба немає, зв'язок живий; InquireLastOutcome запускає роботу.
+// Самозцілення - намір є, джоба немає, зв'язок живий; InquireOutcomeOf запускає роботу.
 static void TestSelfHealingFromInquire() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     CHECK(emu.Start(), "SelfHeal: емулятор стартував");
@@ -712,11 +690,12 @@ static void TestSelfHealingFromInquire() {
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "SelfHeal: Connect");
 
     // Вікно (ecrprivatjson.md §6.6): намір без старту джоба (шов) - Pending, з якого нікому вийти.
-    drv.MarkPendingForTest("Purchase", "100.51", "TIMEOUT");
-    CHECK(OutcomeOf(drv).value("state", std::string{}) != "none", "SelfHeal: намір зафіксовано");
+    const AcquiringReply marked = drv.MarkPendingForTest("Purchase", "100.51", "TIMEOUT");
+    CHECK(OutcomeObj(marked).value("state", std::string{}) == "pending" && marked.generation == 1
+              && drv.RecoveryJobStateForTest() != JobState::Running, "SelfHeal: намір зафіксовано, джоба немає");
 
-    ResultEnvelope snap = drv.InquireLastOutcome();   // має САМ стартувати відновлення
-    CHECK(!snap.ok && snap.code == "UNKNOWN_OUTCOME", "SelfHeal: InquireLastOutcome -> конверт 17");
+    ResultEnvelope snap = Inquired(drv);   // має САМ стартувати відновлення
+    CHECK(!snap.ok && snap.code == "UNKNOWN_OUTCOME", "SelfHeal: InquireOutcomeOf -> конверт 17");
     CHECK(WaitFor([&]{ return OutcomeOf(drv).value("state", std::string{}) == "resolved"; }),
           "SelfHeal: джоб стартував сам і довів справу до resolved");
     CHECK(st.receipts.load() >= 1, "SelfHeal: чек справді запитано");
@@ -757,12 +736,12 @@ static void TestRecoveryJobTakesCurrentIntent() {
 
     // Ключова перевірка. Чек у цьому тесті запитує ЛИШЕ CaptureOutcome (інших викликів немає),
     // тож лічильник емулятора - прямий доказ, що джоб узявся за СВІЖИЙ намір. Спостерігаємо
-    // саме його, а не InquireLastOutcome: той САМ запускає самозцілення (TestSelfHealingFromInquire) і замаскував би
+    // саме його, а не InquireOutcomeOf: той САМ запускає самозцілення (TestSelfHealingFromInquire) і замаскував би
     // дефект. Якщо джоб виходить Ok(), лічильник не рухається - CHECK падає.
     CHECK(WaitFor([&]{ return st.receipts.load() >= receiptsBefore + 1; }, 20000),
           "FreshIntent: джоб з'ясував долю свіжого наміру (чек запитано)");
     drv.SetBeforeReadyHookForTest(nullptr);
-    // Лічильник росте ДО відправки чека, тож драйвер міг його ще не дістати. Чек один: самозцілення з Inquire не спрацювало.
+    // Лічильник росте ДО відправки чека, тож драйвер міг його ще не дістати. Чек один: самозцілення з питання не спрацювало.
     CHECK(WaitFor([&]{ return OutcomeOf(drv).value("state", std::string{}) == "resolved"; })
               && st.receipts.load() == receiptsBefore + 1, "FreshIntent: знімок готовий (resolved)");
     const auto oc = OutcomeOf(drv);
@@ -822,7 +801,7 @@ static void TestDisconnectInterruptsBackoff() {
 }
 
 // Обрив у польоті -> 17 негайно (pending, facts=null); після реконекту фоновий
-// джоб дочікується спокою й робить знімок -> resolved, рівно одна подія outcome.
+// джоб дочікується спокою й робить знімок -> resolved, чек питають рівно раз.
 static void TestOutcomeAfterReconnect() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     st.statusCode.store(10);                       // термінал іще веде операцію
@@ -834,14 +813,6 @@ static void TestOutcomeAfterReconnect() {
     CHECK(emu.Start(), "OutcomeReconnect: емулятор стартував");
 
     EcrPrivatJsonDriver drv;
-    std::atomic<int> outcomeEvents{ 0 };
-    drv.SetEventHandler([&](const std::string& ev, const std::string& data) {
-        if (ev != "outcome") return;
-        outcomeEvents.fetch_add(1);
-        auto j = nlohmann::json::parse(data, nullptr, false);
-        CHECK(!j.is_discarded() && j.contains("state") && !j.contains("code"),
-              "Подія outcome несе сам знімок, без конверта ok/code");
-    });
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "OutcomeReconnect: Connect");
 
     ResultEnvelope env = drv.Purchase("100.51");
@@ -868,7 +839,7 @@ static void TestOutcomeAfterReconnect() {
     CHECK(oc["facts"].is_object() && oc["facts"].value("rrn", std::string{}) == "555000111",
           "OutcomeReconnect(після реконекту): факти чека у знімку");
     CHECK(oc.value("generation", 0ull) == 1ull, "OutcomeReconnect(після реконекту): generation=1 (перше питання)");
-    CHECK(outcomeEvents.load() == 1, "OutcomeReconnect(після реконекту): подія outcome рівно одна");
+    CHECK(st.receipts.load() == 1, "OutcomeReconnect(після реконекту): чек запитано рівно раз");
     drv.Disconnect();
     emu.Stop();
 }
@@ -894,7 +865,7 @@ static void TestRequestIdIsOneShot() {
     CHECK(first.payload["outcome"]["intent"].value("requestId", std::string{}) == "abc-123",
           "RequestId: id каси у знімку операції");
     CHECK(OutcomeOf(drv)["intent"].value("requestId", std::string{}) == "abc-123",
-          "RequestId: той самий id у ИсходПоследнейОперацииJSON");
+          "RequestId: той самий id у відповіді на питання про операцію");
     CHECK(OutcomeOf(drv)["intent"].value("amount", std::string{}) == "100.51",
           "RequestId: сума у знімку - рядком, як пішла на дріт");
     // linkState при живій сесії - НЕ "disconnected": саме цим 1С відрізняє «чекати» від
@@ -946,7 +917,7 @@ static void TestDisconnectDuringPending() {
 
     CHECK(drv.Connect(conn), "DisconnectPending: повторний Connect");
     const auto oc = OutcomeOf(drv);
-    CHECK(oc.value("state", std::string{}) != "none" && oc.value("generation", 0ull) == beforeGen,
+    CHECK(beforeGen == 1ull && oc.value("generation", 0ull) == beforeGen,
           "DisconnectPending: знімок долі переживає Отключить/Подключить");
     drv.Disconnect();
     emu.Stop();
@@ -966,10 +937,6 @@ static void TestSecondDropDuringCapture() {
     CHECK(emu.Start(), "SecondDrop: емулятор стартував");
 
     EcrPrivatJsonDriver drv;
-    std::atomic<int> outcomeEvents{ 0 };
-    drv.SetEventHandler([&](const std::string& ev, const std::string&) {
-        if (ev == "outcome") outcomeEvents.fetch_add(1);
-    });
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "SecondDrop: Connect");
     ResultEnvelope env = drv.Purchase("100.51");
     CHECK(env.code == "UNKNOWN_OUTCOME", "SecondDrop: 17 отримано (gen=1)");
@@ -987,7 +954,7 @@ static void TestSecondDropDuringCapture() {
     CHECK(WaitFor([&]{ return OutcomeOf(drv).value("state", std::string{}) == "resolved"; }),
           "SecondDrop: знімок зроблено після другого реконекту");
     CHECK(OutcomeOf(drv).value("generation", 0ull) == 1ull, "SecondDrop: покоління те саме (1)");
-    CHECK(outcomeEvents.load() == 1, "SecondDrop: подія outcome одна, не дві");
+    CHECK(st.receipts.load() == 1, "SecondDrop: знімок один - чек запитано рівно раз");
     drv.Disconnect();
     emu.Stop();
 }
@@ -1191,11 +1158,12 @@ static void TestTerminalSerialParse() {
 
 static void TestDriverStatusPoll() {
     TerminalEmulator emu;
+    std::atomic<int> polls{ 0 };
     emu.OnRequest("PingDevice", [](const nlohmann::json&){ return R"({"method":"PingDevice","params":{"responseCode":"0000"},"error":false})"; });
-    emu.OnRequest("ServiceMessage", [](const nlohmann::json& q)->std::string{
+    emu.OnRequest("ServiceMessage", [&polls](const nlohmann::json& q)->std::string{
         auto mt = q.contains("params") ? q["params"].value("msgType","") : std::string{};
         if (mt == "identify") return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
-        if (mt == "getLastStatMsgCode") return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":"3"},"error":false})";
+        if (mt == "getLastStatMsgCode") { polls.fetch_add(1); return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":"3"},"error":false})"; }
         return "";
     });
     // Purchase відповідає не одразу — даємо poller-у шанс завершити хоча б один цикл (>kPollIntervalMs).
@@ -1209,139 +1177,7 @@ static void TestDriverStatusPoll() {
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "StatusPoll: Connect");
     auto pr = drv.Purchase("10.00");
     CHECK(pr.ok && pr.code == "OK", "StatusPoll: Purchase завершився ok");
-    CHECK(drv.LastStatus() == 3, "StatusPoll: poller зафіксував LastStatMsgCode=3 під час операції");
-    drv.Disconnect();
-    emu.Stop();
-}
-
-static void TestDriverInterrupt() {
-    TerminalEmulator emu;
-    emu.OnRequest("PingDevice", [](const nlohmann::json&){ return R"({"method":"PingDevice","params":{"responseCode":"0000"},"error":false})"; });
-    std::atomic<bool> interruptSeen{false};
-    emu.OnRequest("ServiceMessage", [&](const nlohmann::json& q)->std::string{
-        auto mt = q.contains("params") ? q["params"].value("msgType","") : std::string{};
-        if (mt == "identify") return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
-        if (mt == "getLastStatMsgCode") return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":"6"},"error":false})";
-        if (mt == "interrupt") { interruptSeen.store(true); return R"({"method":"ServiceMessage","params":{"msgType":"interruptTransmitted"},"error":false})"; }
-        return "";
-    });
-    // Purchase «висить», доки не прийде interrupt: емулятор чекає прапорець, тоді віддає 1001.
-    emu.OnRequest("Purchase", [&](const nlohmann::json&)->std::string{
-        for (int i = 0; i < 100 && !interruptSeen.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        return R"({"method":"Purchase","params":{"responseCode":"1001"},"error":true,"errorDescription":"Oперація скасов."})";
-    });
-    CHECK(emu.Start(), "Interrupt: емулятор стартував");
-
-    EcrPrivatJsonDriver drv;
-    CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "Interrupt: Connect");
-
-    std::thread canceller([&]{ std::this_thread::sleep_for(std::chrono::milliseconds(300)); drv.RequestInterrupt(); });
-    auto pr = drv.Purchase("10.00");
-    canceller.join();
-    CHECK(interruptSeen.load(), "Interrupt: термінал отримав interrupt");
-    CHECK(!pr.ok && pr.code == "CANCELLED_ON_TERMINAL", "Interrupt: Purchase завершився CANCELLED_ON_TERMINAL (rc 1001)");
-    drv.Disconnect();
-    emu.Stop();
-}
-
-static void TestDriverAsync() {
-    TerminalEmulator emu;
-    emu.OnRequest("PingDevice", [](const nlohmann::json&){ return R"({"method":"PingDevice","params":{"responseCode":"0000"},"error":false})"; });
-    emu.OnRequest("ServiceMessage", [](const nlohmann::json& q)->std::string{
-        auto mt = q.contains("params") ? q["params"].value("msgType","") : std::string{};
-        if (mt == "identify") return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
-        if (mt == "getLastStatMsgCode") return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":"0"},"error":false})";
-        return "";
-    });
-    emu.OnRequest("Purchase", [](const nlohmann::json&)->std::string{
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        return R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"9"},"error":false})";
-    });
-    CHECK(emu.Start(), "Async: емулятор стартував");
-
-    EcrPrivatJsonDriver drv;
-    CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "Async: Connect");
-    CHECK(drv.StartPurchase("25.00"), "Async: StartPurchase → true (запущено)");
-    CHECK(drv.StartPurchase("25.00") == false, "Async: повторний StartPurchase під час виконання → false");
-
-    AcquiringReply out;
-    for (int i = 0; i < 200 && drv.OperationState() == JobState::Running; ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(drv.OperationState() == JobState::Done, "Async: операція завершилась (Done)");
-    CHECK(drv.TryGetOperationResult(out) && out.ok && out.payload["invoiceNumber"] == "9",
-          "Async: результат доступний (ok, invoiceNumber=9)");
-    drv.Disconnect();
-    emu.Stop();
-}
-
-// Скасування асинхронної операції ОДРАЗУ після StartPurchase: перевіряє, що cancel,
-// виставлений негайно після Start, НЕ губиться (fix E — робочий потік не ре-ресетить
-// ознаку скасування) і НЕ зависає.
-static void TestDriverAsyncCancel() {
-    TerminalEmulator emu;
-    emu.OnRequest("PingDevice", [](const nlohmann::json&){ return R"({"method":"PingDevice","params":{"responseCode":"0000"},"error":false})"; });
-    std::atomic<bool> interruptSeen{false};
-    emu.OnRequest("ServiceMessage", [&](const nlohmann::json& q)->std::string{
-        auto mt = q.contains("params") ? q["params"].value("msgType","") : std::string{};
-        if (mt == "identify") return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
-        if (mt == "getLastStatMsgCode") return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":"6"},"error":false})";
-        if (mt == "interrupt") { interruptSeen.store(true); return R"({"method":"ServiceMessage","params":{"msgType":"interruptTransmitted"},"error":false})"; }
-        return "";
-    });
-    emu.OnRequest("Purchase", [&](const nlohmann::json&)->std::string{
-        for (int i = 0; i < 100 && !interruptSeen.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        return R"({"method":"Purchase","params":{"responseCode":"1001"},"error":true,"errorDescription":"Oперація скасов."})";
-    });
-    CHECK(emu.Start(), "AsyncCancel: емулятор стартував");
-
-    EcrPrivatJsonDriver drv;
-    CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "AsyncCancel: Connect");
-    CHECK(drv.StartPurchase("10.00"), "AsyncCancel: StartPurchase → true");
-    drv.CancelOperation();   // ОДРАЗУ після Start — cancel не має загубитись (fix E)
-
-    // Після CancelOperation стан — Interrupting (гардований перехід із Running); чекаємо,
-    // доки worker не завершиться (Done/Error), тому умова — «поки Running АБО Interrupting».
-    for (int i = 0; i < 300 && (drv.OperationState() == JobState::Running
-                             || drv.OperationState() == JobState::Interrupting); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(interruptSeen.load(), "AsyncCancel: термінал отримав interrupt (cancel не загубився)");
-    CHECK(drv.OperationState() == JobState::Done, "AsyncCancel: операція завершилась (Done)");
-    AcquiringReply out;
-    CHECK(drv.TryGetOperationResult(out) && out.code == "CANCELLED_ON_TERMINAL", "AsyncCancel: результат code=CANCELLED_ON_TERMINAL (скасовано)");
-    drv.Disconnect();
-    emu.Stop();
-}
-
-// CancelOperation з Idle (без активної операції) і після Done НЕ повинен «заклинити» драйвер:
-// наступний StartPurchase має стартувати (fix A — RequestCancel гардовано, не тягне у Interrupting).
-static void TestDriverCancelNoWedge() {
-    TerminalEmulator emu;
-    emu.OnRequest("PingDevice", [](const nlohmann::json&){ return R"({"method":"PingDevice","params":{"responseCode":"0000"},"error":false})"; });
-    emu.OnRequest("ServiceMessage", [](const nlohmann::json& q)->std::string{
-        auto mt = q.contains("params") ? q["params"].value("msgType","") : std::string{};
-        if (mt == "identify") return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
-        if (mt == "getLastStatMsgCode") return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":"0"},"error":false})";
-        return "";
-    });
-    emu.OnRequest("Purchase", [](const nlohmann::json&){ return R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"1"},"error":false})"; });
-    CHECK(emu.Start(), "NoWedge: емулятор стартував");
-
-    EcrPrivatJsonDriver drv;
-    CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "NoWedge: Connect");
-
-    drv.CancelOperation();   // з Idle — без активної операції
-    CHECK(drv.StartPurchase("5.00"), "NoWedge: StartPurchase після Cancel(Idle) → true (не завис)");
-    for (int i = 0; i < 200 && drv.OperationState() == JobState::Running; ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(drv.OperationState() == JobState::Done, "NoWedge: перша операція завершилась (Done)");
-    AcquiringReply first;         // непрочитаний успіх зупинив би наступну фінансову операцію (#105)
-    CHECK(drv.TryGetOperationResult(first) && first.ok, "NoWedge: результат першої операції прочитано");
-
-    drv.CancelOperation();   // після Done
-    CHECK(drv.StartPurchase("5.00"), "NoWedge: StartPurchase після Cancel(Done) → true (не завис)");
-    for (int i = 0; i < 200 && drv.OperationState() == JobState::Running; ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(drv.OperationState() == JobState::Done, "NoWedge: друга операція завершилась (Done)");
+    CHECK(polls.load() >= 1, "StatusPoll: під час операції статус термінала опитують");
     drv.Disconnect();
     emu.Stop();
 }
@@ -1369,17 +1205,6 @@ static void TestForeignReceiptNotCredited() {
     EcrPrivatJsonDriver drv;
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "ForeignReceipt: Connect");
 
-    // Рахуємо події: рівно ОДНА подія result на операцію, і в ній немає чужого payload.
-    std::atomic<int> resultEvents{ 0 };
-    std::string lastResultData;
-    std::mutex evMutex;
-    drv.SetEventHandler([&](const std::string& ev, const std::string& data) {
-        if (ev != "result") return;
-        resultEvents.fetch_add(1);
-        std::lock_guard<std::mutex> lk(evMutex);
-        lastResultData = data;
-    });
-
     ResultEnvelope env = drv.Execute("Purchase",
         nlohmann::json{{"amount","100.51"},{"discount",""},{"merchantId","0"},{"facepay","false"}}, 2000);
 
@@ -1395,22 +1220,14 @@ static void TestForeignReceiptNotCredited() {
     // Гонка з супервізором (див. шапку завдання): факти - АБО чужий чек (запит виграв гонку),
     // АБО невдача запиту. Обидва виходи легітимні; тест перевіряє не їх, а відсутність підміни.
     const bool gotForeign = oc["facts"].is_object() && oc["facts"].value("rrn", std::string{}) == "999000111";
-    const bool gotFailure = oc.value("factsOk", true) == false;
+    const bool gotFailure = state == "pending" || oc.value("factsCode", std::string("OK")) != "OK";
     CHECK(gotForeign || gotFailure,
           "ForeignReceipt: outcome.facts описує САМЕ запит чека (чужий чек або чесна невдача)");
     if (gotForeign)
-        CHECK(oc.value("factsOk", false) == true && oc.value("factsCode", std::string{}) == "OK",
-              "ForeignReceipt: чужий чек прийшов - factsOk/factsCode це відображають");
+        CHECK(oc.value("factsCode", std::string{}) == "OK", "ForeignReceipt: чужий чек прийшов - factsCode це відображає");
     // Головне: жодне поле чужого чека НЕ на топ-рівні payload - там раніше стояли rrn/amount.
     CHECK(!env.payload.contains("rrn") && !env.payload.contains("amount") && !env.payload.contains("invoiceNumber"),
           "ForeignReceipt: поля чужого чека НЕ на топ-рівні payload операції");
-    CHECK(resultEvents.load() == 1, "ForeignReceipt: рівно одна подія result на операцію");
-    {
-        std::lock_guard<std::mutex> lk(evMutex);
-        auto j = nlohmann::json::parse(lastResultData, nullptr, false);
-        CHECK(!j.is_discarded() && j.value("code", std::string{}) == "UNKNOWN_OUTCOME",
-              "ForeignReceipt: подія result несе код 17, не чужий чек");
-    }
     drv.Disconnect();
     emu.Stop();
 }
@@ -1434,30 +1251,12 @@ static void TestNonFinancialNotTracked() {
     ResultEnvelope env = drv.Execute("Audit", nlohmann::json{{"merchantId","0"}}, 1500);
     CHECK(!env.ok && env.code == "TIMEOUT", "NonFinancial: Audit при мовчанні -> TIMEOUT, не 17");
 
-    ResultEnvelope oc = drv.InquireLastOutcome();
-    CHECK(oc.ok && oc.code == "OK" && OutcomeObj(oc).value("state", std::string{}) == "none",
-          "NonFinancial: намір не створено (state=none)");
+    CHECK(!drv.InquireOutcomeOf(1), "NonFinancial: намір не створено, операції з невідомою долею немає");
     drv.Disconnect();
     emu.Stop();
 }
 
-// ИсходПоследнейОперацииJSON без жодної операції - не помилка, а «нема про що питати».
-static void TestInquireNone() {
-    EcrPrivatJsonDriver drv;                       // навіть без Connect
-    ResultEnvelope env = drv.InquireLastOutcome();
-    CHECK(env.ok && env.code == "OK", "InquireNone: ok=true, code=OK");
-    CHECK(env.payload.contains("outcome") &&
-          OutcomeObj(env).value("state", std::string{}) == "none",
-          "InquireNone: outcome.state=none");
-    CHECK(OutcomeObj(env).value("channelConnected", true) == false,
-          "InquireNone: channelConnected=false без сесії");
-    // linkState має бути в КОЖНОМУ знімку, включно зі state=none: 1С полить той самий знімок
-    // і для індикатора зв'язку, тож поле не може з'являтися лише при Pending (ecrprivatjson.md §6.7).
-    CHECK(OutcomeObj(env).value("linkState", std::string{}) == "disconnected",
-          "InquireNone: linkState=disconnected без сесії (поле є навіть при state=none)");
-}
-
-// Ручний Отключить під час Connecting -> подія disconnected(closed), не dropped.
+// Ручний Отключить під час Connecting: зв'язок "disconnected" (без Подключить не відновиться), а не "connecting".
 static void TestLinkStateOnDisconnect() {
     TerminalEmulator emu;
     emu.OnRequest("PingDevice", [](const nlohmann::json&){ return R"({"method":"PingDevice","params":{"responseCode":"0000"},"error":false})"; });
@@ -1469,15 +1268,6 @@ static void TestLinkStateOnDisconnect() {
     CHECK(emu.Start(), "LinkDisconnect: емулятор стартував");
 
     EcrPrivatJsonDriver drv;
-    std::mutex evMutex;
-    std::vector<std::pair<std::string, std::string>> conn;   // (state, reason)
-    drv.SetEventHandler([&](const std::string& ev, const std::string& data) {
-        if (ev != "connection") return;
-        auto j = nlohmann::json::parse(data, nullptr, false);
-        if (j.is_discarded()) return;
-        std::lock_guard<std::mutex> lk(evMutex);
-        conn.emplace_back(j.value("state", std::string{}), j.value("reason", std::string{}));
-    });
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "LinkDisconnect: Connect");
     CHECK(drv.IsReady(), "LinkDisconnect: після Connect зв'язок Ready");
 
@@ -1486,16 +1276,8 @@ static void TestLinkStateOnDisconnect() {
     CHECK(!drv.IsReady(), "LinkDisconnect: після обриву Ready знято");
 
     drv.Disconnect();
-    std::lock_guard<std::mutex> lk(evMutex);
-    CHECK(conn.size() >= 3, "LinkDisconnect: події connection надійшли");
-    CHECK(conn.front().first == "ready", "LinkDisconnect: перша подія - ready (Connect)");
-    bool sawDropped = false, sawClosed = false;
-    for (const auto& e : conn) {
-        if (e.first == "connecting"   && e.second == "dropped") sawDropped = true;
-        if (e.first == "disconnected" && e.second == "closed")  sawClosed  = true;
-    }
-    CHECK(sawDropped, "LinkDisconnect: обрив -> connecting(dropped)");
-    CHECK(sawClosed,  "LinkDisconnect: Отключить -> disconnected(closed), не dropped");
+    CHECK(OutcomeObj(drv.MarkPendingForTest("Purchase", "1.00", "TIMEOUT")).value("linkState", std::string{}) == "disconnected",
+          "LinkDisconnect: Отключить -> linkState=disconnected, не connecting");
     emu.Stop();
 }
 
@@ -1594,40 +1376,6 @@ static void TestReconnectByHandKeepsReady() {
     CHECK(purchases.load() == 1, "ReconnectByHand: оплата дійшла до термінала");
     drv.Disconnect();
     emu.Stop();
-}
-
-// --- 1С-фасад: смоук через AddInNative::CreateObject ------------------------
-// Мінімальний мок платформи 1С (IMemoryManager/IAddInDefBase) для інстанціювання
-// компоненти в процесі — достатньо для реєстрації методів і смоук-виклику.
-class MockMem : public IMemoryManager {
-public:
-    bool ADDIN_API AllocMemory(void** p, unsigned long n) override { *p = malloc(n); return *p != nullptr; }
-    void ADDIN_API FreeMemory(void** p) override { if (p && *p) { free(*p); *p = nullptr; } }
-};
-class MockConn : public IAddInDefBase {
-public:
-    bool ADDIN_API AddError(unsigned short, const WCHAR_T*, const WCHAR_T*, long) override { return true; }
-    bool ADDIN_API Read(WCHAR_T*, tVariant*, long*, WCHAR_T**) override { return false; }
-    bool ADDIN_API Write(WCHAR_T*, tVariant*) override { return true; }
-    bool ADDIN_API RegisterProfileAs(WCHAR_T*) override { return true; }
-    bool ADDIN_API SetEventBufferDepth(long) override { return true; }
-    long ADDIN_API GetEventBufferDepth() override { return 0; }
-    bool ADDIN_API ExternalEvent(WCHAR_T*, WCHAR_T*, WCHAR_T*) override { return true; }
-    void ADDIN_API CleanEventBuffer() override {}
-    bool ADDIN_API SetStatusLine(WCHAR_T*) override { return true; }
-    void ADDIN_API ResetStatusLine() override {}
-};
-
-static void TestFacadeSmoke() {
-    AddInNative* comp = AddInNative::CreateObject(u"ECRPrivatJSON");
-    CHECK(comp != nullptr, "Facade: CreateObject(ECRPrivatJSON) → не null");
-    if (!comp) return;
-    MockMem mem; MockConn conn;
-    comp->Init(&conn);
-    comp->setMemManager(&mem);
-    long n = comp->GetNMethods();
-    CHECK(n >= 10, "Facade: зареєстровано >=10 методів");
-    delete comp;
 }
 
 // ==================== RunVoid: відкат на повернення лише при UNSUPPORTED ====================
@@ -2021,10 +1769,11 @@ static void TestGateConsumesRequestId() {
     CHECK(WaitFor([&]{ return OutcomeOf(drv).value("state", std::string{}) == "resolved"; }),
           "GateRid: самозцілення з гейта довело попередній намір до resolved");
 
-    CHECK(drv.Purchase("3.00").code == "UNKNOWN_OUTCOME", "GateRid: оплата без сеттера обірвалась -> 17");
-    CHECK(WaitFor([&]{ return OutcomeOf(drv).value("state", std::string{}) == "resolved"; }, 20000),
+    const AcquiringReply lost = drv.Purchase("3.00");
+    CHECK(lost.code == "UNKNOWN_OUTCOME" && lost.generation == 2, "GateRid: оплата без сеттера обірвалась -> 17");
+    CHECK(WaitFor([&]{ return OutcomeOf(drv, 2).value("state", std::string{}) == "resolved"; }, 20000),
           "GateRid: знімок другого обриву готовий (після реконекту й Ping)");
-    const auto oc = OutcomeOf(drv);
+    const auto oc = OutcomeOf(drv, 2);
     CHECK(oc["intent"].value("amount", std::string{}) == "3.00", "GateRid: знімок про нову операцію");
     CHECK(oc["intent"].value("requestId", std::string{}).empty(),
           "GateRid: id відбитого виклику НЕ прилип - requestId порожній, не \"B\"");
@@ -2045,28 +1794,28 @@ static RequestResult Frame(const std::string& rc, bool error, const std::string&
 }
 
 static void TestMapResultMatrix() {
-    // 1. rc 0 / порожній, error:false -> OK (bank / terminal); "00" == "0000"
+    // 1. rc 0 / порожній, error:false -> OK; "00" == "0000"
     auto r = EcrPrivatJsonDriver::MapResult(Frame("0000", false), "Purchase");
-    CHECK(r.ok && r.code == "OK" && r.source == "bank" && r.deviceCode == "0000", "MapResult р.1: 0000 -> OK/bank");
+    CHECK(r.ok && r.code == "OK" && r.deviceCode == "0000", "MapResult р.1: 0000 -> OK");
     r = EcrPrivatJsonDriver::MapResult(Frame("00", false), "Purchase");
     CHECK(r.ok && r.code == "OK", "MapResult р.1: нормалізація 00 == 0000");
     r = EcrPrivatJsonDriver::MapResult(Frame("", false, "", false), "Purchase");
-    CHECK(r.ok && r.code == "OK" && r.source == "terminal" && r.deviceCode.empty(), "MapResult р.1: без rc -> OK/terminal");
-    // 2. rc 10, error:false -> PARTIAL_APPROVED + partial/approvedAmount
+    CHECK(r.ok && r.code == "OK" && r.deviceCode.empty(), "MapResult р.1: без rc -> OK");
+    // 2. rc 10, error:false -> PARTIAL_APPROVED із сумою термінала
     r = EcrPrivatJsonDriver::MapResult(Frame("0010", false), "Purchase");
-    CHECK(r.ok && r.code == "PARTIAL_APPROVED" && r.source == "bank" && r.payload.value("partial", false)
-          && r.payload.value("approvedAmount", std::string{}) == "7.00", "MapResult р.2: 0010 -> PARTIAL_APPROVED, partial, approvedAmount");
+    CHECK(r.ok && r.code == "PARTIAL_APPROVED" && r.payload.value("amount", std::string{}) == "7.00",
+          "MapResult р.2: 0010 -> PARTIAL_APPROVED, сума термінала");
     // 3. rc 1001 -> CANCELLED_ON_TERMINAL
     r = EcrPrivatJsonDriver::MapResult(Frame("1001", true, "Cancelled"), "Purchase");
-    CHECK(!r.ok && r.code == "CANCELLED_ON_TERMINAL" && r.source == "terminal" && r.deviceCode == "1001",
+    CHECK(!r.ok && r.code == "CANCELLED_ON_TERMINAL" && r.deviceCode == "1001",
           "MapResult р.3: 1001 -> CANCELLED_ON_TERMINAL");
     // 4. rc >= 1000 -> TERMINAL_ERROR
     r = EcrPrivatJsonDriver::MapResult(Frame("1004", true), "Purchase");
-    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.source == "terminal" && r.deviceCode == "1004"
+    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.deviceCode == "1004"
           && r.description == "Помилка термінала (код 1004)", "MapResult р.4: 1004 -> TERMINAL_ERROR, текст компонента");
     // 5. rc 1..999 -> BANK_DECLINED; 10 при error:true теж; "05" == "0005"
     r = EcrPrivatJsonDriver::MapResult(Frame("05", true), "Purchase");
-    CHECK(!r.ok && r.code == "BANK_DECLINED" && r.source == "bank" && r.deviceCode == "05"
+    CHECK(!r.ok && r.code == "BANK_DECLINED" && r.deviceCode == "05"
           && !r.payload.contains("protocolViolation") && r.description == "Банк відхилив операцію (код 05)",
           "MapResult р.5: 05 + error:true -> BANK_DECLINED без protocolViolation");
     r = EcrPrivatJsonDriver::MapResult(Frame("0010", true), "Purchase");
@@ -2075,13 +1824,13 @@ static void TestMapResultMatrix() {
     r = EcrPrivatJsonDriver::MapResult(Frame("0005", false), "Purchase");
     CHECK(!r.ok && r.code == "BANK_DECLINED" && r.payload.value("protocolViolation", false),
           "MapResult р.5б: 0005 + error:false -> !ok, BANK_DECLINED, protocolViolation:true");
-    // 6. rc нечисловий, error:false -> BAD_RESPONSE / component
+    // 6. rc нечисловий, error:false -> BAD_RESPONSE
     r = EcrPrivatJsonDriver::MapResult(Frame("ABCD", false), "Purchase");
-    CHECK(!r.ok && r.code == "BAD_RESPONSE" && r.source == "component" && r.deviceCode.empty(),
-          "MapResult р.6: нечисловий rc + error:false -> BAD_RESPONSE/component");
+    CHECK(!r.ok && r.code == "BAD_RESPONSE" && r.deviceCode.empty(),
+          "MapResult р.6: нечисловий rc + error:false -> BAD_RESPONSE");
     // 7. error:true, rc порожній / нечисловий / 0 -> TERMINAL_ERROR
     r = EcrPrivatJsonDriver::MapResult(Frame("", true, "", false), "Purchase");
-    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.source == "terminal", "MapResult р.7: error:true без rc -> TERMINAL_ERROR");
+    CHECK(!r.ok && r.code == "TERMINAL_ERROR", "MapResult р.7: error:true без rc -> TERMINAL_ERROR");
     r = EcrPrivatJsonDriver::MapResult(Frame("0000", true), "Purchase");
     CHECK(!r.ok && r.code == "TERMINAL_ERROR", "MapResult р.7: error:true + rc 0 -> TERMINAL_ERROR (не OK)");
     r = EcrPrivatJsonDriver::MapResult(Frame("ABCD", true), "Purchase");
@@ -2095,13 +1844,13 @@ static void TestMapResultMatrix() {
     CHECK(r.ok && r.code == "OK" && r.deviceCode.empty() && r.payload.value("responseCode", std::string{}) == "0005",
           "GetReceiptInfo ok: rc старої відмови -> OK, rc лише в payload");
     r = EcrPrivatJsonDriver::MapResult(Frame("0005", true), "GetReceiptInfo");
-    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.deviceCode.empty() && r.source == "terminal",
+    CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.deviceCode.empty(),
           "GetReceiptInfo !ok, rc 1..999 -> TERMINAL_ERROR без deviceCode (не BANK_DECLINED)");
     r = EcrPrivatJsonDriver::MapResult(Frame("1004", true), "GetReceiptInfo");
     CHECK(!r.ok && r.code == "TERMINAL_ERROR" && r.deviceCode == "1004", "GetReceiptInfo !ok, rc >= 1000 -> deviceCode = rc");
 }
 
-// requestedAmount дописує Purchase після Execute (суми запиту MapResult не бачить)
+// Запитану суму Purchase віддає у вердикті (суми запиту MapResult не бачить)
 static void TestPurchasePartialRequestedAmount() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     emu.OnRequest("Purchase", [](const nlohmann::json&) {
@@ -2111,9 +1860,9 @@ static void TestPurchasePartialRequestedAmount() {
     EcrPrivatJsonDriver drv;
     CHECK(drv.Connect(std::string("tcp://127.0.0.1:") + std::to_string(emu.Port())), "PartialAmount: Connect");
     auto pr = drv.Purchase("10.00");
-    CHECK(pr.ok && pr.code == "PARTIAL_APPROVED" && pr.payload.value("approvedAmount", std::string{}) == "3.00"
-          && pr.payload.value("requestedAmount", std::string{}) == "10.00",
-          "PartialAmount: Purchase віддає approvedAmount 3.00 і requestedAmount 10.00");
+    CHECK(pr.ok && pr.code == "PARTIAL_APPROVED" && pr.payload.value("amount", std::string{}) == "3.00"
+          && pr.judgement.requested == 1000,
+          "PartialAmount: Purchase віддає суму 3.00 і запитану 10.00");
     drv.Disconnect();
     emu.Stop();
 }
@@ -2210,21 +1959,18 @@ static void TestConnectingSelfHeals() {
     // Доказ кожного кроку підготовки (правило 2): без них «джоб уже завершився» лише припущення.
     CHECK(WaitFor([&]{ return !drv.IsReady(); }), "SelfHealConnecting: обрив зняв Ready");
     CHECK(WaitFor([&]{ return drv.IsReady(); }, 20000), "SelfHealConnecting: джоб відновлення повернув Ready");
-    const auto jobIdle = [&]{
-        const JobState js = drv.RecoveryJobStateForTest();
-        return js != JobState::Running && js != JobState::Interrupting;
-    };
+    const auto jobIdle = [&]{ return drv.RecoveryJobStateForTest() != JobState::Running; };
     CHECK(WaitFor(jobIdle), "SelfHealConnecting: джоб відновлення завершився");
 
     const int pingsBefore = st.pings.load();
     drv.MarkConnectingForTest();   // Connecting ліг запізно: виконавця немає
     // Доказ стану (testing-rules, правило 2): Connecting, а не Disconnected - тією парою, якою код
     // розрізняє стани в RefuseByLink (IsConnected() і IsReady()); «виконавця немає» - тим, на
-    // чому відбивається EnsureRecoveryRunning (JobEngine::Start: Running/Interrupting).
+    // чому відбивається EnsureRecoveryRunning (JobEngine::Start: Running).
     CHECK(drv.IsConnected() && !drv.IsReady() && jobIdle(),
           "SelfHealConnecting: стан Connecting при завершеному джобі відновлення");
 
-    ResultEnvelope c = drv.CheckConnection();
+    ResultEnvelope c = drv.Execute("CheckConnection", nlohmann::json::object(), 5000);
     CHECK(!c.ok && c.code == "RECONNECTING", "SelfHealConnecting: команда під Connecting -> RECONNECTING");
     CHECK(WaitFor([&]{ return drv.IsReady(); }, 10000) && st.pings.load() > pingsBefore,
           "SelfHealConnecting: Ready відновлено Ping-ом без нових команд");
@@ -2232,7 +1978,7 @@ static void TestConnectingSelfHeals() {
     emu.Stop();
 }
 
-// Відповідність мерчанта (docs/architecture/ecrprivatjson.md §6.9). Поповнюється лише з успішних Purchase/StartPurchase,
+// Відповідність мерчанта (docs/architecture/ecrprivatjson.md §6.9). Поповнюється лише з успішних Purchase,
 // Refund її не поповнює, розбіжність видаляє запис (не перезаписує), відповідність переживає Close/Open.
 // Захищає гроші: чек іншої каси спільного термінала не має зараховуватись як наш (match лише за збігу номера).
 static void TestMerchantCheck() {
@@ -2264,10 +2010,11 @@ static void TestMerchantCheck() {
         sh.purchaseMerchant = purchaseMerchant; sh.factsMerchant = factsMerchant;
     };
     // Зафіксувати намір з індексом і дочекатися знімка resolved; повертає outcome.
+    std::uint64_t generation = 0;
     auto resolveFor = [&](const std::string& idx) -> nlohmann::json {
-        drv.MarkPendingForTest("Purchase", "10.00", "TIMEOUT", idx);
+        generation = drv.MarkPendingForTest("Purchase", "10.00", "TIMEOUT", idx).generation;
         nlohmann::json oc;
-        WaitFor([&]{ oc = OutcomeOf(drv); return oc.value("state", std::string{}) == "resolved"; });
+        WaitFor([&]{ oc = OutcomeOf(drv, generation); return oc.value("state", std::string{}) == "resolved"; });
         return oc;
     };
     const auto check = [](const nlohmann::json& oc) { return oc.value("merchantCheck", std::string{}); };
@@ -2307,13 +2054,10 @@ static void TestMerchantCheck() {
     oc = resolveFor("2");
     CHECK(factsMerchant(oc) == "CHANGED0" && check(oc) == "unknown", "MerchantCheck: розбіжність видалила запис, не перезаписала -> unknown");
 
-    // Наступна Purchase (асинхронна) повертає номер у відповідність.
-    CHECK(drv.StartPurchase("10.00", nlohmann::json{{"merchantId", "2"}}), "MerchantCheck: StartPurchase merchantId 2 стартувала");
-    CHECK(WaitFor([&]{ return drv.OperationState() == JobState::Done; }), "MerchantCheck: StartPurchase завершилась");
-    AcquiringReply asyncResult;   // непрочитаний успіх зупинив би наступну фінансову операцію (#105)
-    CHECK(drv.TryGetOperationResult(asyncResult) && asyncResult.ok, "MerchantCheck: результат StartPurchase прочитано");
+    // Наступна Purchase повертає номер у відповідність.
+    CHECK(drv.Purchase("10.00", nlohmann::json{{"merchantId", "2"}}).ok, "MerchantCheck: ще одна Purchase merchantId 2 успішна");
     oc = resolveFor("2");
-    CHECK(factsMerchant(oc) == "CHANGED0" && check(oc) == "match", "MerchantCheck: StartPurchase поповнила відповідність -> match");
+    CHECK(factsMerchant(oc) == "CHANGED0" && check(oc) == "match", "MerchantCheck: вона поповнила відповідність -> match");
 
     // Відповідність переживає Close/Open (Подключить її не скидає).
     drv.Disconnect();
@@ -2327,7 +2071,7 @@ static void TestMerchantCheck() {
     // створеного під ціллю conn, після зміни цілі лишається match. Доказ стану - попередній CHECK: знімок
     // resolved, match, намір під conn.
     drv.SetTargetKey("tcp://other-terminal:2000");
-    oc = OutcomeOf(drv);
+    oc = OutcomeOf(drv, generation);
     CHECK(oc.value("state", std::string{}) == "resolved" && check(oc) == "match",
           "MerchantCheck: зміна цілі після операції не міняє знімок наміру (ключ з наміру) -> match");
     drv.SetTargetKey(conn);
@@ -2345,36 +2089,35 @@ static void TestMerchantCheck() {
 }
 
 // ==================== Гроші на класі AcquiringOperation (план #100, Н1-Н6 і Н10) ====================
-// Знімок тут чекаємо подією outcome або станом операції, а не InquireLastOutcome: той позначає факти
+// Знімок тут чекаємо WaitSettled, а не InquireOutcomeOf: той позначає факти
 // відданими касі й сам відкриває гейт, тобто замаскував би саме ті дефекти, які тут ловимо.
 
 static std::string EmuConn(const TerminalEmulator& emu) { return "tcp://127.0.0.1:" + std::to_string(emu.Port()); }
 
-static bool WaitDone(EcrPrivatJsonDriver& drv) {
-    return WaitFor([&]{ return drv.OperationState() == JobState::Done; });
+// Оплата в другому потоці. Майбутнє оголошувати після драйвера: його деструктор чекає команду.
+static std::future<AcquiringReply> PurchaseAside(EcrPrivatJsonDriver& drv, const std::string& amount) {
+    return std::async(std::launch::async, [&drv, amount] { return drv.Purchase(amount); });
 }
 
-// Н1 (#90): поки йде асинхронна оплата, жодна команда не доходить до доріжок і нічого не скидає.
-static void TestCommandsDuringAsyncPurchase() {
+// Н1 (#90): поки йде оплата, жодна команда не доходить до доріжок і нічого не скидає.
+static void TestCommandsDuringPurchase() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
-    std::atomic<bool> interrupted{ false };
+    std::atomic<bool> release{ false };
     std::atomic<int> foreign{ 0 };       // чужі команди на дроті
     emu.OnRequest("ServiceMessage", [&](const nlohmann::json& q) -> std::string {
         const auto mt = q.contains("params") ? q["params"].value("msgType", std::string{}) : std::string{};
         if (mt == "identify")
             return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
-        if (mt == "getLastStatMsgCode")
+        if (mt == "getLastStatMsgCode") {
+            st.statusPolls.fetch_add(1);
             return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":"6"},"error":false})";
-        if (mt == "getMaskList") foreign.fetch_add(1);
-        if (mt == "interrupt") {
-            interrupted.store(true);
-            return R"({"method":"ServiceMessage","params":{"msgType":"interruptTransmitted"},"error":false})";
         }
+        if (mt == "getMaskList") foreign.fetch_add(1);
         return "";
     });
-    // Клієнт устиг прикласти картку раніше за interrupt: оплату схвалено.
     emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string {
-        WaitFor([&]{ return interrupted.load(); }, 5000);
+        st.purchases.fetch_add(1);
+        WaitFor([&]{ return release.load(); }, 10000);
         return R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"9","amount":"10.00"},"error":false})";
     });
     const auto other = [&foreign](const char* method) {
@@ -2385,117 +2128,79 @@ static void TestCommandsDuringAsyncPurchase() {
     };
     emu.OnRequest("GetTerminalInfo", other("GetTerminalInfo"));
     emu.OnRequest("Audit", other("Audit"));
-    CHECK(emu.Start(), "DuringAsync: емулятор стартував");
+    CHECK(emu.Start(), "DuringPay: емулятор стартував");
 
     EcrPrivatJsonDriver drv;
-    std::atomic<int> states{ 0 }, results{ 0 };
-    drv.SetEventHandler([&](const std::string& ev, const std::string&) {
-        if (ev == "state")  states.fetch_add(1);
-        if (ev == "result") results.fetch_add(1);
-    });
-    CHECK(drv.Connect(EmuConn(emu)) && drv.StartPurchase("10.00"), "DuringAsync: оплата стартувала");
-    CHECK(WaitFor([&]{ return drv.LastStatus() == 6; }) && drv.OperationState() == JobState::Running,
-          "DuringAsync: стан - оплата йде, статус 6 прочитано");
+    CHECK(drv.Connect(EmuConn(emu)), "DuringPay: Connect");
+    std::future<AcquiringReply> running = PurchaseAside(drv, "10.00");
+    CHECK(WaitFor([&]{ return st.purchases.load() == 1 && st.statusPolls.load() >= 1; }),
+          "DuringPay: стан - оплата на дроті, статус опитують");
 
-    drv.CancelOperation();
+    const std::string second = drv.Purchase("10.00").code;
     const std::string info  = drv.Execute("GetTerminalInfo", nlohmann::json::object(), 3000).code;
     const std::string masks = drv.GetMaskList().code;
     const std::string audit = drv.Audit("0").code;
-    const int status = drv.LastStatus();
-    CHECK(info == "CONCURRENT" && masks == "CONCURRENT" && audit == "CONCURRENT",
-          "DuringAsync: GetTerminalInfo, GetMaskList і Audit -> CONCURRENT");
-    CHECK(status == 6 && states.load() == 1 && results.load() == 0,
-          "DuringAsync: подій від них немає, СтатусТерминала цілий");
-    CHECK(WaitDone(drv) && interrupted.load() && foreign.load() == 0,
-          "DuringAsync: interrupt дійшов, чужих команд на дроті немає");
-
-    CHECK(drv.Execute("GetTerminalInfo", nlohmann::json::object(), 3000).ok && drv.OperationState() == JobState::Done,
-          "DuringAsync: після завершення звичайна команда проходить, непрочитаний результат лишається");
-    AcquiringReply out;
-    CHECK(drv.TryGetOperationResult(out) && out.ok && out.payload.value("invoiceNumber", std::string{}) == "9",
-          "DuringAsync: результат саме асинхронної оплати");
-    CHECK(drv.Execute("GetTerminalInfo", nlohmann::json::object(), 3000).ok && drv.OperationState() == JobState::Idle,
-          "DuringAsync: прочитаний результат після звичайної команди не повертається, стан 0");
+    CHECK(second == "CONCURRENT" && info == "CONCURRENT" && masks == "CONCURRENT" && audit == "CONCURRENT",
+          "DuringPay: друга оплата, GetTerminalInfo, GetMaskList і Audit -> CONCURRENT");
+    release.store(true);
+    const AcquiringReply paid = running.get();
+    CHECK(paid.ok && paid.payload.value("invoiceNumber", std::string{}) == "9" && st.purchases.load() == 1 && foreign.load() == 0,
+          "DuringPay: результат саме першої оплати, чужих команд на дроті немає");
+    CHECK(drv.Execute("GetTerminalInfo", nlohmann::json::object(), 3000).ok && foreign.load() == 1,
+          "DuringPay: після завершення звичайна команда проходить");
     drv.Disconnect();
     emu.Stop();
 }
 
-// Н2: факти з'ясовано у фоні, каса про них не знає - наступна оплата зупиняється рівно раз.
+// Н2, Н3 (#105): факти з'ясовано у фоні, каса про них не знає - наступна оплата зупиняється рівно раз, також після
+// Отключить/Подключить.
 static void TestGateHoldsUnseenOutcome() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
+    std::atomic<bool> drop{ true };
     emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string {
-        if (st.purchases.fetch_add(1) > 0)
+        st.purchases.fetch_add(1);
+        if (!drop.exchange(false))
             return R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"78"},"error":false})";
         emu.DropConnection();
         return "";
     });
     CHECK(emu.Start(), "UnseenOutcome: емулятор стартував");
     EcrPrivatJsonDriver drv;
-    std::atomic<int> outcomes{ 0 };
-    drv.SetEventHandler([&](const std::string& ev, const std::string&) { if (ev == "outcome") outcomes.fetch_add(1); });
     CHECK(drv.Connect(EmuConn(emu)), "UnseenOutcome: Connect");
-    CHECK(OutcomeObj(drv.Purchase("100.51")).value("state", std::string{}) == "pending", "UnseenOutcome: обрив -> 17, доля «очікує»");
-    CHECK(WaitFor([&]{ return outcomes.load() == 1; }, 20000), "UnseenOutcome: стан - фонове з'ясування завершене (подія outcome)");
-
-    const ResultEnvelope held = drv.Purchase("5.00");
-    const auto oc = OutcomeObj(held);
-    CHECK(held.code == "UNKNOWN_OUTCOME" && oc.value("state", std::string{}) == "resolved"
-          && oc["facts"].is_object() && oc["facts"].value("rrn", std::string{}) == "555000111" && st.purchases.load() == 1,
-          "UnseenOutcome: перша оплата -> 17 з фактами, на дріт не пішла");
-    const auto says = [&](const char* text) { return held.description.find(text) != std::string::npos; };
-    CHECK(says("попередньої") && says("100.51") && says("77") && says("0000")
-          && !says("завершен") && !says("завершил") && !says("схвален") && !says("відхилен"),
-          "UnseenOutcome: текст дає дані термінала й не каже, чим скінчилась операція");
-    CHECK(drv.Purchase("5.00").ok && st.purchases.load() == 2, "UnseenOutcome: друга оплата проходить");
-    drv.Disconnect();
-    emu.Stop();
-}
-
-// Н3 (#105): незабраний схвалений результат зупиняє наступну оплату рівно раз, також після Отключить/Подключить.
-static void TestUnreadResultHoldsGate() {
-    TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
-    emu.OnRequest("Purchase", [&st](const nlohmann::json&) {
-        st.purchases.fetch_add(1);
-        return R"({"method":"Purchase","params":{"responseCode":"0000","invoiceNumber":"42","amount":"100.51"},"error":false})";
-    });
-    CHECK(emu.Start(), "UnreadResult: емулятор стартував");
-    EcrPrivatJsonDriver drv;
-    CHECK(drv.Connect(EmuConn(emu)), "UnreadResult: Connect");
     for (const bool reconnect : { false, true }) {
-        for (const bool async : { false, true }) {
-            const std::string how = std::string(reconnect ? " (перепідключення, " : " (")
-                                  + (async ? "StartPurchase)" : "Purchase)");
-            const std::string id = "unread" + how;
-            const int before = st.purchases.load();
-            drv.SetRequestId(id, false);
-            CHECK(drv.StartPurchase("100.51") && WaitDone(drv) && st.purchases.load() == before + 1,
-                  ("UnreadResult: стан - оплата завершена, результат не прочитано" + how).c_str());
-            if (reconnect) {
-                drv.Disconnect();
-                CHECK(drv.Connect(EmuConn(emu)) && drv.OperationState() == JobState::Done,
-                      ("UnreadResult: результат переживає перепідключення" + how).c_str());
-            }
-            drv.SetRequestId("next", false);
-            AcquiringReply held;
-            if (!async) held = drv.Purchase("100.51");
-            else if (drv.StartPurchase("100.51") && WaitDone(drv)) drv.TryGetOperationResult(held);
-            const auto oc = OutcomeObj(held);
-            CHECK(held.code == "UNKNOWN_OUTCOME" && oc.value("state", std::string{}) == "resolved"
-                  && oc.value("factsOk", false) && oc.value("reason", std::string("?")).empty()
-                  && oc.value("intent", nlohmann::json::object()).value("requestId", std::string{}) == id
-                  && st.purchases.load() == before + 1,
-                  ("UnreadResult: наступна оплата -> 17 з фактами першої, на дріт не пішла" + how).c_str());
-            if (!async) CHECK(drv.OperationState() == JobState::Idle,
-                              ("UnreadResult: факти віддано з 17, старий результат не повертається" + how).c_str());
-            CHECK(drv.Purchase("100.51").ok && st.purchases.load() == before + 2,
-                  ("UnreadResult: далі оплата проходить" + how).c_str());
+        const std::string how = reconnect ? " (перепідключення)" : "";
+        const std::string id = "unseen" + how;
+        const int pings = st.pings.load(), receipts = st.receipts.load(), before = st.purchases.load();
+        drop.store(true);
+        drv.SetRequestId(id, false);
+        CHECK(OutcomeObj(drv.Purchase("100.51")).value("state", std::string{}) == "pending",
+              ("UnseenOutcome: обрив -> 17, доля «очікує»" + how).c_str());
+        CHECK(WaitSettled(drv, st.pings, pings + 1) && st.receipts.load() == receipts + 1,
+              ("UnseenOutcome: стан - фонове з'ясування завершене" + how).c_str());
+        if (reconnect) {
+            drv.Disconnect();
+            CHECK(drv.Connect(EmuConn(emu)), ("UnseenOutcome: перепідключено" + how).c_str());
         }
+
+        drv.SetRequestId("next", false);
+        const ResultEnvelope held = drv.Purchase("5.00");
+        const auto oc = OutcomeObj(held);
+        CHECK(held.code == "UNKNOWN_OUTCOME" && oc.value("state", std::string{}) == "resolved"
+              && oc["facts"].is_object() && oc["facts"].value("rrn", std::string{}) == "555000111"
+              && oc.value("intent", nlohmann::json::object()).value("requestId", std::string{}) == id
+              && st.purchases.load() == before + 1,
+              ("UnseenOutcome: наступна оплата -> 17 з фактами, на дріт не пішла" + how).c_str());
+        const auto says = [&](const char* text) { return held.description.find(text) != std::string::npos; };
+        CHECK(says("попередньої") && says("100.51") && says("77") && says("0000")
+              && !says("завершен") && !says("завершил") && !says("схвален") && !says("відхилен"),
+              ("UnseenOutcome: текст дає дані термінала й не каже, чим скінчилась операція" + how).c_str());
+        CHECK(drv.Purchase("5.00").ok && st.purchases.load() == before + 2, ("UnseenOutcome: далі оплата проходить" + how).c_str());
     }
     drv.Disconnect();
     emu.Stop();
 }
 
-// Н4: «конверт -> розв'язка». Чи могли рухатись гроші (розв'язка є) і чи можна факти зарахувати (factsOk).
+// Н4: «конверт -> розв'язка». Чи могли рухатись гроші (розв'язка є) і з яким кодом фактів.
 static void TestResolutionMatrix() {
     using D = EcrPrivatJsonDriver;
     const auto answer = [](const nlohmann::json& params, bool error) {
@@ -2505,21 +2210,21 @@ static void TestResolutionMatrix() {
     const auto rejected = [](RequestStatus status) { return D::MapResult(RequestResult{ status, {} }, "Purchase"); };
     const auto withAmount = [](const char* rc) { return nlohmann::json{ { "responseCode", rc }, { "amount", "7.00" } }; };
 
-    enum Expect { Refused, Credit, Review };   // розв'язки немає; factsOk:true; factsOk:false
+    enum Expect { Refused, Held };   // розв'язки немає; є
     const struct { const char* name; ResultEnvelope env; Expect expect; const char* code; } answers[] = {
-        { "0000 із сумою",               answer(withAmount("0000"), false), Credit, "OK" },
-        { "0000 без суми",               answer({ { "responseCode", "0000" } }, false), Review, "OK" },
-        { "0000 з іншою сумою",          answer({ { "responseCode", "0000" }, { "amount", "6.00" } }, false), Review, "OK" },
-        { "без коду",                    answer({ { "amount", "7.00" } }, false), Review, "OK" },
-        { "0010",                        answer(withAmount("0010"), false), Review, "PARTIAL_APPROVED" },
-        { "0010 з error:true",           answer(withAmount("0010"), true),  Review, "BANK_DECLINED" },
-        { "0000 з error:true",           answer(withAmount("0000"), true),  Review, "TERMINAL_ERROR" },
-        { "0005 з error:false",          answer(withAmount("0005"), false), Review, "BANK_DECLINED" },
-        { "нечисловий код",              answer(withAmount("OK"), false),   Review, "BAD_RESPONSE" },
-        { "нечисловий код, error:true",  answer(withAmount("OK"), true),    Review, "TERMINAL_ERROR" },
+        { "0000 із сумою",               answer(withAmount("0000"), false), Held, "OK" },
+        { "0000 без суми",               answer({ { "responseCode", "0000" } }, false), Held, "OK" },
+        { "0000 з іншою сумою",          answer({ { "responseCode", "0000" }, { "amount", "6.00" } }, false), Held, "OK" },
+        { "без коду",                    answer({ { "amount", "7.00" } }, false), Held, "OK" },
+        { "0010",                        answer(withAmount("0010"), false), Held, "PARTIAL_APPROVED" },
+        { "0010 з error:true",           answer(withAmount("0010"), true),  Held, "BANK_DECLINED" },
+        { "0000 з error:true",           answer(withAmount("0000"), true),  Held, "TERMINAL_ERROR" },
+        { "0005 з error:false",          answer(withAmount("0005"), false), Held, "BANK_DECLINED" },
+        { "нечисловий код",              answer(withAmount("OK"), false),   Held, "BAD_RESPONSE" },
+        { "нечисловий код, error:true",  answer(withAmount("OK"), true),    Held, "TERMINAL_ERROR" },
         { "нерозібраний кадр",           D::MapResult(RequestResult{ RequestStatus::Response, Bytes("{не json") }, "Purchase"),
-                                                                            Review, "BAD_RESPONSE" },
-        { "1008",                        answer(withAmount("1008"), true),  Review, "TERMINAL_ERROR" },
+                                                                            Held, "BAD_RESPONSE" },
+        { "1008",                        answer(withAmount("1008"), true),  Held, "TERMINAL_ERROR" },
         { "0005",                        answer(withAmount("0005"), true),  Refused, "" },
         { "1001",                        answer(withAmount("1001"), true),  Refused, "" },
         { "1004",                        answer(withAmount("1004"), true),  Refused, "" },
@@ -2528,22 +2233,21 @@ static void TestResolutionMatrix() {
         { "CONCURRENT",                  rejected(RequestStatus::Concurrent),  Refused, "" },
     };
     for (const auto& c : answers) {
-        const auto r = D::ResolutionOf(c.env, D::FactsOrigin::Answer, "7.00", true);
+        const auto r = D::ResolutionOf(c.env, D::FactsOrigin::Answer, true);
         CHECK(c.expect == Refused ? !r.has_value()
-                                  : r.has_value() && r->factsOk == (c.expect == Credit) && r->factsCode == c.code
+                                  : r.has_value() && r->factsCode == c.code
                                     && r->facts == c.env.payload,
               (std::string("Resolution: відповідь ") + c.name
-               + (c.expect == Refused ? " -> розв'язки немає" : c.expect == Credit ? " -> factsOk:true" : " -> factsOk:false")).c_str());
+               + (c.expect == Refused ? " -> розв'язки немає" : std::string(" -> ") + c.code)).c_str());
     }
 
-    const struct { const char* rc; bool ok; const char* code; } receipts[] = {
-        { "0010", false, "PARTIAL_APPROVED" }, { "10", false, "PARTIAL_APPROVED" },
-        { "0000", true, "OK" }, { "0005", true, "OK" } };
+    const struct { const char* rc; const char* code; } receipts[] = {
+        { "0010", "PARTIAL_APPROVED" }, { "10", "PARTIAL_APPROVED" }, { "0000", "OK" }, { "0005", "OK" } };
     for (const auto& c : receipts) {
         const auto env = D::MapResult(Frame(c.rc, false), "GetReceiptInfo");
-        const auto r = D::ResolutionOf(env, D::FactsOrigin::Receipt, {}, true);
-        CHECK(r.has_value() && r->factsOk == c.ok && r->factsCode == c.code && r->facts == env.payload,
-              (std::string("Resolution: чек фону ") + c.rc + (c.ok ? " -> factsOk:true" : " -> factsOk:false, PARTIAL_APPROVED")).c_str());
+        const auto r = D::ResolutionOf(env, D::FactsOrigin::Receipt, true);
+        CHECK(r.has_value() && r->factsCode == c.code && r->facts == env.payload,
+              (std::string("Resolution: чек фону ") + c.rc + " -> " + c.code).c_str());
     }
 }
 
@@ -2594,7 +2298,7 @@ static ResultEnvelope AnswerEnvelope(const char* method, const nlohmann::json& p
 
 static AcquiringJudgement JudgeAnswerOf(const AcquiringIntent& intent, const ResultEnvelope& env) {
     using D = EcrPrivatJsonDriver;
-    const AcquiringOutcome outcome = D::AnswerOutcome(env, intent.amount);
+    const AcquiringOutcome outcome = D::AnswerOutcome(env);
     AcquiringMarks marks;
     marks.moneyUntouched = outcome.refused;   // так ознаку ставить клас
     return D::JudgementOf({ AcquiringEvidence::Source::Answer, intent, &env, outcome.resolution ? &*outcome.resolution : nullptr,
@@ -2729,7 +2433,7 @@ static void TestJudgeReceipt() {
     };
     for (const auto& r : rows) {
         const AcquiringIntent intent = JudgedIntent(r.method, "100.50", r.index);
-        const auto resolution = D::ResolutionOf(r.env, D::FactsOrigin::Receipt, {}, true);
+        const auto resolution = D::ResolutionOf(r.env, D::FactsOrigin::Receipt, true);
         const AcquiringJudgement j = D::JudgementOf({ AcquiringEvidence::Source::Resolved, intent, nullptr, &*resolution, {},
                                                       r.sameTarget }, r.merchant, r.before);
         const bool fields = r.who != Similar ? NoResultFields(j)
@@ -2753,6 +2457,7 @@ static void TestShownReceiptNotReused() {
     emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string { emu.DropConnection(); return ""; });
     std::atomic<int> receipt{ 1 };
     emu.OnRequest("GetReceiptInfo", [&](const nlohmann::json&) {
+        st.receipts.fetch_add(1);
         const std::time_t now = std::time(nullptr);
         std::tm local{};
         localtime_s(&local, &now);
@@ -2765,16 +2470,16 @@ static void TestShownReceiptNotReused() {
     });
     CHECK(emu.Start(), "ShownReceipt: емулятор стартував");
     EcrPrivatJsonDriver drv;
-    std::atomic<int> outcomes{ 0 };
-    drv.SetEventHandler([&](const std::string& ev, const std::string&) { if (ev == "outcome") outcomes.fetch_add(1); });
     CHECK(drv.Connect(EmuConn(emu)), "ShownReceipt: Connect");
-    int interrupted = 0;
-    const auto interrupt = [&] {
-        const bool lost = drv.Purchase("100.51").code == "UNKNOWN_OUTCOME";
-        CHECK(WaitFor([&]{ return outcomes.load() == interrupted + 1; }, 20000) && lost,
-              "ShownReceipt: стан - оплата обірвалась, долю з'ясовано");
-        ++interrupted;
-        return drv.InquireLastOutcome().judgement;   // заразом віддає факти: наступну оплату гейт пустить
+    // receiptAsked == false - термінал зайнятий, чека з'ясування не питає: тоді чекаємо новий Ping.
+    const auto interrupt = [&](bool receiptAsked = true) {
+        const int asks = st.receipts.load(), pings = st.pings.load();
+        const AcquiringReply torn = drv.Purchase("100.51");
+        const bool lost = torn.code == "UNKNOWN_OUTCOME" && !torn.marks.heldByGate;
+        const bool asked = !receiptAsked || WaitFor([&]{ return st.receipts.load() == asks + 1; }, 20000);
+        CHECK(lost && asked && WaitSettled(drv, st.pings, pings + 1),
+              "ShownReceipt: стан - оплата обірвалась, джоб з'ясування вийшов");
+        return Inquired(drv, torn.generation).judgement;   // заразом віддає факти: наступну оплату гейт пустить
     };
     const auto cashier = [](const AcquiringJudgement& j, const char* text) {
         return j.verdict == AcquiringVerdict::Review && j.cashierMayConfirm && j.description.find(text) != std::string::npos;
@@ -2789,7 +2494,7 @@ static void TestShownReceiptNotReused() {
 
     st.statusCode.store(10);
     drv.SetOutcomeTimingForTest(/*idleWaitMs=*/300, /*syncWaitMs=*/8000);
-    const AcquiringJudgement busy = interrupt();
+    const AcquiringJudgement busy = interrupt(/*receiptAsked=*/false);
     CHECK(!busy.cashierMayConfirm && NoResultFields(busy) && busy.diagnostic.value("factsCode", std::string{}) == "TERMINAL_BUSY",
           "ShownReceipt: стан - третя оплата скінчилась без чека (TERMINAL_BUSY)");
     st.statusCode.store(0);
@@ -2814,7 +2519,7 @@ static void TestShownReceiptNotReused() {
     emu.Stop();
 }
 
-/// Сума прямого класу з часткою копійки або не в тому записі: BAD_INPUT, на дроті нічого (спека стандарту §5.2.4).
+/// Сума рядком з часткою копійки або не в тому записі: BAD_INPUT, на дроті нічого (спека стандарту §5.2.4).
 static void TestFractionalAmount() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     std::atomic<int> commands{ 0 };
@@ -2830,23 +2535,17 @@ static void TestFractionalAmount() {
     CHECK(emu.Start(), "Fractional: емулятор стартував");
     EcrPrivatJsonDriver drv;
     CHECK(drv.Connect(EmuConn(emu)), "Fractional: Connect");
-    const auto async = [&](bool started) {
-        AcquiringReply reply;
-        CHECK(started && WaitDone(drv) && drv.TryGetOperationResult(reply), "Fractional: асинхронна команда завершилась");
-        return reply;
-    };
     const char* const fraction = "не більше двох знаків після коми";
     const char* const record = "записано не так";
     const std::pair<std::string, const char*> refused[] = { { "100.504", fraction }, { "100,505", fraction },
                                                             { "100.500", record }, { "1 000.00", record } };
     for (const auto& [amount, text] : refused) {
         const struct { const char* what; AcquiringReply reply; } rows[] = {
-            { "оплата", drv.Purchase(amount) }, { "повернення", drv.Refund(amount, "123456") },
-            { "НачатьОплату", async(drv.StartPurchase(amount)) }, { "НачатьВозврат", async(drv.StartRefund(amount, "123456")) } };
+            { "оплата", drv.Purchase(amount) }, { "повернення", drv.Refund(amount, "123456") } };
         for (const auto& r : rows)
             CHECK(!r.reply.ok && r.reply.code == "BAD_INPUT" && r.reply.judgement.verdict == AcquiringVerdict::Rejected
                   && r.reply.description.find(text) != std::string::npos,
-                  ("Fractional: " + amount + ", " + r.what + " -> BAD_INPUT: " + r.reply.ToJson().dump()).c_str());
+                  ("Fractional: " + amount + ", " + r.what + " -> BAD_INPUT: " + Dump(r.reply)).c_str());
     }
     CHECK(commands.load() == 0, "Fractional: на дроті нічого");
     int passed = 0;
@@ -2859,8 +2558,8 @@ static void TestFractionalAmount() {
     emu.Stop();
 }
 
-// Н5: відмова НачатьОплату (немає зв'язку, слот зайнятий) спалює ідентифікатор: до чужої команди він не доживає.
-static void TestRefusedStartBurnsRequestId() {
+// Н5: відмова оплати (немає зв'язку, слот зайнятий) спалює ідентифікатор: до чужої команди він не доживає.
+static void TestRefusalBurnsRequestId() {
     TerminalEmulator emu; EmuBase st; BaseHandlers(emu, st);
     std::atomic<bool> release{ false };
     emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string {
@@ -2871,26 +2570,28 @@ static void TestRefusedStartBurnsRequestId() {
     });
     CHECK(emu.Start(), "BurnedId: емулятор стартував");
     EcrPrivatJsonDriver drv;
-    std::atomic<int> outcomes{ 0 };
-    drv.SetEventHandler([&](const std::string& ev, const std::string&) { if (ev == "outcome") outcomes.fetch_add(1); });
     const auto requestId = [](const ResultEnvelope& env) {
         return OutcomeObj(env).value("intent", nlohmann::json::object()).value("requestId", std::string("<немає>"));
     };
 
     drv.SetRequestId("no-link", false);
-    CHECK(!drv.IsConnected() && !drv.StartPurchase("1.00"), "BurnedId: без зв'язку -> Ложь");
-    CHECK(drv.Connect(EmuConn(emu)) && drv.StartPurchase("2.00"), "BurnedId: оплата без сеттера стартувала");
-    CHECK(WaitFor([&]{ return st.purchases.load() == 1; }) && drv.OperationState() == JobState::Running,
-          "BurnedId: стан - слот зайнято оплатою на дроті");
+    CHECK(!drv.IsConnected() && drv.Purchase("1.00").code == "NOT_CONNECTED", "BurnedId: без зв'язку -> NOT_CONNECTED");
+    CHECK(drv.Connect(EmuConn(emu)), "BurnedId: Connect");
+    std::future<AcquiringReply> running = PurchaseAside(drv, "2.00");   // без сеттера
+    CHECK(WaitFor([&]{ return st.purchases.load() == 1; }), "BurnedId: стан - слот зайнято оплатою на дроті");
     drv.SetRequestId("busy", false);
-    CHECK(!drv.StartPurchase("3.00"), "BurnedId: під зайнятий слот -> Ложь");
+    CHECK(drv.Purchase("3.00").code == "CONCURRENT", "BurnedId: під зайнятий слот -> CONCURRENT");
     release.store(true);
-    AcquiringReply first;
-    CHECK(WaitDone(drv) && drv.TryGetOperationResult(first) && requestId(first).empty(),
-          "BurnedId: ідентифікатор відмови без зв'язку не прилип");
-    CHECK(WaitFor([&]{ return outcomes.load() == 1; }, 20000) && drv.InquireLastOutcome().code == "UNKNOWN_OUTCOME",
+    const AcquiringReply first = running.get();
+    CHECK(first.code == "UNKNOWN_OUTCOME" && requestId(first).empty(), "BurnedId: ідентифікатор відмови без зв'язку не прилип");
+    CHECK(WaitFor([&]{ return st.receipts.load() == 1; }, 20000)
+              && WaitFor([&]{ return drv.RecoveryJobStateForTest() == JobState::Done; }, 20000),
+          "BurnedId: джоб з'ясування долі першої вийшов");
+    const AcquiringReply told = Inquired(drv);
+    CHECK(told.code == "UNKNOWN_OUTCOME" && OutcomeObj(told).value("state", std::string{}) == "resolved",
           "BurnedId: долю першої з'ясовано й віддано, гейт відкрито");
-    CHECK(requestId(drv.Purchase("4.00")).empty() && st.purchases.load() == 2,
+    const AcquiringReply fourth = drv.Purchase("4.00");
+    CHECK(fourth.generation == 2 && requestId(fourth).empty() && st.purchases.load() == 2,
           "BurnedId: ідентифікатор відмови під зайнятий слот не прилип");
     drv.Disconnect();
     emu.Stop();
@@ -2923,28 +2624,26 @@ static void TestConnectResumesPending() {
     emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string { emu.DropConnection(); return ""; });
     CHECK(emu.Start(), "ResumePending: емулятор стартував");
     EcrPrivatJsonDriver drv;
-    std::atomic<int> outcomes{ 0 };
-    drv.SetEventHandler([&](const std::string& ev, const std::string&) { if (ev == "outcome") outcomes.fetch_add(1); });
     CHECK(drv.Connect(EmuConn(emu)), "ResumePending: Connect");
     CHECK(OutcomeObj(drv.Purchase("100.51")).value("state", std::string{}) == "pending", "ResumePending: обрив -> 17, доля «очікує»");
     drv.Disconnect();
-    CHECK(outcomes.load() == 0 && !drv.IsConnected(), "ResumePending: стан - відключено, долю не з'ясовано");
+    CHECK(st.receipts.load() == 0 && !drv.IsConnected(), "ResumePending: стан - відключено, долю не з'ясовано");
     st.statusCode.store(0);
-    CHECK(drv.Connect(EmuConn(emu)) && WaitFor([&]{ return outcomes.load() == 1; }),
-          "ResumePending: після Подключить подія outcome приходить без жодного запиту знімка");
+    CHECK(drv.Connect(EmuConn(emu)) && WaitFor([&]{ return st.receipts.load() == 1; })
+              && WaitFor([&]{ return drv.RecoveryJobStateForTest() == JobState::Done; }),
+          "ResumePending: після Подключить долю з'ясовують без жодного запиту знімка");
+    // Одне читання без чекання: воно саме запустило б з'ясування, і опитування сховало б, що фактів не прийнято.
+    CHECK(OutcomeOf(drv).value("state", std::string{}) == "resolved", "ResumePending: клас прийняв факти чека");
     drv.Disconnect();
     emu.Stop();
 }
 
-// ==================== Транскрипт «кадр <-> подія» (план #100, задача 1) ====================
+// ==================== Транскрипт дроту (план #100, задача 1) ====================
 //
-// Еталон знято на драйвері ДО переведення на клас AcquiringOperation: для кас, що вже працюють, це
-// доказ, що на дроті й у подіях нічого не змінилось. Рядки: "W cN" - кадр драйвера (байти повністю) у
-// N-му з'єднанні,
-// "E" - подія 1С зі станом СостояниеОперации в її мить (ready - готовність результату, читається лише
-// в події result і лише поки операція триває), "R" - що повернув виклик. Час замінено на <T>, поспіль
-// тотожні рядки опитування getLastStatMsgCode згорнуто (крок опитування перевіряється окремо). Подія connection(dropped) іде з dispatcher-потоку й порядку
-// щодо інших рядків код не задає - вона в окремій доріжці після "--". Паузи на дроті - нижня межа.
+// Еталон кадрів знято на драйвері ДО переведення на клас AcquiringOperation: для кас, що вже працюють, це
+// доказ, що на дроті нічого не змінилось. Рядки: "W cN" - кадр драйвера (байти повністю) у N-му з'єднанні,
+// "R" - що повернув виклик. Час замінено на <T>, поспіль тотожні рядки опитування getLastStatMsgCode згорнуто
+// (крок опитування перевіряється окремо). Паузи на дроті - нижня межа.
 
 namespace {
 
@@ -2952,26 +2651,16 @@ struct Transcript {
     TerminalEmulator emu;
     EmuBase st;
     std::mutex m;
-    std::vector<std::string> lines, side;
+    std::vector<std::string> lines;
     std::vector<std::chrono::steady_clock::time_point> arrivals, pollArrivals;
     std::string lastPoll;                 ///< останній записаний рядок опитування (під m)
-    std::atomic<int> statuses{ 0 }, outcomes{ 0 }, polls{ 0 };
+    std::atomic<int> polls{ 0 };
     EcrPrivatJsonDriver drv;          // останнім: руйнується першим, доки живі поля обробників
 
     static std::string Stable(const std::string& s) {
         static const std::regex iso(R"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)");
         return std::regex_replace(s, iso, "<T>");
     }
-    static const char* JobName(JobState s) {
-        switch (s) {
-            case JobState::Running:      return "Running";
-            case JobState::Interrupting: return "Interrupting";
-            case JobState::Done:         return "Done";
-            case JobState::Error:        return "Error";
-            default:                     return "Idle";
-        }
-    }
-
     Transcript() {
         BaseHandlers(emu, st);
         emu.SetFrameObserver([this](int connection, const std::string& bytes) {
@@ -2984,33 +2673,12 @@ struct Transcript {
             if (poll) {
                 pollArrivals.push_back(now);   // до згортання: кожне опитування
                 polls.fetch_add(1);
-                if (line == lastPoll) return;  // подія status між двома опитуваннями серію не рве
+                if (line == lastPoll) return;
                 lastPoll = line;
             } else {
                 lastPoll.clear();
             }
             lines.push_back(line);
-        });
-        drv.SetEventHandler([this](const std::string& ev, const std::string& data) {
-            const JobState job = drv.OperationState();
-            std::string line = "E " + ev + " job=" + JobName(job);
-            if (ev == "result") {
-                // Прочитаний готовий результат новий код вважає відданим касі - після Done не читаємо.
-                AcquiringReply probe;
-                const bool live = job != JobState::Done && job != JobState::Error;
-                line += live ? (drv.TryGetOperationResult(probe) ? " ready=1" : " ready=0") : " ready=unread";
-            }
-            line += " " + Stable(data);
-            {
-                std::lock_guard<std::mutex> lk(m);
-                if (ev == "connection" && data.find("\"dropped\"") != std::string::npos) side.push_back(line);
-                else {
-                    if (ev != "status") lastPoll.clear();
-                    lines.push_back(line);
-                }
-            }
-            if (ev == "status")  statuses.fetch_add(1);
-            if (ev == "outcome") outcomes.fetch_add(1);
         });
     }
 
@@ -3019,7 +2687,7 @@ struct Transcript {
     }
 
     void Returned(const char* what, const ResultEnvelope& env) {
-        const std::string line = std::string("R ") + what + " " + Stable(env.ToJson().dump());
+        const std::string line = std::string("R ") + what + " " + Stable(Dump(env));
         std::lock_guard<std::mutex> lk(m);
         lastPoll.clear();
         lines.push_back(line);
@@ -3059,19 +2727,10 @@ struct Transcript {
     }
 
     void Finish(const char* name, const std::string& expected) {
-        // Окрема доріжка - зріз ДО Disconnect: чи встигне dispatcher віддати dropped під час зупинки
-        // сесії, вирішує планувальник, а не код.
-        std::vector<std::string> dropped;
-        {
-            std::lock_guard<std::mutex> lk(m);
-            dropped = side;
-        }
         drv.Disconnect();
         emu.Stop();
         std::string actual;
         for (const auto& l : lines) actual += l + "\n";
-        actual += "--\n";
-        for (const auto& l : dropped) actual += l + "\n";
 
         // Паузи на дроті. GateSend тримає 100 мс між відправками; межа нижча на люфт прийому.
         long long minGap = 1000000, handshake = -1;
@@ -3098,156 +2757,68 @@ const char* const kApproved =
 } // namespace
 
 
-// Еталони (старий драйвер). Подія result за не підтвердженої суми - вже за правилом §5.2.4: ok:false, як і результат.
+// Еталони (старий драйвер).
 namespace wire {
 const char* const kPayRefund = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
-E state job=Idle {"method":"Purchase","state":"Running"}
 W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
 W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-E status job=Idle {"code":6,"state":"Running","text":"Введіть PIN-код"}
-E result job=Idle ready=0 {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"amount":"100.51","invoiceNumber":"42","responseCode":"0000","rrn":"123456"},"source":"bank","state":"Done"}
-R Purchase {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"amount":"100.51","invoiceNumber":"42","responseCode":"0000","rrn":"123456"},"source":"bank"}
-E state job=Idle {"method":"Refund","state":"Running"}
+R Purchase {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"amount":"100.51","invoiceNumber":"42","responseCode":"0000","rrn":"123456"}}
 W c3 {"method":"Refund","params":{"amount":"50.00","discount":"","merchantId":"0","rrn":"123456"},"step":0}\0
-E result job=Idle ready=0 {"code":"PARTIAL_APPROVED","description":"Повернено не названу терміналом суму замість 50.00 (чек 43). Розберіть операцію вручну, НЕ повторюйте повернення","deviceCode":"0000","ok":false,"payload":{"approvedAmount":"","invoiceNumber":"43","requestedAmount":"50.00","responseCode":"0000","rrn":"123457"},"source":"bank","state":"Error"}
-R Refund {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"invoiceNumber":"43","responseCode":"0000","rrn":"123457"},"source":"bank"}
-E connection job=Idle {"reason":"closed","state":"disconnected"}
---
+R Refund {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"invoiceNumber":"43","responseCode":"0000","rrn":"123457"}}
 )T";
 const char* const kPartialDeclined = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
-E state job=Idle {"method":"Purchase","state":"Running"}
 W c3 {"method":"Purchase","params":{"amount":"10.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-E result job=Idle ready=0 {"code":"PARTIAL_APPROVED","description":"Банк провів оплату на 3.00 замість 10.00 (чек 44). Розберіть операцію вручну, НЕ повторюйте оплату карткою","deviceCode":"0010","ok":false,"payload":{"amount":"3.00","approvedAmount":"3.00","invoiceNumber":"44","partial":true,"requestedAmount":"10.00","responseCode":"0010"},"source":"bank","state":"Error"}
-R Purchase {"code":"PARTIAL_APPROVED","description":"","deviceCode":"0010","ok":true,"payload":{"amount":"3.00","approvedAmount":"3.00","invoiceNumber":"44","partial":true,"requestedAmount":"10.00","responseCode":"0010"},"source":"bank"}
-E state job=Idle {"method":"Purchase","state":"Running"}
+R Purchase {"code":"PARTIAL_APPROVED","description":"","deviceCode":"0010","ok":true,"payload":{"amount":"3.00","invoiceNumber":"44","responseCode":"0010"}}
 W c3 {"method":"Purchase","params":{"amount":"11.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-E result job=Idle ready=0 {"code":"BANK_DECLINED","description":"Відмова банку","deviceCode":"0005","ok":false,"payload":{"responseCode":"0005"},"source":"bank","state":"Error"}
-R Purchase {"code":"BANK_DECLINED","description":"Відмова банку","deviceCode":"0005","ok":false,"payload":{"responseCode":"0005"},"source":"bank"}
-E connection job=Idle {"reason":"closed","state":"disconnected"}
---
-)T";
-const char* const kAsyncCancel = R"T(W c1 \0{"method":"PingDevice","step":0}\0
-W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
-E state job=Running {"method":"Purchase","state":"Running"}
-W c3 {"method":"Purchase","params":{"amount":"10.00","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-E status job=Running {"code":6,"state":"Running","text":"Введіть PIN-код"}
-W c3 {"method":"ServiceMessage","params":{"msgType":"interrupt"},"step":0}\0
-W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-E result job=Interrupting ready=0 {"code":"CANCELLED_ON_TERMINAL","description":"Операцію скасовано","deviceCode":"1001","ok":false,"payload":{"responseCode":"1001"},"source":"terminal","state":"Error"}
-R StartPurchase {"code":"CANCELLED_ON_TERMINAL","description":"Операцію скасовано","deviceCode":"1001","ok":false,"payload":{"responseCode":"1001"},"source":"terminal"}
-E connection job=Done {"reason":"closed","state":"disconnected"}
---
-)T";
-const char* const kAsyncPurchase = R"T(W c1 \0{"method":"PingDevice","step":0}\0
-W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
-E state job=Running {"method":"Purchase","state":"Running"}
-W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-E status job=Running {"code":6,"state":"Running","text":"Введіть PIN-код"}
-E result job=Running ready=0 {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"amount":"100.51","invoiceNumber":"42","responseCode":"0000","rrn":"123456"},"source":"bank","state":"Done"}
-R StartPurchase {"code":"OK","description":"","deviceCode":"0000","ok":true,"payload":{"amount":"100.51","invoiceNumber":"42","responseCode":"0000","rrn":"123456"},"source":"bank"}
-E connection job=Done {"reason":"closed","state":"disconnected"}
---
+R Purchase {"code":"BANK_DECLINED","description":"Відмова банку","deviceCode":"0005","ok":false,"payload":{"responseCode":"0005"}}
 )T";
 const char* const kSendFailed = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
-E state job=Idle {"method":"Purchase","state":"Running"}
 W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 W c3 {"method":"GetReceiptInfo","params":{"invoiceNumber":""},"step":0}\0
-E outcome job=Idle {"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","factsOk":true,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"SEND_FAILED","state":"resolved","terminalIdle":true}
-E result job=Idle ready=0 {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","factsOk":true,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"SEND_FAILED","state":"resolved","terminalIdle":true}},"source":"component","state":"Error"}
-R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","factsOk":true,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"SEND_FAILED","state":"resolved","terminalIdle":true}},"source":"component"}
-E connection job=Idle {"reason":"closed","state":"disconnected"}
---
+R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"SEND_FAILED","state":"resolved","terminalIdle":true}}}
 )T";
 const char* const kTimeout = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
-E state job=Idle {"method":"Purchase","state":"Running"}
 W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
 W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-E status job=Idle {"code":6,"state":"Running","text":"Введіть PIN-код"}
-E connection job=Idle {"reason":"timeout","state":"connecting"}
-E result job=Idle ready=0 {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}},"source":"component","state":"Error"}
-R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}},"source":"component"}
+R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}}}
 W c4 \0{"method":"PingDevice","step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
 W c4 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 W c4 {"method":"GetReceiptInfo","params":{"invoiceNumber":""},"step":0}\0
-E outcome job=Idle {"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","factsOk":true,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"TIMEOUT","state":"resolved","terminalIdle":true}
-E connection job=Idle {"reason":"closed","state":"disconnected"}
---
 )T";
 const char* const kDrop = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
-E state job=Idle {"method":"Purchase","state":"Running"}
 W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
-E result job=Idle ready=0 {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"req-drop","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"DISCONNECTED","state":"pending","terminalIdle":false}},"source":"component","state":"Error"}
-R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"req-drop","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"DISCONNECTED","state":"pending","terminalIdle":false}},"source":"component"}
+R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"req-drop","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"DISCONNECTED","state":"pending","terminalIdle":false}}}
 W c4 \0{"method":"PingDevice","step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
 W c4 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
 W c4 {"method":"GetReceiptInfo","params":{"invoiceNumber":""},"step":0}\0
-E outcome job=Idle {"channelConnected":true,"facts":{"amount":"100.51","invoiceNumber":"77","responseCode":"0000","rrn":"555000111","txnType":"1"},"factsCode":"OK","factsOk":true,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"req-drop","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"DISCONNECTED","state":"resolved","terminalIdle":true}
-E connection job=Idle {"reason":"closed","state":"disconnected"}
---
-E connection job=Idle {"reason":"dropped","state":"connecting"}
 )T";
 const char* const kWithdrawal = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
-E state job=Idle {"method":"Withdrawal","state":"Running"}
 W c3 {"method":"Withdrawal","params":{"invoiceNumber":"77"},"step":0}\0
 W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-E connection job=Idle {"reason":"timeout","state":"connecting"}
-E result job=Idle ready=0 {"code":"DESYNC","description":"Потрібне відновлення зв'язку; доля скасування невідома","deviceCode":"","ok":false,"payload":{},"source":"component","state":"Error"}
-R Withdrawal {"code":"DESYNC","description":"Потрібне відновлення зв'язку; доля скасування невідома","deviceCode":"","ok":false,"payload":{},"source":"component"}
+R Withdrawal {"code":"DESYNC","description":"Потрібне відновлення зв'язку; доля скасування невідома","deviceCode":"","ok":false,"payload":{}}
 W c4 \0{"method":"PingDevice","step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
-E connection job=Idle {"reason":"closed","state":"disconnected"}
---
 )T";
 const char* const kAuditTimeout = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
-E state job=Idle {"method":"Audit","state":"Running"}
 W c3 {"method":"Audit","params":{"merchantId":"0"},"step":0}\0
 W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-E status job=Idle {"code":0,"state":"Running","text":"Готово / очікування"}
-E result job=Idle ready=0 {"code":"TIMEOUT","description":"Немає відповіді термінала","deviceCode":"","ok":false,"payload":{},"source":"component","state":"Error"}
-R Audit {"code":"TIMEOUT","description":"Немає відповіді термінала","deviceCode":"","ok":false,"payload":{},"source":"component"}
+R Audit {"code":"TIMEOUT","description":"Немає відповіді термінала","deviceCode":"","ok":false,"payload":{}}
 W c4 \0{"method":"PingDevice","step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
-E connection job=Idle {"reason":"closed","state":"disconnected"}
---
-E connection job=Idle {"reason":"dropped","state":"connecting"}
 )T";
 const char* const kBusyLimit = R"T(W c1 \0{"method":"PingDevice","step":0}\0
 W c2 {"method":"ServiceMessage","params":{"msgType":"identify"},"step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
-E state job=Idle {"method":"Purchase","state":"Running"}
 W c3 {"method":"Purchase","params":{"amount":"100.51","discount":"","facepay":"false","merchantId":"0"},"step":0}\0
 W c3 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-E status job=Idle {"code":10,"state":"Running","text":"Виконується..."}
-E connection job=Idle {"reason":"timeout","state":"connecting"}
-E result job=Idle ready=0 {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}},"source":"component","state":"Error"}
-R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}},"source":"component"}
+R Purchase {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":false,"facts":null,"factsCode":"","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"connecting","merchantCheck":"unknown","reason":"TIMEOUT","state":"pending","terminalIdle":false}}}
 W c4 \0{"method":"PingDevice","step":0}\0
-E connection job=Idle {"reason":"","state":"ready"}
 W c4 {"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode"},"step":0}\0
-E outcome job=Idle {"channelConnected":true,"facts":{},"factsCode":"TERMINAL_BUSY","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"TIMEOUT","state":"resolved","terminalIdle":false}
-R Inquire {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":true,"facts":{},"factsCode":"TERMINAL_BUSY","factsOk":false,"generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"TIMEOUT","state":"resolved","terminalIdle":false}},"source":"component"}
-E connection job=Idle {"reason":"closed","state":"disconnected"}
---
+R Inquire {"code":"UNKNOWN_OUTCOME","description":"Зв'язок із терміналом обірвався під час операції; доля невідома","deviceCode":"","ok":false,"payload":{"outcome":{"channelConnected":true,"facts":{},"factsCode":"TERMINAL_BUSY","generation":1,"intent":{"amount":"100.51","merchantIndex":"","method":"Purchase","requestId":"","rrn":"","startedAt":"<T>"},"linkState":"ready","merchantCheck":"unknown","reason":"TIMEOUT","state":"resolved","terminalIdle":false}}}
 )T";
 } // namespace wire
 
@@ -3255,27 +2826,12 @@ static std::function<std::string(const nlohmann::json&)> Reply(std::string frame
     return [frame](const nlohmann::json&) { return frame; };
 }
 
-static void WireServiceWithInterrupt(Transcript& t, std::atomic<int>& pollsAtInterrupt) {
-    t.emu.OnRequest("ServiceMessage", [&](const nlohmann::json& q) -> std::string {
-        const auto mt = q.contains("params") ? q["params"].value("msgType", std::string{}) : std::string{};
-        if (mt == "identify")
-            return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
-        if (mt == "interrupt") {
-            pollsAtInterrupt.store(t.polls.load());
-            return R"({"method":"ServiceMessage","params":{"msgType":"interruptTransmitted"},"error":false})";
-        }
-        if (mt == "getLastStatMsgCode")
-            return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":"6"},"error":false})";
-        return "";
-    });
-}
-
 static void TestWirePurchaseAndRefund() {
     Transcript t;
     t.st.statusCode.store(6);
-    // Відповідь - після трьох опитувань і події status: крок поллера вимірний за будь-якої швидкості машини.
+    // Відповідь - після трьох опитувань: крок поллера вимірний за будь-якої швидкості машини.
     t.emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string {
-        WaitFor([&]{ return t.polls.load() >= 3 && t.statuses.load() > 0; });
+        WaitFor([&]{ return t.polls.load() >= 3; });
         return kApproved;
     });
     t.emu.OnRequest("Refund", Reply(R"({"method":"Refund","params":{"responseCode":"0000","invoiceNumber":"43","rrn":"123457"},"error":false})"));
@@ -3299,42 +2855,6 @@ static void TestWirePartialAndDeclined() {
     t.Returned("Purchase", t.drv.Purchase("10.00"));
     t.Returned("Purchase", t.drv.Purchase("11.00"));
     t.Finish("partial", wire::kPartialDeclined);
-}
-
-static void TestWireAsyncCancel() {
-    Transcript t;
-    std::atomic<int> pollsAtInterrupt{ -1 };
-    WireServiceWithInterrupt(t, pollsAtInterrupt);
-    // 1001 - лише після опитування, що йде слідом за interrupt: місце обох на дроті задане кодом.
-    t.emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string {
-        WaitFor([&]{ return pollsAtInterrupt.load() >= 0 && t.polls.load() > pollsAtInterrupt.load(); });
-        return R"({"method":"Purchase","params":{"responseCode":"1001"},"error":true,"errorDescription":"Операцію скасовано"})";
-    });
-    CHECK(t.Connect(), "Wire[cancel]: Connect");
-    CHECK(t.drv.StartPurchase("10.00"), "Wire[cancel]: StartPurchase");
-    CHECK(WaitFor([&]{ return t.statuses.load() > 0; }), "Wire[cancel]: статус отримано до скасування");
-    t.drv.CancelOperation();
-    CHECK(WaitFor([&]{ return t.drv.OperationState() == JobState::Done; }), "Wire[cancel]: операція завершилась");
-    AcquiringReply out;
-    CHECK(t.drv.TryGetOperationResult(out), "Wire[cancel]: результат готовий");
-    t.Returned("StartPurchase", out);
-    t.Finish("cancel", wire::kAsyncCancel);
-}
-
-static void TestWireAsyncPurchase() {
-    Transcript t;
-    t.st.statusCode.store(6);
-    t.emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string {
-        WaitFor([&]{ return t.statuses.load() > 0; });
-        return kApproved;
-    });
-    CHECK(t.Connect(), "Wire[async]: Connect");
-    CHECK(t.drv.StartPurchase("100.51"), "Wire[async]: StartPurchase");
-    CHECK(WaitFor([&]{ return t.drv.OperationState() == JobState::Done; }), "Wire[async]: операція завершилась");
-    AcquiringReply out;
-    CHECK(t.drv.TryGetOperationResult(out), "Wire[async]: результат готовий");
-    t.Returned("StartPurchase", out);
-    t.Finish("async", wire::kAsyncPurchase);
 }
 
 static void TestWireSendFailed() {
@@ -3371,7 +2891,8 @@ static void TestWireTimeout() {
     CHECK(t.Connect(), "Wire[timeout]: Connect");
     t.ReturnedWithin("timeout", "Purchase", 5000, [&]{ return t.drv.Execute("Purchase",
         nlohmann::json{{"amount","100.51"},{"discount",""},{"merchantId","0"},{"facepay","false"}}, 1800); });
-    CHECK(WaitFor([&]{ return t.outcomes.load() == 1; }, 30000), "Wire[timeout]: подія outcome");
+    CHECK(WaitSettled(t.drv, t.st.pings, 2) && t.st.receipts.load() == 1, "Wire[timeout]: джоб з'ясування вийшов");
+    CHECK(OutcomeOf(t.drv).value("state", std::string{}) == "resolved", "Wire[timeout]: клас прийняв факти чека");
     t.Finish("timeout", wire::kTimeout);
 }
 
@@ -3384,7 +2905,8 @@ static void TestWireDropAndReconnect() {
     CHECK(t.Connect(), "Wire[drop]: Connect");
     t.drv.SetRequestId("req-drop", false);                   // наскрізний ключ каси в надрукованому intent
     t.Returned("Purchase", t.drv.Purchase("100.51"));
-    CHECK(WaitFor([&]{ return t.outcomes.load() == 1; }, 30000), "Wire[drop]: подія outcome");
+    CHECK(WaitSettled(t.drv, t.st.pings, 2) && t.st.receipts.load() == 1, "Wire[drop]: джоб з'ясування вийшов");
+    CHECK(OutcomeOf(t.drv).value("state", std::string{}) == "resolved", "Wire[drop]: клас прийняв факти чека");
     t.Finish("drop", wire::kDrop);
 }
 
@@ -3424,8 +2946,8 @@ static void TestWireBusyLimit() {
     CHECK(t.Connect(), "Wire[busy]: Connect");
     t.Returned("Purchase", t.drv.Execute("Purchase",
         nlohmann::json{{"amount","100.51"},{"discount",""},{"merchantId","0"},{"facepay","false"}}, 1800));
-    CHECK(WaitFor([&]{ return t.outcomes.load() == 1; }, 30000), "Wire[busy]: подія outcome");
-    t.Returned("Inquire", t.drv.InquireLastOutcome());
+    CHECK(WaitSettled(t.drv, t.st.pings, 2), "Wire[busy]: зв'язок відновлено, джоб з'ясування вийшов");
+    t.Returned("Inquire", Inquired(t.drv));
     t.Finish("busy", wire::kBusyLimit);
 }
 
@@ -3435,8 +2957,6 @@ static void TestWireBusyLimit() {
 static void RunWireTranscript() {
     RUN(TestWirePurchaseAndRefund);
     RUN(TestWirePartialAndDeclined);
-    RUN(TestWireAsyncCancel);
-    RUN(TestWireAsyncPurchase);
     RUN(TestWireSendFailed);
     RUN(TestWireTimeout);
     RUN(TestWireDropAndReconnect);
@@ -3453,30 +2973,42 @@ static void TestNumericStatusCode() {
         if (mt == "identify")
             return R"({"method":"ServiceMessage","params":{"msgType":"identify","vendor":"PAX","model":"s800"},"error":false})";
         st.statusPolls.fetch_add(1);
-        return R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":6},"error":false})";
+        return std::string(R"({"method":"ServiceMessage","params":{"msgType":"getLastStatMsgCode","LastStatMsgCode":)")
+             + std::to_string(st.statusCode.load()) + R"(},"error":false})";
     });
-    emu.OnRequest("Purchase", [&st](const nlohmann::json&) {
+    std::atomic<bool> drop{ false };
+    emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string {
+        if (drop.load()) { emu.DropConnection(); return ""; }
         WaitFor([&]{ return st.statusPolls.load() >= 2; });   // перше опитування вже розібрано
         return kApproved;
     });
+    st.statusCode.store(6);
     EcrPrivatJsonDriver drv;
     const bool connected = emu.Start() && drv.Connect(EmuConn(emu));
     const bool paid = drv.Purchase("100.51").ok;
-    CHECK(connected && paid && st.statusPolls.load() >= 2 && drv.LastStatus() == 6,
-          "NumericStatus: LastStatMsgCode числом - оплата проходить, СтатусТерминала = 6");
+    CHECK(connected && paid && st.statusPolls.load() >= 2, "NumericStatus: LastStatMsgCode числом - оплата проходить");
+
+    // Число справді розібрано: 0 - термінал у спокої, і лише тоді з'ясування питає чек.
+    drop.store(true);
+    st.statusCode.store(0);
+    CHECK(OutcomeObj(drv.Purchase("100.51")).value("state", std::string{}) == "pending", "NumericStatus: обрив -> 17, доля «очікує»");
+    CHECK(WaitFor([&]{ return st.receipts.load() == 1; }) && WaitFor([&]{ return drv.RecoveryJobStateForTest() == JobState::Done; }),
+          "NumericStatus: числовий 0 - спокій, чек запитано");
+    const auto oc = OutcomeOf(drv);   // одне читання без чекання: воно саме запустило б з'ясування
+    CHECK(oc.value("state", std::string{}) == "resolved" && oc.value("terminalIdle", false),
+          "NumericStatus: долю з'ясовано за чеком, terminalIdle");
     drv.Disconnect();
     emu.Stop();
 }
 
 static void RunMoney() {
-    RUN(TestCommandsDuringAsyncPurchase);
+    RUN(TestCommandsDuringPurchase);
     RUN(TestGateHoldsUnseenOutcome);
-    RUN(TestUnreadResultHoldsGate);
     RUN(TestResolutionMatrix);
     RUN(TestJudgeAnswer);
     RUN(TestJudgeReceipt);
     RUN(TestShownReceiptNotReused);
-    RUN(TestRefusedStartBurnsRequestId);
+    RUN(TestRefusalBurnsRequestId);
     RUN(TestVerifyUnderPending);
     RUN(TestConnectResumesPending);
     RUN(TestNumericStatusCode);
@@ -3522,13 +3054,8 @@ int main(int argc, char** argv) {
     RUN(TestDriverReports);
     RUN(TestTerminalSerialParse);
     RUN(TestDriverStatusPoll);
-    RUN(TestDriverInterrupt);
-    RUN(TestDriverAsync);
-    RUN(TestDriverAsyncCancel);
-    RUN(TestDriverCancelNoWedge);
     RUN(TestForeignReceiptNotCredited);
     RUN(TestNonFinancialNotTracked);
-    RUN(TestInquireNone);
     RUN(TestLinkStateOnDisconnect);
     RUN(TestThreeStatesThreeCodes);
     RUN(TestReconnectByHandKeepsReady);
@@ -3548,7 +3075,6 @@ int main(int argc, char** argv) {
     RUN(TestDisconnectDuringPending);
     RUN(TestSecondDropDuringCapture);
     RUN(TestStoppedIsTrigger);
-    RUN(TestFacadeSmoke);
     RUN(TestVoidFallbackOnlyOnUnsupported);
     RUN(TestResolveOriginalRef);
     RUN(TestReferenceCodec);

@@ -347,9 +347,8 @@ static void TestReportErrorText() {
           "Foreign у REPORT_ERROR і AddError: 1С дістає повний текст без службових символів");
 
     const ResultEnvelope env = ResultEnvelope::Fail("EXCEPTION", "Збій: " + ServiceTools::Foreign(kSecret));
-    CHECK(env.description == "Збій: " + kSecret && env.foreign && !ResultEnvelope::Fail("TIMEOUT", "Немає відповіді").foreign
-              && !env.ToJson().contains("foreign"),
-          "Foreign у ResultEnvelope::Fail: description чистий, ознака стоїть, у JSON її немає");
+    CHECK(env.description == "Збій: " + kSecret && env.foreign && !ResultEnvelope::Fail("TIMEOUT", "Немає відповіді").foreign,
+          "Foreign у ResultEnvelope::Fail: description чистий, ознака стоїть");
 }
 
 // Позначка без пари: рядок обрізали посеред фрагмента з одного чи другого боку.

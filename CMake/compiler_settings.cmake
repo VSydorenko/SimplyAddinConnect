@@ -99,7 +99,6 @@ if (NOT UNIX)
     target_compile_options(driver_ecr_privatjson_component PRIVATE /utf-8)
     target_compile_options(acquiring_operation_component PRIVATE /utf-8)
     target_compile_options(driver_ecr_ssijson_component PRIVATE /utf-8)
-    target_compile_options(ecr_facade_component PRIVATE /utf-8)
     target_compile_options(driver_label_printer_component PRIVATE /utf-8)
     target_compile_options(label_facade_component PRIVATE /utf-8)
     # УВАГА: цей перелік ПОІМЕННИЙ. Нова ціль без /utf-8 компілюється в ANSI-кодуванні,

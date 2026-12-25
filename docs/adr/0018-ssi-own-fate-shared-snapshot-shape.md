@@ -28,5 +28,5 @@ Spec: docs/specs/2026-12-18-ssi-json-acquiring-design.md §5.3.5, §5.3.6
 
 ## Consequences
 Форму знімка тримають дві реалізації; зміна ключа верхнього рівня — зміна обох і документа
-`docs/integration-1c/ecr-privatjson.md` §3.5. Тест B4 перевіряє, що знімок SSI має всі ключі верхнього рівня
+`docs/integration-1c/ecr-privatjson.md` §3.5 (нині — `docs/architecture/acquiring-operation.md` §3). Тест B4 перевіряє, що знімок SSI має всі ключі верхнього рівня
 знімка ПриватБанку.
