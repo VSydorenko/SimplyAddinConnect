@@ -94,7 +94,6 @@ bool MatchesIntent(const AcquiringIntent& intent, const SsiResponse& r) {
 
 struct Verdict {
     const char* code = "UNKNOWN_OUTCOME";
-    const char* source = "component";
     std::string deviceCode;
     bool success = false;             ///< правило успіху виконано
     bool matched = false;             ///< сума чи RRN збіглися; лише за success
@@ -114,26 +113,21 @@ Verdict Judge(const AcquiringIntent& intent, const SsiResponse& r, SsiAck ack) {
         v.matched = MatchesIntent(intent, r);
         if (v.matched) {
             v.code = "OK";
-            v.source = "bank";
         } else if (!VoidedOther(intent, Str(r.params, "rrn")) && ack == SsiAck::Accepted) {
             // Вмикає у фасаді автоскасування оплати, для решти - число 23. Без підтвердження команди E22 не виключено, а тоді
             // номер належить уже проведеній операції, і скасували б її.
             v.code = "PARTIAL_APPROVED";
-            v.source = "bank";
         }
     } else if (result.rfind("APPROVED", 0) == 0 || IsZeroCode(rc)) {
         // Схвалення, якому щось суперечить (у виміряних неуспіхах код порожній): ні успіх, ні відмова.
     } else if (result == "CANCELLED" || result == "CANCELLED_BEFORE_START") {
         v.code = "CANCELLED_ON_TERMINAL";
-        v.source = "terminal";
     } else if (!rc.empty()) {
         v.code = "BANK_DECLINED";
-        v.source = "bank";
         v.deviceCode = rc;
         v.protocolViolation = !r.error;
     } else if (r.error) {
         v.code = "TERMINAL_ERROR";
-        v.source = "terminal";
     }
     return v;
 }
@@ -176,7 +170,6 @@ AcquiringResolution MakeResolution(const SsiResponse& r, const Verdict& v) {
     res.facts["approved"]          = v.success && v.matched;
     res.facts["partial"]           = v.success && !v.matched;
     if (v.protocolViolation) res.facts["protocolViolation"] = true;
-    res.factsOk = true;
     res.factsCode = v.code;
     res.terminalIdle = true;   // запис шукають у S00; після E22 - без GetStatus, S00 бачили перед відправкою
     // Те, чого facts не несуть, а вердикт потребує: форма facts - контракт із 1С.
@@ -388,7 +381,6 @@ SsiAckVerdict SsiClassifyAck(const SsiAskResult& reply) {
         v.envelope = ResultEnvelope::Fail(
             response.errorCode == "E07" || response.errorCode == "E19" ? "BAD_INPUT" : "TERMINAL_ERROR",
             TerminalText(response, "Термінал не прийняв команду"));
-    v.envelope.source = "terminal";
     v.envelope.deviceCode = response.errorCode;
     return v;
 }
@@ -474,19 +466,12 @@ AcquiringOutcome SsiOutcomeOf(const AcquiringIntent& intent, const SsiResponse& 
     ResultEnvelope env;
     env.ok = v.success;
     env.code = code;
-    env.source = v.source;
     env.deviceCode = v.deviceCode;
     env.payload = RecordFields(record, v);
     env.payload["receiptText"] = receiptText;
     if (!v.success) env.description = TerminalText(record, FallbackText(code));
     if (v.protocolViolation) env.payload["protocolViolation"] = true;
-    if (code == "PARTIAL_APPROVED") {
-        env.payload["partial"] = true;
-        const std::string unparsed = UnparsedAmount(record);
-        env.payload["approvedAmount"] = unparsed.empty() ? env.payload["amount"] : nlohmann::json(unparsed);
-        env.payload["requestedAmount"] = intent.amount;
-    }
-    // Однозначна відмова грошей не рухала: непрочитана, вона нової команди не зупиняє.
+    // Однозначна відмова грошей не рухала, доказів для вердикту вона не потребує.
     if (!v.success && !v.protocolViolation) return AcquiringOutcome::Refused(std::move(env));
     return AcquiringOutcome::Known(std::move(env), MakeResolution(record, v));
 }
@@ -555,7 +540,6 @@ AcquiringResolution SsiCodeResolution(const std::string& code) { return NoFacts(
 
 AcquiringOutcome SsiUidTakenOutcome() {
     ResultEnvelope env = ResultEnvelope::Fail("BAD_INPUT", "Номер операції вже використано іншою операцією");
-    env.source = "terminal";
     env.deviceCode = "E22";
     return AcquiringOutcome::Refused(std::move(env));
 }
@@ -603,10 +587,6 @@ std::string SsiReportGateText(const AcquiringIntent& intent, const AcquiringReso
         return "Доля попередньої операції невідома. Перевірте її на терміналі, "
                "потім зробіть Z-звіт на терміналі й повторіть звірку";
     return GateTextWith(intent, resolution, kReportGate);
-}
-
-bool SsiCanInterrupt(const std::string& status) {
-    return status == "S02" || status == "S03" || status == "S08";
 }
 
 std::string SsiMaskForLog(const std::string& message) {

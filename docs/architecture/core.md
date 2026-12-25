@@ -102,11 +102,10 @@ namespace { [[maybe_unused]] auto& _forceTestComponentNames = TestComponent::nam
 
 Той самий механізм реєструє решту класів — повний перелік дає `CMake/components.cmake`
 (склад класів готового бандла — `component-info.txt`); тут його свідомо не дублюємо, щоб
-знову не розійшовся з кодом. Драйвер **ECRPrivatJSON**
+знову не розійшовся з кодом. Драйвер ПриватБанку
 (`src/drivers/ecr_privatjson/`) — драйвер обладнання на фундаменті
-device-core; фасад `AddinECRPrivatJSON` (`src/components/AddinECRPrivatJSON.*`)
-через `REGISTER_COMPONENT` реєструє клас компоненти `ECRPrivatJSON`, що делегує
-драйверу (див. [ecrprivatjson.md](ecrprivatjson.md), [device-core.md](device-core.md)).
+device-core; його БПО-фасади реєструють класи `ECRPrivatBPO3004` і `ECRPrivatBPO4000`
+(див. [ecrprivatjson.md](ecrprivatjson.md), [device-core.md](device-core.md)).
 
 ---
 
@@ -793,7 +792,8 @@ bool PostExternalEvent(const std::u16string& message, const std::u16string& data
 `Done()` жоден фоновий `PostExternalEvent` уже не торкнеться зв'язку з 1С
 (повертає `false`). `AddError` теж узятий під
 `connectMutex_` + null-guard — без цього був би data race з `Done()` при фонових
-потоках. Це фундамент подій для `JobEngine`.
+потоках. Метод лишається в публічному контракті ядра ([ADR-0002](../adr/0002-own-addinnative-core.md)); жодна
+компонента його зараз не кличе.
 
 > ⚠️ **ЗМІРЯНО: під час блокуючого виклику методу клієнтський потік 1С МЕРТВИЙ.**
 > Зонд на живій 1С 8.3.27: метод компоненти блокував потік на 5 секунд, а окремий
@@ -810,9 +810,8 @@ bool PostExternalEvent(const std::u16string& message, const std::u16string& data
 >
 > **Практичний висновок:** штовхати прогрес довгої операції з компоненти **марно** — ні
 > подіями, ні полінгом. Живий прогрес можливий лише тоді, коли операцію веде прикладний код:
-> неблокуючий старт (`JobEngine`) + полінг стану з боку 1С між викликами. Саме тому в
-> `ECRPrivatJSON` існує асинхронна пара `НачатьОплату` + `СостояниеОперации`, а не лише
-> синхронна `Оплата`.
+> неблокуючий старт і полінг стану з боку 1С між викликами. Такого API компонента не має
+> ([ADR-0027](../adr/0027-one-acquiring-exit.md)).
 
 ### 6.6. Boot-фікси старту DLL
 

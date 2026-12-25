@@ -1,6 +1,6 @@
 // Консольний емулятор термінала SSI JSON (порт за замовчуванням 3000): ті самі сценарії, що в
 // тестах, командами stdin, тривалості - як на живому терміналі. pch НЕ підключаємо.
-//   ssi_terminal_emulator.exe [порт]
+//   ssi_terminal_emulator.exe [порт] [--terminal <id>] [--invoice <перший чек>] [--rrn <перший RRN>]
 #include "support/ConsoleLine.h"
 #include "support/SsiTerminalEmulator.h"
 #include <windows.h>
@@ -54,6 +54,13 @@ const Preset kPresets[] = {
     { "stay", Outcome::StayInBank, 12000, 1600, "термінал лишається в S04 до reset" },
 };
 
+const char* const kUsage =
+    "ssi_terminal_emulator [порт] [--terminal <id>] [--invoice <перший чек>] [--rrn <перший RRN>]\n"
+    "  порт        за замовчуванням 3000\n"
+    "  --terminal  номер термінала: 1-16 латинських літер і цифр; мерчанти з другого - <id>-2, <id>-3...\n"
+    "  --invoice   номер чека першої операції, 1-999999 (за замовчуванням 102)\n"
+    "  --rrn       RRN першої операції, 1-999999999999 (за замовчуванням 900000000001)\n";
+
 void Help() {
     std::printf("Команди (результат наступних операцій - одне слово):\n");
     for (const Preset& p : kPresets) std::printf("  %-14s %s\n", p.name, p.text);
@@ -71,17 +78,51 @@ void Help() {
                 "  offline | online           недосяжність термінала\n"
                 "  idle <мс>                  закривати простій (0 - ні)\n"
                 "  foreign | echo | reset     чужа операція | запис Echo | порожній термінал\n"
-                "  status | help | quit\n");
+                "  status | help | quit\n"
+                "Параметри запуску (reset їх не скидає; чек - знову із заданого, RRN триває):\n");
+    std::printf("%s", kUsage);
     std::fflush(stdout);
+}
+
+// 1..max цифрами без знака; 0 - непридатне.
+long long Number(const std::string& text, size_t width) {
+    if (text.empty() || text.size() > width || text.find_first_not_of("0123456789") != std::string::npos) return 0;
+    return std::atoll(text.c_str());
+}
+
+bool TerminalId(const std::string& text) {
+    return !text.empty() && text.size() <= 16
+           && text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") == std::string::npos;
+}
+
+// Порт - перший аргумент без "--"; далі лише пари "--ім'я значення". Порожній рядок - усе прийнято.
+std::string Arguments(int argc, char** argv, int& port, SsiTerminalEmulator& terminal) {
+    int i = 1;
+    if (argc > 1 && std::string(argv[1]).rfind("--", 0) != 0) port = std::atoi(argv[i++]);
+    for (; i < argc; i += 2) {
+        const std::string name = argv[i];
+        if (name != "--terminal" && name != "--invoice" && name != "--rrn") return "Невідомий параметр: " + name;
+        if (i + 1 >= argc) return "Немає значення параметра " + name;
+        const std::string value = argv[i + 1];
+        if (name == "--terminal" && TerminalId(value)) terminal.SetTerminalId(value);
+        else if (name == "--invoice" && Number(value, 6) > 0) terminal.SetFirstInvoice(static_cast<int>(Number(value, 6)));
+        else if (name == "--rrn" && Number(value, 12) > 0) terminal.SetFirstRrn(Number(value, 12));
+        else return "Непридатне значення " + name + ": " + value;
+    }
+    return "";
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
-    const int port = argc > 1 ? std::atoi(argv[1]) : 3000;
-
+    int port = 3000;
     SsiTerminalEmulator terminal;
+    const std::string bad = Arguments(argc, argv, port, terminal);
+    if (!bad.empty()) {
+        std::printf("%s\n%s", bad.c_str(), kUsage);
+        return 2;
+    }
     terminal.SetLog(Print);
     terminal.SetStepMs(kPresets[0].cardMs, kPresets[0].bankMs);
     terminal.SetIdleCloseMs(45000);      // живий термінал закриває простій між 30 і 60 с

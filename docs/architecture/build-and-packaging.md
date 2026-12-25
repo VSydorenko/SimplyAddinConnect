@@ -222,7 +222,7 @@ flags=-WithTests -WithUAPKI
 # джерело: SimplyAddinConnectWin_x64.dll
 class=ECRPrivatBPO3004
 class=ECRPrivatBPO4000
-class=ECRPrivatJSON
+class=ECRSSIBPO3004
 class=LabelPrinter
 class=AddinUAPKIConnect
 ```
@@ -296,7 +296,7 @@ $d = [Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer($p, [Iso+G
 Очікуваний вивід — імена всіх зареєстрованих класів, розділені `|` і впорядковані за алфавітом
 (реєстр — `std::map`); склад — як у `component-info.txt` (§3.2):
 ```
-AddInNative|AddinUAPKIConnect|ECRPrivatBPO3004|ECRPrivatBPO4000|ECRPrivatJSON|LabelPrinter|SimplyAddinConnect|SimplyConnect|SimplyPRRODriverInfo
+AddInNative|AddinUAPKIConnect|ECRPrivatBPO3004|ECRPrivatBPO4000|ECRSSIBPO3004|ECRSSIBPO4000|LabelPrinter|SimplyAddinConnect|SimplyConnect|SimplyPRRODriverInfo
 ```
 
 Що це доводить: образ завантажується без зовнішніх залежностей, статична ініціалізація
