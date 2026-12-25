@@ -60,6 +60,29 @@ bool TestTcpConnection::Send(const std::string& bytes) {
 
 void TestTcpConnection::Close() { state_.Drop(); }
 
+DeadPort::DeadPort() {
+    WSADATA data;
+    WSAStartup(MAKEWORD(2, 2), &data);
+    const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    socket_ = s;
+    // Саме 0.0.0.0 і SO_EXCLUSIVEADDRUSE: поруч із bind на 127.0.0.1 чужий слухач на 0.0.0.0 того самого
+    // порту піднімається, і з'єднання на 127.0.0.1 вдається.
+    const BOOL exclusive = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    int size = sizeof(address);
+    if (bind(s, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0
+        && getsockname(s, reinterpret_cast<sockaddr*>(&address), &size) == 0)
+        port_ = ntohs(address.sin_port);
+}
+
+DeadPort::~DeadPort() {
+    closesocket(static_cast<SOCKET>(socket_));
+    WSACleanup();
+}
+
 struct TestTcpServer::Impl {
     mutable std::mutex mutex;
     Handler handler;

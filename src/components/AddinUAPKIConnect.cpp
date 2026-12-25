@@ -1,6 +1,7 @@
 #include "../core/pch.h"
 #include "AddinUAPKIConnect.h"
 #include "../helpers/UAPKIConnect/UAPKIConnectHelper.h"
+#include "../helpers/UAPKIConnect/UapkiHidingRules.h"
 #include "../helpers/ServiceTools.h"
 #include <nlohmann/json.hpp>
 
@@ -34,9 +35,6 @@ void AddinUAPKIConnect::RegisterMethods() {
                 // Получаем строку параметров из второго аргумента
                 std::string paramsStr = static_cast<std::string>(jsonParams);
                 
-                // Логирование вызова метода UAPKI
-                REPORT_INFO("Вызов метода UAPKI: " + methodStr);
-                
                 std::string jsonResponse;
                 
                 // Вызываем метод CallUapki для выполнения команды UAPKI
@@ -44,13 +42,6 @@ void AddinUAPKIConnect::RegisterMethods() {
                 
                 // Устанавливаем результат (успешный или с ошибкой)
                 this->result = jsonResponse;
-                
-                // Логируем результат операции
-                if (success) {
-                    REPORT_DEBUG("Успешное выполнение метода UAPKI: " + methodStr);
-                } else {
-                    REPORT_DEBUG("Метод UAPKI завершился с ошибкой: " + methodStr);
-                }
                 
                 return success;
             }
@@ -61,8 +52,8 @@ void AddinUAPKIConnect::RegisterMethods() {
                 // error_handler=replace: e.what() может быть невалидным UTF-8 (ANSI-текст
                 // нативной библиотеки с кириллическим путём) — без этого dump() сам кинул бы
                 // type_error(316). Тот же приём — EcrJsonCodec.cpp:10-12.
-                std::string errorMessage = e.what();
-                this->result = nlohmann::json{ {"errorCode", 500}, {"error", errorMessage} }
+                const std::string errorMessage = ServiceTools::Foreign(e.what());   // 1С получает текст без отметок
+                this->result = nlohmann::json{ {"errorCode", 500}, {"error", ServiceTools::SplitForeign(errorMessage).clean} }
                     .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 
                 // Логирование ошибки
@@ -80,56 +71,46 @@ void AddinUAPKIConnect::RegisterMethods() {
                 return false;
             }
         },
-        { {0, DefaultHelper(u"sign")}, {1, DefaultHelper(u"")} }  // Значения по умолчанию
+        // Имена параметров - ключи таблицы UapkiHidingRules
+        std::vector<ParamSpec>{ { u"Method", u"Метод", false, DefaultHelper(u"sign") },
+                                { u"Params", u"Параметры", false, DefaultHelper(u"") } }
     );
     
     // Логирование успешной регистрации методов
     REPORT_INFO("Регистрация методов компонента UAPKI завершена");
 }
 
+const Hiding::Table& AddinUAPKIConnect::JournalRules() const {
+    return UapkiHiding::Rules();
+}
+
 // Метод для вызова команды UAPKI
 bool AddinUAPKIConnect::CallUapki(const std::string& method, const std::string& paramsString, std::string& jsonResponse) {
     try {
-        // Параметры НЕ логируем: они содержат password для OPEN. Ниже хелпер
-        // залогирует уже замаскированный запрос целиком.
-        REPORT_DEBUG("Вызов UAPKIConnectHelper::ExecuteUapkiCommand: метод=" + method);
-
-        // Вызываем метод UAPKIConnectHelper для выполнения команды
-        bool result = UAPKIConnectHelper::ExecuteUapkiCommand(method, paramsString, jsonResponse);
-        
-        // Логируем результат выполнения
-        if (result) {
-            // Логируем успех с ограниченным размером ответа
-            if (jsonResponse.length() > 500) {
-                REPORT_DEBUG("Успешное выполнение команды UAPKI: " + method + ", ответ (сокращен)=" + jsonResponse.substr(0, 500) + "...");
-            } else {
-                REPORT_DEBUG("Успешное выполнение команды UAPKI: " + method + ", ответ=" + jsonResponse);
-            }
-        } else {
-            // Ошибка уже в JSON-ответе (errorCode + error) — только в лог, БЕЗ AddError.
-            // Контракт (docs/integration-1c/uapki.md §7): успех 1С определяет по errorCode и
-            // сама решает, что показать человеку. REPORT_ERROR вызвал бы AddError, и 1С
-            // показала бы дубль сообщением на штатных отказах: CERT_INFO на файле ключа
-            // (4145), CLOSE без OPEN (4121), неверный пароль в OPEN. AddError остаётся
-            // только для исключений C++ ниже и в лямбде RegisterMethods.
-            REPORT_WARN("Команда UAPKI " + method + " вернула ошибку: " + jsonResponse);
-        }
-        
-        return result;
+        // Ошибка UAPKI уже в JSON-ответе (errorCode + error) — БЕЗ REPORT_ERROR.
+        // Контракт (docs/integration-1c/uapki.md §7): успех 1С определяет по errorCode и
+        // сама решает, что показать человеку. REPORT_ERROR вызвал бы AddError, и 1С
+        // показала бы дубль сообщением на штатных отказах: CERT_INFO на файле ключа
+        // (4145), CLOSE без OPEN (4121), неверный пароль в OPEN. AddError остаётся
+        // только для исключений C++ ниже и в лямбде RegisterMethods.
+        // Запрос и ответ пишет журнал вызовов (call и ret); отказ виден и на уровне Warn, где их нет.
+        const bool success = UAPKIConnectHelper::ExecuteUapkiCommand(method, paramsString, jsonResponse);
+        if (!success) REPORT_WARN(UAPKIConnectHelper::RefusalText(method, jsonResponse));
+        return success;
     }
     catch (const std::exception& e) {
-        std::string errorMessage = e.what();
-        REPORT_ERROR("Исключение при вызове метода UAPKI " + method + ": " + errorMessage);
+        const std::string errorMessage = ServiceTools::Foreign(e.what());
+        REPORT_ERROR("Исключение при вызове метода UAPKI " + UAPKIConnectHelper::MethodForText(method) + ": " + errorMessage);
         // Через nlohmann::json + dump() — конкатенация ломает JSON, если errorMessage
         // содержит '"' или '\' (см. аналогичный фикс в лямбде RegisterMethods выше).
         // error_handler=replace: тот же приём — EcrJsonCodec.cpp:10-12 (невалидный UTF-8
         // в errorMessage не должен ронять dump() прямо внутри catch).
-        jsonResponse = nlohmann::json{ {"errorCode", 500}, {"error", "Exception: " + errorMessage} }
+        jsonResponse = nlohmann::json{ {"errorCode", 500}, {"error", "Exception: " + ServiceTools::SplitForeign(errorMessage).clean} }
             .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
         return false;
     }
     catch (...) {
-        REPORT_ERROR("Неизвестное исключение при вызове метода UAPKI " + method);
+        REPORT_ERROR("Неизвестное исключение при вызове метода UAPKI " + UAPKIConnectHelper::MethodForText(method));
         jsonResponse = "{\"errorCode\":500,\"error\":\"Unknown exception\"}";
         return false;
     }

@@ -78,7 +78,9 @@ powershell -ExecutionPolicy Bypass -File build_project.ps1 [-WithUAPKI] [-WithTe
 парсера вилазить за десятки рядків від причини. Перевірка: `head -c 3 файл | xxd -p` → `efbbbf`, і запуск
 саме через `powershell.exe -File` (`pwsh` проблему не показує).
 
-**Логування — лише макросами** з `ServiceTools.h`: вихід повідомлень один, там же діятиме приховування даних (ADR-0026).
+**Логування — лише макросами** з `ServiceTools.h`: вихід повідомлень один, там же діє приховування даних (ADR-0026).
+Чужий фрагмент тексту (`e.what()`, текст бібліотеки, значення параметра) став у `ServiceTools::Foreign`; нелітеральний
+доданок повідомлення потребує запису в `tests/data/journal/report-args.json` (`scripts/check-report-args.py`, `docs/architecture/journal.md` §10).
 - `REPORT_*` — у нестатичних методах компоненти; `REPORT_ERROR` ще й реєструє помилку для 1С (`AddError`);
 - `NEUTRAL_REPORT_*` — у статичних/const-методах, 1-й аргумент — ім'я компоненти; лише в лог.
 Повідомлення — конкатенацією (`"Текст: " + var`), з великої літери, без крапки; printf-стиль заборонено.

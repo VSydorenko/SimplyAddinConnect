@@ -21,6 +21,7 @@
 #include "IMemoryManager.h"
 
 class AddInNative;
+namespace Hiding { struct Table; }   // без HidingRules.h: nlohmann/json потрібен не кожному, хто бере ядро
 
 // Значення параметра за замовчуванням, яке 1С запитує через GetParamDefValue.
 // Тримає рівно один із чотирьох типів, що їх уміє віддати платформа, або нічого.
@@ -254,6 +255,19 @@ private:
 protected:
 	// Протокол пристрою для подій object журналу; порожній - поля немає. Кличе CreateObject.
 	virtual std::string JournalProtocol() const { return {}; }
+
+	// Що з аргументів, результату й OUT-параметрів методів класу можна писати в журнал. Типово - таблиця ядра: видно лише
+	// методи самого ядра. Клас віддає власну статичну таблицю (вона мусить пережити об'єкт); правил ядра в ній не
+	// повторює. Поки таблиці немає, приховано й текст помилки виклику. Ключі - англійська назва методу та ParamSpec::nameEn,
+	// без ParamSpec - номер параметра від нуля.
+	virtual const Hiding::Table& JournalRules() const;
+
+	// Помилка виклику, що виконується зараз на цьому потоці, - для error у події ret; на результат для 1С не впливає.
+	// Кличе фасад, що має власний стан помилки: Set - разом із його встановленням, Cleared - зі скиданням. Діє останній
+	// стан; помилка фасаду важливіша за AddError. text може мати фрагменти ServiceTools::Foreign; foreign - чужий весь
+	// текст (ознака конверта). Поза викликом і з іншого потоку нічого не роблять.
+	void CallErrorSet(const std::string& code, const std::string& text, bool foreign = false) noexcept;
+	void CallErrorCleared() noexcept;
 public:
 	static std::u16string AddComponent(const std::u16string& name, CompFunction creator);
 	// Фабрика компонент за ім'ям. Публічна — потрібна L1-харнесу core_selftest
@@ -325,7 +339,13 @@ private:
 	// НЕ будується поверх CallAsProc (той відв'язує result на самому вході — така
 	// композиція стерла б прив'язку до комірки повернення); замість цього обидва
 	// entry point у .cpp самі керують result навколо виклику Dispatch.
-	bool Dispatch(const long n, tVariant* paParams, const long lSizeArray);
+	// retValue - комірка результату для журналу; nullptr - викликано як процедуру.
+	bool Dispatch(const long n, const tVariant* retValue, tVariant* paParams, const long lSizeArray);
+
+	// Події call і ret одного виклику (AddInNative.cpp).
+	class CallRecord;
+	// Методи з меншим номером зареєструвало саме ядро: їхні правила - у таблиці ядра.
+	long coreMethods_ = 0;
 
 	// Спільна обгортка винятків для точок входу IComponentBase: std::u16string ->
 	// AddError + false, будь-що інше -> тихий false. Один екземпляр ланцюга —
@@ -428,9 +448,13 @@ public:
 
 	// Номер об'єкта в журналі процесу: єдиний, повторно не видається.
 	unsigned JournalId() const { return journalId_; }
+
+	// Скільки разів журнал копіював параметри викликів у процесі; лише для тестів: без журналу не росте.
+	static uint64_t JournalSnapshots();
 	
 	// Метод для добавления ошибок компонента
 	// Перенесено из private в public
+	// descr може мати фрагменти ServiceTools::Foreign: 1С дістає чистий текст, а ret у журналі - без них.
 	bool AddError(const std::u16string& descr, long scode = 0);
 
 	// Потокобезпечний міст подій у 1С: викликається з БУДЬ-ЯКОГО потоку

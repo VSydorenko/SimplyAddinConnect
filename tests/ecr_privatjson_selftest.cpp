@@ -2604,7 +2604,8 @@ struct Transcript {
     EmuBase st;
     std::mutex m;
     std::vector<std::string> lines;
-    std::vector<std::chrono::steady_clock::time_point> arrivals, pollArrivals;
+    std::vector<std::chrono::steady_clock::time_point> sends, pollArrivals;
+    std::atomic<bool> failPurchase{ false };   ///< відправка Purchase провалюється, сокет живий
     std::string lastPoll;                 ///< останній записаний рядок опитування (під m)
     std::atomic<int> polls{ 0 };
     EcrPrivatJsonDriver drv;          // останнім: руйнується першим, доки живі поля обробників
@@ -2617,7 +2618,6 @@ struct Transcript {
             for (const char c : bytes) { if (c == 0) line += "\\0"; else line += c; }
             const bool poll = line.find("\"getLastStatMsgCode\"") != std::string::npos;
             std::lock_guard<std::mutex> lk(m);
-            arrivals.push_back(now);
             if (poll) {
                 pollArrivals.push_back(now);   // до згортання: кожне опитування
                 polls.fetch_add(1);
@@ -2627,6 +2627,21 @@ struct Transcript {
                 lastPoll.clear();
             }
             lines.push_back(line);
+        });
+        // Паузу між кадрами міряємо за відправкою: на завантаженій машині приймач прокидається пізно, і наступна
+        // пауза за прийомом виходить коротшою, ніж була на дроті (#146).
+        drv.SetTransportFactoryForTest([this](const EcrConnParams& p) -> std::unique_ptr<ITransport> {
+            auto tcp = std::make_unique<TransportTCP>(p.host, p.tcpPort);
+            tcp->SetSendFunctionForTest([this](SOCKET s, const char* buf, int len) -> int {
+                const auto now = std::chrono::steady_clock::now();
+                if (failPurchase.load() && std::string(buf, static_cast<std::size_t>(len)).find("\"Purchase\"") != std::string::npos) {
+                    WSASetLastError(WSAENOBUFS);
+                    return -1;
+                }
+                { std::lock_guard<std::mutex> lk(m); sends.push_back(now); }
+                return ::send(s, buf, len, 0);
+            });
+            return tcp;
         });
     }
 
@@ -2685,15 +2700,15 @@ struct Transcript {
         std::string actual;
         for (const auto& l : lines) actual += l + "\n";
 
-        // Паузи на дроті. GateSend тримає 100 мс між відправками; межа нижча на люфт прийому.
+        // Паузи на дроті. GateSend тримає 100 мс між відправками; межа нижча на люфт від нього до send.
         long long minGap = 1000000, handshake = -1;
-        for (std::size_t i = 1; i < arrivals.size(); ++i) {
-            const auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(arrivals[i] - arrivals[i - 1]).count();
+        for (std::size_t i = 1; i < sends.size(); ++i) {
+            const auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(sends[i] - sends[i - 1]).count();
             if (i == 1) handshake = gap;          // хендшейк-Ping -> Identify
             if (gap < minGap) minGap = gap;
         }
         std::printf("    %s: min gap %lld ms, handshake pause %lld ms\n", name, minGap, handshake);
-        CHECK(minGap >= kMinGapMs, (std::string("Wire[") + name + "]: прихід кадрів не частіше ніж раз на 90 мс (GateSend тримає 100)").c_str());
+        CHECK(minGap >= kMinGapMs, (std::string("Wire[") + name + "]: кадри йдуть не частіше ніж раз на 90 мс (GateSend тримає 100)").c_str());
         CHECK(handshake >= 950, (std::string("Wire[") + name + "]: пауза після хендшейк-Ping >= 950 мс").c_str());
 
         const bool same = actual == expected;
@@ -2816,22 +2831,10 @@ static void TestWirePartialAndDeclined() {
 static void TestWireSendFailed() {
     Transcript t;
     t.emu.OnRequest("Purchase", Reply(kApproved));
-    std::atomic<bool> broken{ false };
-    t.drv.SetTransportFactoryForTest([&broken](const EcrConnParams& p) -> std::unique_ptr<ITransport> {
-        auto tcp = std::make_unique<TransportTCP>(p.host, p.tcpPort);
-        tcp->SetSendFunctionForTest([&broken](SOCKET s, const char* buf, int len) -> int {
-            if (broken.load() && std::string(buf, static_cast<std::size_t>(len)).find("\"Purchase\"") != std::string::npos) {
-                WSASetLastError(WSAENOBUFS);          // Send провалюється, сокет живий
-                return -1;
-            }
-            return ::send(s, buf, len, 0);
-        });
-        return tcp;
-    });
     CHECK(t.Connect(), "Wire[sendfail]: Connect");
-    broken.store(true);
+    t.failPurchase.store(true);
     t.Returned("Purchase", t.drv.Purchase("100.51"));
-    broken.store(false);
+    t.failPurchase.store(false);
     t.Finish("sendfail", wire::kSendFailed);
 }
 

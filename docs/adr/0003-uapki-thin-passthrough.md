@@ -40,3 +40,6 @@ Spec: docs/architecture/uapki.md §9.1; docs/integration-1c/uapki.md §8-біс
 розробника й повторюється в кожній конфігурації — тому її описано в `docs/integration-1c/uapki.md` §4.3 і §8-біс.
 Помилка `errorCode: 0` без потрібного поля в `result` — межа протоколу, а не дефект компоненти: хелпер про
 зміст `result` не судить.
+
+Уточнення: функції `UAPKIConnectHelper::MaskPasswords` і окремого маскування паролів у логах у хелпера немає — приховування значень у журналі спільне для всіх класів
+(ADR-0024, `docs/architecture/journal.md` §8).

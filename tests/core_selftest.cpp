@@ -3,6 +3,8 @@
 // УВАГА: pch.h тут НЕ підключається (правило tests/).
 #include "../src/core/AddInNative.h"
 #include "../src/helpers/ServiceTools.h"
+#include "../src/platform/HidingRules.h"
+#include "../src/platform/ResultEnvelope.h"
 #include <windows.h>
 #include <nlohmann/json.hpp>
 #include <cstdio>
@@ -11,6 +13,9 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -308,10 +313,14 @@ static void TestWideArity() {
 
 // ---- Журнал: два класи компоненти, що логують, і нейтральний виклик ----
 // Ім'я реєстрації навмисно інше за ім'я класу: cls - перше, src - друге.
+static const std::string kSecret = "SECRET-7f3a";   // чуже значення: ні в журналі, ні в OutputDebugString його бути не може
+
 struct JournalFirst : public AddInNative {
     void Say() { REPORT_INFO("повідомлення першого"); }
     void Complain() { REPORT_WARN("попередження першого"); }
     void Fail() { REPORT_ERROR("Помилка друку: немає паперу"); }
+    void Quote() { REPORT_WARN("Відповідь: " + ServiceTools::Foreign(kSecret) + ", код 5"); }
+    void FailWith(const std::string& what) { REPORT_ERROR("Помилка друку: " + ServiceTools::Foreign(what) + ", код 5"); }
 };
 struct JournalSecond : public AddInNative {
     void Say() { REPORT_DEBUG("повідомлення другого"); }
@@ -326,6 +335,31 @@ static void TestReportErrorText() {
     first.Fail();
     CHECK(connect.errors == std::vector<std::u16string>{ u"[Fail] Помилка друку: немає паперу" },
           "REPORT_ERROR: текст AddError - рівно \"[метод] повідомлення\"");
+
+    // Байти cp1251 поруч із позначками: текст для 1С мусить бути той самий, що й без позначок.
+    const std::string what = "\xCF\xF0\xE8 " + kSecret + " \xE8";
+    connect.errors.clear();
+    first.FailWith(what);
+    first.AddError(AddInNative::MB2WCHAR("Прямо: " + ServiceTools::Foreign(kSecret)));
+    CHECK(connect.errors == (std::vector<std::u16string>{
+              AddInNative::MB2WCHAR("[FailWith] Помилка друку: " + what + ", код 5"),
+              AddInNative::MB2WCHAR("Прямо: " + kSecret) }),
+          "Foreign у REPORT_ERROR і AddError: 1С дістає повний текст без службових символів");
+
+    const ResultEnvelope env = ResultEnvelope::Fail("EXCEPTION", "Збій: " + ServiceTools::Foreign(kSecret));
+    CHECK(env.description == "Збій: " + kSecret && env.foreign && !ResultEnvelope::Fail("TIMEOUT", "Немає відповіді").foreign,
+          "Foreign у ResultEnvelope::Fail: description чистий, ознака стоїть");
+}
+
+// Позначка без пари: рядок обрізали посеред фрагмента з одного чи другого боку.
+static void TestBrokenForeignMarks() {
+    const std::string mark = ServiceTools::Foreign(kSecret);
+    const auto hidden = [](const std::string& text) { return ServiceTools::SplitForeign(text).journal; };
+    CHECK(hidden("a " + mark + " b") == "a [приховано] b", "Foreign: у журналі позначка на місці фрагмента");
+    CHECK(hidden("a " + mark.substr(0, mark.size() - 3) + " b " + mark + " c") == "a [приховано]",
+          "Foreign без кінця: чуже все до кінця рядка");
+    CHECK(hidden(mark.substr(3) + " b") == "[приховано] b", "Foreign без початку: чуже все перед кінцем фрагмента");
+    CHECK(hidden(ServiceTools::Foreign(mark + kSecret)) == "[приховано]", "Foreign від Foreign: внутрішніх позначок немає");
 }
 
 /// Власна тимчасова тека тесту; прибирається на кожному виході.
@@ -427,7 +461,8 @@ static void TestJournalOneFile() {
     const auto object = [](unsigned id, const char* cls, const char* state) {
         return json{ { "ev", "object" }, { "obj", id }, { "cls", cls }, { "state", state } };
     };
-    CHECK(events.size() > 2 && events[2] == object(secondId, "SecondAddIn", "new"),
+    // Перед ним - ret самого ввімкнення.
+    CHECK(events.size() > 3 && events[2]["ev"] == "ret" && events[3] == object(secondId, "SecondAddIn", "new"),
           "журнал: CreateObject пише object new з іменем, під яким об'єкт створила 1С");
     delete second;
     CHECK(LastEvent(path) == object(secondId, "SecondAddIn", "done"), "журнал: деструктор пише object done");
@@ -435,6 +470,287 @@ static void TestJournalOneFile() {
     delete first;
     CHECK(LastEvent(path) == object(firstId, "FirstAddIn", "done"), "журнал: останній рядок - done останнього");
     CHECK(!IsHeld(path), "журнал: останній об'єкт знищено, файл закрито");
+}
+
+// ---- Події call, ret, event ----
+
+/// Рядкова комірка в пам'яті менеджера: обробник може її звільнити й замінити.
+static tVariant Str(MockMemory& memory, const std::u16string& text) {
+    tVariant v{};
+    const size_t bytes = (text.size() + 1) * sizeof(char16_t);
+    memory.AllocMemory(reinterpret_cast<void**>(&v.pwstrVal), static_cast<unsigned long>(bytes));
+    std::memcpy(v.pwstrVal, text.c_str(), bytes);
+    v.wstrLen = static_cast<uint32_t>(text.size());
+    v.vt = VTYPE_PWSTR;
+    return v;
+}
+static tVariant Num(double value) { tVariant v{}; v.vt = VTYPE_R8; v.dblVal = value; return v; }
+static std::string Text(const tVariant& v) {
+    if (v.vt == VTYPE_PWSTR) return AddInNative::WCHAR2MB(v.pwstrVal);
+    if (v.vt == VTYPE_R8) return std::to_string(v.dblVal);
+    return v.vt == VTYPE_BOOL ? (v.bVal ? "true" : "false") : "vt" + std::to_string(v.vt);
+}
+
+/// Клас без власної таблиці. Методи - ті самі, що й у CallProbe.
+struct BareProbe : public AddInNative {
+    std::function<bool()> action = [] { return true; };
+    MockConnect connect;
+    MockMemory memory;
+
+    BareProbe() {
+        AddFunction(u"Pay", u"Оплатить",
+            Ret([this](VH amount, VH comment, VH receipt) {
+                const bool done = action();
+                comment = "<" + (std::string)comment + ">";
+                receipt = std::string("77");
+                return done && (double)amount > 0;
+            }),
+            std::vector<ParamSpec>{ { u"Amount", u"Сумма", true, {} }, { u"Comment", u"Комментарий", false, {} },
+                                    { u"ReceiptNumber", u"НомерЧека", false, {} } });
+        AddFunction(u"Unnamed", u"БезИмен", Ret([](VH, VH) { return std::string(kSecret); }));
+        AddFunction(u"Do", u"Сделать", Ret([this] { return action(); }));
+        Init(&connect);
+        setMemManager(&memory);
+    }
+    using AddInNative::CallErrorSet;
+    using AddInNative::CallErrorCleared;
+    void Report(const std::string& text) { REPORT_ERROR(text); }
+
+    /// Викликає метод; повертає все, що дістала 1С: ok, результат, параметри.
+    std::string Call(const char16_t* method, std::vector<tVariant> args = {}, bool asProc = false) {
+        tVariant ret{};
+        const long index = FindMethod((WCHAR_T*)method);
+        const long count = static_cast<long>(args.size());
+        const bool ok = asProc ? CallAsProc(index, args.data(), count) : CallAsFunc(index, &ret, args.data(), count);
+        std::string seen = (ok ? "ok " : "fail ") + Text(ret);
+        args.push_back(ret);
+        for (tVariant& v : args) {
+            seen += "|" + Text(v);
+            if (v.vt == VTYPE_PWSTR) memory.FreeMemory(reinterpret_cast<void**>(&v.pwstrVal));
+        }
+        return seen;
+    }
+    std::vector<tVariant> PayArgs(double amount) {
+        return { Num(amount), Str(memory, AddInNative::MB2WCHAR(kSecret)), Str(memory, u"") };
+    }
+    std::string Pay(double amount) { return Call(u"Pay", PayArgs(amount)); }
+};
+
+struct CallProbe : public BareProbe {
+    const Hiding::Table& JournalRules() const override {
+        using namespace Hiding;
+        static const Table table{ {}, {
+            { "Pay", Place::Args, "Amount", Rule::Decimal() },
+            { "Pay", Place::Out, "ReceiptNumber", Rule::Number() },
+            { "Pay", Place::Result, "", Rule::Flag() },
+            { "Do", Place::Result, "", Rule::Flag() } } };
+        return table;
+    }
+};
+
+struct ThrowingProbe : public BareProbe {
+    const Hiding::Table& JournalRules() const override { throw std::runtime_error(kSecret); }
+};
+
+/// Подія дорівнює цьому JSON.
+static bool Is(const nlohmann::json& event, const char* expected) {
+    if (event == nlohmann::json::parse(expected)) return true;
+    std::printf("       є %s\n", event.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).c_str());
+    return false;
+}
+
+static std::string ReadRaw(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return { std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>() };
+}
+
+static void TestCallEvents() {
+    using nlohmann::json;
+    TempDir dir("calls");
+    const std::filesystem::path path = dir.path / (kSecret + ".log");
+    AddInNative::AddComponent(u"CallAddIn", []() -> AddInNative* { return new CallProbe; });
+    auto* probe = static_cast<CallProbe*>(AddInNative::CreateObject(u"CallAddIn"));
+    /// Останній ret без n і ms; має бути останнім рядком.
+    const auto lastRet = [&] {
+        json ret = LastEvent(path);
+        if (ret.value("ev", "") != "ret") return json();
+        for (const char* key : { "ev", "obj", "cls", "n", "ms" }) ret.erase(key);
+        return ret;
+    };
+
+    CHECK(EnableLogging(probe, u"info", path.u16string()), "виклики: журнал відкрито");
+    const json opened = LastEvent(path);
+    CHECK(ReadEvents(path).size() == 3 && opened.value("ev", "") == "ret" && opened["cls"] == "CallAddIn"
+              && opened["m"] == "EnableLogging" && !opened.contains("ms") && !opened.contains("out")
+              && opened["args"]["0"] == "info" && opened["args"]["1"].is_object()
+              && opened["args"]["1"]["~"] == "path" && opened["ok"] == true
+              && opened["result"] == true,
+          "журнал відкрився всередині виклику: call немає, ret несе args, без ms");
+
+    json inside;
+    probe->action = [&] { inside = LastEvent(path); return true; };
+    probe->Pay(10.5);
+    json ret = LastEvent(path);
+    CHECK(inside.value("ev", "") == "call" && inside["obj"] == probe->JournalId() && inside["cls"] == "CallAddIn"
+              && inside["m"] == "Pay" && Is(inside["args"], R"({"Amount":10.5,"Comment":{"~":"str","empty":false},"ReceiptNumber":""})"),
+          "call на диску до обробника: args за іменами ParamSpec, без правила - позначка");
+    CHECK(ret.value("ev", "") == "ret" && ret["n"] == inside["n"] && ret["n"] != opened["n"] && ret["ms"].is_number_integer()
+              && Is(lastRet(), R"({"m":"Pay","ok":true,"result":true,"out":{"Comment":{"~":"str","len":13},"ReceiptNumber":"77"}})"),
+          "ret: той самий n, ms, результат, в out лише змінені параметри");
+
+    tVariant date{};
+    date.vt = VTYPE_DATE;
+    probe->connect.errors.clear();
+    probe->Call(u"Unnamed", { Str(probe->memory, AddInNative::MB2WCHAR(kSecret)), date });
+    CHECK(Is(ReadEvents(path)[ReadEvents(path).size() - 2]["args"], R"({"0":{"~":"str","empty":false},"1":{"~":"vt","vt":6}})")
+              && Is(lastRet(), R"({"m":"Unnamed","ok":true,"result":{"~":"str","len":11}})"),
+          "метод без правил: аргументи за номерами й результат приховано");
+    CHECK(probe->connect.errors.empty(), "аргумент невідомого типу: журнал не ставить помилки для 1С");
+    probe->Call(u"Do", {}, true);
+    CHECK(Is(lastRet(), R"({"m":"Do","ok":true})"), "виклик процедурою: result у ret немає");
+
+    // Кожен невдалий вихід.
+    probe->Call(u"Pay", { tVariant{}, tVariant{}, tVariant{} });
+    json refused = lastRet();
+    CHECK(refused["ok"] == false && refused["error"]["text"].is_string() && !refused.contains("result"),
+          "ret після відмови ValidateParams, з помилкою");
+    probe->Call(u"Unnamed");
+    refused = lastRet();
+    CHECK(refused["m"] == "Unnamed" && refused["ok"] == false && refused.contains("error"), "ret після нестачі параметрів");
+    probe->action = []() -> bool { throw std::runtime_error(kSecret); };
+    probe->Call(u"Do");
+    CHECK(Is(lastRet(), R"({"m":"Do","ok":false})"), "ret після винятку обробника");
+
+    // Події.
+    probe->PostExternalEvent(u"OnData", AddInNative::MB2WCHAR(kSecret));
+    json event = LastEvent(path);
+    CHECK(event.value("obj", 0u) == probe->JournalId(), "event: об'єкт названо");
+    event.erase("obj");
+    CHECK(Is(event, R"({"ev":"event","name":"OnData","data":{"~":"str","len":11}})"),
+          "event: ім'я видно, дані приховано");
+
+    // Рівні.
+    CHECK(EnableLogging(probe, u"error", u""), "рівень error: ввімкнено");
+    const size_t before = ReadEvents(path).size();
+    probe->action = [] { return true; };
+    probe->Call(u"Do");
+    probe->PostExternalEvent(u"OnData", u"");
+    CHECK(ReadEvents(path).size() == before, "рівень error: успішний виклик і подію не пишемо");
+    probe->Call(u"Unnamed");
+    CHECK(ReadEvents(path).size() == before + 1 && lastRet()["ok"] == false, "рівень error: з невдалого виклику лише ret");
+    probe->action = [&] { probe->CallErrorSet("TIMEOUT", "Немає відповіді"); return false; };
+    probe->Call(u"Do");
+    CHECK(lastRet()["ok"] == true && lastRet()["error"]["code"] == "TIMEOUT", "рівень error: ret з помилкою, хоч обробник відпрацював");
+
+    // Журнал закрився всередині виклику.
+    CHECK(EnableLogging(probe, u"info", u"") && EnableLogging(probe, u"off", u""), "виклики: журнал закрито");
+    CHECK(LastEvent(path).value("ev", "") == "call" && LastEvent(path)["args"]["0"] == "off",
+          "журнал закрився всередині виклику: ret немає");
+    CHECK(ReadRaw(path).find(kSecret) == std::string::npos, "виклики: чужого значення й шляху у файлі немає");
+
+    const uint64_t snapshots = AddInNative::JournalSnapshots();
+    probe->Pay(1);
+    probe->Call(u"Unnamed");
+    CHECK(snapshots > 0 && AddInNative::JournalSnapshots() == snapshots, "журналу немає: параметри не копіюються");
+    delete probe;
+}
+
+/// Усе, що дістає 1С від набору викликів.
+static std::vector<std::string> WhatOneCGets(BareProbe& probe) {
+    tVariant date{};
+    date.vt = VTYPE_DATE;
+    probe.connect.errors.clear();
+    probe.action = [] { return true; };
+    std::vector<std::string> seen = { probe.Pay(10.5), probe.Pay(-1), probe.Call(u"Pay", { tVariant{}, tVariant{}, tVariant{} }),
+                                      probe.Call(u"Pay", { Str(probe.memory, u"не число"), Str(probe.memory, u"a"), date }),
+                                      probe.Call(u"Unnamed", { Num(1), date }), probe.Call(u"Unnamed") };
+    seen.push_back(probe.Call(u"Pay", probe.PayArgs(2), true));
+    probe.action = [&]() -> bool {
+        probe.CallErrorSet("EXCEPTION", kSecret);
+        probe.Report("Збій: " + ServiceTools::Foreign(kSecret));
+        return false;
+    };
+    seen.push_back(probe.Call(u"Do"));
+    probe.action = []() -> bool { throw std::u16string(u"рядком"); };
+    seen.push_back(probe.Call(u"Do"));
+    for (const std::u16string& error : probe.connect.errors) seen.push_back(AddInNative::WCHAR2MB((const WCHAR_T*)error.c_str()));
+    return seen;
+}
+
+static void TestJournalChangesNothing() {
+    TempDir dir("same");
+    const std::filesystem::path path = dir.path / L"j.log";
+    CallProbe probe;
+    ThrowingProbe throwing;
+    const std::vector<std::string> expected = WhatOneCGets(probe);
+    CHECK(expected.size() > 9 && expected[0] == "ok true|10.500000|<" + kSecret + ">|77|true", "без журналу: виклики працюють");
+    CHECK(EnableLogging(&probe, u"trace", path.u16string()), "той самий результат: журнал відкрито");
+    const std::vector<std::string> withJournal = WhatOneCGets(probe);
+    const size_t written = ReadEvents(path).size();
+    CHECK(withJournal == expected && written > 18, "журнал не міняє результату, OUT і помилок для 1С");
+    CHECK(WhatOneCGets(throwing) == expected && ReadEvents(path).size() > written + 17,
+          "збій приховування до обробника: 1С дістає те саме, події є");
+
+    // Журнал відкривається самим викликом, тож правила питають уже після обробника.
+    CHECK(EnableLogging(&probe, u"off", u"") && EnableLogging(&throwing, u"info", (dir.path / L"after.log").u16string()),
+          "збій приховування після обробника: результат для 1С той самий");
+    const nlohmann::json ret = LastEvent(dir.path / L"after.log");
+    CHECK(ret.value("ev", "") == "ret" && ret["ok"] == true && !ret.contains("args"), "збій приховування: ret без значень");
+    CHECK((ReadRaw(path) + ReadRaw(dir.path / L"after.log")).find(kSecret) == std::string::npos,
+          "той самий результат: чужого значення у файлах немає");
+    EnableLogging(&throwing, u"off", u"");
+}
+
+static void TestCallError() {
+    using nlohmann::json;
+    TempDir dir("errors");
+    const std::filesystem::path path = dir.path / L"j.log";
+    CallProbe probe, other;
+    BareProbe bare;
+    CHECK(EnableLogging(&probe, u"info", path.u16string()), "помилка виклику: журнал відкрито");
+    const auto errorOf = [&](BareProbe& target, std::function<bool()> action) {
+        target.action = std::move(action);
+        target.Call(u"Do");
+        const json ret = LastEvent(path);
+        return ret.value("ev", "") == "ret" ? ret.value("error", json()) : json("немає ret");
+    };
+    const std::string foreign = ServiceTools::Foreign(kSecret);
+
+    CHECK(Is(errorOf(probe, [&] { probe.CallErrorSet("BANK_DECLINED", "Відмова: " + foreign); probe.Report("пізніше"); return false; }),
+             R"({"code":"BANK_DECLINED","text":"Відмова: [приховано]"})"),
+          "error: помилка фасаду важливіша за AddError, чужий фрагмент приховано");
+    CHECK(errorOf(probe, [] { return true; }) == json(), "error: помилки попереднього виклику немає");
+    CHECK(Is(errorOf(probe, [&] { probe.Report("Збій: " + foreign); return false; }),
+             R"({"code":0,"text":"[Report] Збій: [приховано]"})"),
+          "error: AddError через REPORT_ERROR, чужий фрагмент приховано");
+    CHECK(errorOf(probe, [&] { probe.Report("скинуто"); probe.CallErrorCleared(); return true; }) == json(),
+          "error: діє останній стан, помилку знято");
+    CHECK(Is(errorOf(probe, [&] { probe.CallErrorSet("EXCEPTION", "Збій: " + kSecret); return false; }),
+             R"({"code":"EXCEPTION","text":{"~":"str","len":17}})")
+              && Is(errorOf(probe, [&] { probe.CallErrorSet("TIMEOUT", "Збій: " + kSecret, true); return false; }),
+                    R"({"code":"TIMEOUT","text":{"~":"str","len":17}})"),
+          "error: код EXCEPTION чи ознака конверта - увесь текст приховано");
+    CHECK(Is(errorOf(bare, [&] { bare.CallErrorSet("TIMEOUT", "Збій: " + kSecret); return false; }),
+             R"({"code":"TIMEOUT","text":{"~":"str","len":17}})"),
+          "error: клас без таблиці - видно лише код");
+
+    CHECK(errorOf(probe, [&] {
+              std::thread([&] { probe.AddError(u"фонова"); probe.CallErrorSet("DESYNC", "фонова"); }).join();
+              return true;
+          }) == json(), "error: помилка іншого потоку не цього виклику");
+    json inner;
+    const json outer = errorOf(probe, [&] {
+        inner = errorOf(other, [&] { other.CallErrorSet("TIMEOUT", "вкладена"); return false; });
+        return true;
+    });
+    CHECK(inner["code"] == "TIMEOUT" && outer == json(), "error: вкладений виклик іншого об'єкта кадру не псує");
+    CHECK(errorOf(probe, [&] {
+              errorOf(other, [] { return true; });
+              probe.CallErrorSet("DEVICE_BUSY", "своя");
+              return false;
+          })["code"] == "DEVICE_BUSY", "error: після вкладеного виклику діє попередній кадр");
+    CHECK(ReadRaw(path).find(kSecret) == std::string::npos, "помилка виклику: чужого значення у файлі немає");
+    EnableLogging(&probe, u"off", u"");
 }
 
 // ---- Спільний EnableLogging/ИспользоватьЛогирование у базі ----
@@ -573,6 +889,9 @@ static void TestLoggingWithoutJournal() {
     first.Say();
     first.Complain();
     first.Fail();
+    first.Quote();
+    const bool refused = !EnableLogging(&first, u"info", u"\\\\127.0.0.1\\" + AddInNative::MB2WCHAR(kSecret) + u"\\j.log")
+        && !EnableLogging(&first, u"info", dir.path.u16string());   // тека, а не файл
     NEUTRAL_REPORT_INFO("CoreSelftest", "нейтральне");
     NEUTRAL_REPORT_WARN("CoreSelftest", "нейтральне");
     const std::vector<std::wstring> lines = std::move(g_debugLines);
@@ -580,15 +899,26 @@ static void TestLoggingWithoutJournal() {
     // Журнал є, але рівень не проходить: попередження не йде нікуди.
     const bool enabled = EnableLogging(&first, u"error", (dir.path / L"j.log").u16string());
     first.Complain();
+    const size_t onError = ReadEvents(dir.path / L"j.log").size();
+    EnableLogging(&first, u"warn", u"");
+    first.Quote();
     RemoveVectoredExceptionHandler(handler);
 
+    // Тимчасова тека буває й поза профілем користувача.
+    const std::string where = Hiding::HidePath(dir.path.u8string())["place"].get<std::string>();
+    const std::wstring place(where.begin(), where.end());
     CHECK(lines == (std::vector<std::wstring>{
               L"SimplyAddinConnect [warn] [JournalFirst::Complain] попередження першого\n",
               L"SimplyAddinConnect [error] [JournalFirst::Fail] Помилка друку: немає паперу\n",
+              L"SimplyAddinConnect [warn] [JournalFirst::Quote] Відповідь: [приховано], код 5\n",
+              L"SimplyAddinConnect, журнал: потрібен шлях на локальному диску: {\"~\":\"path\",\"place\":\"given\",\"ext\":\".log\"}\n",
+              L"SimplyAddinConnect, журнал: файл не відкрито: {\"~\":\"path\",\"place\":\"" + place + L"\"}, код 5\n",
               L"SimplyAddinConnect [warn] [CoreSelftest::TestLoggingWithoutJournal] нейтральне\n" }),
-          "без журналу: Warn і Error в OutputDebugString, Info - ні");
-    CHECK(enabled && g_debugLines.empty() && ReadEvents(dir.path / L"j.log").size() == 1,
+          "без журналу: Warn, Error і причини відмов журналу в OutputDebugString, Info - ні; чужого й шляхів немає");
+    CHECK(refused && enabled && g_debugLines.empty() && onError == 1,
           "журнал рівня error: Warn ні у файлі, ні в OutputDebugString");
+    CHECK(LastEvent(dir.path / L"j.log").value("text", "") == "Відповідь: [приховано], код 5",
+          "журнал: чужий фрагмент msg приховано");
 }
 
 // ==== Межові випадки ядра ====
@@ -827,7 +1157,11 @@ int main() {
     TestComponentRegistry();
     TestRegisterComponentMacro();
     TestReportErrorText();
+    TestBrokenForeignMarks();
     TestJournalOneFile();
+    TestCallEvents();
+    TestJournalChangesNothing();
+    TestCallError();
     TestBaseEnableLogging();
     TestParamValidation();
     TestIndexHardening();

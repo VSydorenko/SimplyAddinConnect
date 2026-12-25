@@ -34,7 +34,7 @@ public:
 
     bool IsOpen() const { return file_ != nullptr; }
     const std::wstring& Path() const { return place_; }    ///< справжній файл, зокрема .sN; закрито - порожньо
-    const std::string& Reason() const { return reason_; }  ///< UTF-8
+    const std::string& Reason() const { return reason_; }  ///< UTF-8; шляху й тексту винятку не містить
 
 private:
     enum class Place { Taken, Next, Refused };
@@ -42,6 +42,7 @@ private:
 
     bool Guarded(const std::function<bool()>& action);
     bool Fail(const std::string& what, uint32_t error);
+    std::string HiddenPlace() const;
     std::wstring Part(int number) const { return place_ + L"." + std::to_wstring(number); }
     bool TakePlace();
     Place TryPlace();

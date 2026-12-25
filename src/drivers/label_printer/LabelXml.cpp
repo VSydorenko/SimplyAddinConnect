@@ -117,7 +117,7 @@ bool LabelXml::ParseLabelsTable(const std::string& xml, LabelBatch& out, std::st
         pugi::xml_document doc;
         pugi::xml_parse_result pr = doc.load_string(xml.c_str());
         if (!pr) {
-            err = std::string("Помилка розбору XML LabelsTable: ") + pr.description();
+            err = std::string("Помилка розбору XML LabelsTable: ") + ServiceTools::Foreign(pr.description());
             NEUTRAL_REPORT_ERROR(kTag, err);
             return false;
         }
@@ -160,7 +160,7 @@ bool LabelXml::ParseLabelsTable(const std::string& xml, LabelBatch& out, std::st
         }
         return true;
     } catch (const std::exception& ex) {
-        err = std::string("Виняток під час розбору LabelsTable: ") + ex.what();
+        err = std::string("Виняток під час розбору LabelsTable: ") + ServiceTools::Foreign(ex.what());
         NEUTRAL_REPORT_ERROR(kTag, err);
         return false;
     } catch (...) {
@@ -176,7 +176,7 @@ bool LabelXml::ParseConnectionParameters(const std::string& xml, DeviceProfile& 
         pugi::xml_document doc;
         pugi::xml_parse_result pr = doc.load_string(xml.c_str());
         if (!pr) {
-            err = std::string("Помилка розбору XML ConnectionParameters: ") + pr.description();
+            err = std::string("Помилка розбору XML ConnectionParameters: ") + ServiceTools::Foreign(pr.description());
             NEUTRAL_REPORT_ERROR(kTag, err);
             return false;
         }
@@ -194,7 +194,7 @@ bool LabelXml::ParseConnectionParameters(const std::string& xml, DeviceProfile& 
             flat[p.attribute("Name").value()] = p.attribute("Value").value();
         return ProfileFromParameters(flat, out, err);
     } catch (const std::exception& ex) {
-        err = std::string("Виняток під час розбору ConnectionParameters: ") + ex.what();
+        err = std::string("Виняток під час розбору ConnectionParameters: ") + ServiceTools::Foreign(ex.what());
         NEUTRAL_REPORT_ERROR(kTag, err);
         return false;
     } catch (...) {

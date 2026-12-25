@@ -16,14 +16,14 @@ TransportTCP::TransportTCP(const std::string& host, int port, int connectTimeout
       m_upDelivered(false),
       m_sendFn([](SOCKET s, const char* buf, int len) { return ::send(s, buf, len, 0); })
 {
-    NEUTRAL_REPORT_DEBUG("TransportTCP", "Создан объект TCP-клиента: " + m_host + ":" + std::to_string(m_port));
+    NEUTRAL_REPORT_DEBUG("TransportTCP", "Создан объект TCP-клиента: " + ServiceTools::WorkAddress(m_host) + ":" + std::to_string(m_port));
     InitializeWinsock();
 }
 
 TransportTCP::~TransportTCP()
 {
     NEUTRAL_REPORT_DEBUG("TransportTCP",
-                       "Уничтожение объекта TCP-клиента: " + m_host + ":" + std::to_string(m_port));
+                       "Уничтожение объекта TCP-клиента: " + ServiceTools::WorkAddress(m_host) + ":" + std::to_string(m_port));
     Close();
     WSACleanup();
 }
@@ -135,7 +135,7 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
             WaitForSingleObject(overlapped.hEvent, INFINITE);   // дождаться завершения отмены
             GetAddrInfoExOverlappedResult(&overlapped);
             NEUTRAL_REPORT_ERROR("TransportTCP",
-                                 "DNS-резолв превысил дедлайн или прерван для: " + m_host);
+                                 "DNS-резолв превысил дедлайн или прерван для: " + ServiceTools::WorkAddress(m_host));
         }
     }
 
@@ -156,7 +156,7 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
 
     if (out.empty())
     {
-        std::string errorMsg = "Не удалось получить адрес для: " + m_host + ":" + portStr;
+        std::string errorMsg = "Не удалось получить адрес для: " + ServiceTools::WorkAddress(m_host) + ":" + portStr;
         NEUTRAL_REPORT_ERROR("TransportTCP", errorMsg);
         if (m_errorCallback) m_errorCallback(errorMsg, WSAGetLastError());
         return false;
@@ -167,7 +167,7 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
 bool TransportTCP::ConnectAsClient()
 {
     std::string portStr = std::to_string(m_port);
-    NEUTRAL_REPORT_INFO("TransportTCP", "Подключение к " + m_host + ":" + portStr);
+    NEUTRAL_REPORT_INFO("TransportTCP", "Подключение к " + ServiceTools::WorkAddress(m_host) + ":" + portStr);
 
     std::vector<ResolvedAddr> addrs;
     if (!ResolveWithDeadline(addrs))
@@ -242,7 +242,7 @@ bool TransportTCP::ConnectAsClient()
 
     if (sock == INVALID_SOCKET)
     {
-        std::string errorMsg = "Не удалось подключиться к: " + m_host + ":" + portStr;
+        std::string errorMsg = "Не удалось подключиться к: " + ServiceTools::WorkAddress(m_host) + ":" + portStr;
         NEUTRAL_REPORT_ERROR("TransportTCP", errorMsg);
         if (m_errorCallback) m_errorCallback(errorMsg, WSAGetLastError());
         return false;
@@ -281,8 +281,9 @@ bool TransportTCP::ConnectAsClient()
     StopReadThread();
 
     m_isOpen = true;
+    m_upAnnounced = false;
 
-    // Запускаем поток чтения
+    // Запускаем поток чтения. Читать он начнёт после доставки state(true) (m_upAnnounced).
     if (!StartReadThread())
     {
         NEUTRAL_REPORT_ERROR("TransportTCP", "Не удалось запустить поток чтения");
@@ -290,17 +291,16 @@ bool TransportTCP::ConnectAsClient()
         return false;
     }
 
-    NEUTRAL_REPORT_INFO("TransportTCP", "Успешно подключено к: " + m_host + ":" + portStr);
+    NEUTRAL_REPORT_INFO("TransportTCP", "Успешно подключено к: " + ServiceTools::WorkAddress(m_host) + ":" + portStr);
 
-    // Уведомляем о изменении состояния соединения. Помечаем «up доставлен»
-    // РОВНО перед доставкой state(true), чтобы EmitStateDown эмитил парный state(false)
-    // только для реально поднятого соединения (StartReadThread уже успел — фейл выше
-    // ушёл в Close ещё до этой пометки, без ложного state(false)).
+    // Помечаем «up доставлен» РОВНО перед доставкой state(true), чтобы EmitStateDown эмитил парный state(false)
+    // только для реально поднятого соединения: неудачный старт reader выше ушёл в Close ещё до пометки.
     m_upDelivered = true;
     if (m_connectionStateCallback)
     {
         m_connectionStateCallback(true);
     }
+    m_upAnnounced = true;
 
     return true;
 }
@@ -322,7 +322,7 @@ bool TransportTCP::Close()
     }
     if (sock != INVALID_SOCKET)
     {
-        NEUTRAL_REPORT_INFO("TransportTCP", "Закрытие TCP-соединения: " + m_host + ":" + std::to_string(m_port));
+        NEUTRAL_REPORT_INFO("TransportTCP", "Закрытие TCP-соединения: " + ServiceTools::WorkAddress(m_host) + ":" + std::to_string(m_port));
         if (m_abortiveClose)
         {
             // Без shutdown: він надіслав би FIN, і другий бік побачив би звичайне закриття.
@@ -474,47 +474,6 @@ void TransportTCP::SetConnectionStateCallback(ConnectionStateCallback callback)
     m_connectionStateCallback = callback;
 }
 
-bool TransportTCP::SetTimeout(int timeoutMs)
-{
-    if (m_socket == INVALID_SOCKET)
-    {
-        NEUTRAL_REPORT_ERROR("TransportTCP", "Попытка установить тайм-аут для недействительного сокета");
-        return false;
-    }
-
-    // Устанавливаем тайм-аут для приема
-    DWORD timeout = timeoutMs;
-    int result = setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
-    if (result == SOCKET_ERROR)
-    {
-        std::string errorMsg = "Не удалось установить тайм-аут приема. Ошибка: " + std::to_string(WSAGetLastError());
-        NEUTRAL_REPORT_ERROR("TransportTCP", errorMsg);
-        
-        if (m_errorCallback)
-        {
-            m_errorCallback(errorMsg, WSAGetLastError());
-        }
-        return false;
-    }
-
-    // Устанавливаем тайм-аут для отправки
-    result = setsockopt(m_socket, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
-    if (result == SOCKET_ERROR)
-    {
-        std::string errorMsg = "Не удалось установить тайм-аут отправки. Ошибка: " + std::to_string(WSAGetLastError());
-        NEUTRAL_REPORT_ERROR("TransportTCP", errorMsg);
-        
-        if (m_errorCallback)
-        {
-            m_errorCallback(errorMsg, WSAGetLastError());
-        }
-        return false;
-    }
-
-    NEUTRAL_REPORT_DEBUG("TransportTCP", "Установлен тайм-аут: " + std::to_string(timeoutMs) + " мс");
-    return true;
-}
-
 bool TransportTCP::StartReadThread()
 {
     if (m_readThreadRunning)
@@ -533,7 +492,7 @@ bool TransportTCP::StartReadThread()
     catch (const std::exception& e)
     {
         m_readThreadRunning = false;
-        std::string errorMsg = "Не удалось создать поток чтения: " + std::string(e.what());
+        std::string errorMsg = "Не удалось создать поток чтения: " + ServiceTools::Foreign(e.what());
         NEUTRAL_REPORT_ERROR("TransportTCP", errorMsg);
         
         if (m_errorCallback)
@@ -565,7 +524,11 @@ void TransportTCP::StopReadThread()
 void TransportTCP::ReadThreadFunction()
 {
     std::vector<char> buffer(READ_BUFFER_SIZE);
-    
+
+    // Разрыв может случиться сразу после подключения. Не дождавшись доставки state(true), reader завершился бы без
+    // state(false) или выдал бы его раньше, и сессия считала бы мёртвое соединение живым (#137).
+    while (!m_upAnnounced && m_readThreadRunning) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
     while (m_readThreadRunning && m_isOpen && m_socket != INVALID_SOCKET)
     {
         int bytesReceived = recv(m_socket, buffer.data(), static_cast<int>(buffer.size()), 0);
@@ -602,13 +565,6 @@ void TransportTCP::ReadThreadFunction()
                 break;
             }
             
-            // Игнорируем ошибки таймаута
-            if (error == WSAETIMEDOUT)
-            {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                continue;
-            }
-            
             std::string errorMsg = "Ошибка приема данных. Ошибка: " + std::to_string(error);
             NEUTRAL_REPORT_ERROR("TransportTCP", errorMsg);
             
@@ -617,15 +573,9 @@ void TransportTCP::ReadThreadFunction()
                 m_errorCallback(errorMsg, error);
             }
             
-            // Если ошибка связана с отключением, выходим из цикла
-            if (error == WSAECONNRESET || error == WSAECONNABORTED)
-            {
-                NEUTRAL_REPORT_WARN("TransportTCP", "Соединение разорвано удаленной стороной");
-                break;
-            }
-            
-            // Небольшая пауза, чтобы избежать 100% загрузки CPU при повторяющихся ошибках
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            // Любая ошибка recv на блокирующем сокете - соединения больше нет. В том числе WSAETIMEDOUT: таймаут приёма
+            // мы не ставим, это ответ keepalive о пропавшей линии. Оставшись в цикле, мы считали бы её живой.
+            break;
         }
     }
     

@@ -1,5 +1,6 @@
 #include "../core/pch.h"
 #include "AddinLabelPrinter.h"
+#include "FacadeHidingRules.h"
 #include "../helpers/ServiceTools.h"
 #include "../drivers/label_printer/LabelXml.h"
 #include <string>
@@ -13,10 +14,11 @@ namespace {
 
 /// Людський опис цілі підключення для РезультатТеста — адміністратор має бачити,
 /// що саме перевірялось, а не просто «помилка».
+/// Рядок має позначки чужого тексту (Work*): у приймач - як є, в OUT - SplitForeign(...).clean.
 std::string DescribeTarget(const DeviceProfile& p) {
     if (p.transport == DeviceProfile::Transport::Tcp)
-        return "tcp://" + p.host + ":" + std::to_string(p.port);
-    return "черга Windows \"" + p.printerName + "\"";
+        return "tcp://" + ServiceTools::WorkAddress(p.host) + ":" + std::to_string(p.port);
+    return "черга Windows \"" + ServiceTools::WorkQueue(p.printerName) + "\"";
 }
 
 /// Обов'язкові для обраного транспорту поля профілю.
@@ -61,6 +63,8 @@ AddinLabelPrinter::~AddinLabelPrinter() {
     REPORT_INFO("Завершення роботи компоненти LabelPrinter");
     if (!DeviceId().empty()) driver_.Disconnect(DeviceId());
 }
+
+const Hiding::Table& AddinLabelPrinter::JournalRules() const { return FacadeHiding::LabelPrinter(); }
 
 // ============================ гачки BpoFacadeBase ============================
 
@@ -205,13 +209,15 @@ bool AddinLabelPrinter::ProbeDevice(std::string& resultOut, bool& demoOut) {
     if (!reuseActive) driver_.Disconnect(probeId);   // знімаємо ЛИШЕ свій тимчасовий пристрій
 
     const std::string target = DescribeTarget(profile);
+    const std::string shownTarget = ServiceTools::SplitForeign(target).clean;
     if (!env.ok) {
-        SetError(CodeToInt(env.code), env.description);
-        REPORT_ERROR("Принтер недоступний (" + target + "): " + env.description);
-        resultOut = target + " — недоступно: " + env.description;
+        const std::string description = env.foreign ? ServiceTools::Foreign(env.description) : env.description;
+        SetError(CodeToInt(env.code), description);
+        REPORT_ERROR("Принтер недоступний (" + target + "): " + description);
+        resultOut = shownTarget + " — недоступно: " + env.description;
         return false;
     }
-    resultOut = target + " — доступно";
+    resultOut = shownTarget + " — доступно";
     ClearError();
     return true;
 }
@@ -228,8 +234,8 @@ void AddinLabelPrinter::RegisterPrinterMethods() {
                 if (!CheckDeviceId(id)) return false;
                 return MapEnvToBool(driver_.InitializePrinter(id));
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
-                REPORT_ERROR(std::string("Помилка ИнициализацияПринтера: ") + e.what());
+                SetError(-1, ServiceTools::Foreign(e.what()));
+                REPORT_ERROR(std::string("Помилка ИнициализацияПринтера: ") + ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),
@@ -254,8 +260,8 @@ void AddinLabelPrinter::RegisterPrinterMethods() {
                 }
                 return MapEnvToBool(driver_.PrintLabels(id, batch, VariantToString(packageStatus)));
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
-                REPORT_ERROR(std::string("Помилка ПечатьЭтикеток: ") + e.what());
+                SetError(-1, ServiceTools::Foreign(e.what()));
+                REPORT_ERROR(std::string("Помилка ПечатьЭтикеток: ") + ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),

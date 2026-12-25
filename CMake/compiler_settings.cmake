@@ -10,7 +10,7 @@
 
 # Створюємо спільні налаштування для всіх таргетів
 target_include_directories(base_component PRIVATE include ${NLOHMANN_JSON_INCLUDE_DIR})
-target_include_directories(test_component PRIVATE include src)
+target_include_directories(test_component PRIVATE include src ${NLOHMANN_JSON_INCLUDE_DIR})
 target_include_directories(helpers_component PRIVATE include src ${NLOHMANN_JSON_INCLUDE_DIR})
 
 # Следующие строки закомментированы, так как компоненты пока не существуют
@@ -110,6 +110,7 @@ if (NOT UNIX)
     target_compile_options(ecr_bpo_facade_component PRIVATE /utf-8)
     target_compile_options(ecr_ssi_bpo_facade_component PRIVATE /utf-8)
     target_compile_options(prro_driver_info_component PRIVATE /utf-8)
+    target_compile_options(hiding_tables_component PRIVATE /utf-8)
     # target_compile_options(ecrcommx_component PRIVATE /utf-8)
     # target_compile_options(posapi_component PRIVATE /utf-8)
 

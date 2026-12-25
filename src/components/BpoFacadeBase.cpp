@@ -9,10 +9,13 @@ BpoFacadeBase::BpoFacadeBase() = default;
 
 void BpoFacadeBase::SetError(int code, const std::string& description) {
     lastErrorCode_ = code;
-    lastErrorDesc_ = description;
+    // Позначки чужих фрагментів (Foreign) дістає лише журнал; 1С - чистий текст.
+    lastErrorDesc_ = ServiceTools::SplitForeign(description).clean;
+    CallErrorSet(ErrorName(code), description);
 }
 
 void BpoFacadeBase::ClearError() {
+    CallErrorCleared();
     lastErrorCode_ = 0;
     lastErrorDesc_.clear();
 }
@@ -61,6 +64,15 @@ const char* DeviceCodeLead(const std::string& category) {
     if (category == "CANCELLED_ON_TERMINAL") return "Операцію скасовано на терміналі";
     return nullptr;
 }
+
+/// Код, номер чека чи сума від пристрою в тексті повідомлення: журнал бачить їх лише у вигляді, коротшому за номер
+/// картки; інший вигляд - чужий текст.
+std::string FromDevice(const std::string& value) {
+    const bool shaped = value.size() <= 12 && std::all_of(value.begin(), value.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '-' || c == '_';
+    });
+    return shaped ? value : ServiceTools::Foreign(value);
+}
 }
 
 int BpoFacadeBase::CodeToInt(const std::string& code) {
@@ -79,13 +91,18 @@ void BpoFacadeBase::SetErrorFromEnv(const ResultEnvelope& env) {
     const int code = CodeToInt(env.code);
     // Текст називає код пристрою: «Банк відхилив операцію (код 0005): <errorDescription>».
     // Порожній errorDescription драйвер уже замінив цим самим префіксом - не дублюємо.
-    std::string text = env.description.empty() ? env.code : env.description;
+    const std::string description = env.foreign ? ServiceTools::Foreign(env.description) : env.description;
+    std::string text = env.description.empty() ? env.code : description;
     const char* lead = DeviceCodeLead(env.code);
     if (lead && !env.deviceCode.empty()) {
-        const std::string prefix = std::string(lead) + " (код " + env.deviceCode + ")";
-        text = (env.description.empty() || env.description == prefix) ? prefix : prefix + ": " + env.description;
+        const bool bare = env.description.empty()
+            || env.description == std::string(lead) + " (код " + env.deviceCode + ")";
+        const std::string prefix = std::string(lead) + " (код " + FromDevice(env.deviceCode) + ")";
+        text = bare ? prefix : prefix + ": " + description;
     }
     SetError(code, text);
+    // Ознака конверта ховає в журналі весь текст, а не лише позначений фрагмент.
+    if (env.foreign) CallErrorSet(ErrorName(code), text, true);
 }
 
 bool BpoFacadeBase::MapEnvToBool(const ResultEnvelope& env) {
@@ -96,7 +113,7 @@ bool BpoFacadeBase::MapEnvToBool(const ResultEnvelope& env) {
         const std::string invoice = PayloadStr(env, "invoiceNumber");
         const std::string amount = PayloadStr(env, "amount");
         const std::string text = "Термінал несподівано відповів частковим схваленням (код "
-            + env.deviceCode + ", сума " + amount + ", чек " + invoice
+            + FromDevice(env.deviceCode) + ", сума " + FromDevice(amount) + ", чек " + FromDevice(invoice)
             + "). Перевірте останній чек на терміналі";
         REPORT_ERROR(text);
         SetError(CodeToInt("PARTIAL_REVERSAL_UNKNOWN"), text);
@@ -178,7 +195,7 @@ bool BpoFacadeBase::CheckDeviceId(const std::string& deviceId) {
         return false;
     }
     if (deviceId != deviceId_) {
-        SetError(1, "Невідомий ідентифікатор пристрою: " + deviceId);
+        SetError(1, "Невідомий ідентифікатор пристрою: " + ServiceTools::Foreign(deviceId));
         return false;
     }
     return true;
@@ -191,7 +208,7 @@ std::string BpoFacadeBase::BuildActionsXml() const {
 }
 
 bool BpoFacadeBase::RunAction(const std::string& name) {
-    SetError(CodeToInt("BAD_INPUT"), "Невідома додаткова дія: " + name);
+    SetError(CodeToInt("BAD_INPUT"), "Невідома додаткова дія: " + ServiceTools::Foreign(name));
     return false;
 }
 
@@ -232,8 +249,8 @@ void BpoFacadeBase::RegisterSystemMethods() {
                 ClearError();
                 return true;
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
-                REPORT_ERROR(std::string("Помилка ПолучитьОписание: ") + e.what());
+                SetError(-1, ServiceTools::Foreign(e.what()));
+                REPORT_ERROR(std::string("Помилка ПолучитьОписание: ") + ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),
@@ -248,7 +265,7 @@ void BpoFacadeBase::RegisterSystemMethods() {
                 ClearError();
                 return true;
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
+                SetError(-1, ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),
@@ -262,7 +279,7 @@ void BpoFacadeBase::RegisterSystemMethods() {
                 const std::string v = VariantToString(value);
                 if (n == "EquipmentType") {
                     if (!AcceptEquipmentType(v)) {
-                        SetError(CodeToInt("BAD_INPUT"), "Непідтримуваний тип обладнання: " + v);
+                        SetError(CodeToInt("BAD_INPUT"), "Непідтримуваний тип обладнання: " + ServiceTools::Foreign(v));
                         return false;
                     }
                     // Початок нової передачі: чого 1С не передасть, те типове, а не від попереднього пристрою (#138).
@@ -272,7 +289,7 @@ void BpoFacadeBase::RegisterSystemMethods() {
                 ClearError();
                 return true;
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
+                SetError(-1, ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),
@@ -299,8 +316,8 @@ void BpoFacadeBase::RegisterSystemMethods() {
                 ClearError();
                 return true;
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
-                REPORT_ERROR(std::string("Помилка Подключить: ") + e.what());
+                SetError(-1, ServiceTools::Foreign(e.what()));
+                REPORT_ERROR(std::string("Помилка Подключить: ") + ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),
@@ -311,7 +328,7 @@ void BpoFacadeBase::RegisterSystemMethods() {
             try {
                 const std::string id = VariantToString(deviceId);
                 if (!deviceId_.empty() && id != deviceId_) {
-                    SetError(1, "Невідомий ідентифікатор пристрою: " + id);
+                    SetError(1, "Невідомий ідентифікатор пристрою: " + ServiceTools::Foreign(id));
                     return false;
                 }
                 CloseDevice();
@@ -319,7 +336,7 @@ void BpoFacadeBase::RegisterSystemMethods() {
                 ClearError();
                 return true;
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
+                SetError(-1, ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),
@@ -335,8 +352,9 @@ void BpoFacadeBase::RegisterSystemMethods() {
             try {
                 ok = ProbeDevice(text, demo);
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
-                text = std::string("Помилка тесту: ") + e.what();
+                SetError(-1, ServiceTools::Foreign(e.what()));
+                // Текст іде в OUT повз приймачі, тож позначку знімаємо тут.
+                text = ServiceTools::SplitForeign(std::string("Помилка тесту: ") + ServiceTools::Foreign(e.what())).clean;
                 ok = false;
             }
             demoOut = demo;
@@ -362,7 +380,7 @@ void BpoFacadeBase::RegisterSystemMethods() {
                 ClearError();
                 return true;
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
+                SetError(-1, ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),
@@ -373,7 +391,7 @@ void BpoFacadeBase::RegisterSystemMethods() {
             try {
                 return RunAction(VariantToString(actionName));
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
+                SetError(-1, ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),

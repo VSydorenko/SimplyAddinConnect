@@ -28,6 +28,7 @@ set(HEADER_FILES
     src/transport/Transport_SpoolerRaw.h
     # src/helpers/BPOS1Parser.h
     src/helpers/UAPKIConnect/UAPKIConnectHelper.h
+    src/helpers/UAPKIConnect/UapkiHidingRules.h
     # src/components/AddinECRCommX.h
     # src/components/AddinPOSAPI.h
     src/components/AddinUAPKIConnect.h
@@ -36,7 +37,9 @@ set(HEADER_FILES
     src/platform/JsonDepth.h
     src/platform/JournalFile.h
     src/platform/Journal.h
+    src/platform/HidingRules.h
     src/components/BpoFacadeBase.h
+    src/components/FacadeHidingRules.h
     src/drivers/IAcquiringDriver.h
     src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.h
     src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.h
@@ -62,16 +65,19 @@ set(SOURCE_FILES
     src/helpers/ServiceTools_Log.cpp
     src/platform/JournalFile.cpp
     src/platform/Journal.cpp
+    src/platform/HidingRules.cpp
     src/transport/Transport_COM.cpp
     src/transport/Transport_TCP.cpp
     src/transport/Transport_SpoolerRaw.cpp
     # src/helpers/BPOS1Parser.cpp
     src/helpers/UAPKIConnect/UAPKIConnectHelper.cpp
+    src/helpers/UAPKIConnect/UapkiHidingRules.cpp
     # src/components/AddinECRCommX.cpp
     # src/components/AddinPOSAPI.cpp
     src/components/AddinUAPKIConnect.cpp
     src/components/AddinLabelPrinter.cpp
     src/components/BpoFacadeBase.cpp
+    src/components/FacadeHidingRules.cpp
     src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.cpp
     src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.cpp
     src/components/AcquiringFacadeBase.cpp
@@ -130,7 +136,14 @@ add_library(helpers_component OBJECT
     src/platform/JournalFile.cpp
     src/platform/Journal.h
     src/platform/Journal.cpp
+    # Приховування даних журналу; XML розбирає pugixml, його ж бере драйвер принтера.
+    src/platform/HidingRules.h
+    src/platform/HidingRules.cpp
+    ${CMAKE_SOURCE_DIR}/extern/pugixml/src/pugixml.cpp
 )
+target_include_directories(helpers_component PRIVATE ${CMAKE_SOURCE_DIR}/extern/pugixml/src)
+# pugixml - чужий код: наш pch.h йому не підставляємо.
+set_source_files_properties(${CMAKE_SOURCE_DIR}/extern/pugixml/src/pugixml.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
 # add_library(ecrcommx_component OBJECT
 #     src/components/AddinECRCommX.h
@@ -190,6 +203,7 @@ add_dependencies(wire_component base_component)
 ## @note Основа для драйверів; входить у фінальну DLL.
 add_library(platform_component OBJECT
     src/platform/ResultEnvelope.h
+    src/platform/ResultEnvelope.cpp
     src/platform/JobEngine.h
     src/platform/JobEngine.cpp
     src/platform/MoneyFormat.h
@@ -300,7 +314,7 @@ add_dependencies(driver_ecr_ssijson_component base_component nlohmann_json wire_
 ## @var driver_label_printer_component
 ## @brief Драйвер принтера етикеток (ZPL): модель/одиниці, генератор ZPL (LabelZplGenerator),
 ##        растр GDI+ (LabelRaster), ^GF-енкодер (GfEncoder), штрихкоди (BarcodeZpl),
-##        XML-адаптер (LabelXml, pugixml вкомпільовано) і оркестратор (LabelPrinterDriver).
+##        XML-адаптер (LabelXml) і оркестратор (LabelPrinterDriver).
 ## @note Входить у фінальну DLL разом із label_facade_component (див. add_library(${TARGET} ...)).
 add_library(driver_label_printer_component OBJECT
     ${CMAKE_SOURCE_DIR}/src/drivers/label_printer/LabelModel.h
@@ -317,7 +331,6 @@ add_library(driver_label_printer_component OBJECT
     ${CMAKE_SOURCE_DIR}/src/drivers/label_printer/LabelPrinterDriver.h
     ${CMAKE_SOURCE_DIR}/src/drivers/label_printer/LabelXml.cpp
     ${CMAKE_SOURCE_DIR}/src/drivers/label_printer/LabelXml.h
-    ${CMAKE_SOURCE_DIR}/extern/pugixml/src/pugixml.cpp
 )
 set_target_properties(driver_label_printer_component PROPERTIES
     POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
@@ -468,6 +481,25 @@ target_include_directories(prro_driver_info_component PRIVATE
 target_compile_definitions(prro_driver_info_component PRIVATE _WINDOWS UNICODE _UNICODE)
 add_dependencies(prro_driver_info_component base_component nlohmann_json helpers_component)
 
+## @var hiding_tables_component
+## @brief Таблиці правил журналу (HidingRules) - дані без класу, бібліотеки й мережі.
+## @note Окремою ціллю, бо hiding_selftest проходить ними приклади й тоді, коли самого класу в збірці немає
+##       (ЕЦП без BUILD_WITH_UAPKI).
+add_library(hiding_tables_component OBJECT
+    src/helpers/UAPKIConnect/UapkiHidingRules.h
+    src/helpers/UAPKIConnect/UapkiHidingRules.cpp
+    src/components/FacadeHidingRules.h
+    src/components/FacadeHidingRules.cpp
+)
+set_target_properties(hiding_tables_component PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(hiding_tables_component PRIVATE include ${CMAKE_SOURCE_DIR} src ${NLOHMANN_JSON_INCLUDE_DIR})
+target_compile_definitions(hiding_tables_component PRIVATE _WINDOWS UNICODE _UNICODE)
+add_dependencies(hiding_tables_component base_component nlohmann_json)
+
 ## @var uapki_helper_component
 ## @brief Вспомогательный компонент для работы с библиотекой UAPKI
 if(BUILD_WITH_UAPKI)
@@ -569,6 +601,7 @@ add_library(${TARGET} SHARED
     $<TARGET_OBJECTS:driver_ecr_ssijson_component>
     $<TARGET_OBJECTS:ecr_ssi_bpo_facade_component>
     $<TARGET_OBJECTS:prro_driver_info_component>
+    $<TARGET_OBJECTS:hiding_tables_component>
     # $<TARGET_OBJECTS:ecrcommx_component>
     # $<TARGET_OBJECTS:posapi_component>
 

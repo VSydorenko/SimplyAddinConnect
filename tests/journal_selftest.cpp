@@ -151,7 +151,9 @@ static void TestDeniedDirectory() {
     }
     JournalFile file(Meta);
     CHECK(!file.Open(dir.path / L"j.log") && !file.IsOpen(), "тека без прав: журналу немає");
-    CHECK(Contains(file.Reason(), "j.log, код 5"), "тека без прав: причина - код 5 на заданому шляху, а не на .sN");
+    CHECK(Contains(file.Reason(), R"("ext":".log"}, код 5)"), "тека без прав: причина - код 5 на заданому шляху, а не на .sN");
+    CHECK(!Contains(file.Reason(), "journal_selftest") && !Contains(file.Reason(), "j.log"),
+          "тека без прав: у причині вид місця, а не шлях");
 }
 
 // ---- Мережевий шлях ----

@@ -87,6 +87,8 @@ protected:
     static int CodeToInt(const std::string& code);
     /// Зворотне до CodeToInt: категорія за числом; невідоме число — порожній рядок.
     static std::string CodeName(int code);
+    /// Код помилки для журналу: назва категорії, для категорії поза таблицею - UNKNOWN.
+    static std::string ErrorName(int code) { return code < 0 ? std::string("UNKNOWN") : CodeName(code); }
     /// Рядкове поле з payload конверта; відсутнє поле → порожній рядок.
     static std::string PayloadStr(const ResultEnvelope& env, const char* field);
 
