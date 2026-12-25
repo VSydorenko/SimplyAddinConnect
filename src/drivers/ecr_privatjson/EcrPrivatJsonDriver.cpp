@@ -1022,6 +1022,7 @@ AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, Acquiring
     }
 
     ResultEnvelope env = MapResult(r, intent.method);
+    LogAmount(intent.method, intent.amount, env.payload);
     // ⚠️ Гроші: нова оплата RRN попереднього чека мати не може, тож це запізніла відповідь на попередню. Після вердикту
     // було б пізно: інша сума запустила б автоскасування чужої оплати. Лише Purchase: повернення на N950 має RRN
     // своєї оплати. Без бар'єра не порівнюємо: термінал зі сталим RRN дав би невідому долю кожної оплати.
@@ -1036,19 +1037,18 @@ AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, Acquiring
                             + ": це запізніла відповідь, доля нової оплати невідома");
         return notOurs(kStaleReason, "Термінал надіслав відповідь на попередню операцію");
     }
-    // ⚠️ Гроші: RRN попереднього чека невідомий, тож запізнілого схвалення попередньої не впізнати. За іншої суми фасад
+    // ⚠️ Гроші: чека втраченої оплати бар'єр не дав, тож запізнілого схвалення за RRN не впізнати. За іншої суми фасад
     // скасував би оплату наосліп, і вона могла б бути чужою. За рівної суми відрізнити нічим: ризик прийнято (ADR-0028).
     if (intent.method == "Purchase" && barrier.blindBarrier && env.ok) {
         const TerminalAmount amount = ReadAmount(env.payload, ParseKopecks(intent.amount));
         const bool partial = env.code == "PARTIAL_APPROVED";
         if (partial || amount.is != AmountIs::Requested) {
-            NEUTRAL_REPORT_WARN("ECRPrivatJSON", "Успіх не на запитану суму після команди без відповіді, а чека попередньої оплати "
+            NEUTRAL_REPORT_WARN("ECRPrivatJSON", "Успіх не на запитану суму після команди без відповіді, а чека втраченої оплати "
                                 "немає: чия це відповідь, не доведено, доля нової оплати невідома");
             return notOurs(kUnprovenReason, OtherAmountText(amount, partial, intent.amount)
                 + NamedRecord(RecordText(env.payload, amount)) + "; що це відповідь на цю операцію, не доведено");
         }
     }
-    LogAmount(intent.method, intent.amount, env.payload);
     RememberAnswer(env, before);
     // Відповідність мерчанта (docs/architecture/ecrprivatjson.md §6.9): лише успішна
     // Purchase. Refund джерелом не є: повернення йде за rrn, і на чужий rrn
@@ -1295,16 +1295,20 @@ bool EcrPrivatJsonDriver::PassBarrier() {
         }
         if (LinkEpoch() != epoch) return true;
 
+        bool lostFound = false;
         if (receipt) {
-            SettleByReceipt(pending, *receipt);
+            lostFound = SettleByReceipt(pending, *receipt);
             // Лише після вердикту: чек, показаний касі, стає попереднім для НАСТУПНОЇ операції.
             if (receipt->ok) SetReceipt(ReceiptOf(receipt->payload));
         }
+        // Помилка лишила операцію іншого термінала «очікує»: удруге цей термінал про чек не питати.
+        const bool refusedReceipt = receipt && !receipt->ok && !op_.PendingOperations().empty();
         // Лише на терміналі цієї сесії: про інший його відповідь нічого не каже. lastDebt_ під час бар'єра не росте -
         // первинну доріжку веде джоб.
-        ChangeTerminal([this, rrn = receipt ? FactText(receipt->payload, "rrn") : std::string{}](TerminalState& state) {
+        ChangeTerminal([&, rrn = receipt ? FactText(receipt->payload, "rrn") : std::string{}](TerminalState& state) {
             state.barrierRrn = rrn;
-            state.blindBarrier = rrn.empty();
+            state.blindBarrier = rrn.empty() || !lostFound;
+            if (refusedReceipt) state.noReceipt = true;
             state.passedDebt = lastDebt_;
         });
         return false;
@@ -1312,7 +1316,8 @@ bool EcrPrivatJsonDriver::PassBarrier() {
     return false;
 }
 
-void EcrPrivatJsonDriver::SettleByReceipt(const std::vector<AcquiringPending>& pending, const ResultEnvelope& receipt) {
+bool EcrPrivatJsonDriver::SettleByReceipt(const std::vector<AcquiringPending>& pending, const ResultEnvelope& receipt) {
+    bool lostFound = false;
     std::string target;
     {
         std::lock_guard<std::mutex> lk(receiptMutex_);
@@ -1326,7 +1331,14 @@ void EcrPrivatJsonDriver::SettleByReceipt(const std::vector<AcquiringPending>& p
         if (&p != &pending.back()) { Supersede(p.generation); continue; }
         AcquiringResolution resolution = *ResolutionOf(receipt, FactsOrigin::Receipt);
         const std::string factsCode = resolution.factsCode;
-        if (!op_.Complete(p.generation, std::move(resolution), !started.empty() && started == target)) continue;
+        const bool sameTarget = !started.empty() && started == target;
+        // Чек упізнано, коли за ним заповнюють поля підсумку й немає сумніву, що це чек попередньої.
+        const AcquiringJudgement judged = Judge({ AcquiringEvidence::Source::Resolved, p.intent, nullptr, &resolution, {}, sameTarget });
+        const bool ours = judged.amount.has_value()
+            && !DoubtsOf(p.intent, receipt.payload, ReadAmount(receipt.payload, judged.requested), std::string{},
+                         ReceiptFromJson(p.intent.portData)).previousUnknown;
+        if (!op_.Complete(p.generation, std::move(resolution), sameTarget)) continue;
+        lostFound = ours;
         // Єдиний слід фактів, якщо каса про операцію так і не спитала. БЕЗ pan і без тексту чека. Обидва часи -
         // startedAt і capturedAt - на прохання боку 1С: спільний якір із їхнім реєстром при розборі.
         LogAmount(p.intent.method, p.intent.amount, receipt.payload);
@@ -1342,6 +1354,7 @@ void EcrPrivatJsonDriver::SettleByReceipt(const std::vector<AcquiringPending>& p
             + " invoiceNumber=" + fact("invoiceNumber") + " amount=" + fact("amount")
             + " date=" + fact("date") + " time=" + fact("time"));
     }
+    return lostFound;
 }
 
 void EcrPrivatJsonDriver::WaitFate(std::uint64_t generation, std::chrono::steady_clock::time_point deadline) {

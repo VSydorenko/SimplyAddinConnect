@@ -246,7 +246,8 @@ private:
     /// відповідь заразом з'ясовує долі; чека термінал не дає - Ping. true - почати заново з готовності.
     bool PassBarrier();
     /// Долі операцій pending за чеком термінала.
-    void SettleByReceipt(const std::vector<AcquiringPending>& pending, const ResultEnvelope& receipt);
+    /// true - чек схожий на останню з операцій за всіма перевірками, тож втрачену оплату знайдено.
+    bool SettleByReceipt(const std::vector<AcquiringPending>& pending, const ResultEnvelope& receipt);
     /// Чекати долі операції до deadline, доки її є кому з'ясовувати.
     void WaitFate(std::uint64_t generation, std::chrono::steady_clock::time_point deadline);
     /// Сон, перериваний Disconnect-ом: кроками по 100 мс із перевіркою closing_. Голий
@@ -319,8 +320,8 @@ private:
         bool          noReceipt = false;
         /// RRN чека з останнього бар'єра, доки після нього не пішла команда, що дає новий чек.
         std::string   barrierRrn;
-        /// Останній бар'єр RRN не дав (чека немає або він без RRN): звірити відповідь на нову оплату нема з чим. Знімають
-        /// разом із barrierRrn.
+        /// Останній бар'єр чека втраченої оплати не дав: чека немає, він без RRN або не схожий на неї (міг бути старіший).
+        /// Звірити відповідь на нову оплату нема з чим. Знімають разом із barrierRrn.
         bool          blindBarrier = false;
     };
     std::map<std::string, TerminalState> terminals_;   ///< sessionTarget_ -> стан; під receiptMutex_
