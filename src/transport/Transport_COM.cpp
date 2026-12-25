@@ -99,25 +99,21 @@ bool TransportCOM::Open()
     // фантомный state(false), т.к. state(true) ещё не доставлялся.
     m_isOpen = true;
     m_upDelivered = false;
-
-    // Запускаем поток чтения
-    if (!StartReadThread())
-    {
-        NEUTRAL_REPORT_ERROR("TransportCOM", "Не удалось запустить поток чтения для порта: " + m_portName);
-        Close();
-        return false;
-    }
-
     NEUTRAL_REPORT_INFO("TransportCOM", "Порт успешно открыт: " + m_portName);
 
-    // Уведомляем о изменении состояния соединения. Помечаем «up доставлен»
-    // РОВНО перед доставкой state(true), чтобы EmitStateDown эмитил парный state(false)
-    // только для реально поднятого соединения. Это исключает и фантомный state(false),
-    // и возможность state(false) до/вокруг state(true) (гейт m_upDelivered в EmitStateDown).
+    // state(true) - ДО старта reader, как в TransportTCP: иначе обрыв порта сразу после открытия потерялся бы или
+    // пришёл бы раньше state(true) (#137). Пометка «up доставлен» - ровно перед доставкой.
     m_upDelivered = true;
     if (m_connectionStateCallback)
     {
         m_connectionStateCallback(true);
+    }
+
+    if (!StartReadThread())
+    {
+        NEUTRAL_REPORT_ERROR("TransportCOM", "Не удалось запустить поток чтения для порта: " + m_portName);
+        Close();   // парный state(false)
+        return false;
     }
 
     return true;

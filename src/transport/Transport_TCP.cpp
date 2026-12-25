@@ -281,25 +281,23 @@ bool TransportTCP::ConnectAsClient()
     StopReadThread();
 
     m_isOpen = true;
-
-    // Запускаем поток чтения
-    if (!StartReadThread())
-    {
-        NEUTRAL_REPORT_ERROR("TransportTCP", "Не удалось запустить поток чтения");
-        Close();
-        return false;
-    }
-
     NEUTRAL_REPORT_INFO("TransportTCP", "Успешно подключено к: " + m_host + ":" + portStr);
 
-    // Уведомляем о изменении состояния соединения. Помечаем «up доставлен»
-    // РОВНО перед доставкой state(true), чтобы EmitStateDown эмитил парный state(false)
-    // только для реально поднятого соединения (StartReadThread уже успел — фейл выше
-    // ушёл в Close ещё до этой пометки, без ложного state(false)).
+    // state(true) - ДО старта reader. Другая сторона может закрыть соединение сразу: reader, запущенный раньше,
+    // завершился бы без state(false) либо выдал бы его прежде state(true), и сессия навсегда считала бы мёртвый
+    // сокет живым (#137). Пометка «up доставлен» - ровно перед доставкой: EmitStateDown эмитит парный state(false)
+    // только для реально поднятого соединения.
     m_upDelivered = true;
     if (m_connectionStateCallback)
     {
         m_connectionStateCallback(true);
+    }
+
+    if (!StartReadThread())
+    {
+        NEUTRAL_REPORT_ERROR("TransportTCP", "Не удалось запустить поток чтения");
+        Close();   // парный state(false)
+        return false;
     }
 
     return true;
