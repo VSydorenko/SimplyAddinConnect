@@ -313,14 +313,8 @@ void FillResult(AcquiringJudgement& j, const AcquiringEvidence& evidence) {
 
 /// Сума, номер чека й час зі свого запису: лише те, що термінал назвав.
 std::string RecordText(const nlohmann::json& facts) {
-    const std::string amount = Str(facts, "amount");
-    const std::string invoice = AcquiringInvoiceNumber(Str(facts, "invoiceNumber"));
-    std::string time = AcquiringDateTime(Str(facts, "date"), Str(facts, "time"));
-    std::replace(time.begin(), time.end(), 'T', ' ');
-    std::string text;
-    for (const std::string& part : { amount.empty() ? amount : amount + " грн", invoice.empty() ? invoice : "чек " + invoice, time })
-        if (!part.empty()) text += (text.empty() ? "" : ", ") + part;
-    return text;
+    return AcquiringRecordText(Str(facts, "amount"), AcquiringInvoiceNumber(Str(facts, "invoiceNumber")),
+                               AcquiringDateTime(Str(facts, "date"), Str(facts, "time")));
 }
 
 /// Що сталось, коли вирішує оператор; далі йде порада.

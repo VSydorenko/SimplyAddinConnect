@@ -200,8 +200,13 @@ RequestResult RequestService(payload, timeoutMs=-1, FrameOptions={});
 `src/transport/RequestTypes.h`:
 
 ```cpp
-struct RequestResult { RequestStatus status; std::vector<uint8_t> frame; };  // frame порожній, якщо status != Response
+struct RequestResult { RequestStatus status; std::vector<uint8_t> frame; bool sent = true; };  // frame порожній, якщо status != Response
 ```
+
+`sent` — чи міг кадр піти на дріт. `false` дають лише відмови до зайняття доріжки: сесію зупинено, зв'язку немає, desync,
+доріжка зайнята. Сам статус цього не каже: `Disconnected` і `Stopped` бувають і до відправки, і після неї, а для команди, що рухає
+гроші, це різниця між «відмовлено» й «доля невідома». `SendFailed` — `true`: частина кадру могла піти. Типове значення — `true`,
+безпечний бік.
 
 | `RequestStatus` | Коли |
 |---|---|
@@ -209,9 +214,9 @@ struct RequestResult { RequestStatus status; std::vector<uint8_t> frame; };  // 
 | `Busy` | пристрій зайнятий (протокольний reject конкурентного запиту) |
 | `Unsupported` | метод не підтримується пристроєм |
 | `Timeout` | вичерпано час очікування |
-| `Disconnected` | обрив під час in-flight |
+| `Disconnected` | обрив під час in-flight (`sent`) або зв'язку немає (не `sent`) |
 | `SendFailed` | помилка відправки (`Send()<0`) |
-| `Stopped` | `Stop()`/деструктор перервав запит |
+| `Stopped` | `Stop()`/деструктор перервав запит (`sent`) або сесію вже зупинено (не `sent`) |
 | `Concurrent` | друга операція тієї ж доріжки |
 | `Desynchronized` | сесія в desync — новий primary заборонено (§5.5) |
 
@@ -258,7 +263,7 @@ void MarkSynchronized();         // драйвер знімає desync ПІСЛ�
 `Desynchronized` знімається **лише** `MarkSynchronized()` — реконект його не знімає. **Service-доріжка
 в desync НЕ блокується**, тож драйвер з'ясовує наслідок операції по service-запитах (опитати
 статус пристрою), викликає `MarkSynchronized()` і лише тоді відновлює primary. Конкретна
-процедура — протокол-специфічна (приклад — `CaptureOutcome` у ECR-драйвері,
+процедура — протокол-специфічна (приклад — `EnsureReady` і `PassBarrier` у ECR-драйвері,
 [ecrprivatjson.md](ecrprivatjson.md) §6.6).
 
 #### Межа шарів: що відновлення НЕ має права робити

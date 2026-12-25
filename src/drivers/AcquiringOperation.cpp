@@ -173,6 +173,14 @@ void AcquiringOperation::ResolveIfFree(std::uint64_t generation) {
     if (resolution) Complete(generation, std::move(*resolution), sameTarget);
 }
 
+std::vector<AcquiringPending> AcquiringOperation::PendingOperations() const {
+    std::vector<AcquiringPending> pending;
+    std::lock_guard<std::mutex> lk(m_);
+    for (const Snapshot& s : operations_)
+        if (s.fate == Fate::Pending) pending.push_back({ s.generation, s.reason, s.intent });
+    return pending;
+}
+
 nlohmann::json AcquiringOperation::PeekOutcome() const {
     Snapshot last;
     {

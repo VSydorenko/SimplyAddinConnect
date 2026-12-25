@@ -72,6 +72,13 @@ struct AcquiringOutcome {
     }
 };
 
+/// Операція, чия доля ще невідома.
+struct AcquiringPending {
+    std::uint64_t   generation = 0;
+    std::string     reason;
+    AcquiringIntent intent;
+};
+
 /// Одна спроба з'ясування.
 struct AcquiringQuery {
     const AcquiringIntent&    intent;
@@ -153,11 +160,6 @@ public:
     /// InquireOf і PeekOutcome слота не чекають.
     /// resolution == nullptr - доля ще не з'ясована.
     virtual AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) = 0;
-    /// Клас цього не кличе; зникає в задачі 4.
-    virtual std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) {
-        (void)intent; (void)resolution;
-        return {};
-    }
     /// Текст конверта 17; "" - загальний текст класу. Порожній reason - долю з'ясовано одразу.
     /// AcquiringOutcome::description має перевагу. Може йти паралельно з Perform.
     virtual std::string UnknownOutcomeText(const AcquiringIntent& intent, const std::string& reason,
@@ -169,7 +171,7 @@ public:
 
 /// Скільки триває одна спроба з'ясування.
 struct AcquiringLimits {
-    std::chrono::milliseconds inquire{ 3000 };   ///< в InquireOf, на запити; відкриття зв'язку драйвер додає сам
+    std::chrono::milliseconds inquire{ 3000 };   ///< в InquireOf, на всю спробу разом із відкриттям зв'язку
 };
 
 /// Життєвий цикл фінансової операції, спільний для драйверів еквайрингу: один зайнятий слот,
@@ -209,6 +211,9 @@ public:
     /// одна спроба з'ясувати саме її; слот зайнято - теперішній стан без чекання. nullopt - такої операції клас не
     /// пам'ятає: витіснено або не було.
     std::optional<AcquiringReply> InquireOf(std::uint64_t generation);
+
+    /// Копії операцій з невідомою долею, за зростанням покоління. З будь-якого потоку; слота не чекає.
+    std::vector<AcquiringPending> PendingOperations() const;
 
     /// Знімок ОСТАННЬОЇ операції тієї самої форми, що payload.outcome, лише для читання: нічого не з'ясовує, слота не
     /// бере. З будь-якого потоку. Про названу операцію питати InquireOf.

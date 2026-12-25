@@ -62,6 +62,7 @@ void TerminalEmulator::Serve(TestTcpConnection& connection) {
     {
         std::lock_guard<std::mutex> turn(serveMutex_);
         const int connectionNo = ++connections_;
+        { std::lock_guard<std::mutex> lk(sendMutex_); current_ = &connection; }
         std::string buffer;
         std::string leading;                       // 0x00 перед кадром - частина байтів на дроті
         char tmp[4096];
@@ -79,9 +80,16 @@ void TerminalEmulator::Serve(TestTcpConnection& connection) {
                 leading.clear();
             }
         }
+        { std::lock_guard<std::mutex> lk(sendMutex_); current_ = nullptr; }
         connection.Close();                       // клієнт бачить обрив, не чекаючи на responder-и
     }
     for (auto& worker : workers) worker.join();
+}
+
+bool TerminalEmulator::SendLate(const std::string& response) {
+    Log("SEND (пізня відповідь) " + response);
+    std::lock_guard<std::mutex> lk(sendMutex_);
+    return current_ && current_->Send(response + '\0');
 }
 
 void TerminalEmulator::Log(const std::string& line) {

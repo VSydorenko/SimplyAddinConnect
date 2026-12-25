@@ -16,5 +16,9 @@ std::string AcquiringInvoiceNumber(std::string number);
 /// Без крайніх пробілів: форми 1С і термінали подекуди дають " " замість порожнього.
 std::string AcquiringTrim(const std::string& s);
 
+/// Сума, номер чека й час одним рядком для description: лише те, що термінал назвав. amount - гривні рядком без «грн»,
+/// dateTime - з AcquiringDateTime.
+std::string AcquiringRecordText(const std::string& amount, const std::string& invoiceNumber, std::string dateTime);
+
 /// Рядок термінала для журналу й тексту касиру: до 32 символів UTF-8, без керівних.
 std::string AcquiringPrintable(const std::string& s);
