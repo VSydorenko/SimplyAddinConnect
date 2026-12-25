@@ -1253,7 +1253,9 @@ bool EcrPrivatJsonDriver::PassBarrier() {
             const RequestResult r = ask("GetReceiptInfo", { { "invoiceNumber", "" } }, receiptTimeoutMs_.load());
             if (gone(r.status)) return false;
             // «Чека не дає»: промовчав або не вміє. Без ознаки кожна наступна команда проходила б бар'єр знову.
-            if (r.status == RequestStatus::Timeout || r.status == RequestStatus::Unsupported)
+            // Unsupported разом із desync міг стосуватись службового запиту поруч: чека просто питаємо ще раз.
+            if (r.status == RequestStatus::Timeout
+                || (r.status == RequestStatus::Unsupported && !session_->IsDesynchronized()))
                 ChangeTerminal([](TerminalState& state) { state.noReceipt = true; });
             if (restart(r)) return true;
             if (r.status == RequestStatus::Response) {
