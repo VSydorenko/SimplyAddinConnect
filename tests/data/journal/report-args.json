@@ -134,6 +134,8 @@
   ["src/drivers/ecr_privatjson/EcrPrivatJsonDriver.cpp", "LogAmount", "requested", 1, "число"],
   ["src/drivers/ecr_privatjson/EcrPrivatJsonDriver.cpp", "LogAmount", "verdict", 1, "сталий текст"],
   ["src/drivers/ecr_privatjson/EcrPrivatJsonDriver.cpp", "RefuseAmount", "AcquiringPrintable(amount)", 1, "складено в AcquiringPrintable"],
+  ["src/drivers/ecr_privatjson/EcrPrivatJsonDriver.cpp", "SlipText", "fault", 1, "складено в PrivatReceiptToText"],
+  ["src/drivers/ecr_privatjson/EcrPrivatJsonDriver.cpp", "SlipText", "std::to_string(receipt.size())", 1, "число"],
   ["src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.cpp", "EcrSsiJsonAcquiring::Open", "text", 2, "складено в EcrSsiJsonAcquiring::Open"],
   ["src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.cpp", "EcrSsiJsonAcquiring::Void", "MoneyToString(amount)", 1, "число"],
   ["src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.cpp", "EcrSsiJsonAcquiring::Void", "MoneyToString(static_cast<double>(*orig.amount)/100.0)", 1, "число"],

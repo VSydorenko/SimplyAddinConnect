@@ -391,16 +391,17 @@ static void TestJournalPayments(GetClassObjectPtr create, DestroyObjectPtr destr
     check(privat.emu.Start() && ssi.Start(), "емулятори стартували");
     json paid = json::parse(PrivatTerminal::Answer("0000", "100.50", "555000111", "77"));
     paid["params"].update({ { "pan", "411111******1111" }, { "cardHolderName", "JOURNAL HOLDER" }, { "cardExpiryDate", "2812" },
-                            { "track2", "4111111111111111=2812101" }, { "receiptText", "JOURNAL SLIP" } });
+                            { "track2", "4111111111111111=2812101" }, { "receipt", "<div>JOURNAL SLIP</div><div>JOURNAL SHOP<br/>СУМА 100.50</div>" } });
     privat.SetPurchase(paid.dump());
     const char* const temp = std::getenv("TEMP");
     const std::string path = std::string(temp ? temp : ".") + "\\ecr_native_host_pay_" + std::to_string(GetCurrentProcessId()) + ".jsonl";
     std::remove(path.c_str());
 
-    const std::vector<std::string> secrets{ "4000001234560001", "4111111111111111", "4111 1111", "2812101", "JOURNAL HOLDER", "JOURNAL SLIP", "SA1." };
-    struct Bank { const char* name; std::unique_ptr<BpoDevice> device; double amount; };
-    Bank banks[] = { { "privat", PrivatDevice(create, destroy, 3004, privat.emu.Port()), 100.50 },
-                     { "ssi", SsiDevice(create, destroy, 4000, ssi.Port()), 1.00 } };
+    const std::vector<std::string> secrets{ "4000001234560001", "4111111111111111", "4111 1111", "2812101", "JOURNAL HOLDER", "JOURNAL SLIP", "JOURNAL SHOP",
+                                            "СУМА 100.50", "ТЕСТОВИЙ МЕРЧАНТ", "SA1." };
+    struct Bank { const char* name; std::unique_ptr<BpoDevice> device; double amount; const char* slip; };   // slip - рядки чека, які дістає 1С
+    Bank banks[] = { { "privat", PrivatDevice(create, destroy, 3004, privat.emu.Port()), 100.50, "JOURNAL SLIP\nJOURNAL SHOP\nСУМА 100.50" },
+                     { "ssi", SsiDevice(create, destroy, 4000, ssi.Port()), 1.00, "ТЕСТОВИЙ МЕРЧАНТ" } };
     for (Bank& bank : banks) {
         if (!bank.device->Created()) { check(false, "об'єкт створено"); return; }
         bank.device->Set("LogLevel", "Trace");
@@ -410,7 +411,8 @@ static void TestJournalPayments(GetClassObjectPtr create, DestroyObjectPtr destr
         bank.device->SetRequestId(id);
         check(bank.device->Connect(), std::string(bank.name) + ": Подключить");
         bank.device->SetRequestId(id);
-        check(bank.device->Command(BpoDevice::Pay, bank.amount, slots) && !slots.slip.empty(), std::string(bank.name) + ": оплату проведено");
+        check(bank.device->Command(BpoDevice::Pay, bank.amount, slots) && slots.slip.find(bank.slip) != std::string::npos,
+              std::string(bank.name) + ": оплату проведено, чек - звичайні рядки: " + slots.slip);
         const json summary = Summary(*bank.device, id);
         check(Str(summary, "reference").rfind("SA1.", 0) == 0 && Str(summary, "receiptText") == slots.slip,
               std::string(bank.name) + ": 1С дістає посилання й чек цілими");
