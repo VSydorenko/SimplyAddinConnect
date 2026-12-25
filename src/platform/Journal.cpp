@@ -16,6 +16,7 @@ constexpr size_t kMaxProcessName = 100;   // meta мусить вміщатис�
 // (номер відкриття << 8) | рівень. Рівень Off - журналу немає або відкриття позначено закритим. Позначка діє лише
 // на свій номер: хто не дочекався замка, не закриє журнал, який тим часом відкрили знову.
 std::atomic<uint64_t> active{ 0 };
+std::atomic<steady_clock::rep> activeOrigin{ 0 };   // origin останнього відкриття: замка журналу автор обміну не чекає
 
 uint64_t Pack(uint64_t number, Level level) { return number << 8 | static_cast<uint64_t>(level); }
 uint64_t NumberOf(uint64_t value) { return value >> 8; }
@@ -237,6 +238,8 @@ bool Enabled(Level level) noexcept {
 
 uint64_t Opening() noexcept { return NumberOf(active.load()); }
 
+bool Predates(const Moment& moment) noexcept { return moment.steady.time_since_epoch().count() < activeOrigin.load(); }
+
 void Write(const Event& event) noexcept {
     if (!Enabled(event.level)) return;
     FileLock lock;
@@ -317,6 +320,7 @@ bool Enable(unsigned object, Level level, const std::wstring& path) noexcept {
                 { "text", "Журнал перемкнуто на інший файл" },   // без шляху: приховування сюди не дістає
             } });
         }
+        activeOrigin.store(next->origin.time_since_epoch().count());
         active.store(Pack(next->number, level));
         process.opened = std::move(next);
         ExchangeEnabledJournal(object, true);

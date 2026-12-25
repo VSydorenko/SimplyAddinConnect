@@ -13,12 +13,14 @@
 #include "../src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.h"
 #include "../src/drivers/AcquiringReference.h"
 #include "../src/platform/JobEngine.h"
+#include "../src/platform/Journal.h"
 #include "../src/core/AddInNative.h"   // 1С-фасад: інстанціювання компоненти через CreateObject
 #include "../src/components/AcquiringFacadeBase.h"
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <deque>
+#include <filesystem>
 #include <string>
 #include <vector>
 #include <map>
@@ -1041,6 +1043,53 @@ static void TestDriverPurchaseHappy() {
 
     drv.Disconnect();
     emu.Stop();
+}
+
+// Диск, повільніший за тайм-аут відповіді, результату оплати не змінює: обмін пише власний потік журналу.
+static void TestSlowJournal() {
+    constexpr int kReplyMs = 1500, kWriteMs = 2000;
+    const auto pay = [&](unsigned object, const std::function<void()>& before) {
+        TerminalEmulator emu;
+        EmuBase st;
+        BaseHandlers(emu, st);
+        // Відповідь - після опитування: потік читання тоді вже віддав журналу його події.
+        emu.OnRequest("Purchase", [&st](const nlohmann::json&) {
+            WaitFor([&]{ return st.statusPolls.load() > 0; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            return ReceiptFrame("Purchase", "100.00", "900000001", "42");
+        });
+        EcrPrivatJsonDriver drv(object);
+        CHECK(emu.Start() && drv.Connect(EmuConn(emu)), "Повільний журнал: з'єднано");
+        before();
+        return drv.Execute("Purchase", { { "amount", "100.00" } }, kReplyMs);
+    };
+    const AcquiringReply plain = pay(0, []{});
+
+    std::atomic<bool> slow{ false };
+    std::atomic<int> writes{ 0 };
+    Journal::Params params;
+    params.limit = std::chrono::milliseconds(60000);   // повільний запис журналу не закриває: повільний кожен
+    params.file.beforeWrite = [&] {
+        if (!slow) return;
+        ++writes;
+        std::this_thread::sleep_for(std::chrono::milliseconds(kWriteMs));
+    };
+    Journal::SetParams(params);
+    const unsigned object = Journal::NewObject();
+    const auto path = std::filesystem::temp_directory_path()
+        / ("ecr_privatjson_selftest_" + std::to_string(GetCurrentProcessId()) + ".log");
+    const bool opened = Journal::Enable(object, Journal::Level::Trace, path.wstring());
+    const AcquiringReply same = pay(object, [&]{ slow = true; });
+    const int written = writes;
+    slow = false;
+    Journal::Disable(object);
+    Journal::SetParams({});
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::printf("       повільних записів за оплату: %d, код %s\n", written, same.code.c_str());
+    CHECK(opened && written > 0 && plain.ok && same.ok && same.code == plain.code
+              && same.judgement.verdict == plain.judgement.verdict && same.judgement.verdict == AcquiringVerdict::Approved,
+          "Повільний журнал: вердикт оплати той самий, що без журналу");
 }
 
 // ---- Реальний термінал строгий до складу params (Newland N950) ----
@@ -3173,6 +3222,11 @@ int main(int argc, char** argv) {
         std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed);
         return g_failed ? 1 : 0;
     }
+    if (only == "--journal") {                             // лише повільний журнал
+        TestSlowJournal();
+        std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed);
+        return g_failed ? 1 : 0;
+    }
     if (only == "--depth") {                               // лише Н9: падіння тут забрало б увесь прогін
         TestDeepJsonFrame();
         std::printf(g_failed ? "\nFAILED: %d\n" : "\nOK\n", g_failed);
@@ -3194,6 +3248,7 @@ int main(int argc, char** argv) {
     RUN(TestJobEngine);
     RUN(TestJobEngineStartRace);
     RUN(TestDriverPurchaseHappy);
+    RUN(TestSlowJournal);
     RUN(TestDriverStrictTerminalParams);
     RUN(TestDriverReports);
     RUN(TestTerminalSerialParse);

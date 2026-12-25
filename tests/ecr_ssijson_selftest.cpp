@@ -18,6 +18,7 @@
 #include "../src/drivers/ecr_ssijson/EcrSsiJsonDriver.h"
 #include "../src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.h"
 #include "../src/drivers/AcquiringFields.h"
+#include "../src/platform/Journal.h"
 #include "support/LiveRun.h"
 #include "support/SsiTerminalEmulator.h"
 #include "support/TestTcpServer.h"
@@ -741,29 +742,8 @@ static void TestJudgement(const LiveRun& run) {
           "13. Дата й час: дві форми, межі");
 }
 
-static void TestMaskAndTotals(const LiveRun& run) {
+static void TestTotals(const LiveRun& run) {
     const Json report = Got(run, "C14", "GetLastReport");
-    const std::string masked = SsiMaskForLog(report.dump());
-    const std::string pan = Text(Got(run, "C1", "GetLastResult", LiveRun::kAfter), "pan");
-    const std::string hidden = pan.substr(0, 6) + std::string(pan.size() - 10, '0') + pan.substr(pan.size() - 4);
-    CHECK(report.dump().find(pan) != std::string::npos && masked.find("******") == std::string::npos
-          && masked.find(hidden) != std::string::npos, "13. x_report: pan у transactions[] замасковано");
-
-    const std::string own = R"({"method":"M","params":{"pan":"4000001234560001","list":[[{"pan":4000001234560001,)"
-        R"("track2":"4000001234560001=2512","cardHolderName":"IVAN П'ЯТИЙ","firstName":"Іван","familyName":["Ko"]}]],)"
-        R"("receipt":"4000001234560001"}})";
-    CHECK(SsiMaskForLog(own) ==
-          R"({"method":"M","params":{"pan":"4000000000000001","list":[[{"pan":"4000000000000001",)"
-          R"("track2":"0000000000000000=0000","cardHolderName":"AAAA A'AAAA","firstName":"AAAA","familyName":["AA"]}]],)"
-          R"("receipt":"<16 байтів>"}})", "13. Маскування на всіх рівнях, чек - лише довжина");
-    CHECK(SsiMaskForLog("pan=4000001234560001") == "не розібрано <20 байтів>", "13. Не JSON - лише довжина");
-    CHECK(SsiMaskForLog(R"({"PAN":"4000001234560001","maskedPan":"4000001234560001","Track1":"B40=IVAN","track3Data":"99",)"
-                        R"("CARDHOLDER":"IVAN","Receipt":"4000"})") ==
-          R"({"PAN":"4000000000000001","maskedPan":"4000000000000001","Track1":"A00=AAAA","track3Data":"00",)"
-          R"("CARDHOLDER":"AAAA","Receipt":"<4 байтів>"})", "13. Маскування: регістр і варіанти назв");
-    CHECK(SsiMaskForLog(R"({"expiryDate":"12/28","EXPIRYDATE":2812})") == R"({"expiryDate":"00/00","EXPIRYDATE":"0000"})",
-          "13. Строк дії картки - лише нулі");
-
     CHECK(SsiReportTotalsText(report["params"]) ==
           "Оплати: 7, 7.00 грн\nПовернення: 1, 1.00 грн\nСкасування: 6, 6.00 грн\n"
           "Видача готівки: 0, 0.00 грн\nПлатежі: 0, 0.00 грн\nЗавершення авторизації: 0, 0.00 грн",
@@ -976,6 +956,81 @@ static void TestLinkReconnect() {
           "20. Наступний запит - новим з'єднанням і дістає відповідь");
 }
 
+/// Журнал на час одного сценарію: він один на процес, тож сценарії з ним ідуть до фонових.
+struct ScenarioJournal {
+    const unsigned object = Journal::NewObject();
+    std::filesystem::path path;
+
+    ScenarioJournal(const char* name, Journal::Level level, Journal::Params params = {})
+        : path(std::filesystem::temp_directory_path()
+               / ("ecr_ssijson_selftest_" + std::string(name) + "_" + std::to_string(GetCurrentProcessId()) + ".log")) {
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        Journal::SetParams(std::move(params));
+        CHECK(Journal::Enable(object, level, path.wstring()), std::string("Журнал відкрито: ") + name);
+    }
+    ~ScenarioJournal() {
+        Journal::Disable(object);
+        Journal::SetParams({});
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+    /// Події обміну свого об'єкта за порядком у файлі.
+    std::vector<Json> Exchange() const {
+        std::vector<Json> events;
+        std::ifstream file(path, std::ios::binary);
+        for (std::string line; std::getline(file, line);) {
+            Json event = Json::parse(line, nullptr, false);
+            const std::string ev = event.is_object() ? event.value("ev", "") : "";
+            if ((ev == "connect" || ev == "tx" || ev == "rx" || ev == "close") && event.value("obj", 0u) == object)
+                events.push_back(std::move(event));
+        }
+        return events;
+    }
+};
+
+/// Згортання опитувань: рядки разом із same дають кожне опитування, зміну стану, опитування без відповіді й першу
+/// відповідь після перепідключення видно.
+static void TestPollFolding() {
+    SsiTerminalEmulator emulator;
+    emulator.SetStepMs(60000, 60000);   // стан S02 тримається до кінця сценарію
+    const ScenarioJournal journal("polls", Journal::Level::Info);
+    SsiLinkTimings timings = kFast;
+    timings.pauseMs = 100;              // відповідь дійде до журналу раніше за наступний запит
+    SsiLink link(timings, journal.object);
+    SsiLink cashier(timings);           // інша каса: її обмін у журналі нічий
+    const auto poll = [&](int times) {
+        bool answered = true;
+        for (int i = 0; i < times; ++i) answered = link.Ask("GetStatus").status == SsiAskStatus::Answer && answered;
+        return answered;
+    };
+
+    bool ran = emulator.Start() && link.Open(kHost, emulator.Port()) && cashier.Open(kHost, emulator.Port()) && poll(4);
+    cashier.Ask("Purchase", { { "transAmount", "100" }, { "transCurrency", "980" }, { "merchantId", "MERCHANT0000001" },
+                              { "transactionUid", "folding" } });
+    ran = ran && emulator.Status() == "S02" && poll(3);
+    emulator.SilenceNext("GetStatus");
+    ran = ran && link.Ask("GetStatus", nullptr, 400).status == SsiAskStatus::NoAnswer && poll(2);
+    for (const char* unknown : { "Q7", "Q8", "Q7" }) {   // таблиця таких кодів не знає: у журналі вони однакові
+        emulator.SetError("GetStatus", unknown);
+        ran = ran && poll(1);
+    }
+    link.Close();
+    link.FlushExchange();
+
+    std::string seen;
+    for (const Json& event : journal.Exchange()) {
+        const std::string ev = event["ev"];
+        seen += ev;
+        if (ev == "rx") seen += ":" + (event["state"] == "frame" ? event["json"].value("status", "?") : event["state"].get<std::string>());
+        if (event.contains("same")) seen += "/" + event["same"].dump();
+        seen += " ";
+    }
+    CHECK(ran && emulator.Count("GetStatus") == 13, "Згортання: хід опитувань");
+    CHECK(seen == "connect tx rx:S00 tx rx:S02/3 tx rx:S02/1 tx rx:timeout close "
+                  "connect tx rx:S02 tx rx:?/1 tx rx:? tx rx:? close ", "Згортання: у файлі " + seen);
+}
+
 // ---------------------------------------------------------------------------
 // Хід операції EcrSsiJsonDriver проти емулятора. «О<N>» - номер тесту в §5.3.8 спеки.
 // ---------------------------------------------------------------------------
@@ -1122,6 +1177,40 @@ static void TestPurchase() {
         CHECK(env.code == f.code && !env.ok && NoRequisites(env.payload) && HasNoOutcome(rig.driver),
               std::string("О2: неуспіх - ") + f.name);
     }
+}
+
+/// Диск, повільніший за тайм-аут відповіді, результату оплати не змінює: обмін пише власний потік журналу.
+static void TestSlowJournal() {
+    EcrSsiTimings timings = Scaled(10);
+    timings.link.replyMs = 1000;
+    timings.operationMs = 4000;   // запис, повернутий на потоки сесії, з'їв би весь ліміт команди за кілька подій
+    const auto pay = [&](unsigned object, const std::function<void()>& before) {
+        SsiTerminalEmulator emulator;
+        emulator.SetStepMs(100, 120);
+        EcrSsiJsonDriver driver(timings, object);
+        driver.SetMerchant("MERCHANT0000001");
+        CHECK(emulator.Start() && driver.Open(kHost, emulator.Port()).ok, "Повільний журнал: з'єднано");
+        before();
+        return driver.Purchase(1.0);
+    };
+    const AcquiringReply plain = pay(0, [] {});
+
+    std::atomic<bool> slow{ false };
+    std::atomic<int> writes{ 0 };
+    Journal::Params params;
+    params.limit = std::chrono::milliseconds(60000);   // повільний запис журналу не закриває: повільний кожен
+    params.file.beforeWrite = [&] {
+        if (!slow) return;
+        ++writes;
+        std::this_thread::sleep_for(std::chrono::milliseconds(timings.link.replyMs * 5 / 4));
+    };
+    const ScenarioJournal journal("slow", Journal::Level::Trace, std::move(params));
+    const AcquiringReply same = pay(journal.object, [&] { slow = true; });
+    const int written = writes;
+    slow = false;
+    CHECK(plain.ok && same.ok && plain.code == same.code && same.judgement.verdict == plain.judgement.verdict
+              && same.judgement.verdict == AcquiringVerdict::Approved && written > 0,
+          "Повільний журнал: вердикт той самий, що без журналу: " + same.code + ", повільних записів " + std::to_string(written));
 }
 
 static void TestRefusedAndInput() {
@@ -1931,7 +2020,13 @@ static void CheckSlow(std::future<SlowResult> offline, std::future<SlowResult> s
           && old.receipts == 1, "Звірка: до команди тимчасова помилка, далі старий Z-звіт - невідомо, не успіх");
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--journal") {   // лише сценарії з журналом
+        TestPollFolding();
+        TestSlowJournal();
+        std::printf("\n%s (FAIL: %d)\n", g_failed ? "FAILED" : "OK", g_failed.load());
+        return g_failed ? 1 : 0;
+    }
     LiveRun run;
     CHECK(run.Load(SSI_LIVE_RUN_DIR), "Еталон прогону читається");
     TestRunFrames(run);
@@ -1946,11 +2041,13 @@ int main() {
     TestSearch(run);
     TestResultCategories(run);
     TestJudgement(run);
-    TestMaskAndTotals(run);
+    TestTotals(run);
     TestDeepNesting();
     TestLinkThreads();
     TestLinkReset();
     TestLinkReconnect();
+    TestPollFolding();    // журнал один на процес: сценарії з ним - до фонових
+    TestSlowJournal();
 
     auto offline = std::async(std::launch::async, RunSlow, 5);
     auto stuck = std::async(std::launch::async, RunSlow, 6);

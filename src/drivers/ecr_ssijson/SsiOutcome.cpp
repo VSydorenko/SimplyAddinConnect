@@ -4,7 +4,6 @@
 #include "SsiMoney.h"
 #include "../AcquiringFields.h"
 #include "../../platform/HidingRules.h"
-#include "../../platform/JsonDepth.h"
 
 #include <algorithm>
 #include <utility>
@@ -203,46 +202,6 @@ std::string UnclearText(const AcquiringIntent& intent, const SsiResponse& r, con
         + "; " + kAcquiringUnproven;
 }
 
-// ---- маскування ----
-
-enum class Mask { None, Pan, Track, Name, Expiry };
-
-std::string Lower(std::string s) {
-    for (char& c : s)
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    return s;
-}
-
-/// lowKey - ключ малими літерами. Невиміряні варіанти назв маскуємо теж: зайва маска безпечна.
-Mask MaskOf(const std::string& lowKey) {
-    const auto has = [&](const char* part) { return lowKey.find(part) != std::string::npos; };
-    if (lowKey.size() >= 3 && lowKey.compare(lowKey.size() - 3, 3, "pan") == 0) return Mask::Pan;
-    if (has("track")) return Mask::Track;
-    if (has("cardholder") || lowKey == "firstname" || lowKey == "familyname") return Mask::Name;
-    if (has("expiry")) return Mask::Expiry;
-    return Mask::None;
-}
-
-std::string MaskText(const std::string& s, Mask mask) {
-    std::string out;
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        const auto c = static_cast<unsigned char>(s[i]);
-        const bool digit = c >= '0' && c <= '9';
-        const bool latin = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-        if (mask == Mask::Pan) {
-            const bool edge = s.size() > 10 && (i < 6 || i + 4 >= s.size());
-            out += edge ? s[i] : '0';
-        } else if (mask == Mask::Expiry) {
-            out += digit ? '0' : s[i];
-        } else if (c < 0x80) {   // Track: цифри й літери, бо track1 несе ім'я власника картки
-            out += latin ? 'A' : digit && mask == Mask::Track ? '0' : s[i];
-        } else if (c >= 0xC0) {
-            out += 'A';   // літера UTF-8 з кількох байтів - за першим із них, решту пропускаємо
-        }
-    }
-    return out;
-}
-
 /// Сила запису пошуку: чужий чи відсутній < чиста відмова < суперечливий < схвалений.
 enum class Strength { NotOwn, Refused, Unclear, Approved };
 
@@ -252,32 +211,6 @@ Strength StrengthOf(const AcquiringIntent& intent, const SsiLookupVerdict& looku
     if (SsiIsSuccess(reply.response)) return Strength::Approved;
     return std::string("UNKNOWN_OUTCOME") == Judge(intent, reply.response, ack).code ? Strength::Unclear
                                                                                     : Strength::Refused;
-}
-
-std::string LengthOnly(std::size_t bytes) { return "<" + std::to_string(bytes) + " байтів>"; }
-
-std::string Dump(const nlohmann::ordered_json& j) {
-    return j.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
-}
-
-/// mask успадковують усі вкладені значення: чутливе поле буває й не рядком.
-void MaskNode(nlohmann::ordered_json& node, Mask mask) {
-    if (node.is_object()) {
-        for (auto it = node.begin(); it != node.end(); ++it) {
-            const std::string key = Lower(it.key());
-            if (key == "receipt") {
-                it.value() = it.value().is_string()
-                    ? LengthOnly(it.value().get_ref<const std::string&>().size()) : std::string("<не рядок>");
-                continue;
-            }
-            const Mask own = MaskOf(key);
-            MaskNode(it.value(), own == Mask::None ? mask : own);
-        }
-    } else if (node.is_array()) {
-        for (auto& item : node) MaskNode(item, mask);
-    } else if (mask != Mask::None && (node.is_string() || node.is_number())) {
-        node = MaskText(node.is_string() ? node.get<std::string>() : node.dump(), mask);
-    }
 }
 
 // ---- вердикт ----
@@ -524,15 +457,6 @@ AcquiringOutcome SsiUidTakenOutcome() {
     ResultEnvelope env = ResultEnvelope::Fail("BAD_INPUT", "Номер операції вже використано іншою операцією");
     env.deviceCode = "E22";
     return AcquiringOutcome::Refused(std::move(env));
-}
-
-std::string SsiMaskForLog(const std::string& message) {
-    auto j = JsonDepthWithin(message, kSsiMaxJsonDepth)   // до побудови дерева: рекурсія переповнила б стек
-        ? nlohmann::ordered_json::parse(message, nullptr, /*allow_exceptions=*/false)
-        : nlohmann::ordered_json(nlohmann::ordered_json::value_t::discarded);
-    if (j.is_discarded() || !j.is_structured()) return "не розібрано " + LengthOnly(message.size());
-    MaskNode(j, Mask::None);
-    return Dump(j);
 }
 
 std::string SsiReportTotalsText(const nlohmann::ordered_json& params) {

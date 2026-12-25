@@ -45,11 +45,6 @@ bool ReadTarget(const std::map<std::string, std::string>& params, Target& target
     return target.port >= 1 && target.port <= 65535;
 }
 
-bool IsTrace(std::string level) {
-    for (char& c : level) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    return level == "trace";
-}
-
 /// Тип - той, що повертає call: спільний ResultEnvelope мовчки відрізав би вердикт.
 template <class F>
 auto Guarded(const char* operation, F&& call) -> decltype(call()) {
@@ -81,7 +76,6 @@ ResultEnvelope EcrSsiJsonAcquiring::Open(const std::map<std::string, std::string
             "IP-адреси термінала (Host) не задано, або порт (Port) не число від 1 до 65535");
 
     ResultEnvelope result = Guarded("Open", [&]() -> ResultEnvelope {
-        drv_.SetTrace(IsTrace(Get(params, "LogLevel")));
         // Мерчант і TID попереднього підключення не переживають нового.
         drv_.SetMerchant({});
         terminalId_.clear();
@@ -122,7 +116,7 @@ ResultEnvelope EcrSsiJsonAcquiring::Open(const std::map<std::string, std::string
     });
     // Відмова на будь-якому кроці, зокрема виняток, закриває зв'язок: інакше команда старого ИДУстройства, ще чинного у
     // фасаді, пішла б на нову ціль без мерчанта.
-    if (!result.ok) drv_.Close();
+    if (!result.ok) drv_.Abandon();
     return result;
 }
 
@@ -156,26 +150,14 @@ std::string EcrSsiJsonAcquiring::SettingsXml() const {
         " Description=\"Порожньо - якщо на терміналі один мерчант. Якщо кілька, підключення покаже перелік\"/>"
         "</Group>"
         "<Group Caption=\"Поведінка операцій\">"
-        "<Parameter Name=\"VoidAsRefund\" Caption=\"Дозволити скасування поверненням\""
+        "<Parameter Name=\"VoidAsRefund\" Caption=\"Дозволити скасування поверненням, коли власне скасування неможливе\""
         " TypeValue=\"Boolean\" DefaultValue=\"true\""
         " Description=\"Термінал скасовує лише всю оплату, проведену на ньому самому. Решту скасувань, зокрема часткове,"
         " увімкнено - виконує повернення за кодом авторизації (зворотна транзакція), вимкнено - відхилено\"/>"
         "</Group>"
-        "<Group Caption=\"Журналювання\">"
-        "<Parameter Name=\"LogLevel\" Caption=\"Рівень деталізації\" TypeValue=\"String\" DefaultValue=\"Info\">"
-        "<ChoiceList>"
-        "<Item Value=\"Error\">Лише помилки</Item>"
-        "<Item Value=\"Warn\">Попередження</Item>"
-        "<Item Value=\"Info\">Звичайний</Item>"
-        "<Item Value=\"Debug\">Детальний</Item>"
-        "<Item Value=\"Trace\">Повний, з обміном</Item>"
-        "</ChoiceList>"
-        "</Parameter>"
-        "<Parameter Name=\"LogPath\" Caption=\"Файл журналу\" TypeValue=\"String\" DefaultValue=\"\""
-        " Description=\"Порожньо - журнал не пишеться у файл\"/>"
-        "</Group>"
+        ) + ServiceTools::LogSettingsGroupXml() +
         "</Page>"
-        "</Settings>");
+        "</Settings>";
 }
 
 // Друк чека забезпечено типово; часткове скасування та інші можливості лишаються false (спека SSI §5.4.2).

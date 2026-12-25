@@ -73,8 +73,5 @@ AcquiringResolution SsiCodeResolution(const std::string& code);
 /// SsiLookup::UidTaken після E22: команду не прийнято, номер належить іншій операції.
 AcquiringOutcome SsiUidTakenOutcome();
 
-/// JSON повідомлення -> рядок для журналу без даних картки. Чек і не-JSON - лише довжина.
-std::string SsiMaskForLog(const std::string& message);
-
 /// Підсумки params відповіді GetLastReport; порожньо, якщо жодного не розпізнано.
 std::string SsiReportTotalsText(const nlohmann::ordered_json& params);

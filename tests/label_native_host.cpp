@@ -433,6 +433,13 @@ static void TestJournal(GetClassObjectPtr create, DestroyObjectPtr destroy, Host
     call = Last(file, "call", "SetParameter", "ECRPrivatBPO3004");
     CHECK(Marked(call, "/args/Name") && Marked(call, "/args/Value"), "журнал: фасад еквайрингу - незнайомий параметр приховано");
 
+    // ---- Адреса в тексті повідомлення: її називає невдале з'єднання ----
+    {
+        const DeadPort dead;
+        set(printer, "Port", static_cast<double>(dead.Port()));
+        CHECK(!Invoke(printer, L"ТестУстройства", { "", "" }).ok, "журнал: ТестУстройства без принтера -> false");
+    }
+
     // ---- Увесь файл ----
     destroy(&printer);
     destroy(&test);

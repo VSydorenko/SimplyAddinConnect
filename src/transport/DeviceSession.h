@@ -15,6 +15,7 @@
 #include "IFramer.h"
 #include "IFrameClassifier.h"
 #include "Transport.h"
+#include "ExchangeEvent.h"
 
 /**
  * @file DeviceSession.h
@@ -28,6 +29,7 @@
  * Потокове правило (наскрізне): усі user-колбеки — ЛИШЕ на dispatcher-потоці,
  * ніколи під m_, ніколи на reader/caller/supervisor-потоці. m_ тримати коротко,
  * ніколи під Send/Close/user-колбеком.
+ * Виняток один - обробник обміну (SetExchangeHandler): він на потоці події, але теж ніколи під m_ чи framerMutex_.
  */
 
 /// Конфіг сесії з живими дефолтами. timeoutMs<0 у запиті → відповідний дефолт.
@@ -75,7 +77,10 @@ public:
     // Setters — ЛИШЕ до Start() (уникнення гонки з dispatcher); після Start — no-op+WARN.
     void SetUnsolicitedHandler(std::function<void(std::vector<uint8_t>)>);
     void SetConnectionStateHandler(std::function<void(bool)>);
-    void SetWireTraceHandler(std::function<void(bool /*sendAttempt*/, std::vector<uint8_t>)>);
+    /// Обмін із пристроєм. Кличеться на потоці, де подія сталась (викликач, reader, супервізор), можливо одночасно з
+    /// кількох; винятки глушаться. Обробник мусить бути швидким: він стоїть перед Send і між кадрами. Запитів, Start,
+    /// Stop і транспорту з нього не кликати. Після Stop може прийти лише кінець запиту, який Stop перервав.
+    void SetExchangeHandler(ExchangeHandler);
 
 private:
     // Внутрішні колбеки транспорту (не user-код).
@@ -98,8 +103,15 @@ private:
 
     // Поставити user-подію в чергу dispatcher-потоку.
     void Enqueue(std::function<void()> fn);
-    // Wire-trace (sendAttempt/incoming) у чергу dispatcher-а (FIFO).
-    void EnqueueWireTrace(bool sendAttempt, std::vector<uint8_t> bytes);
+
+    // Віддати подію обробнику обміну. Кликати поза m_ і framerMutex_; винятків назовні немає.
+    void Emit(const ExchangeEvent& event) const noexcept;
+    // Байти, які викинув Reset кадрувальника; 0 - події немає.
+    void EmitIncomplete(std::size_t bytes) const noexcept;
+    // Спроба з'єднання: початок і підсумок. Підсумок на спробу один - хто приніс його першим: стан транспорту
+    // приходить з іншого потоку й може запізнитись за межу очікування.
+    void BeginConnect();
+    void EndConnect(TransportFailure failure);
 
     // Стан однієї доріжки запиту.
     struct Pending {
@@ -107,6 +119,8 @@ private:
         bool done = false;                   ///< результат уже виставлено (одним джерелом)
         std::vector<uint8_t> payload;        ///< payload для матчингу класифікатором
         std::uint64_t epoch = 0;             ///< генерація на момент резервації (stale-guard)
+        std::uint64_t number = 0;            ///< номер запиту в сесії, від 1
+        bool poll = false;                   ///< опитування; рахується, лише коли є обробник обміну
         bool lateSwallowed = false;          ///< за життя цього service карантин проковтнув кадр
         RequestResult result{};              ///< зібраний результат
     };
@@ -142,6 +156,10 @@ private:
     Quarantine lateResponses_;
     Quarantine lateRejects_;
     std::uint64_t epoch_ = 0;         ///< генерація з'єднання (guard проти stale-кадрів)
+    std::uint64_t lastRequest_ = 0;   ///< номер останнього запиту
+    bool connectPending_ = false;     ///< спроба з'єднання триває, її підсумку ще не віддано
+    std::chrono::steady_clock::time_point connectStarted_{};
+    bool closingByUs_ = false;        ///< супервізор вирішив закрити саме це з'єднання; нове з'єднання знімає
 
     std::condition_variable supervisorCv_;   ///< будильник супервізора реконекту (під m_)
 
@@ -158,7 +176,7 @@ private:
     // User-колбеки (встановлюються до Start).
     std::function<void(std::vector<uint8_t>)> unsolicitedHandler_;
     std::function<void(bool)> stateHandler_;
-    std::function<void(bool, std::vector<uint8_t>)> wireTraceHandler_;
+    ExchangeHandler exchangeHandler_;   ///< після Start незмінний, тож читається без замка
 
     bool started_ = false;
 };

@@ -27,14 +27,11 @@ TransportTCP::TransportTCP(const std::string& host, int port, int connectTimeout
       m_upDelivered(false),
       m_sendFn([](SOCKET s, const char* buf, int len) { return ::send(s, buf, len, 0); })
 {
-    NEUTRAL_REPORT_DEBUG("TransportTCP", "Создан объект TCP-клиента: " + ServiceTools::WorkAddress(m_host) + ":" + std::to_string(m_port));
     InitializeWinsock();
 }
 
 TransportTCP::~TransportTCP()
 {
-    NEUTRAL_REPORT_DEBUG("TransportTCP",
-                       "Уничтожение объекта TCP-клиента: " + ServiceTools::WorkAddress(m_host) + ":" + std::to_string(m_port));
     Close();
     WSACleanup();
 }
@@ -199,7 +196,6 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out, ULONGLONG
 bool TransportTCP::ConnectAsClient(TransportFailure& failure)
 {
     std::string portStr = std::to_string(m_port);
-    NEUTRAL_REPORT_INFO("TransportTCP", "Подключение к " + ServiceTools::WorkAddress(m_host) + ":" + portStr);
 
     // Одна межа на весь Open: пошук імені й усі адреси разом (#151).
     const ULONGLONG openStart = GetTickCount64();
@@ -356,8 +352,6 @@ bool TransportTCP::ConnectAsClient(TransportFailure& failure)
         return false;
     }
 
-    NEUTRAL_REPORT_INFO("TransportTCP", "Успешно подключено к: " + ServiceTools::WorkAddress(m_host) + ":" + portStr);
-
     // Помечаем «up доставлен» РОВНО перед доставкой state(true), чтобы EmitStateDown эмитил парный state(false)
     // только для реально поднятого соединения: неудачный старт reader выше ушёл в Close ещё до пометки.
     m_upDelivered = true;
@@ -387,7 +381,6 @@ bool TransportTCP::Close()
     }
     if (sock != INVALID_SOCKET)
     {
-        NEUTRAL_REPORT_INFO("TransportTCP", "Закрытие TCP-соединения: " + ServiceTools::WorkAddress(m_host) + ":" + std::to_string(m_port));
         if (m_abortiveClose)
         {
             // Без shutdown: він надіслав би FIN, і другий бік побачив би звичайне закриття.
@@ -414,7 +407,6 @@ bool TransportTCP::Close()
     //    здесь no-op; после возврата Close колбеков больше нет (§3.1 п.4).
     EmitStateDown();
 
-    NEUTRAL_REPORT_INFO("TransportTCP", "TCP-соединение закрыто");
     return true;
 }
 
@@ -500,7 +492,6 @@ int TransportTCP::Send(const std::vector<uint8_t>& data)
 
             if (!failed)
             {
-                NEUTRAL_REPORT_DEBUG("TransportTCP", "Отправлено " + std::to_string(written) + " байт");
                 result = static_cast<int>(written);   // == data.size()
             }
         }
@@ -552,7 +543,6 @@ bool TransportTCP::StartReadThread()
     try
     {
         m_readThread = std::thread(&TransportTCP::ReadThreadFunction, this);
-        NEUTRAL_REPORT_DEBUG("TransportTCP", "Поток чтения запущен");
         return true;
     }
     catch (const std::exception& e)
@@ -580,11 +570,8 @@ void TransportTCP::StopReadThread()
     
     if (m_readThread.joinable())
     {
-        NEUTRAL_REPORT_DEBUG("TransportTCP", "Ожидание завершения потока чтения");
         m_readThread.join();
     }
-    
-    NEUTRAL_REPORT_DEBUG("TransportTCP", "Поток чтения остановлен");
 }
 
 void TransportTCP::ReadThreadFunction()
@@ -601,8 +588,6 @@ void TransportTCP::ReadThreadFunction()
         
         if (bytesReceived > 0)
         {
-            NEUTRAL_REPORT_DEBUG("TransportTCP", "Получено " + std::to_string(bytesReceived) + " байт");
-            
             if (m_dataReceivedCallback)
             {
                 std::vector<uint8_t> receivedData(buffer.begin(), buffer.begin() + bytesReceived);
@@ -612,7 +597,6 @@ void TransportTCP::ReadThreadFunction()
         else if (bytesReceived == 0)
         {
             // Соединение закрыто корректно
-            NEUTRAL_REPORT_INFO("TransportTCP", "Соединение закрыто удаленной стороной");
             break;
         }
         else
@@ -650,6 +634,4 @@ void TransportTCP::ReadThreadFunction()
     // сделал Close (EmitStateDown идемпотентен), при remote-close — здесь.
     m_isOpen = false;
     EmitStateDown();
-
-    NEUTRAL_REPORT_DEBUG("TransportTCP", "Поток чтения завершен");
 }

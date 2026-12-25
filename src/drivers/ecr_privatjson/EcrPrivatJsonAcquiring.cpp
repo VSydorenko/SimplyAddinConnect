@@ -126,27 +126,15 @@ std::string EcrPrivatJsonAcquiring::SettingsXml() const {
         " X-звіт і звірка цієї каси йдуть лише на цього мерчанта. Для спільного термінала: свій індекс на кожну касу\"/>"
         "</Group>"
         "<Group Caption=\"Поведінка операцій\">"
-        "<Parameter Name=\"VoidAsRefund\" Caption=\"Скасування виконувати поверненням\""
+        "<Parameter Name=\"VoidAsRefund\" Caption=\"Дозволити скасування (через повернення за RRN)\""
         " TypeValue=\"Boolean\" DefaultValue=\"true\""
         " Description=\"Термінал не має власної операції скасування. Увімкнено —"
         " скасування виконується поверненням за RRN (зворотна транзакція)."
         " Вимкнено — операція відхиляється як непідтримувана\"/>"
         "</Group>"
-        "<Group Caption=\"Журналювання\">"
-        "<Parameter Name=\"LogLevel\" Caption=\"Рівень деталізації\" TypeValue=\"String\" DefaultValue=\"Info\">"
-        "<ChoiceList>"
-        "<Item Value=\"Error\">Лише помилки</Item>"
-        "<Item Value=\"Warn\">Попередження</Item>"
-        "<Item Value=\"Info\">Звичайний</Item>"
-        "<Item Value=\"Debug\">Детальний</Item>"
-        "<Item Value=\"Trace\">Повний, з обміном</Item>"
-        "</ChoiceList>"
-        "</Parameter>"
-        "<Parameter Name=\"LogPath\" Caption=\"Файл журналу\" TypeValue=\"String\" DefaultValue=\"\""
-        " Description=\"Порожньо — журнал не пишеться у файл\"/>"
-        "</Group>"
+        ) + ServiceTools::LogSettingsGroupXml() +
         "</Page>"
-        "</Settings>");
+        "</Settings>";
 }
 
 AcquiringCapabilities EcrPrivatJsonAcquiring::Capabilities() const {

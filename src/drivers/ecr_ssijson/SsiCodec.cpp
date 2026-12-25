@@ -28,6 +28,13 @@ std::vector<uint8_t> SsiCodec::Request(const std::string& method,
     return { s.begin(), s.end() };
 }
 
+std::string SsiCodec::RequestMethod(const std::vector<uint8_t>& payload) {
+    const auto j = nlohmann::ordered_json::parse(payload.begin(), payload.end(), nullptr, /*allow_exceptions=*/false);
+    std::string method;
+    if (j.is_object()) TakeString(j, "method", method);
+    return method;
+}
+
 SsiResponse SsiCodec::Parse(const std::vector<uint8_t>& frame) {
     SsiResponse bad;
     bad.raw.assign(frame.begin(), frame.end());

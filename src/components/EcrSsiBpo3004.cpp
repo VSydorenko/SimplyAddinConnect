@@ -11,7 +11,7 @@ EcrSsiBpo3004::EcrSsiBpo3004() {
 }
 
 std::unique_ptr<IAcquiringDriver> EcrSsiBpo3004::MakeDriver() const {
-    return std::make_unique<EcrSsiJsonAcquiring>();
+    return std::make_unique<EcrSsiJsonAcquiring>(JournalId());
 }
 
 const Hiding::Table& EcrSsiBpo3004::JournalRules() const { return FacadeHiding::AcquiringSsi(); }
