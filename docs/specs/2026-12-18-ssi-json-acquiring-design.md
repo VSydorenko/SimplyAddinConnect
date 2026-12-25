@@ -619,7 +619,7 @@ virtual bool StartRefund(double amount, const OriginalRef& orig);
 
 `MerchantId` фіксується на `Подключить`. `TargetKey` = `tcp://<host у нижньому регістрі>:<port>`; `MerchantId` у
 нього не входить. `Capabilities.terminalId` — `terminalId` мерчанта з `GetMerchantListDetailed`.
-`printSlipOnTerminal = false`; решта можливостей — `false`.
+`printSlipOnTerminal = true` («друк забезпечено, базі не друкувати»); решта можливостей — `false`.
 
 #### 5.4.3 Операції
 

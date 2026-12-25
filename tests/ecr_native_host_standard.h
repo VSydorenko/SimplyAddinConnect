@@ -78,7 +78,7 @@ struct PrivatTerminal {
                               const char* method = "Purchase") {
         return json{ { "method", method }, { "error", false },
                      { "params", { { "responseCode", code }, { "amount", amount }, { "rrn", rrn }, { "invoiceNumber", invoice },
-                                   { "approvalCode", "A12345" }, { "pan", "444455**1234" }, { "receiptText", "СЛІП" },
+                                   { "approvalCode", "A12345" }, { "pan", "444455**1234" }, { "receipt", "СЛІП" },
                                    { "terminalId", "TSTSALE2" } } } }.dump();
     }
     void SetPurchase(const std::string& answer) { std::lock_guard<std::mutex> lk(m); purchase = answer; }
@@ -711,12 +711,76 @@ static void TestSummaryCommon(BpoDevice& d, int rev, const std::string& tag, con
               && paid["diagnostic"].is_object(),
           "підсумок оплати - approved, усі ключі й лише вони: " + paid.dump());
 
+    // false змусив би базу друкувати чек самій: невдалий друк - аварійна відміна вже схваленої оплати.
+    std::vector<std::string> can;
+    check(d.Call(L"ПечатьКвитанцийНаТерминале", {}) && d.Call(L"ПараметрыТерминала", { d.Id(), "" }, &can)
+              && can[1].find("PrintSlipOnTerminal=\"true\"") != std::string::npos,
+          "друк чека забезпечено: базі не друкувати");
+
     check(!d.Call(L"АварийнаяОтменаОперации", { d.Id() }) && d.Error() == 3, "АварийнаяОтменаОперации -> 3");
     const bool same = Summary(d, "paid") == paid;
     const bool unknown = Str(Summary(d, "nobody"), "status") == "unknown_request";
     const bool empty = Str(Summary(d, ""), "status") == "error";
     check(same && unknown && empty && d.Error() == 3, "аварійна відміна пам'яті не чіпає, підсумок не чіпає ПолучитьОшибку");
     check(d.Disconnect() && Summary(d, "paid") == paid, "після Отключить підсумок читається");
+}
+
+/// Чек N950 - розмітка; 1С дістає чистий текст з тими самими словами. Зламаний чек оплати не змінює.
+static void TestPrivatReceiptText(GetClassObjectPtr create, DestroyObjectPtr destroy, int rev) {
+    const auto check = [rev](bool ok, const std::string& what) {
+        CHECK(ok, ("L3-std-receipt" + std::to_string(rev) + ": " + what).c_str());
+    };
+    PrivatTerminal t;
+    check(t.emu.Start(), "емулятор стартував");
+    const auto device = PrivatDevice(create, destroy, rev, t.emu.Port());
+    check(device->Created() && device->Connect(), "Подключить");
+    if (!device->Created()) return;
+    BpoDevice& d = *device;
+
+    const auto pay = [&](const std::string& receipt, const std::string& id, BpoDevice::Slots& s) {
+        json answer = json::parse(PrivatTerminal::Answer("0000", "100.50", "555000111", "77"));
+        answer["params"]["receipt"] = receipt;
+        t.SetPurchase(answer.dump());
+        d.SetRequestId(id);
+        return d.Command(BpoDevice::Pay, 100.50, s);
+    };
+    // Теги, class, id і їх порядок - як у чеку оплати N950, значення вигадані.
+    const std::string live =
+        R"(<div class="receipt"><div class="font-xl">ПРИВАТБАНК</div><div class="font-xs" id="receipt_header">     МАГАЗИН &amp; КО<br/>)"
+        R"(        вул.Тестова 1<br/>         ЄДРПОУ: 00000000<br/> </div><div class="oper" id="oper">ОПЛАТА</div>)"
+        R"(<div class="block" id="report_info"> <div class="block font-xl" id="amount">Сума: 100,50 грн.</div>     </div>)"
+        R"(<div class="block5">Підпис власника картки не потрібен</div><div class="block5 align-right"> </div>)"
+        R"(<div class="block" id="masked_pan"> VISA CREDIT 444455******1234</div><div class="block mt-10" id="aid"> AID: A0000000031010 </div>)"
+        R"(<div class="block mb0 font-s"><div class="block5"><div class="pull-left" id="datetime"> 24.12.2026 12:00:30</div>)"
+        R"(<div class="pull-right" id="receipt_id"> Чек № 0000000077 (Пакет: 1) </div></div>)"
+        R"(<div class="block5"><div class="pull-left" id="merchant"> Мерчант: EMU00001 </div>)"
+        R"(<div class="pull-right" id="terminal_name"> Термінал № EMU00001 </div></div>)"
+        R"(<div class="block5"><div class="pull-left" id="approval_code"> Код авторизації: A12345 </div>)"
+        R"(<div class="pull-right" id="rrn"> RRN: 555000111 </div></div></div></div>)";
+    const std::string text =
+        "ПРИВАТБАНК\nМАГАЗИН & КО\nвул.Тестова 1\nЄДРПОУ: 00000000\nОПЛАТА\nСума: 100,50 грн.\n"
+        "Підпис власника картки не потрібен\nVISA CREDIT 444455******1234\nAID: A0000000031010\n"
+        "24.12.2026 12:00:30 Чек № 0000000077 (Пакет: 1)\nМерчант: EMU00001 Термінал № EMU00001\n"
+        "Код авторизації: A12345 RRN: 555000111";
+    BpoDevice::Slots s;
+    const bool paid = pay(live, "markup", s);
+    check(paid && s.slip == text && Str(Summary(d, "markup"), "receiptText") == text,
+          "чек розміткою -> чистий текст у ТекстСлипЧека й підсумку");
+
+    const struct { const char* name; std::string receipt; } broken[] = {
+        { "обірваний", live.substr(0, live.size() / 2) },
+        { "незбалансований", "<div>ОПЛАТА</p></div>" },
+        { "незнайома сутність", "<div>ОПЛАТА &whatever; 1</div>" },
+        { "script", "<div>ОПЛАТА<script>1</script></div>" },
+    };
+    for (const auto& row : broken) {
+        BpoDevice::Slots b;
+        const bool ok = pay(row.receipt, row.name, b);
+        const json summary = Summary(d, row.name);
+        check(ok && d.Error() == 0 && b.slip.empty() && Str(summary, "receiptText").empty()
+                  && Str(summary, "verdict") == "approved" && b.rrn == "555000111" && b.amount > 100.49,
+              std::string("чек зламано (") + row.name + "): оплата схвалена, текст порожній");
+    }
 }
 
 static void TestPrivatSummary(GetClassObjectPtr create, DestroyObjectPtr destroy, int rev) {
@@ -1257,6 +1321,7 @@ static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     for (const int rev : { 3004, 4000 }) {
         all.emplace_back([=] { TestAmountTypes(create, destroy, rev); });
         all.emplace_back([=] { TestPrivatSummary(create, destroy, rev); });
+        all.emplace_back([=] { TestPrivatReceiptText(create, destroy, rev); });
         all.emplace_back([=] { TestSsiSummary(create, destroy, rev); });
     }
     all.emplace_back([=] { TestPrivatLostPayment(create, destroy); });
