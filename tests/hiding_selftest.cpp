@@ -96,6 +96,7 @@ static bool Run(const Json& one, Json& out) {
         { "test", &TestTable() }, { "empty", &empty }, { "uapki", &UapkiHiding::Rules() },
         { "label", &FacadeHiding::LabelPrinter() }, { "prro", &FacadeHiding::PrroDriverInfo() },
         { "testcomponent", &FacadeHiding::TestComponent() },
+        { "acqprivat", &FacadeHiding::AcquiringPrivat() }, { "acqssi", &FacadeHiding::AcquiringSsi() },
         { "privat", &EcrPrivatHiding::Frames() }, { "ssi", &SsiHiding::Frames() } };
     static const std::map<std::string, Place> places = {
         { "args", Place::Args }, { "result", Place::Result }, { "out", Place::Out }, { "frame", Place::Frame } };

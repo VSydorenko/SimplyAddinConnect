@@ -83,7 +83,8 @@ const Rule& FieldName();
 /// Значення рівня журналу, які приймають ИспользоватьЛогирование та параметр LogLevel: один перелік для таблиць.
 const Rule& LogLevel();
 
-/// Умова на сусіднє поле того самого об'єкта. Поля немає чи воно не скаляр - умова не виконана.
+/// Умова на сусіднє поле того самого об'єкта або на поле всередині сусіднього ("diagnostic.category"). Поля немає чи воно
+/// не скаляр - умова не виконана.
 struct Condition {
     static Condition Is(std::string field, std::vector<std::string> values) { return { std::move(field), std::move(values), true }; }
     static Condition Not(std::string field, std::vector<std::string> values) { return { std::move(field), std::move(values), false }; }
@@ -132,7 +133,8 @@ Json Marker(const Json& value);
 Json HidePath(const std::string& path);
 
 /// Текст термінала: є номер картки, доріжка чи понад 19 цифр поспіль (крім номера сесії) - порожньо; інакше той
-/// самий, до maxChars символів. Перевіряється весь текст, обрізається після перевірки.
+/// самий, до maxChars символів. Перевіряється весь текст, обрізається після перевірки. Дата й час цифр сусідніх чисел не
+/// продовжують: "чек 000139, 2024-02-01 12:13:14" - не номер картки.
 std::string CleanDeviceText(std::string_view text, size_t maxChars = 200);
 
 /// ZPL -> масив команд. Лишаються відомі команди з числовими параметрами; дані полів, растр і решта - позначки.

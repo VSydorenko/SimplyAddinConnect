@@ -4,6 +4,7 @@
 // Кожен сценарій має власні емулятор і об'єкт, тож ідуть паралельно; ключ запуску --standard лишає тільки їх і
 // сценарії з журналом (він один на процес), які main кличе перед ними.
 #include <ctime>
+#include <map>
 #include <thread>
 
 /// Термінал ПриватБанку, чиї відповіді сценарій міняє на ходу.
@@ -397,6 +398,82 @@ static void TestJournalFacades(GetClassObjectPtr create, DestroyObjectPtr destro
     bare.reset();
     check(writable(), "знищено останній фасад - файл закрито");
     std::remove(path.c_str());
+}
+
+/// Журнал оплати (#128, #129): реквізити й вердикт видно, картки, доріжки, імені, чека й посилання немає ні у файлі, ні в
+/// тексті помилки для 1С. Сценарій іде сам: журнал один на процес.
+static void TestJournalPayments(GetClassObjectPtr create, DestroyObjectPtr destroy) {
+    const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-journal-pay: " + what).c_str()); };
+    PrivatTerminal privat;
+    SsiTerminalEmulator ssi;
+    ssi.SetStepMs(20, 20);
+    check(privat.emu.Start() && ssi.Start(), "емулятори стартували");
+    json paid = json::parse(PrivatTerminal::Answer("0000", "100.50", "555000111", "77"));
+    paid["params"].update({ { "pan", "411111******1111" }, { "cardHolderName", "JOURNAL HOLDER" }, { "cardExpiryDate", "2812" },
+                            { "track2", "4111111111111111=2812101" }, { "receipt", "<div>JOURNAL SLIP</div><div>JOURNAL SHOP<br/>СУМА 100.50</div>" } });
+    privat.SetPurchase(paid.dump());
+    const char* const temp = std::getenv("TEMP");
+    const std::string path = std::string(temp ? temp : ".") + "\\ecr_native_host_pay_" + std::to_string(GetCurrentProcessId()) + ".jsonl";
+    std::remove(path.c_str());
+
+    const std::vector<std::string> secrets{ "4000001234560001", "4111111111111111", "4111 1111", "2812101", "JOURNAL HOLDER", "JOURNAL SLIP", "JOURNAL SHOP",
+                                            "СУМА 100.50", "ТЕСТОВИЙ МЕРЧАНТ", "SA1." };
+    struct Bank { const char* name; std::unique_ptr<BpoDevice> device; double amount; const char* slip; };   // slip - рядки чека, які дістає 1С
+    Bank banks[] = { { "privat", PrivatDevice(create, destroy, 3004, privat.emu.Port()), 100.50, "JOURNAL SLIP\nJOURNAL SHOP\nСУМА 100.50" },
+                     { "ssi", SsiDevice(create, destroy, 4000, ssi.Port()), 1.00, "ТЕСТОВИЙ МЕРЧАНТ" } };
+    for (Bank& bank : banks) {
+        if (!bank.device->Created()) { check(false, "об'єкт створено"); return; }
+        bank.device->Set("LogLevel", "Trace");
+        bank.device->Set("LogPath", path);
+        const std::string id = std::string("pay-") + bank.name;
+        BpoDevice::Slots slots;
+        bank.device->SetRequestId(id);
+        check(bank.device->Connect(), std::string(bank.name) + ": Подключить");
+        bank.device->SetRequestId(id);
+        check(bank.device->Command(BpoDevice::Pay, bank.amount, slots) && slots.slip.find(bank.slip) != std::string::npos,
+              std::string(bank.name) + ": оплату проведено, чек - звичайні рядки: " + slots.slip);
+        const json summary = Summary(*bank.device, id);
+        check(Str(summary, "reference").rfind("SA1.", 0) == 0 && Str(summary, "receiptText") == slots.slip,
+              std::string(bank.name) + ": 1С дістає посилання й чек цілими");
+    }
+    // Слова термінала з карткою: 1С дістає запасний текст із кодом.
+    privat.SetPurchase(json{ { "method", "Purchase" }, { "error", true }, { "errorDescription", "Картка 4111 1111 1111 1111 заблокована" },
+                             { "params", { { "responseCode", "0005" } } } }.dump());
+    check(!PayAs(*banks[0].device, "declined"), "відмова банку");
+    std::string text;
+    const long code = banks[0].device->Error(&text);
+    check(code == 19 && text == "Банк відхилив операцію (код 0005)"
+              && Str(Summary(*banks[0].device, "declined"), "description") == text,
+          "текст відмови для 1С без номера картки: " + text);
+    for (Bank& bank : banks) bank.device.reset();     // останній фасад закриває файл
+
+    std::ifstream file(path, std::ios::binary);
+    std::string all;
+    std::map<std::string, json> summaries;            // requestId -> результат ИтогОперацииJSON у журналі
+    int payments = 0;
+    for (std::string line; std::getline(file, line);) {
+        all += line + '\n';
+        const json j = json::parse(line, nullptr, false);
+        if (!j.is_object() || j.value("ev", "") != "ret") continue;
+        if (j.value("m", "") == "PayByPaymentCard" && j.value("ok", false) && j.contains("out") && j["out"].contains("RRN")
+            && j["out"]["RRN"].is_string() && j["out"].contains("SlipText") && j["out"]["SlipText"].is_object()) ++payments;
+        if (j.value("m", "") == "OperationSummaryJSON" && j.contains("result") && j["result"].contains("json"))
+            summaries[j["result"]["json"].value("requestId", "")] = j["result"]["json"];
+    }
+    file.close();
+    check(payments == 2, "ret обох оплат: RRN видно, чек - позначка");
+    for (const Bank& bank : banks) {
+        const json& s = summaries[std::string("pay-") + bank.name];
+        check(s.is_object() && Str(s, "verdict") == "approved" && s.value("amount", 0.0) == bank.amount
+                  && s.value("requestedAmount", 0.0) == bank.amount && Str(s, "description").rfind("Оплату схвалено", 0) == 0
+                  && s["reference"].is_object() && s["receiptText"].is_object(),
+              std::string(bank.name) + ": підсумок у журналі: " + s.dump());
+    }
+    check(summaries.count("declined") && summaries["declined"]["amount"].is_null(), "суми немає - у журналі null, а не нуль");
+    for (const std::string& secret : secrets)
+        check(all.find(secret) == std::string::npos, "у файлі немає: " + secret);
+    if (g_failed) std::printf("  журнал: %s\n", path.c_str());
+    else std::remove(path.c_str());
 }
 
 /// Сума не числом - 12 до дроту, а не нуль на термінал; СуммаОригинальнойОперации рядком не обходить відмови (§5.2.4).

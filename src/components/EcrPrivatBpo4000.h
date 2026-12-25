@@ -18,4 +18,5 @@ public:
 
 protected:
     std::unique_ptr<IAcquiringDriver> MakeDriver() const override;
+    const Hiding::Table& JournalRules() const override;
 };

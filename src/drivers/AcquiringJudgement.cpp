@@ -1,5 +1,6 @@
 #include "../core/pch.h"
 #include "AcquiringJudgement.h"
+#include "AcquiringFields.h"
 #include "../platform/MoneyFormat.h"
 
 namespace {
@@ -17,7 +18,8 @@ std::string AcquiringAmountsText(const AcquiringJudgement& judgement) {
 }
 
 std::string AcquiringReceiptText(const std::string& invoiceNumber) {
-    return invoiceNumber.empty() ? std::string("номера чека немає") : "чек " + invoiceNumber;
+    const std::string shown = AcquiringPrintable(invoiceNumber);
+    return shown.empty() ? std::string("номера чека немає") : "чек " + shown;
 }
 
 bool AcquiringChargedOtherAmount(const AcquiringReply& reply) {

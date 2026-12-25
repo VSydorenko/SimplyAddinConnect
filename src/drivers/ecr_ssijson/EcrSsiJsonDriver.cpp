@@ -3,6 +3,7 @@
 #include "SsiMoney.h"
 #include "SsiReceipt.h"
 #include "../../helpers/ServiceTools.h"
+#include "../../platform/HidingRules.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -115,8 +116,8 @@ ResultEnvelope ZReportUnknown(ResultEnvelope cause) {
 
 /// Новий звіт з помилкою: команду прийнято, а звіту немає.
 ResultEnvelope ReportFailed(const SsiResponse& report) {
-    ResultEnvelope failed = ResultEnvelope::Fail("TERMINAL_ERROR", report.errorDescription.empty()
-        ? std::string("Термінал не сформував звіт") : report.errorDescription);
+    const std::string words = Hiding::CleanDeviceText(report.errorDescription);
+    ResultEnvelope failed = ResultEnvelope::Fail("TERMINAL_ERROR", words.empty() ? std::string("Термінал не сформував звіт") : words);
     failed.deviceCode = report.errorCode.empty() ? Text(report.params, "responseCode") : report.errorCode;
     return failed;
 }
@@ -153,7 +154,7 @@ ResultEnvelope EcrSsiJsonDriver::Open(const std::string& host, int port) {
         if (target != target_) SetTarget(target);
         answered = link_.Open(host, port) && link_.Ask("PingDevice").status == SsiAskStatus::Answer;
     });
-    if (!answered) return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не відповідає: " + target);
+    if (!answered) return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не відповідає: " + ServiceTools::WorkAddress(target));
     return ResultEnvelope::Ok();
 }
 
@@ -260,7 +261,7 @@ AcquiringOutcome EcrSsiJsonDriver::Perform(AcquiringIntent& intent, AcquiringCon
     const std::string status = AskStatus(watch);
     if (status.empty()) return AcquiringOutcome::Known(NotConnected());
     if (status != kIdle) {
-        ResultEnvelope busy = ResultEnvelope::Fail("DEVICE_BUSY", "Термінал зайнятий іншою операцією (стан " + status + ")");
+        ResultEnvelope busy = ResultEnvelope::Fail("DEVICE_BUSY", "Термінал зайнятий іншою операцією (стан " + ServiceTools::WorkAddress(status) + ")");
         return AcquiringOutcome::Known(std::move(busy));
     }
 
@@ -352,7 +353,7 @@ std::string EcrSsiJsonDriver::OwnReceipt(Watch& watch) {
         }
         NEUTRAL_REPORT_WARN(kLog, "Чек операції не прочитано");
     } catch (const std::exception& e) {
-        NEUTRAL_REPORT_WARN(kLog, std::string("Чек операції не прочитано: ") + e.what());
+        NEUTRAL_REPORT_WARN(kLog, std::string("Чек операції не прочитано: ") + ServiceTools::Foreign(e.what()));
     }
     return {};
 }
@@ -679,7 +680,7 @@ std::optional<ResultEnvelope> EcrSsiJsonDriver::RefuseReport() {
     const std::string& status = reply->response.status;
     if (status.empty()) return NotConnected();
     if (ReadyForReport(status)) return std::nullopt;
-    ResultEnvelope busy = ResultEnvelope::Fail("DEVICE_BUSY", "Термінал зайнятий іншою операцією (стан " + status + ")");
+    ResultEnvelope busy = ResultEnvelope::Fail("DEVICE_BUSY", "Термінал зайнятий іншою операцією (стан " + ServiceTools::WorkAddress(status) + ")");
     return busy;
 }
 

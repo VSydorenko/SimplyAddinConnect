@@ -381,6 +381,7 @@ int main(int argc, char** argv) {
 
     TestJournalFacades(pGetClassObject, pDestroyObject);   // до всього іншого: журнал один на процес
     TestPrivatStrayFrameLog(pGetClassObject, pDestroyObject);
+    TestJournalPayments(pGetClassObject, pDestroyObject);
 
     if (argc > 1 && std::string(argv[1]) == "--standard") {   // лише стандарт стику
         TestStandard(pGetClassObject, pDestroyObject);
