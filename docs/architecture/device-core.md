@@ -91,7 +91,7 @@ void SetConnectionStateCallback(ConnectionStateCallback);
 | Клас | Файл | Канал | Ключове |
 |---|---|---|---|
 | `TransportCOM` | `Transport_COM.*` | Послідовний порт | конструктор `(portName, baud=9600, dataBits=8, parity='N', stopBits=1.0f)`; **дефолт baud 9600** — драйвер зазвичай передає свій |
-| `TransportTCP` | `Transport_TCP.*` | TCP | лише клієнт `(host, port, connectTimeoutMs=10000)`; `SetAbortiveClose` (§3.1 п.3) |
+| `TransportTCP` | `Transport_TCP.*` | TCP | лише клієнт `(host, port, connectTimeoutMs=10000)`, межа на весь `Open` (§3.1 п.10); `SetAbortiveClose` (§3.1 п.3) |
 | `TransportSpoolerRaw` | `Transport_SpoolerRaw.*` | RAW-черга спулера Windows | односпрямований друк (`LabelPrinter`); device-core не задіяний |
 
 Компонента завжди **клієнт** щодо обладнання. Власний фоновий reader живе в `DeviceSession`, тож
@@ -130,9 +130,16 @@ EXE-міст чи WebSocket-сервер (як у вендорських `generi
    після виходу зі скоупу `m_sendMutex`, а фатальний обрив (`WSAECONNRESET`/`WSAECONNABORTED`) —
    `Close()` після нього. Інакше реентрантний `Close`/`Send` з колбека був би самодедлоком.
 8. **Повторний `Open()` без `Close()`** не лишає транспорт без reader-а: завершений reader
-   дожинається (`StopReadThread`) до запуску нового.
+   дожинається (`StopReadThread`) до запуску нового. TCP тоді ж закриває старий сокет — після
+   приєднання reader-а й під `m_sendMutex`; інакше кожен такий розрив лишав би відкритий дескриптор.
 9. **Реконект — не справа транспорту.** Транспорт лише повідомляє `state(false)`; повторне
    відкриття веде `DeviceSession` (§5.6). Так причини обриву не ховаються всередині каналу.
+10. **TCP: `connectTimeoutMs` — одна межа на весь `Open`**, спільна для пошуку імені й усіх адрес:
+    викликач 1С чекає `Open` і мусить знати, скільки це триває, скільки б адрес не мало ім'я.
+    Пошук імені додатково обмежений `DNS_TIMEOUT_MS`. Кожна адреса дістає залишок, поділений на
+    кількість ще не випробуваних, — мертва перша не забирає час у живої наступної; єдина адреса
+    дістає весь залишок. `connectTimeoutMs <= 0` — по одній миттєвій перевірці на адресу, а пошук
+    імені обмежений лише `DNS_TIMEOUT_MS`.
 
 ---
 

@@ -23,7 +23,8 @@ public:
      * @brief Конструктор клиентского соединения
      * @param host Имя хоста или IP-адрес
      * @param port Номер порта
-     * @param connectTimeoutMs Дедлайн неблокуючого connect у мілісекундах
+     * @param connectTimeoutMs Одна межа на весь Open у мілісекундах: пошук імені й усі адреси разом.
+     *        <= 0 - адреси дістають по одній миттєвій перевірці, а пошук імені має лише власну межу.
      */
     TransportTCP(const std::string& host, int port, int connectTimeoutMs = CONNECT_TIMEOUT_MS);
 
@@ -59,6 +60,9 @@ public:
      */
     void SetSendFunctionForTest(SendFn fn);
 
+    /// Тестовий шов: замість пошуку імені брати ці адреси (непорожній перелік).
+    void SetAddressesForTest(std::vector<sockaddr_in> addrs) { m_testAddrs = std::move(addrs); }
+
     /// Тестовий шов: сокет активного з'єднання (для getsockopt у харнесі).
     SOCKET GetSocketForTest() const { return m_socket.load(); }
 
@@ -73,8 +77,8 @@ private:
     // Клиентское подключение (неблокирующий connect + select + SO_ERROR).
     bool ConnectAsClient();
     // Резолв адреса без бесконечной блокировки: numeric (мгновенно) либо
-    // GetAddrInfoExW с дедлайном (cancellable). Заполняет out.
-    bool ResolveWithDeadline(std::vector<ResolvedAddr>& out);
+    // GetAddrInfoExW, не дольше waitMs (cancellable). Заполняет out.
+    bool ResolveWithDeadline(std::vector<ResolvedAddr>& out, int waitMs);
 
     // Методы для чтения
     void ReadThreadFunction();
@@ -117,9 +121,12 @@ private:
     // Функция записи в сокет (шов; по умолчанию ::send).
     SendFn m_sendFn;
 
+    // Адреси замість пошуку імені (шов; типово порожньо).
+    std::vector<sockaddr_in> m_testAddrs;
+
     // Буфер для чтения
     static constexpr size_t READ_BUFFER_SIZE = 4096;
-    // Дедлайны (мс): неблокирующий connect и DNS-резолв.
+    // Дедлайны (мс): весь Open по умолчанию и потолок DNS-резолва внутри него.
     static constexpr int CONNECT_TIMEOUT_MS = 10000;
     static constexpr int DNS_TIMEOUT_MS = 5000;
     // Крок очікування в Open: не довше за нього чекає той, хто кличе CancelOpen.
