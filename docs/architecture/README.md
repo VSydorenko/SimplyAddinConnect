@@ -106,7 +106,7 @@ flowchart TD
 | Ядро-міст | `src/core/AddInNative.*` | Реалізація SDK 1С, реєстр класів компоненти, `VariantHelper` |
 | Компоненти | `src/components/*` | Фасади, що реєструють методи для 1С. Фасади **БПО** шаровані: `BpoFacadeBase` (контракт «Подключаемое оборудование») → `AcquiringFacadeBase` (семантика еквайрингу поверх `IAcquiringDriver`) → ревізійний шар (`AcquiringBpo3004`/`4000` — розкладка параметрів) → конкретний протокол (`EcrPrivatBpo3004`/`4000`). `AddinLabelPrinter` стоїть прямо на `BpoFacadeBase` — див. [bpo-contract.md §2.6](bpo-contract.md) |
 | Device-core | `src/transport/{IFramer,NullTerminatedFramer,IFrameClassifier,DeviceSession}` | Фундамент драйверів: кадрування → класифікація → сесія запит/відповідь |
-| Платформа-каркас | `src/platform/*` | Спільний каркас драйверів (`ResultEnvelope` — єдиний конверт результату операції) і [журнал компоненти](journal.md) (`Journal`, `JournalFile`) |
+| Платформа-каркас | `src/platform/*` | Спільний каркас драйверів (`ResultEnvelope` — єдиний конверт результату операції) і [журнал компоненти](journal.md) (`Journal`, `JournalFile`, `ExchangeJournal`) |
 | Драйвери обладнання | `src/drivers/ecr_privatjson/*` | Драйвер ПриватБанку: кодек JSON, класифікатор кадрів, `Connect`, операції/poller поверх `AcquiringOperation` |
 | Хелпери | `src/helpers/*` | Допоміжна логіка (JSON, буфери, обгортки бібліотек) |
 | Транспорт | `src/transport/*` | Канали зв'язку (COM/TCP/RAW-черга спулера) |
