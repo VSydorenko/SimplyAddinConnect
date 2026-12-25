@@ -131,6 +131,7 @@ Json HidePath(const std::string& path);
 std::string CleanDeviceText(std::string_view text, size_t maxChars = 200);
 
 /// ZPL -> масив команд. Лишаються відомі команди з числовими параметрами; дані полів, растр і решта - позначки.
+/// Растр ^GFA, чия довжина збігається із заголовком, - {"~":"raster","len":N,"black":"0"|"<1"|"5".."100"}: груба частка чорного.
 Json HideZpl(std::string_view zpl);
 
 /// Рядок "ключ=значення, ключ='значення'". Непридатний - false.

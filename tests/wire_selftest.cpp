@@ -1746,6 +1746,9 @@ static void TestTcpStateUpGate() {
         TransportTCP transport("127.0.0.1", deadPort);
         transport.SetConnectionStateCallback([&](bool up) { (up ? ups : downs).fetch_add(1); });
         CHECK(!transport.Open(), "TcpStateUpGate: Open на мертвий порт провалився");
+        const TransportFailure failure = transport.LastFailure();
+        CHECK(failure.kind == TransportFailureKind::Refused && failure.code == WSAECONNREFUSED,
+              "TcpStateUpGate: причина - відмова");
         CHECK(ups.load() == 0, "TcpStateUpGate: жодного state(true) на невдалому Open");
         transport.Close();   // явний Close після невдалого Open
         CHECK(downs.load() == 0,
@@ -1853,6 +1856,7 @@ static void TestTcpOpenSharedDeadline() {
             return;
         }
         CHECK(!opened && ms < 1100, "TcpOpenDeadline: три мертві адреси вклались в одну межу");
+        CHECK(transport.LastFailure().kind == TransportFailureKind::Timeout, "TcpOpenDeadline: причина - сплив межі");
     }
     // Мертва адреса перша не з'їдає час решти.
     TcpEchoServer server;

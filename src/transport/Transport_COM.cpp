@@ -32,6 +32,7 @@ TransportCOM::~TransportCOM()
 
 bool TransportCOM::Open()
 {
+    SetFailure({});
     if (m_isOpen)
     {
         NEUTRAL_REPORT_WARN("TransportCOM", "Попытка открыть уже открытый порт: " + ServiceTools::WorkPort(m_portName));
@@ -66,6 +67,7 @@ bool TransportCOM::Open()
         {
             m_errorCallback(errorMsg, error);
         }
+        SetFailure({ TransportFailureKind::Error, static_cast<int>(error) });
         return false;
     }
 
@@ -106,6 +108,7 @@ bool TransportCOM::Open()
     {
         NEUTRAL_REPORT_ERROR("TransportCOM", "Не удалось запустить поток чтения для порта: " + ServiceTools::WorkPort(m_portName));
         Close();
+        SetFailure({ TransportFailureKind::Error, -1 });
         return false;
     }
 
@@ -214,6 +217,7 @@ bool TransportCOM::ConfigurePort(int baudRate, int dataBits, char parity, float 
     if (m_portHandle == INVALID_HANDLE_VALUE)
     {
         NEUTRAL_REPORT_ERROR("TransportCOM", "Попытка настроить недействительный порт");
+        SetFailure({ TransportFailureKind::Error, -1 });
         return false;
     }
 
@@ -232,6 +236,7 @@ bool TransportCOM::ConfigurePort(int baudRate, int dataBits, char parity, float 
         {
             m_errorCallback(errorMsg, error);
         }
+        SetFailure({ TransportFailureKind::Error, static_cast<int>(error) });
         return false;
     }
 
@@ -305,6 +310,7 @@ bool TransportCOM::ConfigurePort(int baudRate, int dataBits, char parity, float 
         {
             m_errorCallback(errorMsg, error);
         }
+        SetFailure({ TransportFailureKind::Error, static_cast<int>(error) });
         return false;
     }
 
@@ -333,6 +339,7 @@ bool TransportCOM::SetTimeouts(
     if (m_portHandle == INVALID_HANDLE_VALUE)
     {
         NEUTRAL_REPORT_ERROR("TransportCOM", "Попытка настроить таймауты для недействительного порта");
+        SetFailure({ TransportFailureKind::Error, -1 });
         return false;
     }
 
@@ -354,6 +361,7 @@ bool TransportCOM::SetTimeouts(
         {
             m_errorCallback(errorMsg, error);
         }
+        SetFailure({ TransportFailureKind::Error, static_cast<int>(error) });
         return false;
     }
 
@@ -443,6 +451,7 @@ int TransportCOM::Send(const std::vector<uint8_t>& data)
     {
         m_errorCallback(cbErrorMsg, cbErrorCode);
     }
+    if (result < 0) SetFailure({ TransportFailureKind::Error, cbErrorCode });
     return result;
 }
 
