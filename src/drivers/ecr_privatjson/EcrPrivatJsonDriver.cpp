@@ -35,7 +35,7 @@ void FillPaymentDefaults(nlohmann::json& p, bool withFacepay) {
     if (withFacepay && !p.contains("facepay")) p["facepay"] = "false";
 }
 
-// Індекс мерчанта, що йде на дріт у запиті. "0", порожнє й відсутнє - «усі мерчанти», у знімку й
+// Індекс мерчанта, що йде на дріт у запиті. "0", порожнє й відсутнє - «усі мерчанти», у намірі й
 // відповідності це порожній рядок (порожній MerchantIndex дає unknown, docs/architecture/ecrprivatjson.md §6.9).
 std::string WireMerchantIndex(const nlohmann::json& params) {
     if (!params.is_object() || !params.contains("merchantId") || !params["merchantId"].is_string())
@@ -44,8 +44,7 @@ std::string WireMerchantIndex(const nlohmann::json& params) {
     return v == "0" ? std::string{} : v;
 }
 
-// ISO 8601 UTC із мілісекундами. Дефолтний time_point (наміру не було) -> порожній рядок,
-// щоб 1С не бачила фальшиве "1970-01-01".
+// ISO 8601 UTC із мілісекундами; час не задано - порожній рядок.
 std::string IsoUtc(std::chrono::system_clock::time_point tp) {
     if (tp == std::chrono::system_clock::time_point{}) return std::string{};
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()) % 1000;
@@ -57,14 +56,6 @@ std::string IsoUtc(std::chrono::system_clock::time_point tp) {
                   tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
                   tmv.tm_hour, tmv.tm_min, tmv.tm_sec, static_cast<int>(ms.count()));
     return std::string(buf);
-}
-
-const char* LinkStateName(LinkState s) {
-    switch (s) {
-        case LinkState::Ready:      return "ready";
-        case LinkState::Connecting: return "connecting";
-        default:                    return "disconnected";
-    }
 }
 
 /// responseCode з params як прийшов. Не рядок (число) - не кидаємо type_error, а беремо серіалізацію.
@@ -92,10 +83,9 @@ std::string StringParam(const nlohmann::json& params, const char* key) {
                                                                                  : std::string{};
 }
 
-// Поля протоколу в намірі: виходять у знімок як intent.rrn та intent.merchantIndex.
-constexpr const char* kRrn           = "rrn";
+// Поле протоколу в намірі.
 constexpr const char* kMerchantIndex = "merchantIndex";
-// Дані порту в намірі (AcquiringIntent::portData): живуть одну команду, у знімок і журнал не виходять.
+// Дані порту в намірі (AcquiringIntent::portData): живуть одну команду, у журнал не виходять.
 constexpr const char* kParams         = "params";
 constexpr const char* kTimeoutMs      = "timeoutMs";
 constexpr const char* kDesync         = "desync";           // сесія в desync одразу після відправки
@@ -405,7 +395,6 @@ void JudgeReceipt(AcquiringJudgement& j, const AcquiringEvidence& evidence, cons
         return;
     }
 
-    j.cashierMayConfirm = true;
     const ReceiptDoubts doubts = DoubtsOf(intent, facts, amount, when, before);
     const char* const kPrevious = "попередню операцію теж не з'ясовано, тож чек може бути її";
     if (doubts.mismatches.empty()) {
@@ -739,13 +728,11 @@ ResultEnvelope EcrPrivatJsonDriver::MapResult(const RequestResult& r, const std:
     return env;
 }
 
-std::optional<AcquiringResolution> EcrPrivatJsonDriver::ResolutionOf(const ResultEnvelope& env, FactsOrigin origin,
-                                                                     bool terminalIdle) {
+std::optional<AcquiringResolution> EcrPrivatJsonDriver::ResolutionOf(const ResultEnvelope& env, FactsOrigin origin) {
     const long long rcNum = ResponseCodeNumber(ResponseCodeText(env.payload));
     AcquiringResolution res;
     res.facts = env.payload;
     res.factsCode = env.code;
-    res.terminalIdle = terminalIdle;
 
     if (origin == FactsOrigin::Receipt) {
         if (rcNum == 10) res.factsCode = "PARTIAL_APPROVED";   // GetReceiptInfo сам частковості не розрізняє
@@ -762,8 +749,7 @@ std::optional<AcquiringResolution> EcrPrivatJsonDriver::ResolutionOf(const Resul
 }
 
 AcquiringOutcome EcrPrivatJsonDriver::AnswerOutcome(ResultEnvelope env) {
-    // terminalIdle = true: термінал дав остаточну відповідь на команду.
-    std::optional<AcquiringResolution> resolution = ResolutionOf(env, FactsOrigin::Answer, /*terminalIdle=*/true);
+    std::optional<AcquiringResolution> resolution = ResolutionOf(env, FactsOrigin::Answer);
     // Команда вже на дроті, а запізніла відмова на опитування статусу приходить так само (#122): грошей вона не
     // виключає. Розв'язки немає.
     if (!resolution && env.code == "UNSUPPORTED") return AcquiringOutcome::Known(std::move(env));
@@ -825,7 +811,7 @@ AcquiringIntent EcrPrivatJsonDriver::MakeIntent(const std::string& method, const
     AcquiringIntent intent;
     intent.method   = method;
     intent.amount   = StringParam(params, "amount");
-    intent.fields   = { { kRrn, StringParam(params, "rrn") }, { kMerchantIndex, WireMerchantIndex(params) } };
+    intent.fields   = { { kMerchantIndex, WireMerchantIndex(params) } };
     intent.portData = { { kParams, params }, { kTimeoutMs, timeoutMs } };
     return intent;
 }
@@ -1079,7 +1065,6 @@ void EcrPrivatJsonDriver::OnPending(std::uint64_t generation, const AcquiringInt
 }
 
 AcquiringJudgement EcrPrivatJsonDriver::Judge(const AcquiringEvidence& evidence) {
-    // Не Describe: він читає сесію, а судити можуть і паралельно з її закриттям.
     return JudgementOf(evidence, MerchantCheckOf(evidence.intent, evidence.resolution),
                        ReceiptFromJson(evidence.intent.portData));
 }
@@ -1099,18 +1084,6 @@ void EcrPrivatJsonDriver::ForgetReceipt() { SetReceipt({ LastReceipt::State::Unk
 void EcrPrivatJsonDriver::RememberAnswer(const ResultEnvelope& env, const LastReceipt& before) {
     if (env.code == "OK" || env.code == "PARTIAL_APPROVED") SetReceipt(ReceiptOf(env.payload));
     else if (AnswerOutcome(env).refused) SetReceipt(before);   // нового чека не було
-}
-
-AcquiringLinkInfo EcrPrivatJsonDriver::Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) {
-    AcquiringLinkInfo info;
-    info.channelConnected = IsConnected();
-    // Стан зв'язку рядком (ecrprivatjson.md §6.7). Розрізняє те, чого channelConnected не
-    // розрізняє: "connecting" - сесія жива, супервізор перевідкриває канал, касі ЧЕКАТИ;
-    // "disconnected" - сесії немає (хтось викликав Отключить - конфігурація після команди
-    // або каса вручну), і без Подключить з'ясування не відновиться взагалі.
-    info.linkState = LinkStateNameNow();
-    info.merchantCheck = MerchantCheckOf(intent, resolution);
-    return info;
 }
 
 // Чи факти належать нашому мерчанту. unknown - номера немає: індекс порожній, відповідність ще не поповнена за
@@ -1292,7 +1265,7 @@ void EcrPrivatJsonDriver::SettleByReceipt(const std::vector<AcquiringPending>& p
         // Останній чек термінала може бути лише останньої операції.
         if (&p != &pending.back()) { Supersede(p.generation); continue; }
         const std::string started = StringParam(p.intent.portData, kSessionTarget);
-        AcquiringResolution resolution = *ResolutionOf(receipt, FactsOrigin::Receipt, /*terminalIdle=*/true);
+        AcquiringResolution resolution = *ResolutionOf(receipt, FactsOrigin::Receipt);
         const std::string factsCode = resolution.factsCode;
         if (!op_.Complete(p.generation, std::move(resolution), !started.empty() && started == target)) continue;
         // Єдиний слід фактів, якщо каса про операцію так і не спитала. БЕЗ pan і без тексту чека. Обидва часи -
@@ -1339,8 +1312,8 @@ void EcrPrivatJsonDriver::WaitFate(std::uint64_t generation, std::chrono::steady
 //
 // СВІДОМИЙ ВІДСТУП: Withdrawal (скасування за чеком, docs/architecture/ecrprivatjson.md §6.8) реалізовано, але
 // сюди НЕ додано. Механізм з'ясування долі розрахований на операцію, яку замовила 1С: intent
-// будується з params.amount/params.rrn (у Withdrawal їх немає), requestId уже спожив Purchase, а
-// знімок питає ОСТАННІЙ чек (PassBarrier), а не чек invoiceNumber. З Withdrawal тут 1С
+// будується з params.amount (у Withdrawal його немає), requestId уже спожив Purchase, а
+// з'ясування питає ОСТАННІЙ чек (PassBarrier), а не чек invoiceNumber. З Withdrawal тут 1С
 // звіряла б факти часткової оплати зі своїм наміром, бачила б 0010 != 0000 і закривала намір як
 // невиконаний, хоча гроші списано. Обрив Withdrawal повертає звичайний TIMEOUT/DISCONNECTED/
 // SEND_FAILED/DESYNC.
@@ -1370,7 +1343,7 @@ void EcrPrivatJsonDriver::LearnMerchant(const std::string& targetKey, const std:
         if (it == merchantNames_.end()) {
             merchantNames_[key] = merchantName;
         } else if (it->second != merchantName) {
-            // Не перезаписуємо: компонента невідповідності не довіряє в жоден бік. Наступні знімки
+            // Не перезаписуємо: компонента невідповідності не довіряє в жоден бік. Наступні вердикти
             // дають unknown, доки наступна Purchase не дасть номер знову.
             previous = it->second;
             merchantNames_.erase(it);
@@ -1410,11 +1383,6 @@ void EcrPrivatJsonDriver::StopSessionForTest() { if (session_) session_->Stop();
 void EcrPrivatJsonDriver::MarkConnectingForTest() { SetLinkState(LinkState::Connecting); }
 
 JobState EcrPrivatJsonDriver::RecoveryJobStateForTest() const { return recoveryJob_.State(); }
-
-const char* EcrPrivatJsonDriver::LinkStateNameNow() const {
-    std::lock_guard<std::mutex> lk(linkMutex_);
-    return LinkStateName(linkState_);   // вказівник на строковий літерал — час життя необмежений
-}
 
 std::optional<AcquiringReply> EcrPrivatJsonDriver::InquireOutcomeOf(std::uint64_t generation) {
     EnsureRecoveryRunning();   // вікно «Pending без виконавця» і «Connecting без виконавця» закривається тут

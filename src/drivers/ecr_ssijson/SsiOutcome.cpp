@@ -171,8 +171,7 @@ AcquiringResolution MakeResolution(const SsiResponse& r, const Verdict& v) {
     res.facts["partial"]           = v.success && !v.matched;
     if (v.protocolViolation) res.facts["protocolViolation"] = true;
     res.factsCode = v.code;
-    res.terminalIdle = true;   // запис шукають у S00; після E22 - без GetStatus, S00 бачили перед відправкою
-    // Те, чого facts не несуть, а вердикт потребує: форма facts - контракт із 1С.
+    // Те, чого facts не несуть, а вердикт потребує.
     res.portData = { { "terminalId", Str(r.params, "terminalId") }, { "amountText", UnparsedAmount(r) },
                      { "deviceCode", v.deviceCode },
                      { "refusal", v.success ? std::string{} : TerminalText(r, FallbackText(v.code)) } };
@@ -182,7 +181,6 @@ AcquiringResolution MakeResolution(const SsiResponse& r, const Verdict& v) {
 AcquiringResolution NoFacts(std::string code) {
     AcquiringResolution res;
     res.factsCode = std::move(code);
-    res.terminalIdle = true;
     return res;
 }
 

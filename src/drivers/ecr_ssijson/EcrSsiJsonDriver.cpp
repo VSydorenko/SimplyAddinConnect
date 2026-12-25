@@ -204,7 +204,7 @@ AcquiringIntent EcrSsiJsonDriver::MakeIntent(const char* method, double amount, 
     if (TrySsiAmountToWire(amount, wire)) TrySsiAmountFromWire(wire, intent.amount);
     intent.fields = { { "rrn", orig.rrn }, { "approvalCode", orig.approvalCode },
                       { "invoiceNumber", orig.invoiceNumber }, { "transactionUid", "" },
-                      { "merchantId", Merchant() }, { "merchantIndex", "" } };
+                      { "merchantId", Merchant() } };
     return intent;
 }
 
@@ -522,17 +522,10 @@ void EcrSsiJsonDriver::NoteNewCommand() {
 
 AcquiringJudgement EcrSsiJsonDriver::Judge(const AcquiringEvidence& evidence) {
     AcquiringJudgement judgement = SsiJudgementOf(evidence);
-    judgement.diagnostic["merchantCheck"] = Describe(evidence.intent, evidence.resolution).merchantCheck;
+    const AcquiringResolution* const found = evidence.resolution;
+    judgement.diagnostic["merchantCheck"] = !found || !found->facts.is_object() ? "unknown"
+        : found->facts.value("merchant", std::string{}) == Field(evidence.intent, "merchantId") ? "match" : "mismatch";
     return judgement;
-}
-
-AcquiringLinkInfo EcrSsiJsonDriver::Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) {
-    AcquiringLinkInfo info;
-    info.channelConnected = link_.IsChannelOpen();
-    info.linkState = link_.IsClosed() ? "disconnected" : link_.LastAnswered() ? "ready" : "connecting";
-    if (resolution && resolution->facts.is_object())
-        info.merchantCheck = resolution->facts.value("merchant", std::string{}) == Field(intent, "merchantId") ? "match" : "mismatch";
-    return info;
 }
 
 // ---- звичайні команди ----

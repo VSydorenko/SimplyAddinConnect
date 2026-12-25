@@ -115,7 +115,6 @@ private:
     AcquiringOutcome Perform(AcquiringIntent& intent, AcquiringContext& ctx) override;
     std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query, const AcquiringContext& ctx) override;
     AcquiringJudgement Judge(const AcquiringEvidence& evidence) override;
-    AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
     void OnPending(std::uint64_t generation, const AcquiringIntent& intent) override;
 
     AcquiringIntent MakeIntent(const char* method, double amount, const OriginalRef& orig = {}) const;

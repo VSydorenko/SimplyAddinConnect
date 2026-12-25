@@ -218,14 +218,11 @@ target_compile_definitions(ssi_emulator_selftest PRIVATE
 
 # ---------------------------------------------------------------------------
 # acquiring_operation_selftest — правила життєвого циклу фінансової операції на підставних
-# портах (без UAPKI, без мережі). Драйвер ПриватБанку тут лише еталон форми знімка.
+# портах (без UAPKI, без мережі).
 # ---------------------------------------------------------------------------
 add_executable(acquiring_operation_selftest acquiring_operation_selftest.cpp
     $<TARGET_OBJECTS:acquiring_operation_component>
-    $<TARGET_OBJECTS:driver_ecr_privatjson_component>
     $<TARGET_OBJECTS:platform_component>
-    $<TARGET_OBJECTS:transport_component>
-    $<TARGET_OBJECTS:wire_component>
     $<TARGET_OBJECTS:helpers_component>
     $<TARGET_OBJECTS:base_component>
 )

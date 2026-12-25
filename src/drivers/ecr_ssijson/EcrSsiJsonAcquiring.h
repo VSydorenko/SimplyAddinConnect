@@ -30,7 +30,6 @@ public:
     ResultEnvelope Audit() override;
     std::string ReferenceProtocol() const override;
 
-    std::string StuckOutcomeAdvice() const override;
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) override;
     void SetRequestId(const std::string& id, bool repeated) override;
 

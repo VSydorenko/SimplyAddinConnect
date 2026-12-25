@@ -149,6 +149,4 @@ bool SsiLink::IsChannelOpen() const {
 
 bool SsiLink::LastAnswered() const { return answered_; }
 
-bool SsiLink::IsClosed() const { return closed_; }
-
 void SsiLink::SetTrace(bool on) { trace_ = on; }

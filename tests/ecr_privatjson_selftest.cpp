@@ -1499,7 +1499,7 @@ static void TestPaymentEntryVerdicts() {
         f.SetId("id-1");
         const bool ok = f.RunPayment({ row.kind, f.DeviceId(), 100.50 }, [](const AcquiringReply&) {});
         const nlohmann::json s = f.Summary("id-1");
-        CHECK(!ok && f.LastErrorCode() == row.number && s.value("verdict", "") == "review" && !s.value("cashierMayConfirm", true),
+        CHECK(!ok && f.LastErrorCode() == row.number && s.value("verdict", "") == "review",
               (std::string("вхід: ") + row.what + " -> Ложь, " + std::to_string(row.number) + ", review, а не rejected").c_str());
     }
 
@@ -1507,7 +1507,6 @@ static void TestPaymentEntryVerdicts() {
     st.command = [] {
         AcquiringReply reply = ResultEnvelope::Fail("UNKNOWN_OUTCOME", "обрив");
         reply.generation = 7;
-        reply.judgement.cashierMayConfirm = true;
         reply.judgement.amount = 10050;
         reply.judgement.rrn = "555000333";
         return reply;
@@ -1518,7 +1517,7 @@ static void TestPaymentEntryVerdicts() {
     const bool ok = f.RunPayment({ Command::Kind::Sale, f.DeviceId(), 100.50 }, [](const AcquiringReply&) {});
     const nlohmann::json s = f.Summary("id-2");
     CHECK(!ok && f.LastErrorCode() == 17 && st.inquiries == 0 && s.value("verdict", "") == "review"
-              && s.value("cashierMayConfirm", false) && s.value("amount", 0.0) == 100.50 && s.value("rrn", "") == "555000333",
+              && s.value("amount", 0.0) == 100.50 && s.value("rrn", "") == "555000333",
           "вхід: факти встигли в тій самій відповіді 17 -> підсумок читає їх і драйвера не питає");
 
     // 24 зі знімком скасування: з'ясованим одразу або потім заміненим іншим (драйвер віддає nullopt).
@@ -1551,7 +1550,7 @@ static void TestPaymentEntryVerdicts() {
         const nlohmann::json summary = facade.Summary("id-3");
         const bool rejected = std::string(row.verdict) == "rejected";
         CHECK(!paid && number == 24 && state.inquiries == row.inquiries && summary.value("verdict", "") == row.verdict
-                  && !summary.value("cashierMayConfirm", true) && summary["amount"].is_null() == rejected
+                  && summary["amount"].is_null() == rejected
                   && summary.value("rrn", "") == (rejected ? "" : "555000333"),
               (std::string("вхід: 24, ") + row.what + " -> " + row.verdict + ": " + summary.dump()).c_str());
         facade.SetId("id-3");
@@ -2014,7 +2013,7 @@ static void TestResolutionMatrix() {
         { "CONCURRENT",                  rejected(RequestStatus::Concurrent),  Refused, "" },
     };
     for (const auto& c : answers) {
-        const auto r = D::ResolutionOf(c.env, D::FactsOrigin::Answer, true);
+        const auto r = D::ResolutionOf(c.env, D::FactsOrigin::Answer);
         CHECK(c.expect == Refused ? !r.has_value()
                                   : r.has_value() && r->factsCode == c.code
                                     && r->facts == c.env.payload,
@@ -2026,7 +2025,7 @@ static void TestResolutionMatrix() {
         { "0010", "PARTIAL_APPROVED" }, { "10", "PARTIAL_APPROVED" }, { "0000", "OK" }, { "0005", "OK" } };
     for (const auto& c : receipts) {
         const auto env = D::MapResult(Frame(c.rc, false), "GetReceiptInfo");
-        const auto r = D::ResolutionOf(env, D::FactsOrigin::Receipt, true);
+        const auto r = D::ResolutionOf(env, D::FactsOrigin::Receipt);
         CHECK(r.has_value() && r->factsCode == c.code && r->facts == env.payload,
               (std::string("Resolution: чек фону ") + c.rc + " -> " + c.code).c_str());
     }
@@ -2119,7 +2118,7 @@ static void TestJudgeAnswer() {
     for (const auto& s : sums) {
         const AcquiringJudgement j = JudgeAnswerOf(JudgedIntent("Purchase", s.requested),
             AnswerEnvelope("Purchase", ReceiptParams({ { "amount", s.amount } }), false));
-        CHECK(j.verdict == (s.sum == Same ? Approved : Review) && !j.cashierMayConfirm
+        CHECK(j.verdict == (s.sum == Same ? Approved : Review)
               && j.amount.value_or(0) == s.kopecks && HasResultFields(j, true)
               && j.otherAmountConfirmed == (s.sum != Same) && j.amountText.empty() == (s.sum != Garbage),
               (std::string("Вердикт, сума: ") + s.name + ": " + j.description).c_str());
@@ -2148,7 +2147,7 @@ static void TestJudgeAnswer() {
     };
     for (const auto& r : rows) {
         const AcquiringJudgement j = JudgeAnswerOf(JudgedIntent(r.method, "100.50"), r.env);
-        CHECK(j.verdict == r.verdict && !j.cashierMayConfirm && j.requested == 10050 && j.amount.value_or(0) == r.kopecks
+        CHECK(j.verdict == r.verdict && j.requested == 10050 && j.amount.value_or(0) == r.kopecks
               && (r.kopecks ? HasResultFields(j, std::string(r.method) == "Purchase") : NoResultFields(j))
               && j.otherAmountConfirmed == r.confirmed && j.amountText.empty() && j.description.find(r.text) != std::string::npos,
               (std::string("Вердикт, відповідь: ") + r.name + ": " + j.description).c_str());
@@ -2165,64 +2164,64 @@ static void TestJudgeReceipt() {
     };
     const ResultEnvelope superseded = ResultEnvelope::Fail("SUPERSEDED", "");
 
-    enum Who { Similar, Cashier, Operator };   // чек схожий, поля заповнено; поля порожні
+    enum Is { Similar, Other };   // чек схожий, поля заповнено; поля порожні
     const struct {
-        const char* name; ResultEnvelope env; D::LastReceipt before; Who who; std::vector<std::string> texts;
+        const char* name; ResultEnvelope env; D::LastReceipt before; Is is; std::vector<std::string> texts;
         const char* method = "Purchase"; const char* index = ""; const char* merchant = "unknown"; bool sameTarget = true;
     } rows[] = {
         { "усі перевірки пройдено", receipt({}), known("555000110", "76"), Similar, { "схожий", "100.50 грн, чек 77, 2026-12-24 12:00:30" } },
         { "пам'яті немає", receipt({}), none, Similar, { "схожий" } },
         { "повернення, тип числом", receipt({ { "txnType", 2 } }), none, Similar, { "схожий" }, "Refund" },
-        { "1: код", receipt({ { "responseCode", "0005" } }), none, Cashier, { "код чека 0005" } },
-        { "1: сума", receipt({ { "amount", "50.00" } }), none, Cashier, { "50.00 грн замість 100.50" } },
-        { "1: суму не названо", receipt({ { "amount", "" } }), none, Cashier, { "суму чека не названо" } },
-        { "1: сума копійками", receipt({ { "amount", "10050" } }), none, Cashier, { "10050.00 грн замість 100.50" } },
-        { "1: суму не розібрано", receipt({ { "amount", "1.000" } }), none, Cashier, { "не розпізнано: \"1.000\"" } },
-        { "2: тип", receipt({ { "txnType", "3" } }), none, Cashier, { "тип чека 3" } },
-        { "2: тип повернення N950 для оплати", receipt({ { "txnType", "5" } }), none, Cashier, { "тип чека 5" } },
-        { "2: типу немає", receipt({ { "txnType", nullptr } }), none, Cashier, { "тип чека не названо" } },
+        { "1: код", receipt({ { "responseCode", "0005" } }), none, Other, { "код чека 0005" } },
+        { "1: сума", receipt({ { "amount", "50.00" } }), none, Other, { "50.00 грн замість 100.50" } },
+        { "1: суму не названо", receipt({ { "amount", "" } }), none, Other, { "суму чека не названо" } },
+        { "1: сума копійками", receipt({ { "amount", "10050" } }), none, Other, { "10050.00 грн замість 100.50" } },
+        { "1: суму не розібрано", receipt({ { "amount", "1.000" } }), none, Other, { "не розпізнано: \"1.000\"" } },
+        { "2: тип", receipt({ { "txnType", "3" } }), none, Other, { "тип чека 3" } },
+        { "2: тип повернення N950 для оплати", receipt({ { "txnType", "5" } }), none, Other, { "тип чека 5" } },
+        { "2: типу немає", receipt({ { "txnType", nullptr } }), none, Other, { "тип чека не названо" } },
         { "2: тип повернення N950", receipt({ { "txnType", "5" } }), none, Similar, { "схожий" }, "Refund" },
-        { "2: тип оплати для повернення", receipt({}), none, Cashier, { "тип чека 1" }, "Refund" },
-        { "3: ті самі RRN і номер", receipt({}), known("555000111", "77"), Cashier, { "це чек попередньої оплати" } },
-        { "3: той самий RRN, номер інший", receipt({}), known("555000111", "76"), Cashier, { "це чек попередньої оплати" } },
-        { "3: той самий RRN, номера немає", receipt({}), known("555000111", ""), Cashier, { "це чек попередньої оплати" } },
+        { "2: тип оплати для повернення", receipt({}), none, Other, { "тип чека 1" }, "Refund" },
+        { "3: ті самі RRN і номер", receipt({}), known("555000111", "77"), Other, { "це чек попередньої оплати" } },
+        { "3: той самий RRN, номер інший", receipt({}), known("555000111", "76"), Other, { "це чек попередньої оплати" } },
+        { "3: той самий RRN, номера немає", receipt({}), known("555000111", ""), Other, { "це чек попередньої оплати" } },
         { "3: той самий номер, RRN різні", receipt({}), known("555000110", "77"), Similar, { "схожий" } },
-        { "3: той самий номер, RRN немає", receipt({}), known("", "77"), Cashier, { "це чек попередньої оплати" } },
+        { "3: той самий номер, RRN немає", receipt({}), known("", "77"), Other, { "це чек попередньої оплати" } },
         { "3: порівняти нічого", receipt({ { "invoiceNumber", "" } }), known("", "76"), Similar, { "схожий", "попередню операцію теж не з'ясовано" } },
         { "3: попередній чек невідомий", receipt({}), unknown, Similar, { "схожий", "попередню операцію теж не з'ясовано" } },
-        { "3: попередній чек невідомий і ще сумнів", receipt({ { "amount", "50.00" } }), unknown, Cashier,
+        { "3: попередній чек невідомий і ще сумнів", receipt({ { "amount", "50.00" } }), unknown, Other,
           { "50.00 грн замість 100.50", "попередню операцію теж не з'ясовано", "запис термінала: 50.00 грн, чек 77" } },
         { "4: межа допуску", receipt({ { "time", "11:55:00" } }), none, Similar, { "2026-12-24 11:55:00", "може бути від попередньої оплати" } },
-        { "4: давніший", receipt({ { "time", "11:54:59" } }), none, Cashier, { "давніший", "11:54:59", "може бути від попередньої оплати" } },
-        { "4: час не розібрано", receipt({ { "time", "1200" } }), none, Cashier, { "час чека не розпізнано", "24.12.2026 1200" } },
+        { "4: давніший", receipt({ { "time", "11:54:59" } }), none, Other, { "давніший", "11:54:59", "може бути від попередньої оплати" } },
+        { "4: час не розібрано", receipt({ { "time", "1200" } }), none, Other, { "час чека не розпізнано", "24.12.2026 1200" } },
         { "кілька розбіжностей", receipt({ { "responseCode", "0005" }, { "amount", "50.00" }, { "txnType", "2" }, { "time", "10:00:00" } }),
-          known("555000111", "77"), Cashier, { "код чека 0005", "50.00 грн", "тип чека 2", "це чек попередньої оплати", "давніший" } },
+          known("555000111", "77"), Other, { "код чека 0005", "50.00 грн", "тип чека 2", "це чек попередньої оплати", "давніший" } },
         { "5: мерчант збігся", receipt({}), none, Similar, { "схожий" }, "Purchase", "1", "match" },
-        { "5: інший мерчант", receipt({}), none, Operator, { "іншому мерчанту", "запис термінала: 100.50 грн, чек 77, 2026-12-24 12:00:30" }, "Purchase", "1", "mismatch" },
-        { "5: мерчант невідомий", receipt({}), none, Operator, { "Не доведено" }, "Purchase", "1", "unknown" },
-        { "6: інша ціль, чек несхожий", receipt({ { "amount", "50.00" } }), none, Operator, { "Підключення змінено" }, "Purchase", "", "unknown", false },
-        { "часткове схвалення", receipt({ { "responseCode", "0010" } }), none, Operator, { "часткове" } },
-        { "чек витіснила нова команда", superseded, none, Operator, { "надіслано іншу команду" } },
-        { "помилка запиту чека", receipt({ { "responseCode", "1004" } }, true), none, Operator, { "не віддав" } },
-        { "чек без реквізитів", receipt({ { "amount", "" }, { "rrn", "" }, { "invoiceNumber", "" } }), none, Operator, { "не віддав" } },
+        { "5: інший мерчант", receipt({}), none, Other, { "іншому мерчанту", "запис термінала: 100.50 грн, чек 77, 2026-12-24 12:00:30" }, "Purchase", "1", "mismatch" },
+        { "5: мерчант невідомий", receipt({}), none, Other, { "Не доведено" }, "Purchase", "1", "unknown" },
+        { "6: інша ціль, чек несхожий", receipt({ { "amount", "50.00" } }), none, Other, { "Підключення змінено" }, "Purchase", "", "unknown", false },
+        { "часткове схвалення", receipt({ { "responseCode", "0010" } }), none, Other, { "часткове" } },
+        { "чек витіснила нова команда", superseded, none, Other, { "надіслано іншу команду" } },
+        { "помилка запиту чека", receipt({ { "responseCode", "1004" } }, true), none, Other, { "не віддав" } },
+        { "чек без реквізитів", receipt({ { "amount", "" }, { "rrn", "" }, { "invoiceNumber", "" } }), none, Other, { "не віддав" } },
     };
     for (const auto& r : rows) {
         const AcquiringIntent intent = JudgedIntent(r.method, "100.50", r.index);
-        const auto resolution = D::ResolutionOf(r.env, D::FactsOrigin::Receipt, true);
+        const auto resolution = D::ResolutionOf(r.env, D::FactsOrigin::Receipt);
         const AcquiringJudgement j = D::JudgementOf({ AcquiringEvidence::Source::Resolved, intent, nullptr, &*resolution, {},
                                                       r.sameTarget }, r.merchant, r.before);
-        const bool fields = r.who != Similar ? NoResultFields(j)
+        const bool fields = r.is != Similar ? NoResultFields(j)
             : j.amount == 10050 && j.rrn == "555000111" && j.reference.rrn == (intent.method == "Purchase" ? j.rrn : "");
         const bool texts = std::all_of(r.texts.begin(), r.texts.end(),
             [&](const std::string& t) { return j.description.find(t) != std::string::npos; });
-        CHECK(j.verdict == AcquiringVerdict::Review && j.cashierMayConfirm == (r.who != Operator) && fields && texts
+        CHECK(j.verdict == AcquiringVerdict::Review && fields && texts
               && !j.otherAmountConfirmed && j.amountText.empty(),
               (std::string("Вердикт, чек після обриву: ") + r.name + ": " + j.description).c_str());
     }
 
     const AcquiringIntent sale = JudgedIntent("Purchase", "100.50");
     const AcquiringJudgement pending = D::JudgementOf({ AcquiringEvidence::Source::Pending, sale }, "unknown", none);
-    CHECK(pending.verdict == AcquiringVerdict::Pending && !pending.cashierMayConfirm && NoResultFields(pending)
+    CHECK(pending.verdict == AcquiringVerdict::Pending && NoResultFields(pending)
           && !pending.description.empty(), "Вердикт: доля ще невідома - pending");
 }
 
@@ -2246,17 +2245,17 @@ static void TestShownReceiptNotReused() {
               "ShownReceipt: стан - оплата обірвалась, джоб з'ясування вийшов");
         return Inquired(drv, torn.generation).judgement;
     };
-    const auto cashier = [](const AcquiringJudgement& j, const char* text) {
-        return j.verdict == AcquiringVerdict::Review && j.cashierMayConfirm && j.description.find(text) != std::string::npos;
+    const auto review = [](const AcquiringJudgement& j, const char* text) {
+        return j.verdict == AcquiringVerdict::Review && j.description.find(text) != std::string::npos;
     };
     const char* const doubt = "попередню операцію теж не з'ясовано";
 
     const AcquiringJudgement first = interrupt();
-    CHECK(cashier(first, "схожий") && first.amount == 10051 && first.reference.rrn == "555000111"
+    CHECK(review(first, "схожий") && first.amount == 10051 && first.reference.rrn == "555000111"
               && first.description.find(doubt) == std::string::npos,
           ("ShownReceipt: перший чек схожий, поля заповнено: " + first.description).c_str());
     const AcquiringJudgement same = interrupt();
-    CHECK(cashier(same, "це чек попередньої оплати") && NoResultFields(same),
+    CHECK(review(same, "це чек попередньої оплати") && NoResultFields(same),
           ("ShownReceipt: той самий чек удруге - поля порожні: " + same.description).c_str());
 
     receipt.store(0);
@@ -2264,7 +2263,7 @@ static void TestShownReceiptNotReused() {
     // Чек четвертої термінал уже віддає; доти його немає, інакше ним законно з'ясували б третю.
     emu.OnRequest("Purchase", [&](const nlohmann::json&) -> std::string { receipt.store(2); emu.DropConnection(); return ""; });
     const AcquiringJudgement next = interrupt();
-    CHECK(cashier(next, doubt) && next.amount == 10051 && next.rrn == "555000112",
+    CHECK(review(next, doubt) && next.amount == 10051 && next.rrn == "555000112",
           ("ShownReceipt: чек після нез'ясованої операції - поля заповнено, сумнів названо: " + next.description).c_str());
 
     // Оплата на іншому терміналі не робить чек першого «новим»: про нього знову невідомо, чий він.
@@ -2275,7 +2274,7 @@ static void TestShownReceiptNotReused() {
     CHECK(other.Start() && drv.Connect(EmuConn(other)) && drv.Purchase("100.51").ok && drv.Connect(EmuConn(emu)),
           "ShownReceipt: стан - оплату проведено на другому терміналі, знову підключено перший");
     const AcquiringJudgement back = interrupt();
-    CHECK(cashier(back, doubt), ("ShownReceipt: чек після зміни термінала - сумнів названо: " + back.description).c_str());
+    CHECK(review(back, doubt), ("ShownReceipt: чек після зміни термінала - сумнів названо: " + back.description).c_str());
     drv.Disconnect();
     other.Stop();
     emu.Stop();
@@ -2504,7 +2503,7 @@ static void TestNewReceiptNotCreditedToPrevious() {
             CHECK(WaitFateKnown(drv, 2) && Inquired(drv, 2).judgement.rrn == QueueTerminal::Rrn(3), (name + ": чек дістався третій").c_str());
         const AcquiringReply previous = Inquired(drv);
         CHECK(IsSettled(previous) && FactsCode(previous) == "SUPERSEDED" && NoResultFields(previous.judgement)
-                  && !previous.judgement.cashierMayConfirm && ReceiptRrn(previous).empty(),
+                  && ReceiptRrn(previous).empty(),
               (name + ": друга -> review, SUPERSEDED, без суми й чужих реквізитів: " + previous.judgement.description).c_str());
         drv.Disconnect();
         t.emu.Stop();
@@ -2649,12 +2648,10 @@ struct Transcript {
         return emu.Start() && drv.Connect("tcp://127.0.0.1:" + std::to_string(emu.Port()));
     }
 
-    // Доля невідома - ще покоління, причина, вердикт і код фактів: знімок payload.outcome у 1С не виходить.
+    // Доля невідома - ще покоління, причина, вердикт і код фактів.
     void Returned(const char* what, const AcquiringReply& reply) {
         static const char* const kVerdicts[] = { "review", "approved", "rejected", "pending" };
-        ResultEnvelope env = reply;
-        if (env.payload.is_object()) env.payload.erase("outcome");
-        std::string line = std::string("R ") + what + " " + Dump(env);
+        std::string line = std::string("R ") + what + " " + Dump(reply);
         if (reply.generation != 0)
             line += " #" + std::to_string(reply.generation) + " " + reply.reason + " "
                 + kVerdicts[static_cast<int>(reply.judgement.verdict)]

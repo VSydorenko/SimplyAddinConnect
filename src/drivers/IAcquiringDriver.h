@@ -154,15 +154,14 @@ public:
     /// роками, тож НЕ міняється ніколи. Без типової реалізації: дві однакові ознаки пустили б чужу оплату на дріт.
     virtual std::string ReferenceProtocol() const = 0;
 
-    /// Доля фінансової операції покоління generation (AcquiringReply::generation) у вигляді конверта
-    /// (ecrprivatjson.md §6.7). ПриватБанк мережею не ходить; SSI робить одну коротку спробу з'ясування. nullopt - доля
-    /// вже не її: нічого не змінено, і чужої долі касі не віддано.
+    /// Доля фінансової операції покоління generation (AcquiringReply::generation), хоч би скільки команд пройшло після
+    /// неї. ПриватБанк чекає фонового з'ясування не довше за залишок його межі (ecrprivatjson.md §6.7); SSI робить одну
+    /// коротку спробу. Доки доля невідома, вердикт - pending, а його текст - факт на мить питання. nullopt - драйвер цієї
+    /// операції вже не пам'ятає.
     virtual std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) {
         (void)generation; return std::nullopt;
     }
-    /// Що має зробити касир, коли доля операції в теперішньому стані термінала сама не з'ясується; порожньо - чекати.
-    virtual std::string StuckOutcomeAdvice() const { return {}; }
-    /// Correlation id каси (ИдентификаторЗапроса БПО), що має пройти у знімок прозорим рядком. repeated - каса ним
+    /// Correlation id каси (ИдентификаторЗапроса БПО), прозорим рядком. repeated - каса ним
     /// уже позначала операцію, яка могла рухати гроші: команда на дріт не йде (AcquiringOperation::SetRequestId).
     /// Без типової реалізації: драйвер, що мовчки відкинув би repeated, списав би гроші вдруге.
     virtual void SetRequestId(const std::string& id, bool repeated) = 0;

@@ -303,7 +303,7 @@ static AcquiringIntent IntentOf(const Json& request) {
     TrySsiAmountFromWire(request["params"].value("transAmount", ""), intent.amount);
     intent.fields = { { "transactionUid", request["params"]["transactionUid"].get<std::string>() },
                       { "rrn", "" }, { "approvalCode", "" }, { "invoiceNumber", "" },
-                      { "merchantId", request["params"]["merchantId"].get<std::string>() }, { "merchantIndex", "" } };
+                      { "merchantId", request["params"]["merchantId"].get<std::string>() } };
     return intent;
 }
 
@@ -455,13 +455,13 @@ static void TestSearch(const LiveRun& run) {
           "10. Номер іншої операції - лише за доведеного E22");
 }
 
-/// Категорія однакова в синхронному результаті й у знімку; UNKNOWN_OUTCOME - «доля невідома» з фактами.
+/// Категорія однакова в синхронному результаті й у розв'язці долі; UNKNOWN_OUTCOME - «доля невідома» з фактами.
 static bool HasCategory(const AcquiringIntent& intent, const SsiResponse& r, const std::string& code,
                         const std::string& deviceCode, SsiAck ack = SsiAck::Accepted) {
     const AcquiringOutcome o = SsiOutcomeOf(intent, r, ack, "чек");
     const AcquiringResolution s = SsiResolutionOf(intent, r, ack);
     const bool approved = code == "OK";
-    const bool same = r.valid && s.terminalIdle && s.factsCode == code && s.facts["approved"] == approved
+    const bool same = r.valid && s.factsCode == code && s.facts["approved"] == approved
         && s.facts["partial"] == (SsiIsSuccess(r) && !approved) && (SsiIsSuccess(r) || NoRequisites(s.facts));
     if (code == "UNKNOWN_OUTCOME")
         return same && !o.known && o.reason.empty() && o.resolution && o.resolution->factsCode == code
@@ -566,7 +566,6 @@ struct JudgePort : IAcquiringPort {
     }
     std::optional<AcquiringResolution> TryResolve(const AcquiringQuery&, const AcquiringContext&) override { return found; }
     AcquiringJudgement Judge(const AcquiringEvidence& evidence) override { return SsiJudgementOf(evidence); }
-    AcquiringLinkInfo Describe(const AcquiringIntent&, const AcquiringResolution*) override { return {}; }
 };
 
 /// Вердикт відповіді на команду; без відповіді - запису, знайденого після обриву.
@@ -686,7 +685,7 @@ static void TestJudgement(const LiveRun& run) {
         const bool named = row.verdict != Approved || j.description.find(": 1.00 грн, чек " + j.invoiceNumber + ", "
             + time.substr(0, 10) + " " + time.substr(11)) != std::string::npos;
         const bool advised = j.description.find("перевірте операцію на терміналі, не повторюйте") != std::string::npos;
-        CHECK(j.verdict == row.verdict && !j.cashierMayConfirm && fields && named && j.otherAmountConfirmed == row.confirmed
+        CHECK(j.verdict == row.verdict && fields && named && j.otherAmountConfirmed == row.confirmed
               && j.amountText == row.amountText && j.description.find(row.text) != std::string::npos
               && advised == (row.verdict == Review) && j.description.find("лише") == std::string::npos
               && (intent.method == "Void" || j.requested == 100), std::string("13. Вердикт: ") + row.name + ": " + j.description);
@@ -702,7 +701,7 @@ static void TestJudgement(const LiveRun& run) {
         { "незнайомий код після обриву", Judged(sale.intent, std::nullopt, unknownCode), "суперечливий" },
         { "незнайомий код у відповіді", Judged(sale.intent, AcquiringOutcome::Known(unknownAnswer)), "суперечливий" } };
     for (const auto& u : unclear)
-        CHECK(u.j.verdict == Review && !u.j.cashierMayConfirm && NoFields(u.j) && !u.j.otherAmountConfirmed
+        CHECK(u.j.verdict == Review && NoFields(u.j) && !u.j.otherAmountConfirmed
               && u.j.description.find(u.text) != std::string::npos, std::string("13. Вердикт: ") + u.name + " - review");
 
     // Повторне скасування того самого чека термінал відхиляє одразу.

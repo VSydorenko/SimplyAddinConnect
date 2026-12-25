@@ -25,7 +25,6 @@ enum class AcquiringReversal {
 /// Стан за замовчуванням - review, вирішує оператор: забути заповнити безпечно.
 struct AcquiringJudgement {
     AcquiringVerdict verdict = AcquiringVerdict::Review;
-    bool             cashierMayConfirm = false;   ///< лише разом із Review: вирішує касир, а не оператор
 
     std::string              operation;   ///< sale | refund | void; порожнє клас заповнює за intent.method
     std::optional<long long> requested;   ///< запитана сума, копійки
@@ -49,6 +48,9 @@ struct AcquiringJudgement {
     bool otherAmountConfirmed = false;
     std::string amountText;              ///< сума словами термінала, коли її не розібрано; порожньо - розібрано або не названо
     AcquiringReversal reversal = AcquiringReversal::None;
+    /// Лише за reversal == Pending, на мить обриву: текст оплати й що драйвер сказав про її скасування.
+    std::string reversalPaymentText;
+    std::string reversalDriverText;
 
     /// Реквізити посилання на оплату; усі порожні - посилання не видавати.
     struct Reference {
@@ -61,10 +63,9 @@ struct AcquiringJudgement {
 
 /// Факти про КОМАНДУ, яких конверт не несе. Ставить лише AcquiringOperation.
 struct AcquiringMarks {
-    bool heldByGate = false;       ///< не ставить ніхто; зникає в задачі 4
     bool moneyUntouched = false;   ///< доведено: команда грошей не рухала
     bool repeatRefused = false;    ///< каса повторила ідентифікатор, команда на дріт не пішла
-    bool Any() const { return heldByGate || moneyUntouched || repeatRefused; }
+    bool Any() const { return moneyUntouched || repeatRefused; }
 };
 
 /// Конверт разом із вердиктом.

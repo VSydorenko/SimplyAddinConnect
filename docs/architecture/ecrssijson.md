@@ -320,7 +320,7 @@ E06, не E22.
 - **`ИДУстройства`** (`DeviceIdentity`) — `SSI-` і FNV-1a 64 від ключа цілі й **обраного** мерчанта, однаковий на x86 і
   x64 ([ADR-0023](../adr/0023-ssi-device-id-by-target.md)).
 
-### 8.1. Факти знімка
+### 8.1. Факти розв'язки
 
 `facts` — нормалізовані поля **свого** запису:
 
@@ -335,14 +335,13 @@ E06, не E22.
 | `protocolViolation` | лише для відмови з `error:false` |
 
 `intent` для SSI: `method` (`Purchase`, `Refund`, `Void`), `amount`, `rrn`, `approvalCode`, `invoiceNumber` вихідної
-операції, `transactionUid`, `requestId`, `merchantId`, `merchantIndex` (завжди `""`), `startedAt`. `merchantCheck` —
-`match`/`mismatch` за `facts.merchant` проти мерчанта операції (`intent.merchantId`), без фактів — `unknown`. `linkState`: `ready` —
-останній запит дістав відповідь, `connecting` — не дістав, `disconnected` — після `Close`. Значення `factsCode` —
+операції, `transactionUid`, `requestId`, `merchantId`, `startedAt`. `merchantCheck` —
+`match`/`mismatch` за `facts.merchant` проти мерчанта операції (`intent.merchantId`), без фактів — `unknown`. Значення `factsCode` —
 [ecr-ssi.md](../integration-1c/ecr-ssi.md) §5.3.
 
 ## 9. Звичайні команди
 
-Усі займають слот (інакше `CONCURRENT`) і знімка не пишуть.
+Усі займають слот (інакше `CONCURRENT`) і в перелік операцій не пишуть.
 
 | Метод драйвера | Робота |
 |---|---|
@@ -351,7 +350,7 @@ E06, не E22.
 | `MerchantList` | `GetMerchantListDetailed` |
 | `Audit` (X-звіт) | стан `S00` чи `S06` → `GetLastReport` → `XReport` → чекати зміни `GetLastReport` (`reportMs`) → текст підсумків (`SsiReportTotalsText`). Не змінилась — підсумки як є з `WARN` |
 | `DayTotals` (звірка) | те саме з `ZReport`, чекати `operationMs`, далі `GetLastReportReceipt`. Увесь шлях `(unverified)`. Старий чи чужий звіт не є успіхом: «результат звірки невідомий» |
-| `LastStatus` | номер стану: `S00` → 0 … `S08` → 8; -1 — ще не було. Читає лише адаптер (`StuckOutcomeAdvice`, `S06`) |
+| `LastStatus` | номер стану: `S00` → 0 … `S08` → 8; -1 — ще не було. Читають лише тести |
 
 Звіти готові лише коли відповідь `GetLastReport` змінилась: термінал лишається в `S00` (виміряно на `XReport`), тож стан
 готовності не доводить. Помилка `GetLastReport` перед командою придатна для порівняння, лише коли повторилась.

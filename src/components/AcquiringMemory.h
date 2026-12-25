@@ -5,64 +5,52 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 #include "../drivers/AcquiringJudgement.h"
 
-/// Операція, яку просила 1С. Типовий стан - review: забутий чи обірваний винятком запис піде на розбір.
+/// Операція, яку просила 1С. Типовий стан - review: обірваний винятком запис піде на розбір.
 struct AcquiringRecord {
-    std::string              requestId;    ///< порожній - каса його не задала: такої операції за номером не знайти
+    std::string              requestId;
     std::string              operation;    ///< sale | refund | void - що просила 1С, а не що пішло на дріт
     std::optional<long long> requested;    ///< запитана сума, копійки; порожньо - 1С передала не число
     AcquiringJudgement       judgement;
-    std::uint64_t            generation = 0;   ///< знімок драйвера про цю операцію; 0 - знімка немає
+    /// Операція драйвера з невідомою долею: за ним питають далі. 0 - немає. За judgement.reversal == Pending - скасування,
+    /// а не самої оплати.
+    std::uint64_t            generation = 0;
 
     int         number = 0;     ///< число БПО, яке дістала 1С
-    std::string category;       ///< його категорія; порожня - запис складено зі знімка, числа 1С не дістала
+    std::string category;       ///< його категорія
     std::string reason;         ///< чому доля була невідома
-
-    /// Оплата, чиє автоскасування ще з'ясовували: «X замість Y» і чек. Текстові гейта вони потрібні й тоді, коли скасування
-    /// підтверджено, а полів у вердикті вже немає. Порожньо - generation належить самій операції.
-    std::string reversalAmounts;
-    std::string reversalInvoice;
 
     /// Каса повторила ідентифікатор, і клас операції відмовив: текст відмови. Підсумок далі - error.
     std::optional<std::string> repeatRefusal;
-
-    /// Операція, що зупинила цю команду на гейті.
-    std::shared_ptr<AcquiringRecord> previous;
 
     /// Чи відбити нову команду з цим ідентифікатором.
     bool ForbidsRepeat() const {
         return judgement.verdict != AcquiringVerdict::Rejected || judgement.reversal == AcquiringReversal::Done;
     }
+    /// Свіжа відповідь драйвера про долю: змінює лише pending і лише свого покоління. Доля досі невідома - оновлює текст:
+    /// драйвер називає факт на мить питання.
+    void Observe(const AcquiringReply& reply);
 };
 
-/// Дві операції: остання і остання, яка при завершенні дістала pending чи review.
+/// Операції за ідентифікатором каси. Скільки їх і яку забути - правило AcquiringOperation::kRemembered, одне на клас і
+/// фасад: найстаршу з відомою долею, а коли таких немає - найстаршу.
 class AcquiringMemory {
 public:
     using Ptr = std::shared_ptr<AcquiringRecord>;
 
     /// Порожній ідентифікатор не знаходить нічого.
     Ptr Find(const std::string& requestId) const;
-    /// Новий запис стає останнім. Попередній запис із тим самим ідентифікатором забувається: він сховав би новий.
+    /// Новий запис. Попередній із тим самим ідентифікатором забувається: він сховав би новий. Запису без ідентифікатора
+    /// пам'ять не тримає: спитати про нього нічим, а місце він забрав би.
     Ptr Open(std::string requestId, std::string operation, std::optional<long long> requested);
-    /// Команда завершилась, вердикт у записі остаточний для неї.
-    void Close(const Ptr& record);
-    /// Факти зі знімка драйвера: змінюють лише запис цього покоління, що досі pending. Знімок автоскасування вердикту
-    /// оплаті не передає: підтверджене скасування - це rejected оплати.
-    void Observe(const AcquiringReply& reply);
-    /// Операція, про яку каже відповідь гейта. Немає в пам'яті - запис складається зі знімка.
-    Ptr HolderOf(const AcquiringReply& held) const;
 
 private:
-    Ptr FindGeneration(std::uint64_t generation) const;
-
-    Ptr last_;
-    Ptr unresolved_;
+    std::vector<Ptr> records_;   ///< за порядком команд; ідентифікатори різні
 };
 
-/// Вердикт оплати, проведеної на іншу суму, за вердиктом її автоскасування (§5.2.4). Незавершене скасування тексту
-/// не міняє, завершене пише власний.
-void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal);
-
-/// Чому доля невідома; порожньо - одразу з'ясовано або результат відомий.
-std::string AcquiringOutcomeReason(const AcquiringReply& reply);
+/// Вердикт оплати, проведеної на іншу суму, за вердиктом її автоскасування (§5.2.4). driverText - що драйвер каже про
+/// скасування тепер. Незавершене скасування лишає текст оплати й додає до нього новий факт драйвера, завершене пише
+/// власний.
+void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal, const std::string& driverText);

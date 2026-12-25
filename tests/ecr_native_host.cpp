@@ -747,7 +747,6 @@ int main(int argc, char** argv) {
             }
 
             // ---- Таксономія 19..24 і автоскасування часткового схвалення (docs/architecture/bpo-contract.md §4.3) ----
-            // Стоїть ДО блоку обриву з 17: там лишається намір, гейт якого відбив би оплати тут.
             if (idxPay >= 0 && !deviceId.empty()) {
                 long idxLastErr = bpo->FindMethod(L"GetLastError");
                 const long idxBpoConnM = bpo->FindMethod(L"Connect");
@@ -873,7 +872,7 @@ int main(int argc, char** argv) {
                     const bool rb = pay(100.50);
                     CHECK(!rb && lastErr() == 24, "L3-bpo: часткове + Withdrawal 1000 -> 24");
                 }
-                // Обрив на Withdrawal: 24, а не 17 і не 23; наміру немає: підсумок не pending, а наступну оплату гейт не тримає.
+                // Обрив на Withdrawal: 24, а не 17 і не 23; долі скасування драйвер не веде, тож підсумок не pending.
                 emu.OnRequest("Withdrawal", [&emu](const json&) -> std::string {
                     emu.DropConnection();
                     return "";
@@ -883,9 +882,9 @@ int main(int argc, char** argv) {
                     const bool rb = pay(100.50);
                     const long code = lastErr();
                     const json s = summaryOf("withdraw-cut");
-                    CHECK(s.value("verdict", std::string{}) == "review" && !s.value("cashierMayConfirm", true)
+                    CHECK(s.value("verdict", std::string{}) == "review"
                           && s["amount"] == 30.00 && s["rrn"] == "555000333",
-                          ("L3-bpo: часткове + обрив на Withdrawal -> review, оператор: " + s.dump()).c_str());
+                          ("L3-bpo: часткове + обрив на Withdrawal -> review: " + s.dump()).c_str());
                     CHECK(!rb && code == 24 && s["diagnostic"].value("cancelCode", std::string{}) == "DISCONNECTED",
                           "L3-bpo: часткове + обрив на Withdrawal -> 24, cancelCode DISCONNECTED");
                 }
@@ -897,7 +896,7 @@ int main(int argc, char** argv) {
                 emu.OnRequest("Withdrawal", [](const json&) {
                     return std::string(R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"91"},"error":false})");
                 });
-                // Доки зв'язок відновлюється, оплата відмовляє до дроту: 1 (сокет закрито) або 18. Гейт дав би 17.
+                // Доки зв'язок відновлюється, оплата відмовляє до дроту: 1 (сокет закрито) або 18.
                 {
                     bool paid = false;
                     long code = 0;
@@ -907,7 +906,7 @@ int main(int argc, char** argv) {
                         if (!paid && code != 1 && code != 18) break;
                         if (!paid) Sleep(100);
                     }
-                    CHECK(paid, "L3-bpo: після реконекту Оплата -> true, гейт її не тримає");
+                    CHECK(paid, "L3-bpo: після реконекту Оплата -> true");
                 }
 
                 // Повернення з частковим схваленням -> 23; той самий шлях і для відкату «Отмена».
@@ -949,7 +948,7 @@ int main(int argc, char** argv) {
                 });
 
                 // ---- Мерчант (#34, docs/architecture/ecrprivatjson.md §6.9): merchantId на дроті для п'яти шляхів ----
-                // Обробники in-process запам'ятовують merchantId запиту (тест не залежить від консольного емулятора). Стоїть ДО блоку обриву з 17.
+                // Обробники in-process запам'ятовують merchantId запиту (тест не залежить від консольного емулятора).
                 {
                     std::mutex mm;
                     std::map<std::string, std::string> seen;   // метод -> merchantId останнього запиту

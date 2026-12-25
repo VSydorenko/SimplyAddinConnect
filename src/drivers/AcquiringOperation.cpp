@@ -2,8 +2,6 @@
 #include "AcquiringOperation.h"
 #include "../helpers/ServiceTools.h"
 #include <algorithm>
-#include <cstdio>
-#include <ctime>
 #include <exception>
 
 namespace {
@@ -30,30 +28,6 @@ AcquiringReply PlainConcurrent() {
 /// Що просила каса, коли порт цього не назвав.
 std::string OperationOf(const std::string& method) {
     return method == "Purchase" ? "sale" : method == "Refund" ? "refund" : method == "Void" ? "void" : "";
-}
-
-/// ISO 8601 UTC з мілісекундами; порожній рядок - час не задано.
-std::string IsoUtc(std::chrono::system_clock::time_point tp) {
-    if (tp == std::chrono::system_clock::time_point{}) return std::string{};
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()) % 1000;
-    const std::time_t t = std::chrono::system_clock::to_time_t(tp);
-    std::tm tmv{};
-    gmtime_s(&tmv, &t);
-    char buf[40];
-    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
-                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec, static_cast<int>(ms.count()));
-    return std::string(buf);
-}
-
-/// Спільні поля й поля протоколу одним об'єктом. Спільні мають перевагу: порт їх не перекриє.
-nlohmann::json IntentJson(const AcquiringIntent& intent) {
-    nlohmann::json j = intent.fields.is_object() ? intent.fields : nlohmann::json::object();
-    j["method"]    = intent.method;
-    j["amount"]    = intent.amount;
-    j["requestId"] = intent.requestId;
-    j["startedAt"] = IsoUtc(intent.startedAt);
-    return j;
 }
 
 /// Кликати під замком переліку: далі вказівник недійсний. nullptr - такої операції немає.
@@ -179,15 +153,6 @@ std::vector<AcquiringPending> AcquiringOperation::PendingOperations() const {
     for (const Snapshot& s : operations_)
         if (s.fate == Fate::Pending) pending.push_back({ s.generation, s.reason, s.intent });
     return pending;
-}
-
-nlohmann::json AcquiringOperation::PeekOutcome() const {
-    Snapshot last;
-    {
-        std::lock_guard<std::mutex> lk(m_);
-        if (!operations_.empty()) last = operations_.back();
-    }
-    return OutcomeJson(last);
 }
 
 bool AcquiringOperation::Complete(std::uint64_t generation, AcquiringResolution resolution, bool sameTarget) {
@@ -345,33 +310,8 @@ std::optional<AcquiringOperation::Snapshot> AcquiringOperation::Find(std::uint64
     return s ? std::make_optional(*s) : std::nullopt;
 }
 
-nlohmann::json AcquiringOperation::OutcomeJson(const Snapshot& s) const {
-    AcquiringLinkInfo link;
-    try {
-        link = port_.Describe(s.intent, s.Known());
-    } catch (const std::exception& e) {
-        NEUTRAL_REPORT_WARN(kLog, std::string("Стан зв'язку для знімка недоступний: ") + e.what());
-    } catch (...) {
-        NEUTRAL_REPORT_WARN(kLog, "Стан зв'язку для знімка недоступний");
-    }
-
-    nlohmann::json outcome = nlohmann::json::object();
-    outcome["state"]            = s.fate == Fate::None ? "none" : s.Known() ? "resolved" : "pending";
-    outcome["generation"]       = s.generation;
-    outcome["reason"]           = s.reason;
-    outcome["intent"]           = IntentJson(s.intent);
-    outcome["merchantCheck"]    = link.merchantCheck;
-    outcome["terminalIdle"]     = s.resolution.terminalIdle;
-    outcome["facts"]            = s.resolution.facts;
-    outcome["factsCode"]        = s.resolution.factsCode;
-    outcome["channelConnected"] = link.channelConnected;
-    outcome["linkState"]        = link.linkState;
-    return outcome;
-}
-
 AcquiringReply AcquiringOperation::DescribeOutcome(const Snapshot& s) {
     AcquiringReply reply = ResultEnvelope::Fail("UNKNOWN_OUTCOME", UnknownText(s));
-    reply.payload["outcome"] = OutcomeJson(s);
     reply.generation = s.generation;
     reply.reason = s.reason;
     reply.judgement = s.judgement;

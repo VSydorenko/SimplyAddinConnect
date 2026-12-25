@@ -217,10 +217,6 @@ ResultEnvelope EcrSsiJsonAcquiring::Audit() {
 
 std::string EcrSsiJsonAcquiring::ReferenceProtocol() const { return "ssi"; }
 
-std::string EcrSsiJsonAcquiring::StuckOutcomeAdvice() const {
-    return drv_.LastStatus() == kSsiNeedsZReport
-        ? "Перевірте операцію на терміналі, потім зробіть Z-звіт на терміналі й повторіть звірку" : std::string{};
-}
 std::optional<AcquiringReply> EcrSsiJsonAcquiring::InquireOutcomeOf(std::uint64_t generation) {
     return Guarded("InquireOutcomeOf", [&] { return drv_.InquireOutcomeOf(generation); });
 }

@@ -36,7 +36,7 @@ struct SsiAskResult {
 /**
  * @brief З'єднання з терміналом SSI на вимогу, без фонового утримання.
  * @details Open, Close, EnsureSession, Send і Ask кличе один потік (власник слота операції).
- *          IsChannelOpen, LastAnswered, IsClosed і SetTrace - з будь-якого потоку: вони не чекають запиту.
+ *          IsChannelOpen, LastAnswered і SetTrace - з будь-якого потоку: вони не чекають запиту.
  *          Після запиту без відповіді чи з непридатною відповіддю сесія закривається скиданням.
  */
 class SsiLink {
@@ -66,7 +66,6 @@ public:
 
     bool IsChannelOpen() const;   ///< канал відкрито зараз
     bool LastAnswered() const;    ///< останній запит дістав відповідь
-    bool IsClosed() const;        ///< Close() або ще не було Open()
 
     /// Писати повідомлення обох напрямків у журнал, без даних картки.
     void SetTrace(bool on);

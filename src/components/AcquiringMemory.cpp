@@ -1,20 +1,20 @@
 #include "../core/pch.h"
 #include "AcquiringMemory.h"
+#include "../drivers/AcquiringOperation.h"
 #include "../platform/MoneyFormat.h"
+#include <algorithm>
 #include <utility>
 
-namespace {
-/// Рядок зі знімка payload.outcome; порожньо - знімка чи поля немає.
-std::string OutcomeText(const AcquiringReply& reply, const nlohmann::json::json_pointer& path) {
-    if (!reply.payload.contains(path) || !reply.payload.at(path).is_string()) return {};
-    return reply.payload.at(path).get<std::string>();
-}
-}
-
-void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal) {
+void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal, const std::string& driverText) {
     if (reversal == AcquiringVerdict::Pending) {
+        if (payment.reversal != AcquiringReversal::Pending) {   // саме завершення команди
+            payment.reversalPaymentText = payment.description;
+            payment.reversalDriverText = driverText;
+        }
         payment.verdict = AcquiringVerdict::Pending;
         payment.reversal = AcquiringReversal::Pending;
+        payment.description = payment.reversalPaymentText;
+        if (driverText != payment.reversalDriverText) payment.description += ". " + driverText;
         return;
     }
     const std::string what = "Банк провів оплату на " + AcquiringAmountsText(payment);
@@ -33,65 +33,39 @@ void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict rever
         return;
     }
     payment.verdict = AcquiringVerdict::Review;
-    payment.cashierMayConfirm = false;
     payment.reversal = AcquiringReversal::None;
     payment.description = what + ", скасування не підтверджено (чек " + payment.invoiceNumber
         + "). Розберіть операцію вручну, НЕ повторюйте оплату карткою";
 }
 
-std::string AcquiringOutcomeReason(const AcquiringReply& reply) {
-    return reply.reason;
+void AcquiringRecord::Observe(const AcquiringReply& reply) {
+    // Виняток адаптера покоління не має: про операцію він не каже нічого.
+    if (judgement.verdict != AcquiringVerdict::Pending || reply.generation == 0 || reply.generation != generation) return;
+    if (judgement.reversal == AcquiringReversal::Pending)
+        AcquiringSettleReversal(judgement, reply.judgement.verdict, reply.judgement.description);
+    else
+        judgement = reply.judgement;
 }
 
 AcquiringMemory::Ptr AcquiringMemory::Find(const std::string& requestId) const {
-    if (requestId.empty()) return nullptr;
-    for (const Ptr& record : { last_, unresolved_ })
-        if (record && record->requestId == requestId) return record;
+    for (const Ptr& record : records_)
+        if (!requestId.empty() && record->requestId == requestId) return record;
     return nullptr;
 }
 
 AcquiringMemory::Ptr AcquiringMemory::Open(std::string requestId, std::string operation, std::optional<long long> requested) {
-    if (!requestId.empty() && unresolved_ && unresolved_->requestId == requestId) unresolved_.reset();
     auto record = std::make_shared<AcquiringRecord>();
     record->requestId = std::move(requestId);
     record->operation = std::move(operation);
     record->requested = requested;
-    last_ = record;
-    return record;
-}
+    if (record->requestId.empty()) return record;
 
-void AcquiringMemory::Close(const Ptr& record) {
-    const AcquiringVerdict verdict = record->judgement.verdict;
-    if (verdict == AcquiringVerdict::Pending || verdict == AcquiringVerdict::Review) unresolved_ = record;
-}
-
-void AcquiringMemory::Observe(const AcquiringReply& reply) {
-    const Ptr record = FindGeneration(reply.generation);
-    if (!record || record->judgement.verdict != AcquiringVerdict::Pending) return;
-    if (record->judgement.reversal == AcquiringReversal::Pending)
-        AcquiringSettleReversal(record->judgement, reply.judgement.verdict);
-    else
-        record->judgement = reply.judgement;
-}
-
-AcquiringMemory::Ptr AcquiringMemory::HolderOf(const AcquiringReply& held) const {
-    if (Ptr known = FindGeneration(held.generation)) return known;
-    auto record = std::make_shared<AcquiringRecord>();
-    record->requestId = OutcomeText(held, nlohmann::json::json_pointer("/outcome/intent/requestId"));
-    record->operation = held.judgement.operation;
-    record->requested = held.judgement.requested;
-    record->judgement = held.judgement;
-    record->generation = held.generation;
-    record->reason = AcquiringOutcomeReason(held);
-    return record;
-}
-
-AcquiringMemory::Ptr AcquiringMemory::FindGeneration(std::uint64_t generation) const {
-    if (generation == 0) return nullptr;
-    for (const Ptr& record : { last_, unresolved_ }) {
-        if (!record) continue;
-        if (record->generation == generation) return record;
-        if (record->previous && record->previous->generation == generation) return record->previous;
+    records_.erase(std::remove(records_.begin(), records_.end(), Find(record->requestId)), records_.end());
+    if (records_.size() >= AcquiringOperation::kRemembered) {
+        const auto known = std::find_if(records_.begin(), records_.end(),
+            [](const Ptr& old) { return old->judgement.verdict != AcquiringVerdict::Pending; });
+        records_.erase(known == records_.end() ? records_.begin() : known);
     }
-    return nullptr;
+    records_.push_back(record);
+    return record;
 }

@@ -126,9 +126,6 @@ private:
     /// операції. ЄДИНЕ місце, де відповідь стає Истина чи Ложь.
     bool ConcludePayment(const PaymentCommand& command, const AcquiringReply& reply,
                          const AcquiringMemory::Ptr& record);
-    /// Гейт тримає автоскасування, про яке каса не знає: текст драйвера про «попереднє скасування» замінити текстом про
-    /// оплату, якій воно належить. Кличеться після Observe. notDone, retry - що не виконано і що повторити.
-    void ExplainHeldReversal(AcquiringReply& reply, const char* notDone, const char* retry) const;
     /// lastError уже поставлено, до драйвера не дійшло: те саме відповіддю з вердиктом rejected.
     AcquiringReply RefusedByLastError() const;
     /// Одна спроба з'ясувати долю операції, що досі pending; для решти вердиктів драйвера не питає.
@@ -142,7 +139,7 @@ private:
                                bool& openFailed);
     /// Автоскасування оплати, проведеної на іншу суму (docs/architecture/bpo-contract.md §4.3):
     /// одна спроба CancelByReceipt, результат - конверт 22/23/24 і вердикт ОПЛАТИ. generation
-    /// відповіді, коли він є, - знімка скасування.
+    /// відповіді, коли воно є, - скасування.
     AcquiringReply CancelPartialApproval(const AcquiringReply& payment);
     /// Повернення чи власне скасування, проведене на іншу суму: 23 без зворотної команди (docs/architecture/bpo-contract.md §4.3).
     AcquiringReply NotReversible(const AcquiringReply& answer);

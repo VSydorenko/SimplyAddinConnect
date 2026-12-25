@@ -21,18 +21,17 @@ struct AcquiringIntent {
     std::string amount;
     std::string requestId;                                ///< ідентифікатор запиту каси; "" - не задано
     std::chrono::system_clock::time_point startedAt{};
-    bool repeated = false;                                ///< каса цей ідентифікатор уже вживала; у JSON не виходить
-    std::string targetKey;                                ///< ціль на старті операції; у JSON не виходить
-    nlohmann::json fields = nlohmann::json::object();     ///< поля протоколу; у JSON - поруч зі спільними
-    nlohmann::json portData = nullptr;                    ///< власні дані порту для Perform; у JSON і журнал не виходять
+    bool repeated = false;                                ///< каса цей ідентифікатор уже вживала
+    std::string targetKey;                                ///< ціль на старті операції
+    nlohmann::json fields = nlohmann::json::object();     ///< поля протоколу
+    nlohmann::json portData = nullptr;                    ///< власні дані порту для Perform; у журнал не писати
 };
 
-/// З'ясована доля операції. Клас її зберігає й віддає касі, але не тлумачить.
+/// З'ясована доля операції. Клас її зберігає, але не тлумачить: вердикт за нею виносить порт.
 struct AcquiringResolution {
     nlohmann::json facts = nullptr;    ///< об'єкт або null
     std::string    factsCode;
-    bool           terminalIdle = false;
-    nlohmann::json portData = nullptr;  ///< власні дані порту для Judge; у JSON і журнал не виходять
+    nlohmann::json portData = nullptr;  ///< власні дані порту для Judge; у журнал не писати
 };
 
 /// Чим закінчилась команда. Стан за замовчуванням - «доля невідома»: забути заповнити безпечно.
@@ -85,13 +84,6 @@ struct AcquiringQuery {
     std::uint64_t             generation;   ///< його драйвер із фоновим з'ясуванням передає в Complete
     bool                      sameTarget;   ///< поточна ціль та сама, що на старті операції
     std::chrono::milliseconds limit;        ///< скільки може тривати спроба
-};
-
-/// Стан зв'язку й відповідність мерчанта для знімка.
-struct AcquiringLinkInfo {
-    bool        channelConnected = false;
-    std::string linkState = "disconnected";    ///< ready | connecting | disconnected
-    std::string merchantCheck = "unknown";     ///< match | mismatch | unknown
 };
 
 /// За чим порт виносить вердикт. Відповідь самої команди й розв'язка після обриву - різні докази: ті самі факти
@@ -147,7 +139,7 @@ public:
     /// Одна спроба з'ясувати долю; nullopt - ще невідомо (зокрема коли неуспіх ще не остаточний).
     virtual std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query,
                                                           const AcquiringContext& ctx) = 0;
-    /// Доля щойно стала невідомою, знімок «очікує» вже записано. Рівно раз на таке завершення, у потоці
+    /// Доля щойно стала невідомою, операцію вже внесено до переліку. Рівно раз на таке завершення, у потоці
     /// операції, слот ще зайнято. Тут драйвер із фоновим з'ясуванням запускає свою роботу; Complete
     /// можна кликати одразу, з будь-якого потоку: факти, що встигли, підуть касі вже в цій відповіді.
     virtual void OnPending(std::uint64_t generation, const AcquiringIntent& intent) {
@@ -156,12 +148,9 @@ public:
     /// Вердикт операції. Мережею не ходити, стану не змінювати. Кличеться раз на кожен доказ, з будь-якого потоку,
     /// зокрема ПАРАЛЕЛЬНО з Perform. Типової реалізації немає: драйвер, що забув про вердикт, не збереться.
     virtual AcquiringJudgement Judge(const AcquiringEvidence& evidence) = 0;
-    /// Дані знімка. Мережею не ходити. Може йти ПАРАЛЕЛЬНО з Perform і з дією Close(exclusive):
-    /// InquireOf і PeekOutcome слота не чекають.
-    /// resolution == nullptr - доля ще не з'ясована.
-    virtual AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) = 0;
     /// Текст конверта 17; "" - загальний текст класу. Порожній reason - долю з'ясовано одразу.
-    /// AcquiringOutcome::description має перевагу. Може йти паралельно з Perform.
+    /// AcquiringOutcome::description має перевагу. Мережею не ходити. Може йти ПАРАЛЕЛЬНО з Perform і з дією
+    /// Close(exclusive): InquireOf слота не чекає. resolution == nullptr - доля ще не з'ясована.
     virtual std::string UnknownOutcomeText(const AcquiringIntent& intent, const std::string& reason,
                                            const AcquiringResolution* resolution) {
         (void)intent; (void)reason; (void)resolution;
@@ -215,10 +204,6 @@ public:
     /// Копії операцій з невідомою долею, за зростанням покоління. З будь-якого потоку; слота не чекає.
     std::vector<AcquiringPending> PendingOperations() const;
 
-    /// Знімок ОСТАННЬОЇ операції тієї самої форми, що payload.outcome, лише для читання: нічого не з'ясовує, слота не
-    /// бере. З будь-якого потоку. Про названу операцію питати InquireOf.
-    nlohmann::json PeekOutcome() const;
-
     /// Факти з фонового з'ясування про будь-яку з операцій, що їх клас пам'ятає. false - відкинуто: операції немає або її
     /// доля вже відома. Із двох одночасних завершень діє перше.
     /// sameTarget - драйвер певен, що факти дала ціль операції: слота фонова робота не тримає, тож клас сам цього
@@ -231,20 +216,17 @@ public:
     /// Close не можна: він чекав би слота, який тримає сам.
     void Close(const std::function<void()>& exclusive = {});
 
-    /// Нічого не робить: зміна цілі операцій не завершує. Зникає в задачі 4.
-    void Abandon(const AcquiringResolution& resolution) { (void)resolution; }
-
 private:
     friend class AcquiringContext;
     class SlotLease;
 
-    enum class Fate { None, Pending, Resolved };
+    enum class Fate { Pending, Resolved };
     struct Snapshot {
-        Fate                fate = Fate::None;
+        Fate                fate = Fate::Pending;
         std::uint64_t       generation = 0;
         std::string         reason;
         AcquiringIntent     intent;
-        AcquiringResolution resolution;   ///< поза Resolved - порожня
+        AcquiringResolution resolution;   ///< за Pending - порожня
         /// Винесено раз, разом із fate. Пізніше порт судив би вже за іншою пам'яттю про попередні чеки.
         AcquiringJudgement  judgement;
         const AcquiringResolution* Known() const { return fate == Fate::Resolved ? &resolution : nullptr; }
@@ -269,7 +251,6 @@ private:
     std::uint64_t Remember(Snapshot s);
     /// Копія операції для роботи без m_; порожньо - такої немає.
     std::optional<Snapshot> Find(std::uint64_t generation) const;
-    nlohmann::json OutcomeJson(const Snapshot& s) const;
     AcquiringReply DescribeOutcome(const Snapshot& s);
     std::string UnknownText(const Snapshot& s);
 

@@ -17,5 +17,5 @@ std::string AcquiringAmountsText(const AcquiringJudgement& judgement) {
 }
 
 bool AcquiringChargedOtherAmount(const AcquiringReply& reply) {
-    return !reply.marks.heldByGate && reply.judgement.otherAmountConfirmed;
+    return reply.judgement.otherAmountConfirmed;
 }

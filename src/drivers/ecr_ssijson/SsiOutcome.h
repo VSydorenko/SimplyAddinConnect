@@ -60,7 +60,7 @@ bool SsiIsSuccess(const SsiResponse& record);
 /// receiptText - порожній, якщо чек не наш. ack - відповідь на команду: без Accepted часткове схвалення не доведено.
 AcquiringOutcome SsiOutcomeOf(const AcquiringIntent& intent, const SsiResponse& record,
                               SsiAck ack, const std::string& receiptText);
-/// Свій запис -> розв'язка для знімка; factsCode - та сама категорія, що дав би SsiOutcomeOf.
+/// Свій запис -> розв'язка долі; factsCode - та сама категорія, що дав би SsiOutcomeOf.
 AcquiringResolution SsiResolutionOf(const AcquiringIntent& intent, const SsiResponse& record,
                                     SsiAck ack);
 /// Вердикт операції. Відповідь на команду й запис після обриву судяться за тими самими фактами запису:
@@ -72,8 +72,6 @@ AcquiringResolution SsiNotFoundResolution();
 AcquiringResolution SsiCodeResolution(const std::string& code);
 /// SsiLookup::UidTaken після E22: команду не прийнято, номер належить іншій операції.
 AcquiringOutcome SsiUidTakenOutcome();
-
-constexpr int kSsiNeedsZReport = 6;   ///< S06
 
 /// JSON повідомлення -> рядок для журналу без даних картки. Чек і не-JSON - лише довжина.
 std::string SsiMaskForLog(const std::string& message);

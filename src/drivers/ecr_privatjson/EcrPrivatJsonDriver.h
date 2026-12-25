@@ -85,8 +85,7 @@ public:
     /// Єдина точка «конверт -> розв'язка» (ADR-0020 п. 8, 10). nullopt - відмова.
     /// Що гроші не рухались, вона доводить не завжди - див. AnswerOutcome.
     /// Публічна для тесту матриці, як MapResult.
-    static std::optional<AcquiringResolution> ResolutionOf(const ResultEnvelope& env, FactsOrigin origin,
-                                                           bool terminalIdle);
+    static std::optional<AcquiringResolution> ResolutionOf(const ResultEnvelope& env, FactsOrigin origin);
 
     /// Відповідь на команду, що була на дроті -> підсумок для класу операції. Публічна для тесту таблиці вердиктів.
     static AcquiringOutcome AnswerOutcome(ResultEnvelope env);
@@ -123,8 +122,7 @@ public:
     /// не довше за kInquireWaitMs від початку з'ясування в цій сесії зв'язку (Connect або обрив, що пізніше).
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation);
 
-    /// ИдентификаторЗапроса каси, що пройде у знімок прозорим рядком. Забирається
-    /// одноразово на вході наступної фінансової операції.
+    /// ИдентификаторЗапроса каси. Забирається одноразово на вході наступної фінансової операції.
     void SetRequestId(std::string id, bool repeated);
 
     /// Ключ цілі (TargetKey фасаду), під яким драйвер тримає відповідність «(ключ, індекс мерчанта) ->
@@ -187,7 +185,6 @@ private:
     std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query, const AcquiringContext& ctx) override;
     void OnPending(std::uint64_t generation, const AcquiringIntent& intent) override;
     AcquiringJudgement Judge(const AcquiringEvidence& evidence) override;
-    AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
     std::string UnknownOutcomeText(const AcquiringIntent& intent, const std::string& reason,
                                    const AcquiringResolution* resolution) override;
 
@@ -297,10 +294,6 @@ private:
 
     static bool IsFinancial(const std::string& method);   ///< WHITELIST {Purchase, Refund}: requestId + тригер «доля невідома»; новий фінансовий метод — сюди, інакше тихо випаде; Withdrawal свідомо поза ним (див. .cpp)
 
-    /// Назва поточного стану зв'язку ("disconnected"|"connecting"|"ready") для поля linkState
-    /// у знімку (ecrprivatjson.md §6.7). Бере linkMutex_, тому кличеться ЛИШЕ ПОЗА merchantMutex_:
-    /// вкладення цих двох локів у драйвері немає ніде, і заводити його заради одного поля не можна.
-    const char* LinkStateNameNow() const;
     /// Один цикл getLastStatMsgCode на service-доріжці. Спільний для PollerLoop і
     /// з'ясування долі. code валідний ЛИШЕ при Response; інакше не чіпається.
     RequestStatus PollStatusOnce(int& code);
