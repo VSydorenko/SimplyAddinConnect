@@ -506,8 +506,6 @@ bool EcrPrivatJsonDriver::Connect(const std::string& connString) {
             // чек після повернення на старий термінал виглядав би новим.
             if (sessionTarget_ != connString) {
                 if (lastReceipt_.state == LastReceipt::State::Known) lastReceipt_ = { LastReceipt::State::Unknown, {}, {} };
-                receiptSilent_.store(false);
-                barrierRrn_.clear();
             }
             sessionTarget_ = connString;
         }
@@ -844,14 +842,14 @@ private:
 std::optional<ResultEnvelope> EcrPrivatJsonDriver::EnterLane(const AcquiringContext& ctx) {
     constexpr std::chrono::milliseconds kStep{ 50 };
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(outcomeSyncWaitMs_.load());
-    const auto free = [this] { return !jobOnLane_ && !unanswered_.load(); };
+    const auto free = [this] { return !jobOnLane_ && !BarrierNeeded(); };
     for (;;) {
         // Щоразу, а не лише на вході: джоб міг вийти, не пройшовши бар'єра, а Connecting без виконавця сам себе не
         // лікує (docs/architecture/ecrprivatjson.md §6.8).
         EnsureRecoveryRunning();
         // Без втраченої відповіді готовності не чекаємо: тиша термінала може не скінчитись (ADR-0006).
         const bool giveUp = std::chrono::steady_clock::now() >= deadline || closing_.load() || ctx.StopRequested()
-            || !HasSession() || (!unanswered_.load() && !IsReady());
+            || !HasSession() || (!BarrierNeeded() && !IsReady());
         std::unique_lock<std::mutex> lk(laneMutex_);
         if (!giveUp) laneFree_.wait_for(lk, kStep, free);
         if (free()) { commandOnLane_ = true; break; }
@@ -890,7 +888,7 @@ EcrPrivatJsonDriver::Sent EcrPrivatJsonDriver::SendCommand(const std::string& me
     try {
         sent.result = Exchange(method, params, timeoutMs, [&] {
             reachedWire = true;
-            unanswered_.store(true);   // до відправки: виняток посередині не лишить старої відповіді непоміченою
+            OweAnswer();   // до відправки: виняток посередині не лишить старої відповіді непоміченою
             if (newReceipt) ForgetReceipt();
             if (onWire) onWire();
         });
@@ -901,18 +899,18 @@ EcrPrivatJsonDriver::Sent EcrPrivatJsonDriver::SendCommand(const std::string& me
     sent.desync = session_ && session_->IsDesynchronized();
 
     if (!sent.result.sent) {
-        unanswered_.store(false);
+        ForgiveAnswer();
         if (newReceipt) SetReceipt(before);
         return sent;
     }
     // deviceBusy: команди термінал не взяв, останній чек досі попередньої операції.
     const bool busy = sent.result.status == RequestStatus::Busy && !sent.desync;
-    if (!busy) receiptSilent_.store(false);
     if (newReceipt && !busy) {
         supersedeEarlier();
-        barrierRrn_.clear();
+        // Чек тепер інший: і питати про нього знову варто, і RRN із бар'єра вже не останній.
+        ChangeTerminal([](TerminalState& state) { state.noReceipt = false; state.barrierRrn.clear(); });
     }
-    if (busy || sent.result.status == RequestStatus::Response) unanswered_.store(false);
+    if (busy || sent.result.status == RequestStatus::Response) ForgiveAnswer();
     // Після Timeout primary супервізор DeviceSession негайно робить connected_=false і Close->Open
     // (DeviceSession::ReconnectLoop), навіть якщо TCP був живий. Отже «зв'язок є» тут - гонка; чесний стан - Connecting,
     // а далі працює джоб після реконекту.
@@ -994,7 +992,7 @@ AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, Acquiring
     // Після чекання: бар'єр міг принести чек попередньої операції.
     const LastReceipt before = CurrentReceipt();
     intent.portData[kReceiptBefore] = ReceiptToJson(before);
-    const std::string barrierRrn = barrierRrn_;
+    const std::string barrierRrn = CurrentTerminal().barrierRrn;
     const Sent sent = SendCommand(intent.method, intent.portData[kParams], intent.portData[kTimeoutMs].get<int>(),
                                   [&] { ctx.OnWire(); });
     const RequestResult& r = sent.result;
@@ -1025,7 +1023,7 @@ AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, Acquiring
     if (intent.method == "Purchase" && !barrierRrn.empty() && FactText(env.payload, "rrn") == barrierRrn) {
         NEUTRAL_REPORT_WARN("ECRPrivatJSON", "Відповідь на оплату має RRN попереднього чека " + AcquiringPrintable(barrierRrn)
                             + ": це запізніла відповідь, доля нової оплати невідома");
-        unanswered_.store(true);   // на саму оплату відповіді ще не було
+        OweAnswer();   // на саму оплату відповіді ще не було
         intent.portData[kStaleAnswer] = true;
         lease.LeaveToOnPending();
         return AcquiringOutcome::Unknown(kStaleReason);
@@ -1081,6 +1079,33 @@ void EcrPrivatJsonDriver::SetReceipt(LastReceipt receipt) {
 
 void EcrPrivatJsonDriver::ForgetReceipt() { SetReceipt({ LastReceipt::State::Unknown, {}, {} }); }
 
+EcrPrivatJsonDriver::TerminalState EcrPrivatJsonDriver::CurrentTerminal() const {
+    std::lock_guard<std::mutex> lk(receiptMutex_);
+    const auto it = terminals_.find(sessionTarget_);
+    return it == terminals_.end() ? TerminalState{} : it->second;
+}
+
+void EcrPrivatJsonDriver::ChangeTerminal(const std::function<void(TerminalState&)>& change) {
+    std::lock_guard<std::mutex> lk(receiptMutex_);
+    change(terminals_[sessionTarget_]);
+}
+
+bool EcrPrivatJsonDriver::BarrierNeeded() const {
+    std::lock_guard<std::mutex> lk(receiptMutex_);
+    const auto it = terminals_.find(sessionTarget_);
+    return lastDebt_ > (it == terminals_.end() ? 0 : it->second.passedDebt);
+}
+
+void EcrPrivatJsonDriver::OweAnswer() {
+    std::lock_guard<std::mutex> lk(receiptMutex_);
+    ++lastDebt_;
+}
+
+void EcrPrivatJsonDriver::ForgiveAnswer() {
+    std::lock_guard<std::mutex> lk(receiptMutex_);
+    --lastDebt_;
+}
+
 void EcrPrivatJsonDriver::RememberAnswer(const ResultEnvelope& env, const LastReceipt& before) {
     if (env.code == "OK" || env.code == "PARTIAL_APPROVED") SetReceipt(ReceiptOf(env.payload));
     else if (AnswerOutcome(env).refused) SetReceipt(before);   // нового чека не було
@@ -1114,7 +1139,7 @@ void EcrPrivatJsonDriver::SleepInterruptible(int ms) {
 }
 
 bool EcrPrivatJsonDriver::HasWork() const {
-    return unanswered_.load() || (!receiptSilent_.load() && !op_.PendingOperations().empty());
+    return BarrierNeeded() || (!CurrentTerminal().noReceipt && !op_.PendingOperations().empty());
 }
 
 void EcrPrivatJsonDriver::EnsureRecoveryRunning() {
@@ -1125,12 +1150,14 @@ void EcrPrivatJsonDriver::EnsureRecoveryRunning() {
     // потрібен, тож чекання тут коротке й без взаємного блокування.
     recoveryJob_.Join();
     jobOnLane_ = true;
+    bool started = false;
     try {
-        recoveryJob_.Start([this] { RecoveryJob(); });
+        started = recoveryJob_.Start([this] { RecoveryJob(); });
     } catch (const std::exception& e) {
-        jobOnLane_ = false;
         NEUTRAL_REPORT_ERROR("ECRPrivatJSON", std::string("Відновлення зв'язку не запущено: ") + e.what());
     }
+    // Доріжку звільняє сам джоб; без нього вона лишилась би зайнятою назавжди, і кожна команда діставала б відмову.
+    if (!started) jobOnLane_ = false;
 }
 
 void EcrPrivatJsonDriver::RecoveryJob() {
@@ -1222,10 +1249,12 @@ bool EcrPrivatJsonDriver::PassBarrier() {
         const std::vector<AcquiringPending> pending = op_.PendingOperations();
         std::optional<ResultEnvelope> receipt;
         bool answered = false;
-        if (!receiptSilent_.load()) {
+        if (!CurrentTerminal().noReceipt) {
             const RequestResult r = ask("GetReceiptInfo", { { "invoiceNumber", "" } }, receiptTimeoutMs_.load());
             if (gone(r.status)) return false;
-            if (r.status == RequestStatus::Timeout) receiptSilent_.store(true);
+            // «Чека не дає»: промовчав або не вміє. Без ознаки кожна наступна команда проходила б бар'єр знову.
+            if (r.status == RequestStatus::Timeout || r.status == RequestStatus::Unsupported)
+                ChangeTerminal([](TerminalState& state) { state.noReceipt = true; });
             if (restart(r)) return true;
             if (r.status == RequestStatus::Response) {
                 answered = true;
@@ -1248,8 +1277,12 @@ bool EcrPrivatJsonDriver::PassBarrier() {
             // Лише після вердикту: чек, показаний касі, стає попереднім для НАСТУПНОЇ операції.
             if (receipt->ok) SetReceipt(ReceiptOf(receipt->payload));
         }
-        barrierRrn_ = receipt ? FactText(receipt->payload, "rrn") : std::string{};
-        unanswered_.store(false);
+        // Лише на терміналі цієї сесії: про інший його відповідь нічого не каже. lastDebt_ під час бар'єра не росте -
+        // первинну доріжку веде джоб.
+        ChangeTerminal([this, rrn = receipt ? FactText(receipt->payload, "rrn") : std::string{}](TerminalState& state) {
+            state.barrierRrn = rrn;
+            state.passedDebt = lastDebt_;
+        });
         return false;
     }
     return false;
@@ -1291,7 +1324,7 @@ void EcrPrivatJsonDriver::WaitFate(std::uint64_t generation, std::chrono::steady
         const std::vector<AcquiringPending> all = op_.PendingOperations();
         return std::any_of(all.begin(), all.end(), [&](const AcquiringPending& p) { return p.generation == generation; });
     };
-    while (std::chrono::steady_clock::now() < deadline && !closing_.load() && HasSession() && !receiptSilent_.load()
+    while (std::chrono::steady_clock::now() < deadline && !closing_.load() && HasSession() && !CurrentTerminal().noReceipt
            && pending()) {
         const bool linkUp = IsConnected() && IsReady();
         if (!linkUp) EnsureRecoveryRunning();

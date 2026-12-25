@@ -2390,6 +2390,62 @@ static void TestLateAnswerNotCredited() {
     }
 }
 
+// І1: борг діє, хоч би до якого рядка підключились, а бар'єр одного термінала не доводить нічого про інший.
+static void TestLateAnswerAfterOtherTerminal() {
+    for (const bool passedBefore : { false, true }) {
+        const std::string name = passedBefore ? "І1, А -> Б -> А, бар'єр А пройдено до Б" : "І1, А -> Б -> А, бар'єра А не пройдено";
+        QueueTerminal a, b;
+        a.fates = { Fate::Lost, Fate::Paid };
+        a.lateAt = LateAt::NextPurchase;
+        if (!passedBefore) a.st.statusCode.store(10);
+        EcrPrivatJsonDriver drv;
+        CHECK(a.emu.Start() && b.emu.Start() && drv.Connect(EmuConn(a.emu)) && IsPending(drv.Purchase("100.50")),
+              (name + ": стан - оплата на А pending").c_str());
+        if (passedBefore)
+            CHECK(WaitSettled(drv, a.st.pings, 2) && a.st.receipts.load() == 1, (name + ": стан - А віддав чек").c_str());
+        CHECK(drv.Connect(EmuConn(b.emu)), (name + ": стан - підключено Б").c_str());
+        std::atomic<int> beforeCommand{ -1 };
+        b.onPurchase = [&](int) { beforeCommand = b.st.receipts.load(); };
+        const bool paidOnB = drv.Purchase("100.50").ok && WaitFor([&]{ return drv.RecoveryJobStateForTest() == JobState::Done; });
+        CHECK(paidOnB && a.st.receipts.load() == (passedBefore ? 1 : 0), (name + ": стан - оплата на Б пройшла, А не чіпали").c_str());
+        CHECK(beforeCommand == 1 && b.st.receipts.load() == 1, (name + ": на Б бар'єр перед першою командою, рівно раз: "
+              + std::to_string(beforeCommand.load()) + ", далі " + std::to_string(b.st.receipts.load())).c_str());
+        a.st.statusCode.store(0);
+        CHECK(drv.Connect(EmuConn(a.emu)), (name + ": стан - знову А").c_str());
+        const AcquiringReply second = drv.Purchase("100.50");
+        CHECK(a.lateSent.load() == 1 && a.st.purchases.load() == 2, (name + ": стан - пізня відповідь прийшла на другу оплату").c_str());
+        CHECK(!second.ok && second.code == "UNKNOWN_OUTCOME" && second.judgement.verdict != AcquiringVerdict::Approved
+                  && second.judgement.rrn != QueueTerminal::Rrn(1),
+              (name + " -> друга не дістає чужого результату: " + Dump(second)).c_str());
+        drv.Disconnect();
+        a.emu.Stop();
+        b.emu.Stop();
+    }
+    // Той самий термінал під іншим рядком, а операції «очікує» немає: бар'єра вимагає сам борг.
+    for (const bool audit : { false, true }) {
+        const std::string name = audit ? "І1, інший рядок того самого термінала, Audit без відповіді" : "І1, інший рядок того самого термінала, UNSUPPORTED";
+        QueueTerminal t;
+        if (!audit) t.fates = { Fate::Unsupported, Fate::Paid };
+        t.lateAt = LateAt::NextPrimary;
+        t.st.statusCode.store(10);   // під першим рядком бар'єра не пройти
+        t.emu.OnRequest("Audit", [&t](const nlohmann::json&) -> std::string { t.emu.DropConnection(); return ""; });
+        std::atomic<int> beforeCommand{ -1 };
+        t.onPurchase = [&](int) { beforeCommand = t.st.receipts.load(); };
+        EcrPrivatJsonDriver drv;
+        CHECK(t.emu.Start() && drv.Connect(EmuConn(t.emu)), (name + ": Connect").c_str());
+        const std::string lost = audit ? drv.Audit().code : drv.Purchase("100.50").code;
+        CHECK(lost == (audit ? "DISCONNECTED" : "UNSUPPORTED"), (name + ": стан - відповіді немає, code " + lost).c_str());
+        CHECK(drv.Connect("tcp://localhost:" + std::to_string(t.emu.Port())) && t.st.receipts.load() == 0,
+              (name + ": стан - localhost, бар'єра ще не пройдено").c_str());
+        t.st.statusCode.store(0);
+        const AcquiringReply next = drv.Purchase("100.50");
+        CHECK(beforeCommand.load() == 1, (name + " -> бар'єр до нової оплати: GetReceiptInfo " + std::to_string(beforeCommand.load())).c_str());
+        CHECK(next.ok && next.judgement.rrn == QueueTerminal::Rrn(audit ? 1 : 2), (name + " -> нова має власний RRN: " + Dump(next)).c_str());
+        drv.Disconnect();
+        t.emu.Stop();
+    }
+}
+
 /// Фасад зі справжнім адаптером ПриватБанку: автоскасування веде він.
 class PrivatProbeFacade : public VoidProbeFacade {
 public:
@@ -2551,7 +2607,7 @@ static void TestInquiryIsBounded() {
     t.emu.Stop();
 }
 
-// І11: термінал, що не дає чека, касу не зупиняє.
+// І11: термінал, що не дає чека, касу не зупиняє, і чека в нього вдруге не питають, доки він не взяв нової оплати.
 static void TestNoReceiptDoesNotStop() {
     const struct { const char* what; ReceiptMode receipt; bool statusUnsupported; } rows[] = {
         { "І11, чека не вміє", ReceiptMode::Unsupported, false },
@@ -2565,13 +2621,26 @@ static void TestNoReceiptDoesNotStop() {
         t.fates = { Fate::Lost, Fate::Busy, Fate::Paid };
         t.receiptMode = row.receipt;
         t.statusUnsupported = row.statusUnsupported;
+        for (const char* method : { "GetTerminalInfo", "Verify" })
+            t.emu.OnRequest(method, [method](const nlohmann::json&) {
+                return nlohmann::json{ { "method", method }, { "error", false }, { "params", { { "responseCode", "0000" } } } }.dump();
+            });
         EcrPrivatJsonDriver drv;
         drv.SetOutcomeTimingForTest(/*idleWaitMs=*/120000, /*syncWaitMs=*/8000, /*pingTimeoutMs=*/-1, /*inquireWaitMs=*/6000,
                                     /*receiptTimeoutMs=*/500);
         CHECK(t.emu.Start() && drv.Connect(EmuConn(t.emu)) && IsPending(drv.Purchase("100.50")), (name + ": стан - перша pending").c_str());
+        const auto jobDone = [&]{ return drv.RecoveryJobStateForTest() == JobState::Done; };
+        CHECK(WaitFor([&]{ return t.st.receipts.load() >= 1 && (!silent || t.st.pings.load() >= 4) && jobDone(); }) && t.st.receipts.load() == 1,
+              (name + ": стан - чека не дали, бар'єр пройдено через Ping").c_str());
+        // Джоб, якби мав що робити, стартує ще всередині команди; лічильник дивимось, коли він вийшов.
+        const bool info = drv.Execute("GetTerminalInfo", nlohmann::json::object(), 5000).ok && WaitFor(jobDone);
+        const int afterInfo = t.st.receipts.load();
+        const bool verify = drv.Verify().ok && WaitFor(jobDone);
+        const int afterVerify = t.st.receipts.load();
+        CHECK(info && verify, (name + ": стан - GetTerminalInfo і звірка пройшли").c_str());
+        CHECK(afterInfo == 1 && afterVerify == 1, (name + ": команди без нового чека бар'єра не повторюють: GetReceiptInfo "
+              + std::to_string(afterInfo) + ", далі " + std::to_string(afterVerify) + " замість 1").c_str());
         if (silent) {
-            CHECK(WaitFor([&]{ return t.st.pings.load() >= 4 && drv.RecoveryJobStateForTest() == JobState::Done; }) && t.st.receipts.load() == 1,
-                  (name + ": стан - чека не дочекались, бар'єр пройдено через Ping").c_str());
             drv.Disconnect();
             CHECK(drv.Connect(EmuConn(t.emu)), (name + ": перепідключено").c_str());
             const auto t0 = std::chrono::steady_clock::now();
@@ -2957,6 +3026,7 @@ static void TestNumericStatusCode() {
 
 static void RunLost() {
     RUN(TestLateAnswerNotCredited);
+    RUN(TestLateAnswerAfterOtherTerminal);
     RUN(TestLateApprovalNotReversed);
     RUN(TestRefusedCommandKeepsPrevious);
     RUN(TestPreviousDoesNotStop);

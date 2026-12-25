@@ -430,7 +430,8 @@ struct ResultEnvelope {
 ### 7.2. `JobEngine` — одне фонове завдання
 
 `src/platform/JobEngine.h`. Машина одного фонового завдання: worker-потік виконує `op` і ставить `Done`, а після
-винятку — `Error`. Результат і зупинка — справа самого `op`:
+винятку — `Error`. Потоку не створено — `Start` кидає виняток, а стан стає `Error`, тож наступний `Start` можливий.
+Результат і зупинка — справа самого `op`:
 
 ```cpp
 enum class JobState { Idle, Running, Done, Error };

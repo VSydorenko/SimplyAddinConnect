@@ -12,13 +12,19 @@ bool JobEngine::Start(std::function<void()> op) {
     if (worker_.joinable()) worker_.join();   // прибрати попередній завершений потік
     { std::lock_guard<std::mutex> lk(m_); state_ = JobState::Running; }
 
-    worker_ = std::thread([this, op = std::move(op)]() {
-        JobState s = JobState::Done;
-        try { op(); }
-        catch (...) { s = JobState::Error; }
+    try {
+        worker_ = std::thread([this, op = std::move(op)]() {
+            JobState s = JobState::Done;
+            try { op(); }
+            catch (...) { s = JobState::Error; }
+            std::lock_guard<std::mutex> lk(m_);
+            state_ = s;
+        });
+    } catch (...) {   // потоку не створено: у Running наступний Start відмовляв би назавжди
         std::lock_guard<std::mutex> lk(m_);
-        state_ = s;
-    });
+        state_ = JobState::Error;
+        throw;
+    }
     return true;
 }
 
