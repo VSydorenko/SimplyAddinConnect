@@ -92,9 +92,10 @@ constexpr const char* kDesync         = "desync";           // сесія в des
 constexpr const char* kPendingForTest = "pendingForTest";   // шов MarkPendingForTest: причина «доля невідома»
 constexpr const char* kReceiptBefore  = "receiptBefore";    // останній відомий чек на старті операції
 constexpr const char* kSessionTarget  = "sessionTarget";    // рядок підключення на старті операції
-constexpr const char* kStaleAnswer    = "staleAnswer";      // замість своєї відповіді прийшла відповідь на попередню оплату
+constexpr const char* kAnswerDoubt    = "answerDoubt";      // текст: чому відповідь на оплату не вважаємо її відповіддю
 
-constexpr const char* kStaleReason = "STALE_ANSWER";   // причина «доля невідома»: див. kStaleAnswer
+constexpr const char* kStaleReason    = "STALE_ANSWER";      // «доля невідома»: прийшла відповідь на попередню оплату
+constexpr const char* kUnprovenReason = "UNPROVEN_ANSWER";   // «доля невідома»: чия це відповідь, не доведено
 constexpr const char* kSuperseded  = "SUPERSEDED";     // код долі: чек операції витіснила нова команда
 
 ResultEnvelope NotConnected() { return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не підключено"); }
@@ -264,6 +265,21 @@ void FillResult(AcquiringJudgement& j, const AcquiringIntent& intent, const nloh
     if (intent.method == "Purchase" && !AcquiringTrim(j.rrn).empty()) j.reference.rrn = j.rrn;
 }
 
+/// Успіх без підтвердженої запитаної суми: що саме сказав термінал.
+std::string OtherAmountText(const TerminalAmount& amount, bool partial, const std::string& requested) {
+    if (partial && amount.is == AmountIs::Requested)
+        return "Банк повідомив про часткове схвалення, хоч назвав повну суму: " + Hryvnias(*amount.kopecks);
+    return (partial ? "Банк схвалив операцію частково: " : "Термінал не підтвердив запитаної суми: ")
+        + (amount.kopecks ? Hryvnias(*amount.kopecks)
+           : amount.raw.empty() ? std::string("суму не названо") : "суму не розпізнано («" + amount.raw + "»)")
+        + ", запитано " + requested + " грн";
+}
+
+/// Чому відповідь на оплату не вважаємо її відповіддю; порожньо - такого не було.
+std::string AnswerDoubt(const AcquiringIntent& intent) {
+    return intent.portData.is_object() ? intent.portData.value(kAnswerDoubt, std::string{}) : std::string{};
+}
+
 void JudgeAnswer(AcquiringJudgement& j, const AcquiringIntent& intent, const ResultEnvelope& answer) {
     const bool partial = answer.code == "PARTIAL_APPROVED";
     if (answer.code != "OK" && !partial) {
@@ -274,20 +290,13 @@ void JudgeAnswer(AcquiringJudgement& j, const AcquiringIntent& intent, const Res
     }
     const TerminalAmount amount = ReadAmount(answer.payload, j.requested);
     FillResult(j, intent, answer.payload, amount);
-    const std::string requested = "запитано " + intent.amount + " грн";
     const std::string record = RecordText(answer.payload, amount);
     if (partial || amount.is != AmountIs::Requested) {
         // Не названа й не розібрана - теж незбіг. Термінал, що сам друкує чеки, за протоколом §5.1.2 може прислати лише
         // responseCode (залежить від його профілю; живцем не бачили): успіх без суми закрив би чек наосліп.
         // Код 0010 каже, що схвалено не все, тож рівна сума поруч із ним запитаної не підтверджує.
         j.otherAmountConfirmed = true;
-        j.description = amount.is == AmountIs::Requested
-            ? "Банк повідомив про часткове схвалення, хоч назвав повну суму: " + Hryvnias(*amount.kopecks)
-                + NamedRecord(record)
-            : (partial ? "Банк схвалив операцію частково: " : "Термінал не підтвердив запитаної суми: ")
-            + (amount.kopecks ? Hryvnias(*amount.kopecks)
-               : amount.raw.empty() ? std::string("суму не названо") : "суму не розпізнано («" + amount.raw + "»)")
-            + ", " + requested + NamedRecord(record);
+        j.description = OtherAmountText(amount, partial, intent.amount) + NamedRecord(record);
         return;
     }
     j.verdict = AcquiringVerdict::Approved;
@@ -348,8 +357,8 @@ ReceiptDoubts DoubtsOf(const AcquiringIntent& intent, const nlohmann::json& fact
 void JudgeReceipt(AcquiringJudgement& j, const AcquiringEvidence& evidence, const std::string& merchantCheck,
                   const LastReceipt& before) {
     const AcquiringIntent& intent = evidence.intent;
-    const std::string lost = intent.portData.is_object() && intent.portData.value(kStaleAnswer, false)
-        ? "Термінал надіслав відповідь на попередню операцію. " : "Зв'язок із терміналом обірвався. ";
+    const std::string doubt = AnswerDoubt(intent);
+    const std::string lost = doubt.empty() ? std::string("Зв'язок із терміналом обірвався. ") : doubt + ". ";
     const nlohmann::json none;
     const nlohmann::json& facts = evidence.resolution ? evidence.resolution->facts : none;
     const std::string factsCode = evidence.resolution ? evidence.resolution->factsCode : std::string{};
@@ -763,7 +772,8 @@ AcquiringJudgement EcrPrivatJsonDriver::JudgementOf(const AcquiringEvidence& evi
     j.diagnostic["merchantCheck"] = merchantCheck;
 
     if (j.verdict == AcquiringVerdict::Pending)
-        j.description = "Результат операції ще з'ясовується";
+        j.description = (AnswerDoubt(evidence.intent).empty() ? std::string{} : AnswerDoubt(evidence.intent) + ". ")
+            + "Результат операції ще з'ясовується";
     else if (j.verdict == AcquiringVerdict::Rejected)
         j.description = answer ? answer->description : std::string{};
     else if (answer)
@@ -903,7 +913,7 @@ EcrPrivatJsonDriver::Sent EcrPrivatJsonDriver::SendCommand(const std::string& me
     if (newReceipt && !busy) {
         supersedeEarlier();
         // Чек тепер інший: і питати про нього знову варто, і RRN із бар'єра вже не останній.
-        ChangeTerminal([](TerminalState& state) { state.noReceipt = false; state.barrierRrn.clear(); });
+        ChangeTerminal([](TerminalState& state) { state.noReceipt = false; state.barrierRrn.clear(); state.blindBarrier = false; });
     }
     if (busy || sent.result.status == RequestStatus::Response) ForgiveAnswer();
     // Після Timeout primary супервізор DeviceSession негайно робить connected_=false і Close->Open
@@ -987,7 +997,7 @@ AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, Acquiring
     // Після чекання: бар'єр міг принести чек попередньої операції.
     const LastReceipt before = CurrentReceipt();
     intent.portData[kReceiptBefore] = ReceiptToJson(before);
-    const std::string barrierRrn = CurrentTerminal().barrierRrn;
+    const TerminalState barrier = CurrentTerminal();
     const Sent sent = SendCommand(intent.method, intent.portData[kParams], intent.portData[kTimeoutMs].get<int>(),
                                   [&] { ctx.OnWire(); });
     const RequestResult& r = sent.result;
@@ -1015,13 +1025,28 @@ AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, Acquiring
     // ⚠️ Гроші: нова оплата RRN попереднього чека мати не може, тож це запізніла відповідь на попередню. Після вердикту
     // було б пізно: інша сума запустила б автоскасування чужої оплати. Лише Purchase: повернення на N950 має RRN
     // своєї оплати. Без бар'єра не порівнюємо: термінал зі сталим RRN дав би невідому долю кожної оплати.
-    if (intent.method == "Purchase" && !barrierRrn.empty() && FactText(env.payload, "rrn") == barrierRrn) {
-        NEUTRAL_REPORT_WARN("ECRPrivatJSON", "Відповідь на оплату має RRN попереднього чека " + AcquiringPrintable(barrierRrn)
-                            + ": це запізніла відповідь, доля нової оплати невідома");
-        OweAnswer();   // на саму оплату відповіді ще не було
-        intent.portData[kStaleAnswer] = true;
+    const auto notOurs = [&](const char* why, std::string doubt) {
+        OweAnswer();   // відповіді на саму оплату могло ще не бути
+        intent.portData[kAnswerDoubt] = std::move(doubt);
         lease.LeaveToOnPending();
-        return AcquiringOutcome::Unknown(kStaleReason);
+        return AcquiringOutcome::Unknown(why);
+    };
+    if (intent.method == "Purchase" && !barrier.barrierRrn.empty() && FactText(env.payload, "rrn") == barrier.barrierRrn) {
+        NEUTRAL_REPORT_WARN("ECRPrivatJSON", "Відповідь на оплату має RRN попереднього чека " + AcquiringPrintable(barrier.barrierRrn)
+                            + ": це запізніла відповідь, доля нової оплати невідома");
+        return notOurs(kStaleReason, "Термінал надіслав відповідь на попередню операцію");
+    }
+    // ⚠️ Гроші: RRN попереднього чека невідомий, тож запізнілого схвалення попередньої не впізнати. За іншої суми фасад
+    // скасував би оплату наосліп, і вона могла б бути чужою. За рівної суми відрізнити нічим: ризик прийнято (ADR-0028).
+    if (intent.method == "Purchase" && barrier.blindBarrier && env.ok) {
+        const TerminalAmount amount = ReadAmount(env.payload, ParseKopecks(intent.amount));
+        const bool partial = env.code == "PARTIAL_APPROVED";
+        if (partial || amount.is != AmountIs::Requested) {
+            NEUTRAL_REPORT_WARN("ECRPrivatJSON", "Успіх не на запитану суму після команди без відповіді, а чека попередньої оплати "
+                                "немає: чия це відповідь, не доведено, доля нової оплати невідома");
+            return notOurs(kUnprovenReason, OtherAmountText(amount, partial, intent.amount)
+                + NamedRecord(RecordText(env.payload, amount)) + "; що це відповідь на цю операцію, не доведено");
+        }
     }
     LogAmount(intent.method, intent.amount, env.payload);
     RememberAnswer(env, before);
@@ -1120,11 +1145,12 @@ std::string EcrPrivatJsonDriver::MerchantCheckOf(const AcquiringIntent& intent,
 }
 
 // Текст - для КАСИРА: штатний код 1С показує саме description (ecrprivatjson.md §6.7). Імен методів компоненти тут не буває.
-std::string EcrPrivatJsonDriver::UnknownOutcomeText(const AcquiringIntent&, const std::string& reason,
+std::string EcrPrivatJsonDriver::UnknownOutcomeText(const AcquiringIntent& intent, const std::string&,
                                                     const AcquiringResolution*) {
     // Після обриву текст той самий і тоді, коли факти вже є: це останній чек термінала, можливо чужий.
-    return reason == kStaleReason ? "Термінал надіслав відповідь на попередню операцію; доля цієї операції невідома"
-                                  : "Зв'язок із терміналом обірвався під час операції; доля невідома";
+    const std::string doubt = AnswerDoubt(intent);
+    return doubt.empty() ? "Зв'язок із терміналом обірвався під час операції; доля невідома"
+                         : doubt + "; доля цієї операції невідома";
 }
 
 void EcrPrivatJsonDriver::SleepInterruptible(int ms) {
@@ -1278,6 +1304,7 @@ bool EcrPrivatJsonDriver::PassBarrier() {
         // первинну доріжку веде джоб.
         ChangeTerminal([this, rrn = receipt ? FactText(receipt->payload, "rrn") : std::string{}](TerminalState& state) {
             state.barrierRrn = rrn;
+            state.blindBarrier = rrn.empty();
             state.passedDebt = lastDebt_;
         });
         return false;
@@ -1292,9 +1319,11 @@ void EcrPrivatJsonDriver::SettleByReceipt(const std::vector<AcquiringPending>& p
         target = sessionTarget_;
     }
     for (const AcquiringPending& p : pending) {
+        const std::string started = StringParam(p.intent.portData, kSessionTarget);
+        // Помилка іншого термінала про операцію не каже нічого, а чек її власного ще можна прочитати.
+        if (!receipt.ok && started != target) continue;
         // Останній чек термінала може бути лише останньої операції.
         if (&p != &pending.back()) { Supersede(p.generation); continue; }
-        const std::string started = StringParam(p.intent.portData, kSessionTarget);
         AcquiringResolution resolution = *ResolutionOf(receipt, FactsOrigin::Receipt);
         const std::string factsCode = resolution.factsCode;
         if (!op_.Complete(p.generation, std::move(resolution), !started.empty() && started == target)) continue;

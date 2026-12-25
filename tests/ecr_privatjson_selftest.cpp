@@ -411,9 +411,10 @@ static std::string ReceiptFrame(const char* method, const std::string& amount, c
 
 // Термінал, що відповідає на первинні запити по черзі й пам'ятає останній чек. fates - що станеться з кожною оплатою.
 struct QueueTerminal {
-    enum class Fate { Paid, Lost, Unsupported, Busy };   // Lost і Unsupported термінал проводить, але відповіді не дає
+    /// Lost і Unsupported термінал проводить, але відповіді не дає; Partial - схвалює 50.00 з кодом 0010.
+    enum class Fate { Paid, Lost, Unsupported, Busy, Partial };
     /// UntilService - на запит чека мовчить, доки не прийде службовий запит, якого термінал не вміє; далі чек дає.
-    enum class ReceiptMode { Gives, Unsupported, Busy, Silent, Held, UntilService };
+    enum class ReceiptMode { Gives, Unsupported, Busy, Silent, Held, UntilService, Error };
     enum class LateAt { Never, StatusPoll, NextPrimary, NextPurchase };   // коли прийде відповідь утраченої оплати
 
     TerminalEmulator emu;
@@ -449,6 +450,7 @@ struct QueueTerminal {
             switch (receiptMode.load()) {
                 case ReceiptMode::Unsupported: return kNotImplemented;
                 case ReceiptMode::Busy:        return kDeviceBusy;
+                case ReceiptMode::Error:       return R"({"method":"GetReceiptInfo","params":{"responseCode":"1010"},"error":true})";
                 case ReceiptMode::Silent:
                 case ReceiptMode::UntilService: return "";
                 default:                       break;
@@ -468,8 +470,10 @@ struct QueueTerminal {
                 std::lock_guard<std::mutex> lk(m_);
                 amount_ = q["params"].value("amount", std::string{});
                 number_ = n;
+                if (fate == Fate::Partial) amount_ = "50.00";
                 answer = ReceiptFrame("Purchase", amount_, Rrn(n), std::to_string(n));
-                if (fate != Fate::Paid && lateAt != LateAt::Never && lateSent.load() == 0) late_ = answer;
+                if (fate == Fate::Partial) answer.replace(answer.find("0000"), 4, "0010");
+                if (fate != Fate::Paid && fate != Fate::Partial && lateAt != LateAt::Never && lateSent.load() == 0) late_ = answer;
             }
             if (fate == Fate::Lost) { emu.DropConnection(); return ""; }
             return fate == Fate::Unsupported ? std::string(kNotImplemented) : answer;
@@ -1410,6 +1414,7 @@ public:
     using AcquiringFacadeBase::PaymentCommand;
     using AcquiringFacadeBase::OperationSummary;
     using AcquiringFacadeBase::LastErrorCode;
+    using AcquiringFacadeBase::LastErrorText;
     using AcquiringFacadeBase::DeviceId;
 
     /// Подключить так, як 1С: без нього вхід платіжної команди відмовить на ИДУстройства.
@@ -2485,32 +2490,75 @@ private:
 // І1, запобіжник: схвалення старої оплати прийшло аж після бар'єра, і сума в нього інша. Чужої оплати не скасовують.
 static void TestLateApprovalNotReversed() {
     using Command = VoidProbeFacade::PaymentCommand;
-    QueueTerminal t;
-    t.fates = { Fate::Lost, Fate::Paid };
-    t.lateAt = LateAt::NextPurchase;
-    std::atomic<int> withdrawals{ 0 };
-    t.emu.OnRequest("Withdrawal", [&withdrawals](const nlohmann::json&) {
-        withdrawals.fetch_add(1);
-        return R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"1"},"error":false})";
-    });
-    CHECK(t.emu.Start(), "LateApproval: емулятор стартував");
-    PrivatProbeFacade f(t.emu.Port());
-    f.Connect();
-    const auto pay = [&f](const char* id, double amount) {
-        f.SetId(id);
-        return f.RunPayment({ Command::Kind::Sale, f.DeviceId(), amount }, [](const AcquiringReply&) {});
+    // Чек попередньої оплати є - пізнє схвалення впізнають за RRN; чека немає - за тим, що сума інша. Справжнє часткове
+    // схвалення, коли чек є, і далі скасовують самі.
+    const struct { const char* what; ReceiptMode receipt; LateAt late; Fate second; int number, withdrawals; } rows[] = {
+        { "пізнє схвалення, чек є", ReceiptMode::Gives, LateAt::NextPurchase, Fate::Paid, 17, 0 },
+        { "пізнє схвалення, чека немає", ReceiptMode::Unsupported, LateAt::NextPurchase, Fate::Paid, 17, 0 },
+        { "часткове схвалення нової, чек є", ReceiptMode::Gives, LateAt::Never, Fate::Partial, 22, 1 },
     };
-    CHECK(!pay("late-1", 100.50) && f.LastErrorCode() == 17, "LateApproval: стан - перша оплата обірвалась, 17");
-    const bool paid = pay("late-2", 55.00);
-    const int number = f.LastErrorCode();
-    CHECK(t.lateSent.load() == 1 && t.st.purchases.load() == 2 && t.st.receipts.load() >= 1,
-          "LateApproval: стан - бар'єр пройдено, старе схвалення прийшло вже на другу оплату");
-    CHECK(!paid && number == 17 && withdrawals.load() == 0,
-          ("І1: пізнє схвалення на іншу суму -> 17 (отримано " + std::to_string(number) + "), жодного Withdrawal").c_str());
-    nlohmann::json s;
-    WaitFor([&]{ s = f.Summary("late-2"); return s.value("verdict", "") == "review"; });
-    CHECK(s.value("verdict", "") == "review" && s.value("rrn", "") == QueueTerminal::Rrn(2) && s.value("amount", 0.0) == 55.00,
-          ("І1: другу оплату з'ясовано за її власним чеком: " + s.dump()).c_str());
+    for (const auto& row : rows) {
+        const std::string name = std::string("І1, ") + row.what;
+        QueueTerminal t;
+        t.fates = { Fate::Lost, row.second };
+        t.lateAt = row.late;
+        t.receiptMode = row.receipt;
+        std::atomic<int> withdrawals{ 0 };
+        t.emu.OnRequest("Withdrawal", [&withdrawals](const nlohmann::json&) {
+            withdrawals.fetch_add(1);
+            return R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"1"},"error":false})";
+        });
+        CHECK(t.emu.Start(), (name + ": емулятор стартував").c_str());
+        PrivatProbeFacade f(t.emu.Port());
+        f.Connect();
+        const auto pay = [&f](const char* id, double amount) {
+            f.SetId(id);
+            return f.RunPayment({ Command::Kind::Sale, f.DeviceId(), amount }, [](const AcquiringReply&) {});
+        };
+        CHECK(!pay("late-1", 100.50) && f.LastErrorCode() == 17, (name + ": стан - перша оплата обірвалась, 17").c_str());
+        const bool paid = pay("late-2", 55.00);
+        const int number = f.LastErrorCode();
+        const std::string text = f.LastErrorText();
+        CHECK(t.lateSent.load() == (row.late == LateAt::Never ? 0 : 1) && t.st.purchases.load() == 2 && t.st.receipts.load() >= 1,
+              (name + ": стан - бар'єр пройдено, друга оплата на дроті").c_str());
+        CHECK(!paid && number == row.number && withdrawals.load() == row.withdrawals,
+              (name + " -> " + std::to_string(row.number) + ", скасувань " + std::to_string(row.withdrawals) + " (отримано "
+               + std::to_string(number) + ", " + std::to_string(withdrawals.load()) + "): " + text).c_str());
+        if (row.number != 17) continue;
+        const bool blind = row.receipt == ReceiptMode::Unsupported;
+        nlohmann::json s;
+        WaitFor([&]{ s = f.Summary("late-2"); return s.value("verdict", "") != "pending"; }, blind ? 500 : 15000);
+        if (blind)   // чека другої термінал теж не дасть: доля лишається «очікує», а названа сума - лише в тексті
+            CHECK(s.value("verdict", "") == "pending" && s["amount"].is_null() && s.value("rrn", "x").empty()
+                  && s.value("description", "").find("100.50") != std::string::npos && text.find("100.50") != std::string::npos,
+                  (name + ": полів немає, текст називає суму відповіді: " + s.dump()).c_str());
+        else
+            CHECK(s.value("verdict", "") == "review" && s.value("rrn", "") == QueueTerminal::Rrn(2) && s.value("amount", 0.0) == 55.00,
+                  (name + ": другу оплату з'ясовано за її власним чеком: " + s.dump()).c_str());
+    }
+}
+
+// Інший термінал відповів на запит чека помилкою: операції першого це не завершує, її чек дочитують після повернення.
+static void TestOtherTerminalErrorKeepsPending() {
+    QueueTerminal a, b;
+    a.fates = { Fate::Lost };
+    a.st.statusCode.store(10);   // доки підключено А, її чека не прочитано
+    b.receiptMode = ReceiptMode::Error;
+    EcrPrivatJsonDriver drv;
+    CHECK(a.emu.Start() && b.emu.Start() && drv.Connect(EmuConn(a.emu)) && IsPending(drv.Purchase("100.50")),
+          "Помилка на Б: стан - оплата на А pending");
+    const auto done = [&]{ return b.st.receipts.load() >= 1 && drv.RecoveryJobStateForTest() == JobState::Done; };
+    CHECK(drv.Connect(EmuConn(b.emu)) && WaitFor(done), "Помилка на Б: стан - Б відповів помилкою на запит чека");
+    const int asked = b.st.receipts.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    CHECK(b.st.receipts.load() == asked, "Помилка на Б: сам собою джоб Б удруге не питає");
+    CHECK(IsPending(Inquired(drv)), "Помилка на Б: операція А лишається pending");
+    a.st.statusCode.store(0);
+    CHECK(drv.Connect(EmuConn(a.emu)) && WaitFor([&]{ return IsSettled(Inquired(drv)); }) && Inquired(drv).judgement.rrn == QueueTerminal::Rrn(1),
+          ("Помилка на Б: після повернення на А прочитано її чек: " + Dump(Inquired(drv))).c_str());
+    drv.Disconnect();
+    a.emu.Stop();
+    b.emu.Stop();
 }
 
 // І2: команда, якій відмовило обладнання, долі попередньої не змінює.
@@ -3069,6 +3117,7 @@ static void RunLost() {
     RUN(TestLateAnswerNotCredited);
     RUN(TestLateAnswerAfterOtherTerminal);
     RUN(TestLateApprovalNotReversed);
+    RUN(TestOtherTerminalErrorKeepsPending);
     RUN(TestRefusedCommandKeepsPrevious);
     RUN(TestPreviousDoesNotStop);
     RUN(TestNewReceiptNotCreditedToPrevious);

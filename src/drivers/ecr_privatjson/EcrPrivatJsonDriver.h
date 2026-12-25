@@ -319,6 +319,9 @@ private:
         bool          noReceipt = false;
         /// RRN чека з останнього бар'єра, доки після нього не пішла команда, що дає новий чек.
         std::string   barrierRrn;
+        /// Останній бар'єр RRN не дав (чека немає або він без RRN): звірити відповідь на нову оплату нема з чим. Знімають
+        /// разом із barrierRrn.
+        bool          blindBarrier = false;
     };
     std::map<std::string, TerminalState> terminals_;   ///< sessionTarget_ -> стан; під receiptMutex_
     /// Стан термінала цієї сесії. receiptMutex_ беруть і під laneMutex_, тож навпаки не можна.

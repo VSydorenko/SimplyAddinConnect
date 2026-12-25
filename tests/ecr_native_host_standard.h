@@ -249,6 +249,7 @@ static void TestPrivatPrevious(GetClassObjectPtr create, DestroyObjectPtr destro
     s = Summary(d, "lost");
     check(Str(s, "verdict") == "review" && Empty(s) && Str(s["diagnostic"], "factsCode") == "SUPERSEDED",
           "І5: чек нової оплати попередній не приписано: " + s.dump());
+    check(PayAs(d, "later") && Summary(d, "lost") == s, "вердикт, що не pending, остаточний: повторне читання дає те саме");
 }
 
 /// Істина лише з approved (інваріант 2); повтор ідентифікатора після 22; непрочитана доля обірваної оплати наступної не
