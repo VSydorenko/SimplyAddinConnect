@@ -1,5 +1,6 @@
 #include "../../core/pch.h"
 #include "UAPKIConnectHelper.h"
+#include "UapkiHidingRules.h"
 #include "../ServiceTools.h"
 #include <stdexcept>
 #include <algorithm>
@@ -52,143 +53,16 @@ namespace {
     }
 }
 
-bool UAPKIConnectHelper::ParseParamsString(const std::string& paramsString, nlohmann::json& paramsJson) {
-    // Инициализируем пустой JSON-объект для параметров
-    paramsJson = nlohmann::json::object();
-
-    // Если строка пустая, возвращаем пустой объект
-    if (paramsString.empty()) {
-        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Получена пустая строка параметров, возвращаем пустой JSON объект");
-        return true;
-    }
-
-    try {
-        std::string key, value;
-        bool insideQuotes = false;
-        size_t pos = 0;
-
-        // Сырую строку параметров НЕ логируем: в плоском формате "ключ=значение" здесь может
-        // быть password=<пароль контейнера> (см. OPEN), а до разбора замаскировать его надёжно
-        // нельзя. Ниже (ExecuteUapkiCommand) в лог всё равно идёт УЖЕ замаскированный запрос.
-        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Начало разбора параметров, длина строки: " + std::to_string(paramsString.size()));
-
-        while (pos < paramsString.size()) {
-            // Читаем ключ до знака = или конца строки
-            key.clear();
-            while (pos < paramsString.size() && paramsString[pos] != '=') {
-                key += paramsString[pos++];
-            }
-
-            // Проверяем, достигли ли мы знака =
-            if (pos >= paramsString.size() || paramsString[pos] != '=') {
-                // Если нет знака =, это некорректный формат
-                NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Некорректный формат параметров: отсутствует символ '='");
-                return false;
-            }
-
-            // Пропускаем символ =
-            pos++;
-
-            // Читаем значение до запятой или конца строки
-            value.clear();
-            insideQuotes = false;
-
-            while (pos < paramsString.size()) {
-                char c = paramsString[pos];
-
-                // Обрабатываем кавычки
-                if (c == '\'' || c == '\"') {
-                    if (value.empty() && !insideQuotes) {
-                        // Первая кавычка - начало строки в кавычках
-                        insideQuotes = true;
-                        pos++;
-                        continue;
-                    }
-                    else if (insideQuotes) {
-                        // Закрывающая кавычка
-                        insideQuotes = false;
-                        pos++;
-
-                        // Пропускаем пробелы после закрытия кавычек
-                        while (pos < paramsString.size() &&
-                              (paramsString[pos] == ' ' || paramsString[pos] == '\t')) {
-                            pos++;
-                        }
-
-                        // Проверяем, что после закрытия кавычек идет запятая или конец строки
-                        if (pos < paramsString.size() && paramsString[pos] != ',') {
-                            NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Некорректный формат параметров: после закрывающей кавычки ожидалась запятая");
-                            return false; // Некорректный формат
-                        }
-                        break;
-                    }
-                }
-
-                // Если мы не в кавычках и встретили запятую, это разделитель
-                if (!insideQuotes && c == ',') {
-                    break;
-                }
-
-                // Добавляем символ к значению
-                value += c;
-                pos++;
-            }
-
-            // Проверяем, закрылись ли кавычки
-            if (insideQuotes) {
-                NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Некорректный формат параметров: незакрытые кавычки");
-                return false; // Незакрытые кавычки
-            }
-
-            // Добавляем пару ключ-значение в JSON
-            paramsJson[key] = value;
-            // В сам JSON кладём значение как есть, а в лог — только под маской для секретов:
-            // критерий тот же, что и в MaskPasswords (поле с именем "password").
-            NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper",
-                                 "Добавлен параметр: " + key + " = " + (key == "password" ? std::string("***") : value));
-
-            // Пропускаем запятую и пробелы
-            if (pos < paramsString.size() && paramsString[pos] == ',') {
-                pos++;
-
-                // Пропускаем пробелы после запятой
-                while (pos < paramsString.size() &&
-                      (paramsString[pos] == ' ' || paramsString[pos] == '\t')) {
-                    pos++;
-                }
-            }
-        }
-
-        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Успешный разбор параметров, найдено параметров: " + std::to_string(paramsJson.size()));
-        return true;
-    }
-    catch (const std::exception& e) {
-        // При исключении логируем и возвращаем false
-        NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Исключение при разборе параметров: " + std::string(e.what()));
-        return false;
-    }
-    catch (...) {
-        // При любом неизвестном исключении логируем и возвращаем false
-        NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Неизвестное исключение при разборе параметров");
-        return false;
-    }
+std::string UAPKIConnectHelper::MethodForText(const std::string& method) {
+    return UapkiHiding::IsKnownMethod(method) ? method : ServiceTools::Foreign(method);
 }
 
-// Рекурсивно маскирует значения полей "password" на любом уровне JSON (для безопасного логирования)
-void UAPKIConnectHelper::MaskPasswords(nlohmann::json& node) {
-    if (node.is_object()) {
-        for (auto it = node.begin(); it != node.end(); ++it) {
-            if (it.key() == "password") {
-                it.value() = "***";
-            } else {
-                MaskPasswords(it.value());
-            }
-        }
-    } else if (node.is_array()) {
-        for (auto& element : node) {
-            MaskPasswords(element);
-        }
-    }
+std::string UAPKIConnectHelper::RefusalText(const std::string& method, const std::string& responseJson) {
+    const nlohmann::json response = nlohmann::json::parse(responseJson, nullptr, false);
+    const auto code = response.is_object() ? response.find("errorCode") : response.end();
+    const bool hasCode = code != response.end() && code->is_number_integer();
+    return "Отказ UAPKI, метод " + MethodForText(method)
+        + (hasCode ? ", errorCode " + std::to_string(code->get<long long>()) : std::string(", ответ без целого errorCode"));
 }
 
 // Определяет каталог собственной DLL (не хост-процесса 1cv8.exe) и возвращает его в UTF-8
@@ -280,7 +154,7 @@ bool UAPKIConnectHelper::EnsureProviderDeployed(std::string& outUtf8Dir) {
     // Уже развёрнут ранее (этот процесс или другой) — не перезаписываем
     if (GetFileAttributesW(targetPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
         outUtf8Dir = targetDirToUtf8();
-        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Провайдер уже развёрнут в целевом каталоге, повторное развёртывание не требуется: " + outUtf8Dir);
+        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Провайдер уже развёрнут в целевом каталоге, повторное развёртывание не требуется");
         return true;
     }
 
@@ -369,7 +243,7 @@ bool UAPKIConnectHelper::EnsureProviderDeployed(std::string& outUtf8Dir) {
     }
 
     outUtf8Dir = targetDirToUtf8();
-    NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "Провайдер cm-pkcs12 развёрнут из встроенного ресурса в каталог: " + outUtf8Dir);
+    NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "Провайдер cm-pkcs12 развёрнут из встроенного ресурса в профиль пользователя");
     return true;
 #else
     (void)outUtf8Dir;
@@ -401,7 +275,7 @@ bool UAPKIConnectHelper::ResolveProviderDir(std::string& outUtf8Dir) {
         DWORD attrs = GetFileAttributesW(candidate.c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
             outUtf8Dir = dllDirUtf8;
-            NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Провайдер найден рядом с собственной DLL, используем каталог: " + dllDirUtf8);
+            NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Провайдер найден рядом с собственной DLL");
             return true;
         }
     } else {
@@ -468,7 +342,7 @@ bool UAPKIConnectHelper::InjectProviderConfig(nlohmann::json& parameters) {
                 return false;
             }
             cmProviders["dir"] = providerDirUtf8;
-            NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Поле cmProviders.dir отсутствовало/пустое — подставлен каталог провайдера: " + providerDirUtf8);
+            NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Поле cmProviders.dir отсутствовало/пустое — подставлен каталог провайдера");
         } else {
             NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Поле cmProviders.dir задано вызывающим — используется как есть, развёртывание не выполняется");
         }
@@ -483,21 +357,11 @@ bool UAPKIConnectHelper::InjectProviderConfig(nlohmann::json& parameters) {
                          lib.compare(lib.size() - 4, 4, "_x64") == 0);
                     if (!hasSuffix) {
                         prov["lib"] = lib + archSuffix;
-                        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "К имени провайдера добавлен арх-суффикс: " + lib + " -> " + lib + archSuffix);
+                        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "К имени провайдера добавлен арх-суффикс " + archSuffix);
                     }
                 }
             }
         }
-    }
-
-    // Логируем итоговый конфиг, замаскировав пароли в копии для лога (не в реальном запросе)
-    try {
-        nlohmann::json masked = parameters;
-        MaskPasswords(masked);
-        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Итоговый инъектированный конфиг INIT: " + masked.dump());
-    }
-    catch (const std::exception& e) {
-        NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Не удалось сформировать лог инъектированного конфига: " + std::string(e.what()));
     }
 
     return true;
@@ -506,6 +370,8 @@ bool UAPKIConnectHelper::InjectProviderConfig(nlohmann::json& parameters) {
 // Проверка результата INIT: ноль реально загруженных провайдеров при непустом
 // cmProviders.allowedProviders — ошибка для 1С (502), недобор — лишь WARN.
 bool UAPKIConnectHelper::ProvidersLoadedOrFail(const nlohmann::json& injectedParams, std::string& responseJson) {
+    // Про отказ сообщает AddinUAPKIConnect::CallUapki, поэтому предупреждения здесь - лишь об успешном INIT.
+    const bool succeeded = IsOperationSuccess(responseJson);
     size_t expected = 0;
     std::string dirInfo;
     std::string libInfo;
@@ -541,7 +407,7 @@ bool UAPKIConnectHelper::ProvidersLoadedOrFail(const nlohmann::json& injectedPar
         }
 
         if (loaded < 0) {
-            NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Ответ INIT не содержит result.countCmProviders — невозможно подтвердить загрузку провайдеров; ожидалось: " + std::to_string(expected) + ", dir: " + dirInfo + ", lib: " + libInfo);
+            if (succeeded) NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Ответ INIT не содержит result.countCmProviders — невозможно подтвердить загрузку провайдеров; ожидалось: " + std::to_string(expected));
             return true;
         }
 
@@ -551,8 +417,6 @@ bool UAPKIConnectHelper::ProvidersLoadedOrFail(const nlohmann::json& injectedPar
             // эта ложь стоила месяца. Ответ библиотеки сохраняем целиком.
             const std::string message = "NO_CM_PROVIDERS_LOADED: requested "
                 + std::to_string(expected) + ", loaded 0; dir: " + dirInfo + ", lib: " + libInfo;
-            NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Провайдеры НКИ не загружены — INIT считается неуспешным: " + message);
-
             nlohmann::json envelope;
             envelope["errorCode"]     = 502;
             envelope["error"]         = message;
@@ -562,19 +426,17 @@ bool UAPKIConnectHelper::ProvidersLoadedOrFail(const nlohmann::json& injectedPar
             return false;
         }
 
-        if (static_cast<size_t>(loaded) < expected) {
-            NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "UAPKI загрузил меньше провайдеров, чем ожидалось: загружено " + std::to_string(loaded) + " из " + std::to_string(expected) + "; dir: " + dirInfo + ", lib: " + libInfo);
-        } else {
-            NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "INIT: загружено провайдеров " + std::to_string(loaded) + " из " + std::to_string(expected));
+        if (succeeded && static_cast<size_t>(loaded) < expected) {
+            NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "UAPKI загрузил меньше провайдеров, чем ожидалось: " + std::to_string(loaded) + " из " + std::to_string(expected));
         }
         return true;
     }
     catch (const std::exception& e) {
-        NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Не удалось проверить число загруженных провайдеров в ответе INIT: " + std::string(e.what()));
+        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Не удалось проверить число загруженных провайдеров в ответе INIT: " + ServiceTools::Foreign(e.what()));
         return true;
     }
     catch (...) {
-        NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Неизвестная ошибка при проверке числа загруженных провайдеров в ответе INIT");
+        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Неизвестная ошибка при проверке числа загруженных провайдеров в ответе INIT");
         return true;
     }
 }
@@ -600,7 +462,7 @@ bool UAPKIConnectHelper::HandleAlreadyInitialized(const nlohmann::json& params, 
         const std::string probeStr = probeReq.dump();
         char* probeRaw = ::process(probeStr.c_str());
         if (!probeRaw) {
-            NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Проба PROVIDERS не вернула ответ — INIT остаётся с кодом 4106");
+            NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "Проба PROVIDERS не вернула ответ — INIT остаётся с кодом 4106");
             return false;
         }
         const std::string probeResp(probeRaw);
@@ -614,7 +476,7 @@ bool UAPKIConnectHelper::HandleAlreadyInitialized(const nlohmann::json& params, 
         }
 
         if (count < 1) {
-            NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Библиотека уже инициализирована, но провайдеров нет: " + std::to_string(count) + " — INIT остаётся ошибкой");
+            NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "Библиотека уже инициализирована, но провайдеров нет: " + std::to_string(count) + " — INIT остаётся ошибкой");
             return false;
         }
 
@@ -639,7 +501,6 @@ bool UAPKIConnectHelper::HandleAlreadyInitialized(const nlohmann::json& params, 
         }
 
         if (!same) {
-            NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Повторный INIT с ДРУГОЙ конфигурацией отклонён: " + mismatch.dump());
             nlohmann::json err;
             err["errorCode"] = UAPKI_ALREADY_INITIALIZED;
             err["error"]     = "ALREADY_INITIALIZED: библиотека уже инициализирована с другой конфигурацией; сменить её можно только через DEINIT и INIT с skipSelfTest";
@@ -662,11 +523,11 @@ bool UAPKIConnectHelper::HandleAlreadyInitialized(const nlohmann::json& params, 
         return true;
     }
     catch (const std::exception& e) {
-        NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Не удалось обработать повторный INIT: " + std::string(e.what()));
+        NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "Не удалось обработать повторный INIT: " + ServiceTools::Foreign(e.what()));
         return false;
     }
     catch (...) {
-        NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Неизвестная ошибка при обработке повторного INIT");
+        NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "Неизвестная ошибка при обработке повторного INIT");
         return false;
     }
 }
@@ -674,75 +535,16 @@ bool UAPKIConnectHelper::HandleAlreadyInitialized(const nlohmann::json& params, 
 // Проверка успешности выполнения операции на основе JSON-ответа UAPKI.
 // Согласно протоколу (extern/uapki/doc/UAPKI-PM-2.0.16.md) успех определяется полем errorCode (0 = успех).
 bool UAPKIConnectHelper::IsOperationSuccess(const std::string& jsonResponse) {
-    try {
-        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Проверка успешности выполнения операции UAPKI");
-
-        // Проверка на пустой ответ
-        if (jsonResponse.empty()) {
-            NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Получен пустой JSON ответ от UAPKI");
-            return false;
-        }
-
-        nlohmann::json responseJson = nlohmann::json::parse(jsonResponse);
-
-        // Поле errorCode обязательно по протоколу
-        if (!responseJson.contains("errorCode")) {
-            NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Ответ UAPKI не содержит обязательного поля errorCode — несоответствие формату протокола");
-            return false;
-        }
-
-        if (!responseJson["errorCode"].is_number_integer()) {
-            NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Поле errorCode имеет некорректный тип (ожидалось целое число)");
-            return false;
-        }
-
-        int ec = responseJson["errorCode"].get<int>();
-
-        if (ec == 0) {
-            NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Операция UAPKI выполнена успешно (errorCode=0)");
-            return true;
-        }
-
-        // errorCode != 0 — ошибка: читаем error и method для диагностики
-        std::string errorMsg;
-        if (responseJson.contains("error") && responseJson["error"].is_string()) {
-            errorMsg = responseJson["error"].get<std::string>();
-        }
-        std::string methodName;
-        if (responseJson.contains("method") && responseJson["method"].is_string()) {
-            methodName = responseJson["method"].get<std::string>();
-        }
-
-        std::string logMsg = "Ошибка UAPKI, errorCode=" + std::to_string(ec);
-        if (!methodName.empty()) {
-            logMsg += ", method=" + methodName;
-        }
-        if (!errorMsg.empty()) {
-            logMsg += ", " + errorMsg;
-        }
-        NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", logMsg);
-        return false;
-    }
-    catch (const nlohmann::json::exception& e) {
-        NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Ошибка парсинга JSON при проверке успешности операции: " + std::string(e.what()));
-        return false;
-    }
-    catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Исключение при проверке успешности операции: " + std::string(e.what()));
-        return false;
-    }
-    catch (...) {
-        NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Неизвестное исключение при проверке успешности операции");
-        return false;
-    }
+    const nlohmann::json response = nlohmann::json::parse(jsonResponse, nullptr, false);
+    const auto code = response.is_object() ? response.find("errorCode") : response.end();
+    return code != response.end() && code->is_number_integer() && code->get<long long>() == 0;
 }
 
+// Запрос и ответ пишет журнал вызовов (call и ret, правила - UapkiHidingRules): здесь о них не сообщаем.
+// Отказ - любой false - одним сообщением называет AddinUAPKIConnect::CallUapki.
 bool UAPKIConnectHelper::ExecuteUapkiCommand(const std::string& method, const std::string& paramsString, std::string& responseJson) {
 #ifdef WITH_UAPKI
     try {
-        // Логируем начало выполнения операции
-        NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "Начало выполнения команды UAPKI: " + method);
-
         // Формируем JSON-запрос с использованием nlohmann/json
         nlohmann::json requestJson;
         requestJson["method"] = method;
@@ -755,33 +557,24 @@ bool UAPKIConnectHelper::ExecuteUapkiCommand(const std::string& method, const st
         bool looksLikeJson = (firstNonWs != std::string::npos && paramsString[firstNonWs] == '{');
 
         if (looksLikeJson) {
-            // Строка уже является готовым объектом parameters — парсим напрямую,
-            // не прогоняя её через ParseParamsString (разблокирует вложенный cmProviders и т.п.)
+            // Строка уже является готовым объектом parameters — вложенный cmProviders и т.п.
             try {
                 paramsJson = nlohmann::json::parse(paramsString);
-                NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Параметры распознаны как готовый JSON-объект");
             }
-            catch (const nlohmann::json::parse_error& e) {
-                // what() у nlohmann цитирует фрагмент разбираемой строки ("last read: ..."),
-                // а в ней может стоять password. Логируем только код ошибки и смещение —
-                // для диагностики битого JSON этого достаточно, содержимого не раскрываем.
+            catch (const std::exception&) {
                 responseJson = R"({"errorCode":400,"error":"Invalid JSON parameters"})";
-                NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Не удалось разобрать параметры как JSON-объект: ошибка разбора id=" + std::to_string(e.id) + ", позиция (байт): " + std::to_string(e.byte));
-                return false;
-            }
-            catch (const std::exception& e) {
-                responseJson = R"({"errorCode":400,"error":"Invalid JSON parameters"})";
-                NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Не удалось разобрать параметры как JSON-объект: " + std::string(e.what()));
                 return false;
             }
         }
         else {
-            // Плоский формат "ключ=значение,ключ=значение" — разбираем через ParseParamsString
-            if (!ParseParamsString(paramsString, paramsJson)) {
+            // Плоский формат "ключ=значение": разбирает та же функция, что и журнал
+            std::vector<std::pair<std::string, std::string>> pairs;
+            if (!Hiding::ParsePairs(paramsString, pairs)) {
                 responseJson = R"({"errorCode":400,"error":"Invalid parameters format"})";
-                NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Не удалось разобрать параметры команды UAPKI");
                 return false;
             }
+            paramsJson = nlohmann::json::object();
+            for (auto& [key, value] : pairs) paramsJson[key] = std::move(value);
         }
 
         // Автоинъекция конфигурации провайдеров НКИ для метода INIT (регистронезависимо)
@@ -791,7 +584,6 @@ bool UAPKIConnectHelper::ExecuteUapkiCommand(const std::string& method, const st
         if (methodUpper == "INIT") {
             if (!InjectProviderConfig(paramsJson)) {
                 responseJson = R"({"errorCode":500,"error":"Failed to inject provider configuration"})";
-                NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Не удалось выполнить автоинъекцию конфигурации провайдеров для INIT");
                 return false;
             }
         }
@@ -802,28 +594,7 @@ bool UAPKIConnectHelper::ExecuteUapkiCommand(const std::string& method, const st
         // Преобразуем JSON в строку
         std::string requestStr = requestJson.dump();
 
-        // Логирование запроса (с ограничением длины для больших запросов).
-        // Для лога — ОТДЕЛЬНАЯ замаскированная копия. В process() ВСЕГДА идёт оригинал:
-        // маскирование здесь никак не влияет на сам запрос.
-        std::string logRequest = requestStr;
-        try {
-            nlohmann::json maskedReq = requestJson;
-            MaskPasswords(maskedReq);
-            logRequest = maskedReq.dump();
-        }
-        catch (const std::exception& e) {
-            // Не удалось замаскировать — лучше не логировать запрос вообще, чем слить пароль.
-            logRequest = "<запрос не залогирован: ошибка маскирования: " + std::string(e.what()) + ">";
-        }
-
-        if (logRequest.length() > 2000) {
-            NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "UAPKI Request (сокращенный): " + logRequest.substr(0, 2000) + "...");
-        } else {
-            NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "UAPKI Request: " + logRequest);
-        }
-
         // Выполнение запроса через UAPKI API с использованием функций из библиотеки
-        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Вызов функции process библиотеки UAPKI");
         char* response = ::process(requestStr.c_str());
 
         // Если получили ответ, обрабатываем его
@@ -833,16 +604,8 @@ bool UAPKIConnectHelper::ExecuteUapkiCommand(const std::string& method, const st
 
             // Освобождаем память, выделенную функцией process (до любого анализа копии).
             // Порядок гарантирует отсутствие утечек на всех ветках ниже.
-            NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Освобождение памяти ответа с помощью json_free");
             ::json_free(response);
             response = nullptr;
-
-            // Логируем ответ с ограничением длины для больших ответов
-            if (responseJson.length() > 2000) {
-                NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "UAPKI Response (сокращенный): " + responseJson.substr(0, 2000) + "...");
-            } else {
-                NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "UAPKI Response: " + responseJson);
-            }
 
             // Проверяем успешность операции по полю errorCode
             bool isSuccess = IsOperationSuccess(responseJson);
@@ -871,23 +634,11 @@ bool UAPKIConnectHelper::ExecuteUapkiCommand(const std::string& method, const st
                 g_initParams    = nlohmann::json();
             }
 
-            // Вердикт у лог — ПІСЛЯ пост-обробки INIT: лог мусить казати те саме, що
-            // отримала 1С. Інакше повторний INIT логувався б як помилка, а INIT без
-            // провайдерів — як успіх.
-            if (isSuccess) {
-                NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "Команда UAPKI " + method + " выполнена успешно");
-            } else {
-                NEUTRAL_REPORT_WARN("UAPKIConnectHelper", "Команда UAPKI " + method + " завершилась с ошибкой");
-            }
-
             return isSuccess;
         }
         else {
             // Если ответ пустой, формируем JSON с ошибкой в формате протокола
             responseJson = R"({"errorCode":503,"error":"No response from UAPKI library"})";
-
-            // Логируем ошибку
-            NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "UAPKI Error: No response from library for method " + method);
 
             return false;
         }
@@ -900,11 +651,8 @@ bool UAPKIConnectHelper::ExecuteUapkiCommand(const std::string& method, const st
         // error_handler=replace: e.what() нативной библиотеки UAPKI может прийти в ANSI
         // (кириллический путь к контейнеру), т.е. быть невалидным UTF-8 — без этого сам
         // dump() кинул бы type_error(316) прямо из catch. Тот же приём — EcrJsonCodec.cpp:10-12.
-        responseJson = nlohmann::json{ {"errorCode", 500}, {"error", std::string(e.what())} }
+        responseJson = nlohmann::json{ {"errorCode", 500}, {"error", ServiceTools::SplitForeign(ServiceTools::Foreign(e.what())).clean} }
             .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-
-        // Логируем ошибку
-        NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "UAPKI Exception при выполнении метода " + method + ": " + std::string(e.what()));
 
         return false;
     }
@@ -912,16 +660,13 @@ bool UAPKIConnectHelper::ExecuteUapkiCommand(const std::string& method, const st
         // В случае неизвестного исключения формируем JSON с ошибкой
         responseJson = R"({"errorCode":500,"error":"Unknown error"})";
 
-        // Логируем неизвестное исключение
-        NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "Неизвестное исключение при выполнении метода UAPKI " + method);
-
         return false;
     }
 #else
     // Версия метода для сборки без UAPKI
+    (void)method;
     (void)paramsString;
     responseJson = R"({"errorCode":503,"error":"UAPKI functionality is not available in this build"})";
-    NEUTRAL_REPORT_ERROR("UAPKIConnectHelper", "UAPKI Error: UAPKI functionality is not available in this build. Method: " + method);
     return false;
 #endif
 }

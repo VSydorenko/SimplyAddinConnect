@@ -20,6 +20,12 @@
 #include "../src/transport/Transport.h"
 #include "../src/transport/Transport_SpoolerRaw.h"
 #include "../src/core/AddInNative.h"
+#include "../src/components/BpoFacadeBase.h"
+#include "../src/helpers/ServiceTools.h"
+#include <windows.h>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
 using namespace labelprinter;
 
 static int g_failures = 0;
@@ -505,6 +511,47 @@ static void TestFacadeSmoke() {
     delete comp;
 }
 
+// Фасад, чий метод віддає конверт з категорією поза таблицею kCodes і чужим текстом.
+struct UnknownCodeFacade : BpoFacadeBase {
+    UnknownCodeFacade() {
+        AddFunction(u"Refuse", u"Отказать", Ret([this]() -> bool {
+            return MapEnvToBool(ResultEnvelope::Fail("NEW_CATEGORY", ServiceTools::Foreign("чужий текст")));
+        }));
+    }
+    int InterfaceRevision() const override { return 3004; }
+    DriverInfo BuildDriverInfo() const override { return {}; }
+    std::string BuildSettingsXml() const override { return {}; }
+    bool AcceptEquipmentType(const std::string&) const override { return true; }
+    bool OpenDevice(std::string&) override { return false; }
+    void CloseDevice() override {}
+    bool ProbeDevice(std::string&, bool&) override { return false; }
+};
+
+static void TestUnknownCodeInJournal() {
+    const char* const temp = std::getenv("TEMP");
+    const std::string path = std::string(temp ? temp : ".") + "\\label_selftest_journal_"
+        + std::to_string(GetCurrentProcessId()) + ".log";
+    std::remove(path.c_str());
+    std::string log;
+    {
+        UnknownCodeFacade facade;
+        MockMem mem; MockConn conn;
+        facade.Init(&conn);
+        facade.setMemManager(&mem);
+        CHECK(ServiceTools::EnableComponentLogging(&facade, "info", path), "journal enabled");
+        const long method = facade.FindMethod(L"Отказать");
+        tVariant ret; tVarInit(&ret);
+        CHECK(method >= 0 && facade.CallAsFunc(method, &ret, nullptr, 0), "call with unknown code");
+    }
+    {
+        std::ifstream file(path, std::ios::binary);
+        log.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    }
+    CHECK(log.find("\"ev\":\"ret\"") != std::string::npos, "journal has ret");
+    CHECK(log.find("\"code\":\"UNKNOWN\"") != std::string::npos, "unknown category -> error.code UNKNOWN");
+    std::remove(path.c_str());
+}
+
 // L-p2: наскрізний шлях драйвер -> реальний TransportTCP -> LabelEmulator.
 // Друк іде у справжній сокет; емулятор в окремому потоці накопичує ZPL.
 static void TestTransportE2E() {
@@ -676,6 +723,7 @@ int main() {
     TestTransportE2E();
     TestRasterFontStyle();
     TestPartialPrintAccounting();
+    TestUnknownCodeInJournal();   // останнім: вмикає журнал процесу
     std::printf(g_failures ? "\nFAILED: %d\n" : "\nALL PASS\n", g_failures);
     return g_failures ? 1 : 0;
 }

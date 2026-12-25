@@ -12,12 +12,12 @@ TransportSpoolerRaw::TransportSpoolerRaw(std::string printerName)
       m_hPrinter(nullptr),
       m_isOpen(false)
 {
-    NEUTRAL_REPORT_DEBUG("TransportSpoolerRaw", "Створено об'єкт spooler-каналу для принтера: " + m_printerName);
+    NEUTRAL_REPORT_DEBUG("TransportSpoolerRaw", "Створено об'єкт spooler-каналу для принтера: " + ServiceTools::WorkQueue(m_printerName));
 }
 
 TransportSpoolerRaw::~TransportSpoolerRaw()
 {
-    NEUTRAL_REPORT_DEBUG("TransportSpoolerRaw", "Знищення об'єкта spooler-каналу для принтера: " + m_printerName);
+    NEUTRAL_REPORT_DEBUG("TransportSpoolerRaw", "Знищення об'єкта spooler-каналу для принтера: " + ServiceTools::WorkQueue(m_printerName));
     Close();
 }
 
@@ -44,13 +44,13 @@ bool TransportSpoolerRaw::Open()
     {
         const DWORD err = GetLastError();
         NEUTRAL_REPORT_ERROR("TransportSpoolerRaw",
-                             "Не вдалося відкрити принтер: " + m_printerName + ", код помилки: " + std::to_string(err));
+                             "Не вдалося відкрити принтер: " + ServiceTools::WorkQueue(m_printerName) + ", код помилки: " + std::to_string(err));
         return false;
     }
 
     m_hPrinter = hPrinter;
     m_isOpen = true;
-    NEUTRAL_REPORT_INFO("TransportSpoolerRaw", "Принтер відкрито: " + m_printerName);
+    NEUTRAL_REPORT_INFO("TransportSpoolerRaw", "Принтер відкрито: " + ServiceTools::WorkQueue(m_printerName));
     return true;
 }
 
@@ -60,7 +60,7 @@ bool TransportSpoolerRaw::Close()
     {
         ClosePrinter(static_cast<HANDLE>(m_hPrinter));
         m_hPrinter = nullptr;
-        NEUTRAL_REPORT_INFO("TransportSpoolerRaw", "Принтер закрито: " + m_printerName);
+        NEUTRAL_REPORT_INFO("TransportSpoolerRaw", "Принтер закрито: " + ServiceTools::WorkQueue(m_printerName));
     }
     m_isOpen = false;
     return true;
@@ -113,7 +113,7 @@ int TransportSpoolerRaw::Send(const std::vector<uint8_t>& data)
     {
         savedErr = GetLastError();
         NEUTRAL_REPORT_ERROR("TransportSpoolerRaw",
-                             "StartDocPrinter не вдався для принтера: " + m_printerName + ", код помилки: " + std::to_string(savedErr));
+                             "StartDocPrinter не вдався для принтера: " + ServiceTools::WorkQueue(m_printerName) + ", код помилки: " + std::to_string(savedErr));
         return -1;
     }
     docStarted = true;

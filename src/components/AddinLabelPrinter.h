@@ -24,6 +24,7 @@ public:
     ~AddinLabelPrinter() override;
 
 protected:
+    const Hiding::Table& JournalRules() const override;
     int InterfaceRevision() const override { return 3004; }
     DriverInfo BuildDriverInfo() const override;
     std::string BuildSettingsXml() const override;

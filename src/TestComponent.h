@@ -9,6 +9,8 @@ class TestComponent:
 {
 public:
     static std::vector<std::u16string> names;
+protected:
+    const Hiding::Table& JournalRules() const override;
 private:
     TestComponent();
     ~TestComponent();

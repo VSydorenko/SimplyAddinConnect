@@ -13,10 +13,12 @@
 #endif
 
 #include <wchar.h>
+#include <chrono>
 #include <sstream>
 
 #include "AddInNative.h"
 #include "../helpers/ServiceTools.h"
+#include "../platform/HidingRules.h"
 #include "../platform/Journal.h"
 
 #ifdef _WINDOWS
@@ -89,6 +91,7 @@ AddInNative::AddInNative(void) : result(nullptr, this), journalId_(Journal::NewO
 		// Явный тип: из-за перегрузки с vector<ParamSpec>
 		// braced-list без типа неоднозначен
 		MethDefaults{ {0, DefaultHelper(u"info")}, {1, DefaultHelper(u"")} });
+	coreMethods_ = static_cast<long>(meths_.size());
 }
 
 // Єдине місце, де об'єкт зникає з журналу; разом з останнім об'єктом журнал закриває файл.
@@ -134,18 +137,310 @@ void AddInNative::Done()
 	m_iConnect = nullptr;
 }
 
+// ============================ події журналу ============================
+
+// Журнал лише дивиться: 1С дістає те саме, що й без нього. Усе, що тут може кинути, стоїть під власним перехопленням:
+// за збою подія йде без значень. Параметри читаються прямо з tVariant: TypeError адаптера реєстрував би помилку для 1С.
+namespace {
+
+using Hiding::Json;
+using Hiding::Place;
+
+std::atomic<uint64_t> lastCall{ 0 };
+std::atomic<uint64_t> snapshots{ 0 };
+
+std::string Utf8(const std::u16string& text)
+{
+	return AddInNative::WCHAR2MB(std::basic_string_view<WCHAR_T>(reinterpret_cast<const WCHAR_T*>(text.data()), text.size()));
+}
+
+/// Ті типи, які читає VariantHelper, і з тих самих полів. Інший тип - null; журнал назве його номер.
+bool IsReadable(TYPEVAR vt)
+{
+	switch (vt) {
+	case VTYPE_EMPTY: case VTYPE_NULL:
+	case VTYPE_I2: case VTYPE_I4: case VTYPE_UI1: case VTYPE_ERROR:
+	case VTYPE_R4: case VTYPE_R8: case VTYPE_BOOL: case VTYPE_PWSTR: case VTYPE_BLOB:
+		return true;
+	default:
+		return false;
+	}
+}
+
+Json ReadVariant(const tVariant& v)
+{
+	switch (v.vt) {
+	case VTYPE_I2: case VTYPE_I4: case VTYPE_UI1: case VTYPE_ERROR:
+		return v.lVal;
+	case VTYPE_R4:   return v.fltVal;
+	case VTYPE_R8:   return v.dblVal;
+	case VTYPE_BOOL: return v.bVal;
+	case VTYPE_PWSTR:   // до нуля, а не wstrLen - як Get<std::u16string>
+		return v.pwstrVal ? AddInNative::WCHAR2MB(v.pwstrVal) : std::string();
+	case VTYPE_BLOB:
+		return Json::binary(v.pstrVal ? std::vector<uint8_t>(v.pstrVal, v.pstrVal + v.strLen) : std::vector<uint8_t>());
+	default:
+		return nullptr;
+	}
+}
+
+Json UnreadableMark(TYPEVAR vt) { return { { "~", "vt" }, { "vt", vt } }; }
+
+/// Назва події чи код помилки: видно, лише коли це ідентифікатор.
+Json HideName(const std::string& name)
+{
+	static const Hiding::Table table{ {}, {
+		{ "name", Place::Frame, "", Hiding::Rule::Pattern("[A-Za-z][A-Za-z_]{0,39}[0-9]{0,2}") } } };
+	return Hiding::Hide(table, "name", Place::Frame, name);
+}
+
+} // namespace
+
+/// Живе на стеку Dispatch: конструктор пише call, деструктор - ret, тож ret є на кожному виході.
+class AddInNative::CallRecord
+{
+public:
+	CallRecord(const AddInNative& object, long index, const tVariant* retValue, const tVariant* params, long count) noexcept
+		: object_(object), method_(object.meths_[index]), isCore_(index < object.coreMethods_),
+		  retValue_(retValue), params_(params), count_(params ? count : 0), previous_(current_)
+	{
+		current_ = this;
+		if (!Journal::Enabled(Journal::Level::Error)) return;   // журналу немає
+		number_ = ++lastCall;
+		Prepare();
+		if (Journal::Enabled(Journal::Level::Info)) {
+			Json fields;
+			if (ready_) Put(fields, "args", [&] { return Hidden(Place::Args, before_); });
+			Write("call", Journal::Level::Info, std::move(fields));
+		}
+		start_ = std::chrono::steady_clock::now();
+	}
+
+	~CallRecord()
+	{
+		current_ = previous_;
+		if (!Journal::Enabled(Journal::Level::Error)) return;
+		const Journal::Level level = ok_ && !error_ ? Journal::Level::Info : Journal::Level::Error;
+		if (!Journal::Enabled(level)) return;
+		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_).count();
+
+		const bool openedInside = number_ == 0;
+		if (openedInside) {
+			number_ = ++lastCall;
+			Prepare();
+		}
+		Json fields;
+		if (!openedInside) Put(fields, "ms", [&] { return Json(ms); });
+		Put(fields, "ok", [&] { return Json(ok_); });
+		if (ready_) {
+			if (openedInside) Put(fields, "args", [&] { return Hidden(Place::Args, before_); });
+			if (ok_ && retValue_) Put(fields, "result", [&] { return Result(); });
+			if (!openedInside) PutOut(fields);
+		}
+		if (error_) Put(fields, "error", [&] { return Error(); });
+		Write("ret", level, std::move(fields));
+	}
+
+	CallRecord(const CallRecord&) = delete;
+	CallRecord& operator=(const CallRecord&) = delete;
+
+	bool Done(bool ok) noexcept { return ok_ = ok; }
+
+	/// Найближчий виклик цього об'єкта на цьому потоці; немає - nullptr.
+	static CallRecord* Of(const AddInNative* object) noexcept
+	{
+		CallRecord* call = current_;
+		while (call && &call->object_ != object) call = call->previous_;
+		return call;
+	}
+
+	void SetError(bool byFacade, Json code, std::string text, bool foreign) noexcept
+	{
+		if (!byFacade && error_ && error_->byFacade) return;
+		error_.emplace(CallError{ byFacade, std::move(code), std::move(text), foreign });
+	}
+	void ClearError() noexcept { error_.reset(); }
+
+private:
+	struct CallError {
+		bool byFacade;
+		Json code;
+		std::string text;   // з позначками Foreign
+		bool foreign;
+	};
+	struct Snapshot {
+		Json values;                    // об'єкт створює Take: без журналу пам'ять не виділяється
+		std::vector<TYPEVAR> types;
+	};
+
+	/// Таблиця, знімок і ключ методу. Не вдалось - події без значень.
+	void Prepare() noexcept
+	{
+		try {
+			const Hiding::Table& core = object_.AddInNative::JournalRules();
+			const Hiding::Table& own = object_.JournalRules();
+			hasOwnRules_ = &own != &core;
+			rules_ = isCore_ ? &core : &own;
+			before_ = Take();
+			key_ = Hiding::MethodKey(*rules_, Utf8(method_.nameEn), before_.values);
+			ready_ = true;
+		}
+		catch (...) {}
+	}
+
+	Snapshot Take() const
+	{
+		++snapshots;
+		Snapshot out{ Json::object(), {} };
+		for (long i = 0; i < count_; ++i) {
+			const size_t at = static_cast<size_t>(i);
+			const bool named = at < method_.params.size() && !method_.params[at].nameEn.empty();
+			out.values[named ? Utf8(method_.params[at].nameEn) : std::to_string(i)] = ReadVariant(params_[i]);
+			out.types.push_back(params_[i].vt);
+		}
+		return out;
+	}
+
+	Json Hidden(Place place, const Snapshot& snapshot) const
+	{
+		Json out = Hiding::Hide(*rules_, key_, place, snapshot.values);
+		size_t i = 0;
+		for (const auto& item : snapshot.values.items()) {
+			const TYPEVAR vt = snapshot.types[i++];
+			if (!IsReadable(vt)) out[item.key()] = UnreadableMark(vt);
+		}
+		return out;
+	}
+
+	Json Result() const
+	{
+		if (!IsReadable(retValue_->vt)) return UnreadableMark(retValue_->vt);
+		return Hiding::Hide(*rules_, key_, Place::Result, ReadVariant(*retValue_));
+	}
+
+	/// Параметри, які обробник змінив: порівнюються сирі значення, приховується вже різниця.
+	void PutOut(Json& fields) const noexcept
+	{
+		try {
+			const Snapshot after = Take();
+			Snapshot changed{ Json::object(), {} };
+			size_t i = 0;
+			for (const auto& item : after.values.items()) {
+				const TYPEVAR vt = after.types[i];
+				if (vt != before_.types[i++] || item.value() != before_.values.at(item.key())) {
+					changed.values[item.key()] = item.value();
+					changed.types.push_back(vt);
+				}
+			}
+			if (!changed.types.empty()) Put(fields, "out", [&] { return Hidden(Place::Out, changed); });
+		}
+		catch (...) {}
+	}
+
+	Json Error() const
+	{
+		constexpr size_t kMaxText = 1000;
+		const ServiceTools::ForeignSplit text = ServiceTools::SplitForeign(error_->text);
+		std::string shown;
+		if (hasOwnRules_ && !error_->foreign && error_->code != "EXCEPTION")
+			shown = Hiding::CleanDeviceText(text.journal, kMaxText);
+		return {
+			{ "code", error_->code.is_string() ? HideName(error_->code.get<std::string>()) : error_->code },
+			{ "text", shown.empty() ? Hiding::Marker(text.clean) : Json(shown) },
+		};
+	}
+
+	template <typename Build>
+	void Put(Json& fields, const char* name, Build build) const noexcept
+	{
+		try {
+			Json value = build();
+			fields[name] = std::move(value);
+		}
+		catch (...) {}
+	}
+
+	void Write(const char* ev, Journal::Level level, Json values) const noexcept
+	{
+		try {
+			Json fields = { { "n", number_ }, { "cls", Utf8(object_.name) }, { "m", Utf8(method_.nameEn) } };
+			if (values.is_object()) fields.update(values);
+			Journal::Write({ level, ev, object_.journalId_, std::move(fields) });
+		}
+		catch (...) {}
+	}
+
+	static thread_local CallRecord* current_;
+
+	const AddInNative& object_;
+	const MethDesc& method_;
+	const bool isCore_;
+	const tVariant* const retValue_;
+	const tVariant* const params_;
+	const long count_;
+	CallRecord* const previous_;
+
+	uint64_t number_ = 0;                       // 0 - до обробника журналу не було
+	std::chrono::steady_clock::time_point start_;
+	bool ready_ = false;                        // таблиця, знімок і ключ є
+	bool hasOwnRules_ = false;
+	const Hiding::Table* rules_ = nullptr;
+	Snapshot before_;
+	std::string key_;                           // з аргументів до обробника; той самий для args, result і out
+	bool ok_ = false;
+	std::optional<CallError> error_;
+};
+
+thread_local AddInNative::CallRecord* AddInNative::CallRecord::current_ = nullptr;
+
+const Hiding::Table& AddInNative::JournalRules() const
+{
+	static const Hiding::Table table{ {}, {
+		{ "EnableLogging", Place::Args, "0", Hiding::LogLevel() },
+		{ "EnableLogging", Place::Args, "1", Hiding::Rule::Path() },
+		{ "EnableLogging", Place::Result, "", Hiding::Rule::Flag() } } };
+	return table;
+}
+
+void AddInNative::CallErrorSet(const std::string& code, const std::string& text, bool foreign) noexcept
+{
+	CallRecord* const call = CallRecord::Of(this);
+	if (!call || !Journal::Enabled(Journal::Level::Error)) return;
+	try { call->SetError(true, code, text, foreign); }
+	catch (...) {}
+}
+
+void AddInNative::CallErrorCleared() noexcept
+{
+	if (CallRecord* const call = CallRecord::Of(this)) call->ClearError();
+}
+
+uint64_t AddInNative::JournalSnapshots() { return snapshots; }
+
 bool AddInNative::PostExternalEvent(const std::u16string& message, const std::u16string& data)
 {
 	// ExternalEvent приймає WCHAR_T* без const — віддаємо mutable-буфери
 	// локальних копій (u16string::data() не-const з C++17); платформа копіює
 	// їх синхронно всередині виклику
 	std::u16string src = name, msg = message, dat = data;
-	std::lock_guard<std::mutex> lock(connectMutex_);
-	if (!m_iConnect) return false;
-	return m_iConnect->ExternalEvent(
-		reinterpret_cast<WCHAR_T*>(src.data()),
-		reinterpret_cast<WCHAR_T*>(msg.data()),
-		reinterpret_cast<WCHAR_T*>(dat.data()));
+	bool delivered = false;
+	{
+		std::lock_guard<std::mutex> lock(connectMutex_);
+		if (!m_iConnect) return false;
+		delivered = m_iConnect->ExternalEvent(
+			reinterpret_cast<WCHAR_T*>(src.data()),
+			reinterpret_cast<WCHAR_T*>(msg.data()),
+			reinterpret_cast<WCHAR_T*>(dat.data()));
+	}
+	// Поза м'ютексом: диск не сміє тримати тих, хто чекає на зв'язок з 1С.
+	if (Journal::Enabled(Journal::Level::Info)) {
+		try {
+			Journal::Write({ Journal::Level::Info, "event", journalId_,
+				{ { "name", HideName(Utf8(message)) }, { "data", Hiding::Marker(Utf8(data)) } } });
+		}
+		catch (...) {}
+	}
+	return delivered;
 }
 
 bool AddInNative::RegisterExtensionAs(WCHAR_T** wsLanguageExt)
@@ -313,12 +608,13 @@ bool AddInNative::CallMethod(MethFunction* func, tVariant* p, MethDesc* m, const
 // CallAsFunc НЕ будується поверх CallAsProc — той відв'язує result на вході, і
 // композиція «bind -> CallAsProc -> unbind» стерла б прив'язку до комірки
 // повернення раніше, ніж Ret() встиг би в неї щось записати.
-bool AddInNative::Dispatch(const long n, tVariant* paParams, const long lSizeArray)
+bool AddInNative::Dispatch(const long n, const tVariant* retValue, tVariant* paParams, const long lSizeArray)
 {
 	if (n < 0 || static_cast<size_t>(n) >= meths_.size()) return false;
 	MethDesc& m = meths_[n];
+	CallRecord call(*this, n, retValue, paParams, lSizeArray);
 	if (!ValidateParams(m, paParams, lSizeArray)) return false;
-	return Guarded([&] { return CallMethod(&m.handler, paParams, &m, lSizeArray); });
+	return call.Done(Guarded([&] { return CallMethod(&m.handler, paParams, &m, lSizeArray); }));
 }
 
 bool AddInNative::CallAsProc(const long lMethodNum, tVariant* paParams, const long lSizeArray)
@@ -327,7 +623,7 @@ bool AddInNative::CallAsProc(const long lMethodNum, tVariant* paParams, const lo
 	// result ДО диспетчеризації — інакше Ret()-хендлер писав би в комірку від
 	// попереднього CallAsFunc (TestRetViaCallAsProc).
 	result << VA(nullptr);
-	return Dispatch(lMethodNum, paParams, lSizeArray);
+	return Dispatch(lMethodNum, nullptr, paParams, lSizeArray);
 }
 
 bool AddInNative::CallAsFunc(const long lMethodNum, tVariant* pvarRetValue, tVariant* paParams, const long lSizeArray)
@@ -337,7 +633,7 @@ bool AddInNative::CallAsFunc(const long lMethodNum, tVariant* pvarRetValue, tVar
 	// винятку. Інакше хендлер, викликаний згодом як процедура, писав би у
 	// звільнену пам'ять caller-а попереднього виклику.
 	result << VA(pvarRetValue);
-	const bool ok = Dispatch(lMethodNum, paParams, lSizeArray);
+	const bool ok = Dispatch(lMethodNum, pvarRetValue, paParams, lSizeArray);
 	result << VA(nullptr);
 	return ok;
 }
@@ -573,13 +869,19 @@ void AddInNative::VariantHelper::clear()
 
 bool AddInNative::AddError(const std::u16string& descr, long scode)
 {
+	CallRecord* const call = CallRecord::Of(this);
+	if (call && Journal::Enabled(Journal::Level::Error)) {
+		try { call->SetError(false, scode, Utf8(descr), false); }
+		catch (...) {}
+	}
 	// Джерело помилки для 1С — префікс "AddIn." + ім'я конкретної компоненти.
 	const std::u16string source = u"AddIn." + name;
+	const std::u16string text = ServiceTools::WithoutForeignMarks(descr);
 	// Синхронізація з Done()/фоновими потоками: читання m_iConnect під тим самим
 	// м'ютексом (жоден шлях не викликає AddError, тримаючи connectMutex_).
 	std::lock_guard<std::mutex> lock(connectMutex_);
 	if (!m_iConnect) return false;
-	return m_iConnect->AddError(ADDIN_E_IMPORTANT, (WCHAR_T*)source.c_str(), (WCHAR_T*)descr.c_str(), scode);
+	return m_iConnect->AddError(ADDIN_E_IMPORTANT, (WCHAR_T*)source.c_str(), (WCHAR_T*)text.c_str(), scode);
 }
 
 // Людські назви типів для тексту помилки. Пара {EN, RU} на тип — рядки НЕ

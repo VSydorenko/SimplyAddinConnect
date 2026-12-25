@@ -17,6 +17,10 @@
         L0.12 — живі прогони терміналів (python, ОБОВ'ЯЗКОВИЙ: без нього FAIL, бо це єдина звірка консольних
             емуляторів із терміналом): самоперевірка порівняння й польові комплекти проти емуляторів, запис
             яких compare-live-run.py звіряє з еталоном. Три прогони йдуть одночасно.
+        L0.13 — hiding_selftest.exe: приховування даних журналу на прикладах tests/data/journal/hiding-cases.json.
+        L0.14 — check-hiding-cases.py: ті самі приклади з боку git (python, ОБОВ'ЯЗКОВИЙ: без нього FAIL).
+        L0.15 — check-report-args.py: кожен нелітеральний фрагмент повідомлень переглянуто
+                (tests/data/journal/report-args.json; python, ОБОВ'ЯЗКОВИЙ: без нього FAIL).
       L2/L3 — native_host.exe: e2e поверх ГОЛОВНОЇ DLL через IComponentBase (кейси 1..4, 6
             і 10 — вибір ключа за сертифікатом у двоключовому контейнері), крос-валідація
             ПРРО (кейс 5) — лише за наявності еталонів, реальні контейнери КНЕДП (кейс 7)
@@ -74,6 +78,7 @@ $SsiSelftestExe  = Join-Path $BinRelease ("ecr_ssijson_selftest" + $ArchSuffix +
 $SsiEmuSelftestExe = Join-Path $BinRelease ("ssi_emulator_selftest" + $ArchSuffix + ".exe")
 $OperationSelftestExe = Join-Path $BinRelease ("acquiring_operation_selftest" + $ArchSuffix + ".exe")
 $JournalSelftestExe = Join-Path $BinRelease ("journal_selftest" + $ArchSuffix + ".exe")
+$HidingSelftestExe = Join-Path $BinRelease ("hiding_selftest" + $ArchSuffix + ".exe")
 $EcrNativeHostExe= Join-Path $BinRelease ("ecr_native_host" + $ArchSuffix + ".exe")
 $LabelSelftestExe = Join-Path $BinRelease ("label_printer_selftest" + $ArchSuffix + ".exe")
 $LabelNativeHostExe = Join-Path $BinRelease ("label_native_host" + $ArchSuffix + ".exe")
@@ -569,6 +574,38 @@ foreach ($run in $liveStarted) {
 }
 
 # =====================================================================
+# ЕТАП 0.13 (L0.13) і 0.14 (L0.14): приховування даних журналу - один набір прикладів, C++ і Python.
+# ЕТАП 0.15 (L0.15): перелік переглянутих повідомлень - новий нелітеральний аргумент без запису червоніє.
+# Не залежать від UAPKI. Без exe, без python, без файла прикладів чи з порожнім cases - FAIL. Критерій - exit-код 0.
+# =====================================================================
+Section 'ЕТАП 0.13 (L0.13), 0.14 (L0.14), 0.15 (L0.15): приховування даних журналу'
+
+$hidingPython = (Get-Command python -ErrorAction SilentlyContinue)
+if (-not $hidingPython) { $hidingPython = (Get-Command py -ErrorAction SilentlyContinue) }
+$HidingRuns = @(
+    @{ Level = 'L0.13'; Name = 'hiding_selftest'; File = $HidingSelftestExe; Args = @('tests/data/journal/hiding-cases.json')
+       Missing = "немає hiding_selftest.exe: $HidingSelftestExe — зберіть з -WithTests (збирається завжди при BUILD_TESTS=ON, без UAPKI)" },
+    @{ Level = 'L0.14'; Name = 'check-hiding-cases'; File = "$($hidingPython.Source)"; Args = @('scripts/check-hiding-cases.py')
+       Missing = 'немає python у PATH: приклади приховування з боку git не перевірено. Встановіть Python 3' },
+    @{ Level = 'L0.15'; Name = 'check-report-args'; File = "$($hidingPython.Source)"; Args = @('scripts/check-report-args.py')
+       Missing = 'немає python у PATH: перелік переглянутих повідомлень не перевірено. Встановіть Python 3' })
+foreach ($run in $HidingRuns) {
+    $p = $null    # exe, що не запустився, не сміє дістати exit попереднього
+    if (-not $run.File -or -not (Test-Path $run.File)) { Add-Result $run.Level $run.Name 'FAIL' $run.Missing; continue }
+    $outF = Join-Path ([System.IO.Path]::GetTempPath()) ('hiding_' + [guid]::NewGuid().ToString('N').Substring(0,6) + '.out')
+    $p = Start-Process -FilePath $run.File -ArgumentList $run.Args -WorkingDirectory $Root `
+            -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outF -RedirectStandardError "$outF.err"
+    $txt = "$(Get-Content -Raw -Encoding UTF8 $outF)"
+    $done = ([regex]::Matches($txt, '(?m)^(виконано|expect\.git:) .*$') | ForEach-Object { $_.Value.Trim() }) -join '; '
+    if ($p -and $p.ExitCode -eq 0) { Add-Result $run.Level $run.Name 'PASS' $done }
+    else {
+        $fails = ([regex]::Matches($txt, '(?m)^(\[FAIL\]|FAIL) .*$') | ForEach-Object { $_.Value.Trim() }) -join ' | '
+        Add-Result $run.Level $run.Name 'FAIL' "exit=$($p.ExitCode) $done $fails $(Get-Content -Raw -Encoding UTF8 "$outF.err")"
+    }
+    Remove-Item $outF, "$outF.err" -ErrorAction SilentlyContinue
+}
+
+# =====================================================================
 # ЕТАП 2-ecr (L2-ecr): ecr_native_host — БПО-фасади еквайрингу через ГОЛОВНУ DLL
 # (LoadLibraryW+GetClassObject → IComponentBase) проти in-process емуляторів термінала.
 # Не залежить від UAPKI: проходить і в режимі -NoUapki (потребує головну DLL + exe з
@@ -824,12 +861,12 @@ else {
     # native_host case4/5 указують UAPKI CerStore на dataDir\certs. CerStore іменує серти за
     # вмістом (thumbprint) — tests/data/certs зберігаються ВЖЕ в канонічній формі upstream,
     # тож повторне сканування ідемпотентне (не перейменовує, git-diff не зʼявляється).
-    # Кейс 6 (пароль не в лозі) і кейс 10 (вибір ключа за сертифікатом) не потребують
+    # Кейси 6 і 19 (прихованих значень у журналі немає) і кейс 10 (вибір ключа за сертифікатом) не потребують
     # SKIP-семантики — у них усе вхідне лежить у git, тож завжди PASS/FAIL, і вони йдуть
     # у тому ж циклі, що й 1..4. Кейс 5 (діапазон ПРРО) навмисно НЕ в переліку: йому
     # потрібен окремий аргумент-каталог і власне трактування exit 3, тому він — окремим
     # блоком нижче. Кейс 11 — теж окремим блоком (потребує local-keys.json).
-    foreach ($kase in 1,2,3,4,6,10,12,13,16,14,15,17,18) {
+    foreach ($kase in 1,2,3,4,6,10,12,13,16,14,15,17,18,19) {
         $argList = @("$kase", "`"$MainDll`"", "`"$DataDir`"", "`"$BinRelease`"")
         $outF = Join-Path ([System.IO.Path]::GetTempPath()) ("nh_${kase}_" + [guid]::NewGuid().ToString('N').Substring(0,6) + '.out')
         $p = Start-Process -FilePath $NativeHostExe -ArgumentList $argList `

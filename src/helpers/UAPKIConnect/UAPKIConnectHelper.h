@@ -12,7 +12,7 @@
  * Параметры принимаются в двух форматах:
  *  - "сырой" JSON-объект (строка начинается с '{') — используется напрямую как объект
  *    parameters запроса (поддерживает вложенные структуры: cmProviders, сложные SIGN и т.п.);
- *  - плоский формат "ключ=значение,ключ=значение" — разбирается через ParseParamsString
+ *  - плоский формат "ключ=значение,ключ=значение" — разбирается через Hiding::ParsePairs
  *    (только для простых плоских параметров, вложенность не поддерживается).
  *
  * Для метода INIT выполняется автоинъекция конфигурации провайдеров НКИ через InjectProviderConfig
@@ -37,6 +37,12 @@ public:
      */
     static bool ExecuteUapkiCommand(const std::string& method, const std::string& paramsString, std::string& responseJson);
 
+    /// Имя метода для текста сообщения. Его даёт 1С, поэтому незнакомое протоколу помечается чужим (Foreign).
+    static std::string MethodForText(const std::string& method);
+
+    /// Сообщение об отказе: метод и errorCode окончательного ответа. Поле error и текст библиотеки сюда не идут.
+    static std::string RefusalText(const std::string& method, const std::string& responseJson);
+
 private:
     /**
      * @brief Проверяет успешность выполнения операции по JSON-ответу
@@ -46,16 +52,6 @@ private:
      * @return false если операция завершилась с ошибкой
      */
     static bool IsOperationSuccess(const std::string& jsonResponse);
-
-    /**
-     * @brief Разбирает строку параметров в формате "ключ=значение,ключ=значение" в JSON объект
-     * 
-     * @param paramsString Строка параметров в формате "ключ=значение,ключ=значение"
-     * @param paramsJson Объект JSON для записи параметров
-     * @return true если разбор выполнен успешно
-     * @return false в случае ошибки формата
-     */
-    static bool ParseParamsString(const std::string& paramsString, nlohmann::json& paramsJson);
 
     /**
      * @brief Автоинъекция конфигурации провайдеров НКИ в параметры метода INIT
@@ -141,13 +137,4 @@ private:
      * @return true — відповідь замінено на успішну; false — залишити як є
      */
     static bool HandleAlreadyInitialized(const nlohmann::json& params, std::string& responseJson);
-
-    /**
-     * @brief Рекурсивно маскирует значения полей "password" на любом уровне JSON
-     *
-     * Используется для безопасного логирования конфигурации (маскирует копию, не оригинал).
-     *
-     * @param node Узел JSON (модифицируется на месте)
-     */
-    static void MaskPasswords(nlohmann::json& node);
 };

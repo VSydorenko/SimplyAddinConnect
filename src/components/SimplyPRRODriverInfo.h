@@ -22,6 +22,9 @@ public:
     /// Ревізія інтерфейсу: 3000 — та, у якій 1С знає форму `ПолучитьОписание` з 7 параметрами.
     static constexpr int kInterfaceRevision = 3000;
 
+protected:
+    const Hiding::Table& JournalRules() const override;
+
 private:
     void RegisterMethods();
     /// Версія для картки: задана 1С через УстановитьПараметр("DriverVersion", …), інакше — версія компоненти.

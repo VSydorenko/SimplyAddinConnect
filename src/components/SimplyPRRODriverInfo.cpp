@@ -1,5 +1,6 @@
 #include "../core/pch.h"
 #include "SimplyPRRODriverInfo.h"
+#include "FacadeHidingRules.h"
 #include "../helpers/ServiceTools.h"
 
 REGISTER_COMPONENT(u"SimplyPRRODriverInfo", SimplyPRRODriverInfo)
@@ -46,6 +47,8 @@ SimplyPRRODriverInfo::SimplyPRRODriverInfo() {
     REPORT_INFO("Ініціалізація SimplyPRRODriverInfo");
     RegisterMethods();
 }
+
+const Hiding::Table& SimplyPRRODriverInfo::JournalRules() const { return FacadeHiding::PrroDriverInfo(); }
 
 std::string SimplyPRRODriverInfo::DriverVersion() const {
     auto it = params_.find("DriverVersion");
@@ -105,7 +108,7 @@ void SimplyPRRODriverInfo::RegisterMethods() {
                 p6 = std::string();   // URLЗагрузкиДрайвера
                 return true;
             } catch (const std::exception& e) {
-                REPORT_ERROR(std::string("Помилка ПолучитьОписание: ") + e.what());
+                REPORT_ERROR(std::string("Помилка ПолучитьОписание: ") + ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),
