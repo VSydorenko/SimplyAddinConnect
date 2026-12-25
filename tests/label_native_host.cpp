@@ -28,6 +28,7 @@ int main() {
 
 #include "support/LabelEmulator.h"
 #include <windows.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <cstdio>
@@ -449,6 +450,209 @@ static void TestJournal(GetClassObjectPtr create, DestroyObjectPtr destroy, Host
     else { DeleteFileW(file.c_str()); RemoveDirectoryW(dir.c_str()); }
 }
 
+/// Події обміну одного виду за порядком у файлі.
+static std::vector<json> Exchange(const std::string& raw, const std::string& ev) {
+    std::vector<json> found;
+    std::istringstream lines(raw);
+    for (std::string line; std::getline(lines, line);) {
+        const json j = json::parse(line, nullptr, false);
+        if (j.is_object() && j.value("ev", "") == ev) found.push_back(j);
+    }
+    return found;
+}
+
+// ========================================================================
+// Обмін із принтером у журналі (#129 B3), рівень Info.
+// ========================================================================
+static void TestExchange(GetClassObjectPtr create, DestroyObjectPtr destroy, HostConnect& conn, HostMemoryManager& mem) {
+    wchar_t temp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring file = std::wstring(temp) + L"saj_label_exchange_" + std::to_wstring(GetCurrentProcessId()) + L".jsonl";
+    DeleteFileW(file.c_str());
+
+    const std::string barcode = "482000123456";
+    const std::string labels =
+        "<Data><Formatting Width=\"60\" Height=\"40\">"
+        "<Text FieldName=\"Name\" Left=\"1\" Top=\"1\" Width=\"55\" Height=\"10\" FontName=\"Arial\" FontSize=\"8\"/>"
+        "<Barcode FieldName=\"Bar\" Type=\"EAN13\" Left=\"1\" Top=\"22\" Height=\"10\" PrintHRI=\"true\"/>"
+        "</Formatting><Labels><Label Quantity=\"1\"><Record FieldName=\"Name\" Value=\"MARK-text\"/>"
+        "<Record FieldName=\"Bar\" Value=\"" + barcode + "\"/></Label></Labels></Data>";
+
+    using Params = std::vector<std::pair<std::string, json>>;
+    std::string id;
+    const auto connect = [&](const Params& target, bool journal) {
+        IComponentBase* c = nullptr;
+        create(L"LabelPrinter", &c);
+        c->Init((void*)&conn);
+        c->setMemManager((void*)&mem);
+        Params all{ { "EquipmentType", "ПринтерЭтикеток" } };
+        all.insert(all.end(), target.begin(), target.end());
+        if (journal) all.insert(all.end(), { { "LogPath", w2u8(file) }, { "LogLevel", "Info" } });
+        for (const auto& [name, value] : all) Invoke(c, L"УстановитьПараметр", { name, value });
+        id = Invoke(c, L"Подключить", { "" }).texts.at(0);
+        return c;
+    };
+    const auto tcp = [](LabelEmulator& emu) {
+        return Params{ { "TransportKind", "tcp" }, { "Host", "127.0.0.1" }, { "Port", (double)emu.Port() } };
+    };
+    const auto received = [](LabelEmulator& emu) {   // Send синхронний, а читання емулятора - ні
+        std::string zpl;
+        for (int i = 0; i < 100; ++i) {
+            zpl = emu.LastZpl();
+            if (zpl.size() > 3 && zpl.compare(zpl.size() - 3, 3, "^XZ") == 0) break;
+            Sleep(20);
+        }
+        return zpl;
+    };
+
+    // ---- Друк без журналу й з ним; файл читаємо одразу після Отключить ----
+    LabelEmulator plain, journaled;
+    CHECK(plain.Start() && journaled.Start(), "обмін: емулятори стартували");
+    IComponentBase* printer = connect(tcp(plain), false);
+    CHECK(Invoke(printer, L"ПечатьЭтикеток", { id, labels, "first" }).ok, "обмін: друк без журналу -> true");
+    destroy(&printer);
+
+    printer = connect(tcp(journaled), true);
+    const bool printed = Invoke(printer, L"ПечатьЭтикеток", { id, labels, "first" }).ok;
+    Invoke(printer, L"Отключить", { id });
+    const std::string raw = ReadFile(file);
+    const std::string zpl = received(journaled);
+    CHECK(printed && !zpl.empty() && zpl == received(plain), "обмін: байти друку ті самі, що без журналу");
+
+    const auto connects = Exchange(raw, "connect"), sends = Exchange(raw, "tx"), closes = Exchange(raw, "close");
+    CHECK(connects.size() == 1 && At(connects[0], "/addr") == "127.0.0.1" && At(connects[0], "/port") == journaled.Port()
+          && At(connects[0], "/ms").is_number() && connects[0].contains("error") && connects[0]["error"].is_null(),
+          "обмін: connect - адреса, порт, тривалість, успіх");
+    const json commands = sends.size() == 1 ? At(sends[0], "/zpl") : json();
+    bool barcodeSeen = false, rasterSeen = false, dataHidden = false;
+    for (size_t i = 0; commands.is_array() && i < commands.size(); ++i) {
+        barcodeSeen = barcodeSeen || (commands[i].is_string() && commands[i].get<std::string>().rfind("^BE", 0) == 0);
+        rasterSeen = rasterSeen || At(commands[i], "/~0") == "raster";
+        dataHidden = dataHidden || (commands[i] == "^FD" && i + 1 < commands.size() && At(commands[i + 1], "/len") == barcode.size());
+    }
+    CHECK(sends.size() == 1 && At(sends[0], "/len") == zpl.size() && barcodeSeen && rasterSeen && dataHidden,
+          "обмін: tx - довжина, команди, розміри даних і растру");
+    CHECK(closes.size() == 1 && At(closes[0], "/by") == "component" && Exchange(raw, "rx").empty(),
+          "обмін: close у файлі одразу після Отключить, rx на успіх немає");
+    CHECK(Absent(raw, barcode) && Absent(raw, "MARK-"), "обмін: тексту й штрихкоду етикетки у файлі немає");
+    destroy(&printer);
+
+    // ---- Знищення без Отключить ----
+    DeleteFileW(file.c_str());
+    printer = connect(tcp(journaled), true);
+    Invoke(printer, L"ПечатьЭтикеток", { id, labels, "first" });
+    destroy(&printer);
+    std::vector<std::string> tail;
+    {
+        std::istringstream lines(ReadFile(file));
+        for (std::string line; std::getline(lines, line);) {
+            const json j = json::parse(line, nullptr, false);
+            const std::string ev = j.value("ev", "");
+            if (ev != "msg") tail.push_back(ev == "object" ? ev + " " + j.value("state", "") : ev);
+        }
+    }
+    const std::vector<std::string> expected{ "connect", "tx", "close", "object done" };
+    std::vector<std::string> exchange;
+    for (const auto& ev : tail) if (ev != "call" && ev != "ret" && ev != "meta" && ev != "object live") exchange.push_back(ev);
+    CHECK(exchange == expected && tail.back() == "object done", "обмін: знищення без Отключить - події стоять перед object done");
+
+    // ---- Принтера немає: три спроби й Отключить ----
+    DeleteFileW(file.c_str());
+    printer = connect({ { "TransportKind", "spooler" }, { "PrinterName", "Нема такої черги 88" } }, true);
+    int refused = 0;
+    for (int i = 0; i < 3; ++i) refused += !Invoke(printer, L"ПечатьЭтикеток", { id, labels, "first" }).ok;
+    Invoke(printer, L"Отключить", { id });
+    const auto failures = Exchange(ReadFile(file), "connect");
+    CHECK(refused == 3 && failures.size() == 2, "обмін: три невдалі спроби - два рядки connect");
+    if (failures.size() == 2)
+        CHECK(At(failures[0], "/addr") == "Нема такої черги 88" && At(failures[0], "/error").is_string()
+              && !failures[0].contains("same") && failures[1]["error"] == failures[0]["error"]
+              && failures[1].value("same", 0) == 1, "обмін: перший - як є, останній несе same = 1: пропущено одну");
+    destroy(&printer);
+    if (g_failed) std::printf("  журнал лишено для розбору: %s\n", w2u8(file).c_str());
+    else DeleteFileW(file.c_str());
+}
+
+// ========================================================================
+// Форма журналювання й попередження про пропущені поля (#129 B3).
+// ========================================================================
+static void TestFieldWarnings(GetClassObjectPtr create, DestroyObjectPtr destroy, HostConnect& conn, HostMemoryManager& mem) {
+    wchar_t temp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring file = std::wstring(temp) + L"saj_label_fields_" + std::to_wstring(GetCurrentProcessId()) + L".jsonl";
+    DeleteFileW(file.c_str());
+    LabelEmulator emu;
+    CHECK(emu.Start(), "поля: емулятор стартував");
+    IComponentBase* printer = nullptr;
+    create(L"LabelPrinter", &printer);
+    printer->Init((void*)&conn);
+    printer->setMemManager((void*)&mem);
+
+    // ---- Форма ----
+    const Reply form = Invoke(printer, L"ПолучитьПараметры", { "" });
+    const std::string xml = form.texts.empty() ? std::string() : form.texts[0];
+    CHECK(xml.find("<Group Caption=\"Журналювання\"><Parameter Name=\"LogLevel\" Caption=\"Рівень деталізації\""
+                   " TypeValue=\"String\" DefaultValue=\"Info\">") != std::string::npos
+          && xml.find("<Item Value=\"Info\">Звичайний, з обміном</Item>") != std::string::npos
+          && xml.find("<Item Value=\"Trace\">Повний, з кожним опитуванням</Item>") != std::string::npos
+          && xml.find("<Parameter Name=\"LogPath\" Caption=\"Файл журналу (порожньо — журнал не ведеться)\""
+                      " TypeValue=\"String\" DefaultValue=\"\"/></Group></Page></Settings>") != std::string::npos,
+          "поля: форма принтера має LogLevel і LogPath");
+
+    for (const auto& [name, value] : std::vector<std::pair<std::string, json>>{
+             { "EquipmentType", "ПринтерЭтикеток" }, { "TransportKind", "tcp" }, { "Host", "127.0.0.1" },
+             { "Port", (double)emu.Port() }, { "LogPath", w2u8(file) }, { "LogLevel", "Info" } })
+        Invoke(printer, L"УстановитьПараметр", { name, value });
+    const std::string id = Invoke(printer, L"Подключить", { "" }).texts.at(0);
+
+    const auto label = [](const std::string& code, int quantity) {
+        return "<Label Quantity=\"" + std::to_string(quantity) + "\"><Record FieldName=\"Name\" Value=\"\"/>"
+               "<Record FieldName=\"Logo\" Value=\"AAAA\"/><Record FieldName=\"Code\" Value=\"" + code + "\"/></Label>";
+    };
+    const std::string first =
+        "<Data><Formatting Width=\"60\" Height=\"40\">"
+        "<Text FieldName=\"Name\" Left=\"1\" Top=\"1\" Width=\"55\" Height=\"8\" FontName=\"Arial\" FontSize=\"8\"/>"
+        "<Text FieldName=\"Title\" Static=\"true\" Value=\"MARK-title\" Left=\"1\" Top=\"9\" Width=\"55\" Height=\"5\""
+        " FontName=\"No Such Font\" FontSize=\"8\"/>"
+        "<Text FieldName=\"Поле 1\" Left=\"1\" Top=\"14\" Width=\"55\" Height=\"5\" FontName=\"Arial\" FontSize=\"8\"/>"
+        "<Image FieldName=\"Logo\" Left=\"40\" Top=\"28\" Width=\"8\" Height=\"8\"/>"
+        "<Image FieldName=\"Photo\" Left=\"50\" Top=\"28\" Width=\"8\" Height=\"8\"/>"
+        "<Barcode FieldName=\"Bar\" Type=\"EAN13\" Left=\"1\" Top=\"20\" Height=\"8\"/>"
+        "<Barcode FieldName=\"Code\" Type=\"Code128\" Left=\"1\" Top=\"30\" Width=\"30\" Height=\"8\"/>"
+        "</Formatting><Labels>" + label("12", 5) + label("12", 1) + "</Labels></Data>";
+    const std::string failing = "<Data><Labels>" + label(std::string(60, 'Z'), 1) + "</Labels></Data>";
+    const bool printed = Invoke(printer, L"ПечатьЭтикеток", { id, first, "first" }).ok;
+    const bool refused = !Invoke(printer, L"ПечатьЭтикеток", { id, failing, "regular" }).ok;
+    CHECK(printed && refused, "поля: пропущені поля друку не спиняють, задовгий штрихкод - спиняє");
+    destroy(&printer);
+
+    const std::string raw = ReadFile(file);
+    std::vector<std::string> warnings, expected;
+    bool rasterWarn = false;
+    for (const json& msg : Exchange(raw, "msg")) {
+        if (msg.value("lvl", "") != "warn") continue;
+        rasterWarn = rasterWarn || msg.value("src", "") == "LabelRaster";
+        const std::string text = msg.value("text", "");
+        if (text.rfind("Пропущене поле", 0) == 0) warnings.push_back(text);
+    }
+    for (const char* count : { "2", "1" })   // перший виклик - дві етикетки (шість копій), другий - одна, невдала
+        for (const char* line : { "текст Name - значення порожнє чи відсутнє",
+                                  "текст Title - шрифту немає, текст не надруковано",
+                                  "текст №3 [приховано] - значення порожнє чи відсутнє",
+                                  "картинка Logo - картинка непридатна, не надрукована",
+                                  "картинка Photo - значення порожнє чи відсутнє",
+                                  "штрихкод Bar - значення порожнє чи відсутнє" })
+            expected.push_back(std::string("Пропущене поле: ") + line + "; етикеток: " + count);
+    std::sort(warnings.begin(), warnings.end());
+    std::sort(expected.begin(), expected.end());
+    CHECK(warnings == expected && !rasterWarn, "поля: один warn на (поле, причина) за виклик, з кількістю етикеток");
+    CHECK(Absent(raw, "MARK-") && Absent(raw, "Поле 1"), "поля: значень і прихованого імені поля у файлі немає");
+    if (g_failed) {
+        for (const auto& w : warnings) std::printf("  %s\n", w.c_str());
+        std::printf("  журнал лишено для розбору: %s\n", w2u8(file).c_str());
+    } else DeleteFileW(file.c_str());
+}
+
 int main() {
     // %ls у діагностиці нижче конвертує wchar_t за LC_CTYPE: у дефолтній
     // локалі "C" кирилиця не конвертується й printf МОВЧКИ обриває рядок —
@@ -808,7 +1012,9 @@ int main() {
         }
     }
 
-    TestJournal(pGetClassObject, pDestroyObject, conn, mem, emu);   // останнім: журнал один на процес
+    TestJournal(pGetClassObject, pDestroyObject, conn, mem, emu);   // останніми: журнал один на процес
+    TestExchange(pGetClassObject, pDestroyObject, conn, mem);
+    TestFieldWarnings(pGetClassObject, pDestroyObject, conn, mem);
 
     FreeLibrary(h);
     emu.Stop();

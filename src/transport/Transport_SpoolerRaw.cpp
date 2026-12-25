@@ -23,6 +23,7 @@ TransportSpoolerRaw::~TransportSpoolerRaw()
 
 bool TransportSpoolerRaw::Open()
 {
+    SetFailure({});
     if (m_isOpen)
     {
         NEUTRAL_REPORT_WARN("TransportSpoolerRaw", "Спроба відкрити вже відкритий канал");
@@ -45,6 +46,7 @@ bool TransportSpoolerRaw::Open()
         const DWORD err = GetLastError();
         NEUTRAL_REPORT_ERROR("TransportSpoolerRaw",
                              "Не вдалося відкрити принтер: " + ServiceTools::WorkQueue(m_printerName) + ", код помилки: " + std::to_string(err));
+        SetFailure({ TransportFailureKind::Error, static_cast<int>(err) });
         return false;
     }
 
@@ -82,12 +84,15 @@ int TransportSpoolerRaw::Send(const std::vector<uint8_t>& data)
     // Тест-шов: перехоплюємо етап запису байтів у чергу.
     if (m_sendFn)
     {
-        return m_sendFn(data);
+        const int sent = m_sendFn(data);
+        if (sent < 0) SetFailure({ TransportFailureKind::Error, -1 });
+        return sent;
     }
 
     if (!m_isOpen || m_hPrinter == nullptr)
     {
         NEUTRAL_REPORT_ERROR("TransportSpoolerRaw", "Спроба відправити дані через закритий канал");
+        SetFailure({ TransportFailureKind::Error, -1 });
         return -1;
     }
 
@@ -109,11 +114,13 @@ int TransportSpoolerRaw::Send(const std::vector<uint8_t>& data)
     int result = -1;
 
     // 1) StartDocPrinter
-    if (StartDocPrinterW(hPrinter, 1, reinterpret_cast<LPBYTE>(&docInfo)) == 0)
+    const DWORD jobId = StartDocPrinterW(hPrinter, 1, reinterpret_cast<LPBYTE>(&docInfo));
+    if (jobId == 0)
     {
         savedErr = GetLastError();
         NEUTRAL_REPORT_ERROR("TransportSpoolerRaw",
                              "StartDocPrinter не вдався для принтера: " + ServiceTools::WorkQueue(m_printerName) + ", код помилки: " + std::to_string(savedErr));
+        SetFailure({ TransportFailureKind::Error, static_cast<int>(savedErr) });
         return -1;
     }
     docStarted = true;
@@ -158,6 +165,7 @@ int TransportSpoolerRaw::Send(const std::vector<uint8_t>& data)
             const DWORD err = GetLastError();
             NEUTRAL_REPORT_ERROR("TransportSpoolerRaw",
                                  "EndPagePrinter не вдався, код помилки: " + std::to_string(err));
+            if (result >= 0) savedErr = err;
             result = -1;
         }
     }
@@ -168,10 +176,16 @@ int TransportSpoolerRaw::Send(const std::vector<uint8_t>& data)
             const DWORD err = GetLastError();
             NEUTRAL_REPORT_ERROR("TransportSpoolerRaw",
                                  "EndDocPrinter не вдався, код помилки: " + std::to_string(err));
+            if (result >= 0) savedErr = err;
             result = -1;
         }
     }
 
+    // Після завершення документа: запис журналу між викликами Winspool затримав би друк.
+    NEUTRAL_REPORT_INFO("TransportSpoolerRaw",
+                        "Завдання черги друку " + ServiceTools::WorkQueue(m_printerName) + ": номер " + std::to_string(jobId));
+    // Причина - від першого збою: наступні в завершенні документа є його наслідком.
+    if (result < 0) SetFailure({ TransportFailureKind::Error, static_cast<int>(savedErr) });
     return result;
 }
 

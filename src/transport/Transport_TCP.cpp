@@ -6,6 +6,17 @@
 #include <algorithm>
 #include <cstring>
 
+namespace {
+/// Невдача з'єднання за кодом ОС.
+TransportFailure ConnectFailure(int code)
+{
+    const TransportFailureKind kind = code == WSAECONNREFUSED ? TransportFailureKind::Refused
+                                    : code == WSAETIMEDOUT    ? TransportFailureKind::Timeout
+                                                              : TransportFailureKind::Error;
+    return { kind, code };
+}
+} // namespace
+
 TransportTCP::TransportTCP(const std::string& host, int port, int connectTimeoutMs)
     : m_host(host),
       m_port(port),
@@ -49,19 +60,34 @@ bool TransportTCP::InitializeWinsock()
 
 bool TransportTCP::Open()
 {
+    SetFailure({});
     if (m_isOpen)
     {
         NEUTRAL_REPORT_WARN("TransportTCP", "Попытка открыть уже открытое соединение");
         return true;
     }
 
-    return ConnectAsClient();
+    TransportFailure failure;
+    if (ConnectAsClient(failure)) return true;
+    if (m_openCancelled) failure = { TransportFailureKind::Cancelled, 0 };
+    SetFailure(failure);
+    return false;
 }
 
-bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
+bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out, ULONGLONG deadline, TransportFailure& failure)
 {
     out.clear();
     std::string portStr = std::to_string(m_port);
+
+    for (const sockaddr_in& a : m_testAddrs)
+    {
+        ResolvedAddr ra{};
+        std::memcpy(&ra.addr, &a, sizeof(a));
+        ra.addrlen = static_cast<int>(sizeof(a));
+        ra.family = AF_INET;
+        out.push_back(ra);
+    }
+    if (!out.empty()) return true;
 
     // 1) Быстрый numeric-путь (без DNS, мгновенно) — не блокирует поток.
     {
@@ -104,6 +130,7 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
     overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (overlapped.hEvent == nullptr)
     {
+        failure = { TransportFailureKind::Error, static_cast<int>(GetLastError()) };
         NEUTRAL_REPORT_ERROR("TransportTCP", "Не удалось создать событие для DNS-резолва");
         return false;
     }
@@ -114,6 +141,7 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
                             nullptr, &cancelHandle);
 
     bool ok = false;
+    failure = { TransportFailureKind::Address, rc == WSA_IO_PENDING ? 0 : rc };
     if (rc == 0)
     {
         ok = true;   // синхронно завершился
@@ -121,16 +149,20 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
     else if (rc == WSA_IO_PENDING)
     {
         DWORD wr = WAIT_TIMEOUT;
-        for (int left = DNS_TIMEOUT_MS; left > 0 && wr == WAIT_TIMEOUT && !m_openCancelled; left -= CANCEL_STEP_MS)
-            wr = WaitForSingleObject(overlapped.hEvent, CANCEL_STEP_MS);
+        // За годинником, а не лічбою кроків: кожне очікування триває довше за крок, і похибка накопичувалась би.
+        for (ULONGLONG now = GetTickCount64(); now < deadline && wr == WAIT_TIMEOUT && !m_openCancelled; now = GetTickCount64())
+            wr = WaitForSingleObject(overlapped.hEvent,
+                                     static_cast<DWORD>((std::min)(deadline - now, static_cast<ULONGLONG>(CANCEL_STEP_MS))));
         if (wr == WAIT_OBJECT_0)
         {
             int err = GetAddrInfoExOverlappedResult(&overlapped);
             ok = (err == 0);
+            failure.code = err;
         }
         else
         {
             // Дедлайн истёк — отменяем и не «висим».
+            failure = { TransportFailureKind::Timeout, 0 };
             if (cancelHandle) GetAddrInfoExCancel(&cancelHandle);
             WaitForSingleObject(overlapped.hEvent, INFINITE);   // дождаться завершения отмены
             GetAddrInfoExOverlappedResult(&overlapped);
@@ -164,24 +196,32 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out)
     return true;
 }
 
-bool TransportTCP::ConnectAsClient()
+bool TransportTCP::ConnectAsClient(TransportFailure& failure)
 {
     std::string portStr = std::to_string(m_port);
     NEUTRAL_REPORT_INFO("TransportTCP", "Подключение к " + ServiceTools::WorkAddress(m_host) + ":" + portStr);
 
+    // Одна межа на весь Open: пошук імені й усі адреси разом (#151).
+    const ULONGLONG openStart = GetTickCount64();
+    const ULONGLONG openDeadline = openStart + static_cast<ULONGLONG>((std::max)(m_connectTimeoutMs, 0));
+    const ULONGLONG dnsDeadline = m_connectTimeoutMs > 0 ? (std::min)(openDeadline, openStart + DNS_TIMEOUT_MS)
+                                                         : openStart + DNS_TIMEOUT_MS;
+
     std::vector<ResolvedAddr> addrs;
-    if (!ResolveWithDeadline(addrs))
+    if (!ResolveWithDeadline(addrs, dnsDeadline, failure))
     {
         return false;   // сообщение об ошибке уже выдано
     }
 
     SOCKET sock = INVALID_SOCKET;
-    for (const ResolvedAddr& ra : addrs)
+    for (size_t i = 0; i < addrs.size(); ++i)
     {
+        const ResolvedAddr& ra = addrs[i];
         if (m_openCancelled) break;
         sock = socket(ra.family, SOCK_STREAM, IPPROTO_TCP);
         if (sock == INVALID_SOCKET)
         {
+            failure = { TransportFailureKind::Error, WSAGetLastError() };
             NEUTRAL_REPORT_WARN("TransportTCP", "Ошибка создания сокета. Ошибка: " +
                                 std::to_string(WSAGetLastError()));
             continue;
@@ -191,19 +231,23 @@ bool TransportTCP::ConnectAsClient()
         u_long nonBlocking = 1;
         ioctlsocket(sock, FIONBIO, &nonBlocking);
 
+        // Причина - від останньої спробуваної адреси; код беремо одразу, поки його не змінив інший виклик Winsock.
         int cr = connect(sock, reinterpret_cast<const sockaddr*>(&ra.addr), ra.addrlen);
+        const int connectError = cr == 0 ? 0 : WSAGetLastError();
         bool connected = false;
         if (cr == 0)
         {
             connected = true;   // мгновенное подключение (loopback)
         }
-        else if (WSAGetLastError() == WSAEWOULDBLOCK)
+        else if (connectError == WSAEWOULDBLOCK)
         {
             // Ждём готовности к записи в пределах дедлайна.
             // Короткими шагами: иначе CancelOpen ждал бы весь дедлайн выключенного терминала (#138).
             fd_set writeFds, exceptFds;
             int sel = 0;
-            const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>((std::max)(m_connectTimeoutMs, 0));
+            // Залишок ділимо на адреси, що лишились: мертва перша не з'їдає час решти.
+            const ULONGLONG start = GetTickCount64();
+            const ULONGLONG deadline = start + (start < openDeadline ? (openDeadline - start) / (addrs.size() - i) : 0);
             do
             {
                 FD_ZERO(&writeFds); FD_SET(sock, &writeFds);
@@ -213,17 +257,31 @@ bool TransportTCP::ConnectAsClient()
                 timeval tv{ 0, (std::min)(left, static_cast<long>(CANCEL_STEP_MS)) * 1000 };
                 sel = select(0, nullptr, &writeFds, &exceptFds, &tv);
             } while (sel == 0 && !m_openCancelled && GetTickCount64() < deadline);
-            if (sel > 0 && FD_ISSET(sock, &writeFds))
+            if (sel > 0)
             {
+                // Отказ приходит в exceptFds, причина - в SO_ERROR; закрытый сокет её уже не отдаст.
                 int soErr = 0;
                 int soLen = sizeof(soErr);
                 if (getsockopt(sock, SOL_SOCKET, SO_ERROR,
-                               reinterpret_cast<char*>(&soErr), &soLen) == 0 && soErr == 0)
+                               reinterpret_cast<char*>(&soErr), &soLen) != 0)
                 {
-                    connected = true;
+                    soErr = WSAGetLastError();
                 }
+                connected = soErr == 0 && FD_ISSET(sock, &writeFds);
+                if (!connected) failure = ConnectFailure(soErr);
             }
-            // sel==0 → таймаут; FD в exceptFds или SO_ERROR!=0 → отказ.
+            else if (sel == 0)
+            {
+                failure = { TransportFailureKind::Timeout, 0 };
+            }
+            else
+            {
+                failure = ConnectFailure(WSAGetLastError());
+            }
+        }
+        else
+        {
+            failure = ConnectFailure(connectError);
         }
 
         // Возврат в блокирующий режим (reader/Send работают синхронно).
@@ -247,8 +305,6 @@ bool TransportTCP::ConnectAsClient()
         if (m_errorCallback) m_errorCallback(errorMsg, WSAGetLastError());
         return false;
     }
-
-    m_socket = sock;
 
     // TCP keepalive - ЗАВЖДИ, без опції (docs/architecture/ecrprivatjson.md §5.2). Протокол вимагає тримати з'єднання
     // відкритим (еталонна схема, крок 6 «keepalive»), а тихий обрив інакше не виявити:
@@ -280,12 +336,21 @@ bool TransportTCP::ConnectAsClient()
     // выставляется поверх уже потреблённого прошлого значения — без гонки.
     StopReadThread();
 
+    // Після розриву без Close тут ще лежить старий сокет: закриваємо, інакше він живе до кінця процесу (#151).
+    // Reader уже приєднано, тож закритий дескриптор у його recv не потрапить.
+    {
+        std::lock_guard<std::mutex> lock(m_sendMutex);
+        const SOCKET old = m_socket.exchange(sock);
+        if (old != INVALID_SOCKET) closesocket(old);
+    }
+
     m_isOpen = true;
     m_upAnnounced = false;
 
     // Запускаем поток чтения. Читать он начнёт после доставки state(true) (m_upAnnounced).
     if (!StartReadThread())
     {
+        failure = { TransportFailureKind::Error, -1 };
         NEUTRAL_REPORT_ERROR("TransportTCP", "Не удалось запустить поток чтения");
         Close();
         return false;
@@ -451,6 +516,7 @@ int TransportTCP::Send(const std::vector<uint8_t>& data)
     {
         Close();
     }
+    if (result < 0) SetFailure({ TransportFailureKind::Error, cbErrorCode });
     return result;
 }
 

@@ -46,7 +46,7 @@ GenResult LabelZplGenerator::BuildLabel(const LabelFormatting& fmt, const LabelI
         // Реальний збій GDI+ (некоректний розмір/неініціалізований рантайм/LockBits) —
         // це RENDER_ERROR, а не мовчазна втрата растру; легітимно-порожній растр -> ok=true.
         bool renderOk = false;
-        Bitmap1 bm = LabelRaster::Render(fmt, valueOf, dp.dotsPerMm, renderOk);
+        Bitmap1 bm = LabelRaster::Render(fmt, valueOf, dp.dotsPerMm, renderOk, &r.issues);
         if (!renderOk) {
             NEUTRAL_REPORT_ERROR(kTag, "Збій рендеру растрового шару етикетки (GDI+)");
             r.ok = false;
@@ -61,7 +61,9 @@ GenResult LabelZplGenerator::BuildLabel(const LabelFormatting& fmt, const LabelI
         }
 
         // Нативні штрихкоди.
+        size_t barcodeNumber = 0;
         for (const auto& bc : fmt.barcodes) {
+            ++barcodeNumber;
             std::optional<std::string> v = valueOf(bc.fieldName);
             std::string data;
             if (v) {
@@ -87,6 +89,9 @@ GenResult LabelZplGenerator::BuildLabel(const LabelFormatting& fmt, const LabelI
                 r.errDesc = be.errDesc;
                 return r;
             }
+            if (data.empty())
+                r.issues.push_back({ FieldIssue::Element::Barcode, barcodeNumber, bc.fieldName,
+                                     FieldIssue::Reason::EmptyValue });
             out += be.zpl;
         }
 
