@@ -8,6 +8,9 @@
 /// термінала) — тут; фасад про неї не знає.
 class EcrPrivatJsonAcquiring : public IAcquiringDriver {
 public:
+    /// journalObject - номер об'єкта компоненти в журналі.
+    explicit EcrPrivatJsonAcquiring(unsigned journalObject = 0) : drv_(journalObject) {}
+
     ResultEnvelope Open(const std::map<std::string, std::string>& params) override;
     void Close() override;
     bool IsConnected() const override;

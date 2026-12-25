@@ -1,6 +1,7 @@
 #include "../../core/pch.h"
 #include "EcrPrivatJsonDriver.h"
 #include "EcrJsonCodec.h"
+#include "EcrPrivatHidingRules.h"
 #include "EcrPrivatJsonClassifier.h"
 #include "PrivatReceipt.h"
 #include "../../transport/DeviceSession.h"
@@ -201,7 +202,7 @@ TerminalAmount ReadAmount(const nlohmann::json& params, const std::optional<long
     return a;
 }
 
-/// Формат суми живого термінала видно лише звідси: кадрів через БПО журнал не пише. Даних картки тут немає.
+/// Як прочитано суму термінала: сам кадр у журналі поруч, а висновку в ньому немає.
 void LogAmount(const std::string& method, const std::string& requested, const nlohmann::json& params) {
     if (!params.is_object() || params.empty()) return;
     const TerminalAmount a = ReadAmount(params, ParseKopecks(requested));
@@ -423,9 +424,16 @@ void JudgeReceipt(AcquiringJudgement& j, const AcquiringEvidence& evidence, cons
     }
     j.description += time + kUnproven;
 }
+
+std::string RequestMethod(const std::vector<uint8_t>& payload) {
+    std::string method, msgType;
+    EcrJsonCodec::PeekMethod(payload, method, msgType);
+    return method;
+}
 }
 
-EcrPrivatJsonDriver::EcrPrivatJsonDriver() : op_(*this) {}
+EcrPrivatJsonDriver::EcrPrivatJsonDriver(unsigned journalObject)
+    : exchange_(journalObject, { EcrPrivatHiding::Frames(), &RequestMethod }), op_(*this) {}
 EcrPrivatJsonDriver::~EcrPrivatJsonDriver() { Disconnect(); }
 
 bool EcrPrivatJsonDriver::ParseConnString(const std::string& s, EcrConnParams& out) {
@@ -477,15 +485,11 @@ std::unique_ptr<DeviceSession> EcrPrivatJsonDriver::MakeSession(const EcrConnPar
                                              std::make_unique<NullTerminatedFramer>(),
                                              std::make_unique<EcrPrivatJsonClassifier>());
     // Колбеки — ЛИШЕ до Start() (DeviceSession: після Start — no-op+WARN).
-    // deviceBusy без нашого запиту - лише пізній дубль на таймаутнутий запит (протокол §6.1);
-    // інших самостійних нотифікацій протокол не документує. Журнал каже, що кадр прийшов
-    // без запиту. Вмісту не пишемо: у пізній відповіді на оплату - ім'я, строк дії й доріжка картки.
-    s->SetUnsolicitedHandler([](std::vector<uint8_t> frame) {
-        std::string method, msgType;
-        const bool parsed = EcrJsonCodec::PeekMethod(frame, method, msgType);
-        NEUTRAL_REPORT_DEBUG("ECRPrivatJSON", "Кадр без запиту: method " + (parsed ? AcquiringPrintable(method) : "не розібрано")
-            + ", байтів " + std::to_string(frame.size()));
-    });
+    // Кадрів без запиту не слухаємо: deviceBusy без нашого запиту - лише пізній дубль на таймаутнутий запит (протокол
+    // §6.1), інших самостійних нотифікацій протокол не документує. У журналі такий кадр є.
+    s->SetExchangeHandler(exchange_.ForSession(p.kind == EcrConnParams::Kind::Tcp
+        ? ExchangeFields::Address(Hiding::Device::Address(), p.host, p.tcpPort)
+        : ExchangeFields::Address(Hiding::Device::ComPort(), p.comPort)));
     // Стан зв'язку слухає ЛИШЕ персистентна сесія - хук їй ставить Connect() (крок 3).
     // Короткоживучі hs/id його не мають: на момент їх створення session_ уже обнулено.
     s->SetConnectionStateHandler([](bool) {});
@@ -617,6 +621,7 @@ void EcrPrivatJsonDriver::Disconnect() {
     closing_.store(true);      // ДО Close: хук, recoveryJob_ і чекання бачать і виходять
     op_.Close([this] { CloseSession(); });   // фінансову операцію НЕ рвемо, а чекаємо
     closing_.store(false);
+    exchange_.Flush();   // не в CloseSession: нею йде й Connect, а повільний диск підключення не затримує
 }
 
 void EcrPrivatJsonDriver::CloseSession() {
@@ -625,7 +630,6 @@ void EcrPrivatJsonDriver::CloseSession() {
     recoveryJob_.Join();       // швидкий: його запити вже повернули Stopped
     if (session_) {
         session_.reset();
-        NEUTRAL_REPORT_INFO("ECRPrivatJSON", "Disconnect: сесію закрито");
     } else {
         // Повторний Отключить без активної сесії — легальний no-op; пишемо в лог,
         // щоб «нічого не сталося на терміналі» не виглядало як збій (2026-08-29).

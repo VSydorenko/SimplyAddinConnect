@@ -2,7 +2,7 @@
 // Стандарт стику «1С - компонента» через головну DLL: пам'ять операцій, повтор ідентифікатора, ИтогОперацииJSON
 // (docs/specs/2026-12-23-acquiring-standard-design.md §5.2). Частина ecr_native_host.cpp, після ecr_native_host_ssi.h.
 // Кожен сценарій має власні емулятор і об'єкт, тож ідуть паралельно; ключ запуску --standard лишає тільки їх і
-// TestJournalFacades, який main кличе перед ними.
+// сценарії з журналом (він один на процес), які main кличе перед ними.
 #include <ctime>
 #include <thread>
 
@@ -291,31 +291,50 @@ static void TestPrivatOneEntry(GetClassObjectPtr create, DestroyObjectPtr destro
           "підсумок обірваної після наступної - за її чеком; пам'ять тримає й давніші: " + s.dump());
 }
 
-/// Кадр без запиту може бути пізньою відповіддю на оплату: у журналі - лише method і розмір. Дані вигадані.
+/// Кадр без запиту може бути пізньою відповіддю на оплату, а нерозібраний - нести будь-що: у журналі є rx кожного, а даних
+/// картки немає ні в рядках, ні в розібраних значеннях. Дані вигадані. Журнал один на процес, тож кличе main, сам.
 static void TestPrivatStrayFrameLog(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     const auto check = [](bool ok, const std::string& what) { CHECK(ok, ("L3-std-stray: " + what).c_str()); };
     PrivatTerminal t;
-    const std::string late = R"({"method":"Refund","params":{"cardHolderName":"STRAY HOLDER","pan":"4999990000000019"}})";
-    const std::string cut = R"({"method":"Refund","params":{"cardHolderName":"STRAY HOLDER","pan":"4999990000000019")";
+    const std::string late = R"({"method":"Refund","params":{"cardHolderName":"STRAY HOLDER","pan":"4111111111111111",)"
+                             R"("track2":"4111111111111111=29121010000012300000","cardExpiryDate":"29/12"}})";
+    const std::string cut = late.substr(0, late.size() - 1);
     t.SetPurchase(late + '\0' + cut + '\0' + PrivatTerminal::Answer("0000", "100.50", "555000111", "77"));
     check(t.emu.Start(), "емулятор стартував");
     const char* const temp = std::getenv("TEMP");
     const std::string path = std::string(temp ? temp : ".") + "\\ecr_native_host_stray_" + std::to_string(GetCurrentProcessId()) + ".log";
     std::remove(path.c_str());
-    const auto device = PrivatDevice(create, destroy, 3004, t.emu.Port());
-    if (!device->Created()) { check(false, "об'єкт створено"); return; }
-    device->Set("LogLevel", "Debug");
-    device->Set("LogPath", path);
-    check(device->Connect() && PayAs(*device, "stray"), "оплата проходить повз чужі кадри");
-    std::string log;
-    const bool logged = WaitFor(10000, [&] {
+    {
+        const auto device = PrivatDevice(create, destroy, 3004, t.emu.Port());
+        if (!device->Created()) { check(false, "об'єкт створено"); return; }
+        device->Set("LogLevel", "Info");
+        device->Set("LogPath", path);
+        check(device->Connect() && PayAs(*device, "stray") && device->Disconnect(), "оплата проходить повз чужі кадри");
+        // Отключить дописало чергу обміну: файл читаємо, доки об'єкт живий.
+        const auto values = [](const json& node, const auto& self) -> std::string {   // рядки після розбору JSON
+            if (node.is_string()) return node.get<std::string>() + "\n";
+            std::string all;
+            if (node.is_structured()) for (const auto& item : node) all += self(item, self);
+            return all;
+        };
+        bool lateSeen = false, cutSeen = false;
+        std::string text;
         std::ifstream file(path, std::ios::binary);
-        log.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-        return log.find("Кадр без запиту: method Refund, байтів " + std::to_string(late.size())) != std::string::npos
-            && log.find("Кадр без запиту: method не розібрано, байтів " + std::to_string(cut.size())) != std::string::npos;
-    });
-    check(logged && log.find("STRAY HOLDER") == std::string::npos && log.find("4999990000000019") == std::string::npos,
-          "у журналі method і розмір, без імені й номера картки");
+        for (std::string line; std::getline(file, line);) {
+            const json event = json::parse(line, nullptr, false);
+            text += line + "\n" + values(event, values);
+            if (!event.is_object() || event.value("ev", "") != "rx" || event.value("state", "") != "frame") continue;
+            const json& body = event["json"];
+            lateSeen = lateSeen || (event["len"] == late.size() && Str(body, "method") == "Refund");
+            cutSeen = cutSeen || (event["len"] == cut.size() && body == json{ { "~", "str" }, { "len", cut.size() } });
+        }
+        check(lateSeen && cutSeen, "у журналі є rx кадру без запиту й rx нерозібраного");
+        std::string leaked;
+        for (const char* secret : { "STRAY HOLDER", "4111111111111111", "29121010000012300000", "29/12" })
+            if (text.find(secret) != std::string::npos) leaked += std::string(leaked.empty() ? "" : ", ") + secret;
+        check(leaked.empty(), "даних картки в журналі немає" + (leaked.empty() ? std::string{} : ": " + leaked));
+    }
+    std::remove(path.c_str());
 }
 
 /// Журнал один на процес (#129): вмикають його фасади, паспорт каже про справжній стан, а не про параметр LogPath.
@@ -1326,7 +1345,6 @@ static void TestStandard(GetClassObjectPtr create, DestroyObjectPtr destroy) {
     }
     all.emplace_back([=] { TestPrivatLostPayment(create, destroy); });
     all.emplace_back([=] { TestPrivatPrevious(create, destroy); });
-    all.emplace_back([=] { TestPrivatStrayFrameLog(create, destroy); });
     all.emplace_back([=] { TestPrivatOneEntry(create, destroy); });
     all.emplace_back([=] { TestPrivatOtherAmount(create, destroy); });
     all.emplace_back([=] { TestSsiOtherAmount(create, destroy); });

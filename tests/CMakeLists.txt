@@ -133,6 +133,7 @@ add_executable(ecr_privatjson_selftest ecr_privatjson_selftest.cpp
     support/TerminalEmulator.cpp
     support/TestTcpServer.cpp
     $<TARGET_OBJECTS:driver_ecr_privatjson_component>
+    $<TARGET_OBJECTS:hiding_tables_component>     # правила журналу для кадрів
     $<TARGET_OBJECTS:acquiring_operation_component>   # життєвий цикл операції драйвера
     $<TARGET_OBJECTS:platform_component>
     $<TARGET_OBJECTS:bpo_facade_component>          # BpoFacadeBase
@@ -172,6 +173,7 @@ add_executable(ecr_ssijson_selftest ecr_ssijson_selftest.cpp
     support/SsiTerminalEmulator.cpp
     support/TestTcpServer.cpp
     $<TARGET_OBJECTS:driver_ecr_ssijson_component>
+    $<TARGET_OBJECTS:hiding_tables_component>     # правила журналу для кадрів
     $<TARGET_OBJECTS:acquiring_operation_component>
     $<TARGET_OBJECTS:platform_component>
     $<TARGET_OBJECTS:transport_component>

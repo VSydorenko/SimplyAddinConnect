@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <vector>
 #include <nlohmann/json.hpp>
+#include "../../platform/DeviceExchange.h"
 #include "../../platform/ResultEnvelope.h"
 #include "../../platform/JobEngine.h"
 #include "../../transport/RequestTypes.h"
@@ -42,7 +43,8 @@ public:
     // Конструктор/деструктор — поза класом (у .cpp): unique_ptr<DeviceSession> над
     // forward-оголошеним типом вимагає повного типу при інстанціюванні спецчленів;
     // out-of-line визначення тримає цю вимогу в TU драйвера (не протікає у фасад).
-    EcrPrivatJsonDriver();
+    /// journalObject - номер об'єкта компоненти в журналі; 0 - події обміну нічиї.
+    explicit EcrPrivatJsonDriver(unsigned journalObject = 0);
     ~EcrPrivatJsonDriver() override;
 
     /// Розбір рядка підключення → out. false, якщо не розібрано:
@@ -166,6 +168,7 @@ private:
     std::unique_ptr<DeviceSession> MakeSession(const EcrConnParams& p);
 
     EcrConnParams params_{};
+    TerminalExchange exchange_;                ///< раніше за сесії: останні події пише вже після них
     std::unique_ptr<DeviceSession> session_;   ///< постійна сесія (після Connect)
     std::string vendor_, model_;
 

@@ -5,6 +5,7 @@
 #include "../../transport/Transport_TCP.h"
 #include "../../transport/Transport_SpoolerRaw.h"
 #include "../../helpers/ServiceTools.h"
+#include "../../platform/DeviceExchange.h"
 #include "../../platform/HidingRules.h"
 #include <algorithm>
 #include <chrono>
@@ -15,26 +16,11 @@ namespace labelprinter {
 namespace {
 constexpr const char* kTag = "LabelPrinterDriver";
 
-/// Причина невдалого connect у журналі.
-std::string ConnectError(const TransportFailure& failure) {
-    switch (failure.kind) {
-    case TransportFailureKind::Timeout:   return "timeout";
-    case TransportFailureKind::Refused:   return "refused";
-    case TransportFailureKind::Address:   return "address";
-    case TransportFailureKind::Cancelled: return "cancelled";
-    case TransportFailureKind::None:      return "error:-1";   // транспорт причини не назвав
-    default:                              return "error:" + std::to_string(failure.code);
-    }
-}
-
 /// Адреса пристрою тими самими правилами, що PrinterName і Host в args.
 Hiding::Json AddressFields(const DeviceProfile& profile) {
-    const bool tcp = profile.transport == DeviceProfile::Transport::Tcp;
-    const std::string& address = tcp ? profile.host : profile.printerName;
-    const Hiding::Rule& rule = tcp ? Hiding::Device::Address() : Hiding::Device::PrintQueue();
-    Hiding::Json fields{ { "addr", Hiding::Allows(rule, address) ? Hiding::Json(address) : Hiding::Marker(address) } };
-    if (tcp) fields["port"] = profile.port;
-    return fields;
+    if (profile.transport == DeviceProfile::Transport::Tcp)
+        return ExchangeFields::Address(Hiding::Device::Address(), profile.host, profile.port);
+    return ExchangeFields::Address(Hiding::Device::PrintQueue(), profile.printerName);
 }
 
 /// Поле в тексті попередження: вид елемента й ім'я; ім'я, яке правило FieldName не пускає, замінює номер.
@@ -173,13 +159,10 @@ bool LabelPrinterDriver::OpenChannel(DeviceContext& ctx) {
     const bool opened = ctx.transport->Open();
     // Причина - thread_local, чинна до наступного звернення до транспорту: забираємо одразу.
     const TransportFailure failure = opened ? TransportFailure{} : ctx.transport->LastFailure();
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
     ctx.linked = opened;
     exchange_.PutConnect([&] {
-        Hiding::Json fields = AddressFields(ctx.profile);
-        fields["ms"] = ms;
-        fields["error"] = opened ? Hiding::Json() : Hiding::Json(ConnectError(failure));
-        return fields;
+        return ExchangeFields::Connect(AddressFields(ctx.profile), spent, opened ? nullptr : &failure);
     });
     return opened;
 }

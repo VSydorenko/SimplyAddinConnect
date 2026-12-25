@@ -38,6 +38,7 @@ set(HEADER_FILES
     src/platform/JournalFile.h
     src/platform/Journal.h
     src/platform/ExchangeJournal.h
+    src/platform/DeviceExchange.h
     src/platform/HidingRules.h
     src/components/BpoFacadeBase.h
     src/components/FacadeHidingRules.h
@@ -67,6 +68,7 @@ set(SOURCE_FILES
     src/platform/JournalFile.cpp
     src/platform/Journal.cpp
     src/platform/ExchangeJournal.cpp
+    src/platform/DeviceExchange.cpp
     src/platform/HidingRules.cpp
     src/transport/Transport_COM.cpp
     src/transport/Transport_TCP.cpp
@@ -140,6 +142,9 @@ add_library(helpers_component OBJECT
     src/platform/Journal.cpp
     src/platform/ExchangeJournal.h
     src/platform/ExchangeJournal.cpp
+    # Із транспорту - лише заголовок події: цілей із сокетами й сесією звідси не тягнемо.
+    src/platform/DeviceExchange.h
+    src/platform/DeviceExchange.cpp
     # Приховування даних журналу; XML розбирає pugixml, його ж бере драйвер принтера.
     src/platform/HidingRules.h
     src/platform/HidingRules.cpp

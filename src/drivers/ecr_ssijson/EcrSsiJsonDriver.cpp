@@ -130,8 +130,8 @@ bool SameReport(const SsiResponse& a, const SsiResponse& b) {
 bool ReadyForReport(const std::string& status) { return status == kIdle || status == "S06"; }
 } // namespace
 
-EcrSsiJsonDriver::EcrSsiJsonDriver(EcrSsiTimings timings)
-    : timings_(timings), link_(timings.link),
+EcrSsiJsonDriver::EcrSsiJsonDriver(EcrSsiTimings timings, unsigned journalObject)
+    : timings_(timings), link_(timings.link, journalObject),
       op_(*this, AcquiringLimits{ Ms(timings.inquireMs) }) {}
 
 EcrSsiJsonDriver::~EcrSsiJsonDriver() { Close(); }
@@ -157,7 +157,12 @@ ResultEnvelope EcrSsiJsonDriver::Open(const std::string& host, int port) {
     return ResultEnvelope::Ok();
 }
 
-void EcrSsiJsonDriver::Close() { op_.Close([this] { CloseLink(); }); }
+void EcrSsiJsonDriver::Close() {
+    Abandon();
+    link_.FlushExchange();   // слот операції вже вільний
+}
+
+void EcrSsiJsonDriver::Abandon() { op_.Close([this] { CloseLink(); }); }
 
 bool EcrSsiJsonDriver::HasSomethingToClose() const { return link_.IsChannelOpen() || op_.Busy(); }
 
@@ -180,7 +185,6 @@ bool EcrSsiJsonDriver::IsElsewhere(std::uint64_t generation) const {
 }
 
 bool EcrSsiJsonDriver::IsReady() const { return link_.LastAnswered(); }
-void EcrSsiJsonDriver::SetTrace(bool on) { link_.SetTrace(on); }
 
 void EcrSsiJsonDriver::SetMerchant(const std::string& merchantId) {
     std::lock_guard<std::mutex> lock(merchantMutex_);
@@ -274,7 +278,6 @@ AcquiringOutcome EcrSsiJsonDriver::Perform(AcquiringIntent& intent, AcquiringCon
     // Зупинка до відправки - звичайна відмова: інакше Close чекав би операцію, яку можна було не починати.
     if (!connected || left <= 0 || ctx.StopRequested()) return AcquiringOutcome::Known(NotConnected());
 
-    NEUTRAL_REPORT_INFO(kLog, "Команда " + intent.method + ", сума " + intent.amount + ", номер операції " + Field(intent, "transactionUid"));
     NoteNewCommand();
     active_.sessionAlive = true;
     active_.matureAt = Clock::now() + Ms(timings_.maturityMs);

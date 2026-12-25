@@ -10,5 +10,5 @@ EcrPrivatBpo3004::EcrPrivatBpo3004() {
 }
 
 std::unique_ptr<IAcquiringDriver> EcrPrivatBpo3004::MakeDriver() const {
-    return std::make_unique<EcrPrivatJsonAcquiring>();
+    return std::make_unique<EcrPrivatJsonAcquiring>(JournalId());
 }

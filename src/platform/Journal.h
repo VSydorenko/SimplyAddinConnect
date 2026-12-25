@@ -34,6 +34,8 @@ bool Enabled(Level level) noexcept;
 /// Номер останнього відкриття журналу, росте; зміна рівня й закриття його не міняють. Момент, узятий після читання
 /// номера, не старший за це відкриття.
 uint64_t Opening() noexcept;
+/// Момент старший за останнє відкриття: подію з ним Write не запише.
+bool Predates(const Moment& moment) noexcept;
 void Write(const Event& event) noexcept;
 
 // ---- Об'єкти компоненти ----

@@ -31,7 +31,8 @@ static_assert(EcrSsiTimings{}.inquireMs <= 3000, "контракт §4.1: Ито
 /// Публічні методи можна кликати з різних потоків: команди розводить слот AcquiringOperation.
 class EcrSsiJsonDriver : private IAcquiringPort {
 public:
-    explicit EcrSsiJsonDriver(EcrSsiTimings timings = {});
+    /// journalObject - номер об'єкта компоненти в журналі; 0 - події обміну нічиї.
+    explicit EcrSsiJsonDriver(EcrSsiTimings timings = {}, unsigned journalObject = 0);
     ~EcrSsiJsonDriver() override;   ///< як Close
     EcrSsiJsonDriver(const EcrSsiJsonDriver&) = delete;
     EcrSsiJsonDriver& operator=(const EcrSsiJsonDriver&) = delete;
@@ -42,6 +43,9 @@ public:
     ResultEnvelope Open(const std::string& host, int port);
     /// Чекає активну операцію; перепідключення, з'ясування й очікування звіту перериває (§5.3.10 п. 8).
     void Close();
+    /// Close без дописування журналу: для невдалого Open. Повільний диск його не затримує, а серія невдалих спроб лишається
+    /// однією.
+    void Abandon();
     bool IsReady() const;   ///< останній запит дістав відповідь
     /// Канал відкрито або слот зайнятий: під час перепідключення каналу немає, а ціль драйвер тримає (§5.4.1).
     bool HasSomethingToClose() const;
@@ -63,7 +67,6 @@ public:
     /// Доля операції покоління generation з однією спробою з'ясування; nullopt - клас її не пам'ятає. Операція іншого
     /// термінала - «очікує» одразу: на дріт не йде нічого.
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation);
-    void SetTrace(bool on);
 
     // Звичайні команди (§5.3.9): слот займають (інакше CONCURRENT), операцій не запам'ятовують.
     ResultEnvelope Probe();              ///< ok, description - «на зв'язку, стан Sxx»

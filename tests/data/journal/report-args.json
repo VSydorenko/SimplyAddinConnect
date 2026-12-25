@@ -135,10 +135,6 @@
   ["src/transport/Transport_TCP.cpp", "TransportTCP::ResolveWithDeadline", "ServiceTools::WorkAddress(m_host)", 1, "робочий номер"],
   ["src/transport/Transport_TCP.cpp", "TransportTCP::ResolveWithDeadline", "errorMsg", 2, "складено в TransportTCP::ResolveWithDeadline"],
   ["src/transport/Transport_TCP.cpp", "TransportTCP::Send", "cbErrorMsg", 3, "складено в TransportTCP::Send"],
-  ["src/transport/Transport_TCP.cpp", "TransportTCP::StartReadThread", "errorMsg", 2, "складено в TransportTCP::StartReadThread"],
-  ["src/transport/Transport_TCP.cpp", "TransportTCP::TransportTCP", "ServiceTools::WorkAddress(m_host)", 1, "робочий номер"],
-  ["src/transport/Transport_TCP.cpp", "TransportTCP::TransportTCP", "std::to_string(m_port)", 1, "число"],
-  ["src/transport/Transport_TCP.cpp", "TransportTCP::~TransportTCP", "ServiceTools::WorkAddress(m_host)", 1, "робочий номер"],
-  ["src/transport/Transport_TCP.cpp", "TransportTCP::~TransportTCP", "std::to_string(m_port)", 1, "число"]
+  ["src/transport/Transport_TCP.cpp", "TransportTCP::StartReadThread", "errorMsg", 2, "складено в TransportTCP::StartReadThread"]
 ]
 }

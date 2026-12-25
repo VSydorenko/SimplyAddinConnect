@@ -2,7 +2,7 @@
 #include "SsiLink.h"
 #include "SsiClassifier.h"
 #include "SsiFramer.h"
-#include "SsiOutcome.h"
+#include "SsiHidingRules.h"
 #include "../../transport/DeviceSession.h"
 #include "../../transport/Transport_TCP.h"
 #include "../../helpers/ServiceTools.h"
@@ -15,7 +15,8 @@
  * @brief Реалізація зв'язку з терміналом SSI (спека SSI §5.3.1, §5.3.2).
  */
 
-SsiLink::SsiLink(SsiLinkTimings timings) : timings_(timings) {}
+SsiLink::SsiLink(SsiLinkTimings timings, unsigned journalObject)
+    : timings_(timings), exchange_(journalObject, { SsiHiding::Frames(), &SsiCodec::RequestMethod, /*hasLrc=*/true }) {}
 
 SsiLink::~SsiLink() { Close(); }
 
@@ -52,6 +53,7 @@ bool SsiLink::EnsureSession(int limitMs) {
     config.connectDeadlineMs = connectMs;
     auto session = std::make_unique<DeviceSession>(std::move(transport), std::make_unique<SsiFramer>(),
                                                    std::make_unique<SsiClassifier>(), config);
+    session->SetExchangeHandler(exchange_.ForSession(ExchangeFields::Address(Hiding::Device::Address(), host_, port_)));
     if (!session->Start()) {
         answered_ = false;
         return false;   // деструктор зупиняє потоки невдалої сесії
@@ -87,9 +89,6 @@ SsiAskResult SsiLink::Send(const std::string& method, const nlohmann::ordered_js
     const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
     const int timeout = static_cast<int>((std::min)(static_cast<long long>(timings_.replyMs), static_cast<long long>(left)));
     if (timeout <= 0) return result;
-    if (trace_) {
-        NEUTRAL_REPORT_INFO("SsiLink", "Запит: " + SsiMaskForLog({ payload.begin(), payload.end() }));
-    }
 
     const RequestResult reply = session_->RequestPrimary(payload, timeout);
     lastActivity_ = Clock::now();
@@ -97,21 +96,13 @@ SsiAskResult SsiLink::Send(const std::string& method, const nlohmann::ordered_js
     if (reply.status == RequestStatus::Response) {
         lastReply_ = lastActivity_;
         SsiResponse response = SsiCodec::Parse(reply.frame);
-        if (trace_) {
-            NEUTRAL_REPORT_INFO("SsiLink", "Відповідь: " + (response.valid
-                ? SsiMaskForLog(response.raw)
-                : "не розібрано, байтів " + std::to_string(reply.frame.size())));
-        }
         // "unknown" - помилка кадру: нею термінал відповідає на будь-який запит.
         if (response.valid && (response.method == method || response.method == "unknown")) {
             result.status = SsiAskStatus::Answer;
             result.response = std::move(response);
         } else {
-            NEUTRAL_REPORT_WARN("SsiLink", "Непридатна відповідь на " + method);
             result.status = SsiAskStatus::BadResponse;
         }
-    } else {
-        NEUTRAL_REPORT_WARN("SsiLink", "Немає відповіді на " + method);
     }
 
     answered_ = result.status == SsiAskStatus::Answer;
@@ -148,5 +139,3 @@ bool SsiLink::IsChannelOpen() const {
 }
 
 bool SsiLink::LastAnswered() const { return answered_; }
-
-void SsiLink::SetTrace(bool on) { trace_ = on; }

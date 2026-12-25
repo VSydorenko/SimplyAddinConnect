@@ -1,5 +1,5 @@
 #pragma once
-// Зв'язок з терміналом SSI: сесія на запит, паузи, тайм-аути, абортивне закриття, трасування.
+// Зв'язок з терміналом SSI: сесія на запит, паузи, тайм-аути, абортивне закриття, обмін у журналі.
 // Про гроші не знає. Правила - docs/specs/2026-12-18-ssi-json-acquiring-design.md §5.3.1, §5.3.2, ADR-0015.
 #include <atomic>
 #include <chrono>
@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <nlohmann/json.hpp>
+#include "../../platform/DeviceExchange.h"
 #include "SsiCodec.h"
 
 class DeviceSession;
@@ -36,14 +37,15 @@ struct SsiAskResult {
 /**
  * @brief З'єднання з терміналом SSI на вимогу, без фонового утримання.
  * @details Open, Close, EnsureSession, Send і Ask кличе один потік (власник слота операції).
- *          IsChannelOpen, LastAnswered і SetTrace - з будь-якого потоку: вони не чекають запиту.
+ *          IsChannelOpen і LastAnswered - з будь-якого потоку: вони не чекають запиту.
  *          Після запиту без відповіді чи з непридатною відповіддю сесія закривається скиданням.
  */
 class SsiLink {
 public:
     static constexpr int kNoLimit = INT_MAX;
 
-    explicit SsiLink(SsiLinkTimings timings = {});
+    /// journalObject - номер об'єкта компоненти в журналі; 0 - події обміну нічиї.
+    explicit SsiLink(SsiLinkTimings timings = {}, unsigned journalObject = 0);
     ~SsiLink();
     SsiLink(const SsiLink&) = delete;
     SsiLink& operator=(const SsiLink&) = delete;
@@ -52,6 +54,8 @@ public:
     bool Open(const std::string& host, int port);
     /// Закрити сесію; до наступного Open вона не відкривається.
     void Close();
+    /// Дописати журнал обміну. Окремо від Close: ним починає й Open, а кличуть його зі слотом операції.
+    void FlushExchange() noexcept { exchange_.Flush(); }
 
     /// Жива й не застаріла сесія лишається, інакше - одна спроба відкрити нову. Нічого не надсилає.
     /// limitMs - залишок ліміту викликача: з'єднуватись не довше; не додатний - нової не відкривати.
@@ -67,15 +71,13 @@ public:
     bool IsChannelOpen() const;   ///< канал відкрито зараз
     bool LastAnswered() const;    ///< останній запит дістав відповідь
 
-    /// Писати повідомлення обох напрямків у журнал, без даних картки.
-    void SetTrace(bool on);
-
 private:
     using Clock = std::chrono::steady_clock;
 
     void Drop(bool abortive);
 
     const SsiLinkTimings timings_;
+    TerminalExchange exchange_;                ///< раніше за сесію: останні події пише вже після неї
     std::string host_;
     int port_ = 0;
 
@@ -88,5 +90,4 @@ private:
 
     std::atomic<bool> closed_{ true };
     std::atomic<bool> answered_{ false };
-    std::atomic<bool> trace_{ false };
 };

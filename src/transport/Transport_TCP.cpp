@@ -27,14 +27,11 @@ TransportTCP::TransportTCP(const std::string& host, int port, int connectTimeout
       m_upDelivered(false),
       m_sendFn([](SOCKET s, const char* buf, int len) { return ::send(s, buf, len, 0); })
 {
-    NEUTRAL_REPORT_DEBUG("TransportTCP", "Создан объект TCP-клиента: " + ServiceTools::WorkAddress(m_host) + ":" + std::to_string(m_port));
     InitializeWinsock();
 }
 
 TransportTCP::~TransportTCP()
 {
-    NEUTRAL_REPORT_DEBUG("TransportTCP",
-                       "Уничтожение объекта TCP-клиента: " + ServiceTools::WorkAddress(m_host) + ":" + std::to_string(m_port));
     Close();
     WSACleanup();
 }
