@@ -91,7 +91,7 @@ void SetConnectionStateCallback(ConnectionStateCallback);
 | Клас | Файл | Канал | Ключове |
 |---|---|---|---|
 | `TransportCOM` | `Transport_COM.*` | Послідовний порт | конструктор `(portName, baud=9600, dataBits=8, parity='N', stopBits=1.0f)`; **дефолт baud 9600** — драйвер зазвичай передає свій |
-| `TransportTCP` | `Transport_TCP.*` | TCP | лише клієнт `(host, port, connectTimeoutMs=10000)`; `SetTimeout(ms)`; `SetAbortiveClose` (§3.1 п.3) |
+| `TransportTCP` | `Transport_TCP.*` | TCP | лише клієнт `(host, port, connectTimeoutMs=10000)`; `SetAbortiveClose` (§3.1 п.3) |
 | `TransportSpoolerRaw` | `Transport_SpoolerRaw.*` | RAW-черга спулера Windows | односпрямований друк (`LabelPrinter`); device-core не задіяний |
 
 Компонента завжди **клієнт** щодо обладнання. Власний фоновий reader живе в `DeviceSession`, тож

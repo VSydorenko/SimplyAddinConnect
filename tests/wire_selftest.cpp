@@ -1657,6 +1657,28 @@ static void TestTcpImmediateCloseAfterUp() {
     CHECK(opened && seen == "up down ", ("TcpImmediateClose: порядок станів - " + seen).c_str());
 }
 
+// Тиха втрата лінії: recv повертає WSAETIMEDOUT, і це розрив, а не привід читати далі. Код викликаємо тайм-аутом
+// прийому: справжнього зникнення лінії на loopback не буває.
+static void TestTcpRecvTimeoutIsDown() {
+    TestTcpServer server;
+    std::atomic<bool> release{ false };
+    CHECK(server.Start(0, [&](TestTcpConnection& c) {
+        c.Send("x");
+        while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }), "TcpRecvTimeout: слухач стартував");
+    std::atomic<int> downs{ 0 };
+    TransportTCP transport("127.0.0.1", server.Port());
+    transport.SetConnectionStateCallback([&](bool up) {
+        if (!up) { ++downs; return; }
+        const DWORD ms = 50;   // до першого recv: reader чекає кінця цього обробника
+        setsockopt(transport.GetSocketForTest(), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+    });
+    const bool opened = transport.Open();
+    for (int i = 0; i < 200 && !downs; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(opened && downs == 1 && !transport.IsOpen(), "TcpRecvTimeout: WSAETIMEDOUT - з'єднання закрито, state(false) один");
+    release = true;
+}
+
 // Stop не чекає спроби з'єднання, що вже триває: термінал вимкнено, а Отключить тримав би потік 1С (#138).
 // Порт без слухача: Windows повторює SYN, і Open триває близько 2 с.
 static void TestTcpStopCancelsConnect() {
@@ -1740,6 +1762,7 @@ int main(){ std::printf("=== wire_selftest ===\n"); TestNullTerminatedFramer();
     RunGuarded("TestTcpCleanCloseNoPhantomError", TestTcpCleanCloseNoPhantomError);
     RunGuarded("TestTcpStateUpGate", TestTcpStateUpGate);
     RunGuarded("TestTcpImmediateCloseAfterUp", TestTcpImmediateCloseAfterUp);
+    RunGuarded("TestTcpRecvTimeoutIsDown", TestTcpRecvTimeoutIsDown);
     RunGuarded("TestTcpKeepAliveEnabled", TestTcpKeepAliveEnabled);
     RunGuarded("TestTcpStopCancelsConnect", TestTcpStopCancelsConnect);
     RunGuarded("TestComSendAllOrError", TestComSendAllOrError);
