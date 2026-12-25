@@ -250,6 +250,10 @@ static void TestSsiFacade(GetClassObjectPtr create, DestroyObjectPtr destroy, in
     check(d.Command(D::Void, 5.00, back) && emu.Count("Void") == 1 && emu.Count("Refund") == 1
               && LastParam(emu, "Refund", "transactionUid") == id && LastParam(emu, "Refund", "authCode") == sale.auth,
           "скасування без reference, код авторизації є -> Refund з ідентифікатором команди «Отмена»");
+    // 1С покладається на це: ідентифікатор живе одну команду, без нього номер операції створює драйвер.
+    check(d.Command(D::Pay, 1.00) && LastParam(emu, "Purchase", "transactionUid") != id
+              && LastParam(emu, "Purchase", "transactionUid").size() == 36,
+          "друга команда без сетера -> власний номер, а не ідентифікатор першої");
 
     // Команда до драйвера не дійшла - її ідентифікатор не прилипає до наступної.
     int refusals = 0;

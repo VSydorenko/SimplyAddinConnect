@@ -487,7 +487,7 @@ static void TestResultCategories(const LiveRun& run) {
     CHECK(HasCategory(IntentOf(Sent(run, "Refund", "Refund")),
                       Response(Got(run, "Refund", "GetLastResult", LiveRun::kAfter)), "OK", "00"), "11. refund_by_auth_ok - OK");
     CHECK(HasCategory(IntentOf(Sent(run, "C2", "Purchase")),
-                      Response(Got(run, "C2", "GetLastResult", LiveRun::kAfter)), "OK", "00", SsiAck::Duplicate), "11. duplicate_uid - OK після E22");
+                      Response(Got(run, "C2", "GetLastResult", LiveRun::kAfter)), "OK", "E22", SsiAck::Duplicate), "11. duplicate_uid - OK після E22");
     CHECK(HasCategory(IntentOf(Sent(run, "B2", "Purchase")),
                       Response(Got(run, "B2", "GetResultByUid")), "TERMINAL_ERROR", "E21"),
           "11. card_timeout - TERMINAL_ERROR, чужого чека немає");
@@ -1257,6 +1257,8 @@ static void TestDuplicate() {
     CHECK(paid.ok && env.ok && env.payload["invoiceNumber"] == paid.payload["invoiceNumber"]
           && env.payload["transactionUid"] == "req-10" && rig.emulator.Count("Purchase") == 2,
           "О10: E22 на тій самій оплаті - її результат, команди не повторено");
+    CHECK(paid.judgement.diagnostic.value("deviceCode", "") == "00" && env.judgement.verdict == AcquiringVerdict::Approved
+          && env.judgement.diagnostic.value("deviceCode", "") == "E22", "О10: підсумок каже, що результат узято за E22");
 
     rig.driver.SetRequestId("req-10");
     env = rig.driver.Purchase(3.0);

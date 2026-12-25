@@ -475,7 +475,7 @@ static void TestPrivatOtherAmount(GetClassObjectPtr create, DestroyObjectPtr des
     const std::string charged = "Банк провів оплату на ";
     const std::string reversed = ", операцію скасовано (чек 94)";
     const std::string kept = ", скасувати не вдалося (чек 94, код 0005)";
-    const std::string unnamed = ", скасувати не вдалося (номера чека термінал не назвав, код BAD_INPUT)";
+    const std::string unnamed = ", скасувати не вдалося (номера чека немає, код BAD_INPUT)";
     const std::string full = " (банк повідомив про часткове схвалення, хоч назвав повну суму)";
     const std::string backed = " (чек 94), зворотної операції не проведено";
     const struct {

@@ -236,7 +236,7 @@ bool AcquiringFacadeBase::RunPayment(const PaymentCommand& command, const FillOu
 
     // Після команди: чи замістить запис попередню операцію з цим ідентифікатором, каже вердикт. І до ConcludePayment:
     // виняток там не сміє лишити проведену операцію без запису.
-    const AcquiringMemory::Ptr record = memory_.Remember({ requestId, operation, requested, reply.judgement });
+    const AcquiringMemory::Ptr record = memory_.Remember({ requestId, operation, requested, reply.judgement, reply.generation });
     if (!ConcludePayment(reply, *record)) return false;
     fillOut(reply);
     return true;

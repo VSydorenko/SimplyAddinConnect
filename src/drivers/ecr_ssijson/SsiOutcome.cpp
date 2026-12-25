@@ -109,7 +109,8 @@ Verdict Judge(const AcquiringIntent& intent, const SsiResponse& r, SsiAck ack) {
     v.deviceCode = r.errorCode.empty() ? rc : r.errorCode;
 
     if (v.success) {
-        v.deviceCode = rc;
+        // E22: запис - про операцію, яку термінал провів раніше під цим номером, а не про щойно списані гроші.
+        v.deviceCode = ack == SsiAck::Duplicate ? "E22" : rc;
         v.matched = MatchesIntent(intent, r);
         if (v.matched) {
             v.code = "OK";

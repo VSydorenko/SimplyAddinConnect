@@ -17,7 +17,7 @@ std::string AcquiringAmountsText(const AcquiringJudgement& judgement) {
 }
 
 std::string AcquiringReceiptText(const std::string& invoiceNumber) {
-    return invoiceNumber.empty() ? std::string("номера чека термінал не назвав") : "чек " + invoiceNumber;
+    return invoiceNumber.empty() ? std::string("номера чека немає") : "чек " + invoiceNumber;
 }
 
 bool AcquiringChargedOtherAmount(const AcquiringReply& reply) {
