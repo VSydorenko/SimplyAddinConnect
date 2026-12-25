@@ -43,13 +43,6 @@ public:
     void SetConnectionStateCallback(ConnectionStateCallback callback) override;
     
     /**
-     * @brief Установить тайм-аут соединения
-     * @param timeoutMs Тайм-аут в миллисекундах
-     * @return true если тайм-аут успешно установлен, false в противном случае
-     */
-    bool SetTimeout(int timeoutMs);
-
-    /**
      * @brief Абортивне закриття: Close() скидає з'єднання (RST), а не закриває звичайно.
      * @details Типово вимкнено; увімкнене діє на всі наступні Close(), доки не вимкнути. Потрібне після запиту без відповіді: звичайне закриття лишає ОС право
      *          дослати команду зі старого сокета. Ненадіслані байти при скиданні відкидаються.
@@ -110,6 +103,7 @@ private:
     // доставлен (exchange даёт и гейт, и exactly-once). Неудачный Open/reader-fail
     // (без state(true)) не даёт фантомный state(false).
     std::atomic<bool> m_upDelivered;
+    std::atomic<bool> m_upAnnounced{false};   ///< обработчик state(true) отработал: reader может читать
 
     // Потоки и синхронизация
     std::thread m_readThread;

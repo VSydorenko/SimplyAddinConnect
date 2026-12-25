@@ -99,8 +99,9 @@ bool TransportCOM::Open()
     // фантомный state(false), т.к. state(true) ещё не доставлялся.
     m_isOpen = true;
     m_upDelivered = false;
+    m_upAnnounced = false;
 
-    // Запускаем поток чтения
+    // Запускаем поток чтения. Читать он начнёт после доставки state(true) (m_upAnnounced).
     if (!StartReadThread())
     {
         NEUTRAL_REPORT_ERROR("TransportCOM", "Не удалось запустить поток чтения для порта: " + ServiceTools::WorkPort(m_portName));
@@ -110,15 +111,14 @@ bool TransportCOM::Open()
 
     NEUTRAL_REPORT_INFO("TransportCOM", "Порт успешно открыт: " + ServiceTools::WorkPort(m_portName));
 
-    // Уведомляем о изменении состояния соединения. Помечаем «up доставлен»
-    // РОВНО перед доставкой state(true), чтобы EmitStateDown эмитил парный state(false)
-    // только для реально поднятого соединения. Это исключает и фантомный state(false),
-    // и возможность state(false) до/вокруг state(true) (гейт m_upDelivered в EmitStateDown).
+    // Помечаем «up доставлен» РОВНО перед доставкой state(true), чтобы EmitStateDown эмитил парный state(false)
+    // только для реально поднятого соединения: неудачный старт reader выше ушёл в Close ещё до пометки.
     m_upDelivered = true;
     if (m_connectionStateCallback)
     {
         m_connectionStateCallback(true);
     }
+    m_upAnnounced = true;
 
     return true;
 }
@@ -510,6 +510,10 @@ void TransportCOM::StopReadThread()
 void TransportCOM::ReadThreadFunction()
 {
     std::vector<uint8_t> buffer(READ_BUFFER_SIZE);
+
+    // Разрыв может случиться сразу после подключения. Не дождавшись доставки state(true), reader завершился бы без
+    // state(false) или выдал бы его раньше, и сессия считала бы мёртвое соединение живым (#137).
+    while (!m_upAnnounced && m_threadRunning) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
     while (m_threadRunning && m_isOpen)
     {

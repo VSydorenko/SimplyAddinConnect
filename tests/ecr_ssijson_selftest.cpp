@@ -873,16 +873,6 @@ public:
         return end;
     }
 
-    /// Порт, на якому ніхто не слухає.
-    static int FreePort() {
-        WSADATA data;
-        WSAStartup(MAKEWORD(2, 2), &data);
-        int port = 0;
-        closesocket(Bind(port));
-        WSACleanup();
-        return port;
-    }
-
 private:
     static SOCKET Bind(int& port) {
         const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -948,29 +938,41 @@ static int ProcessThreads() {
 static void TestLinkThreads() {
     Listener server;
     Listener closing(/*closeOnAccept=*/true);
-    const int dead = Listener::FreePort();
+    const DeadPort dead;
     SsiLink link(kFast);
 
     // n перевідкриттів, n невдалих відкриттів і n закриттів з боку слухача.
+    struct Misses { int opens = 0, dead = 0, drops = 0; };   // що пішло не так, по фазах
     const auto cycle = [&](int n) {
-        bool ok = true;
-        for (int i = 0; i < n; ++i) ok = link.Open(kHost, server.Port()) && ok;
-        for (int i = 0; i < n; ++i) ok = !link.Open(kHost, dead) && ok;
+        Misses misses;
+        for (int i = 0; i < n; ++i)
+            if (!link.Open(kHost, server.Port())) ++misses.opens;
+        for (int i = 0; i < n; ++i)
+            if (link.Open(kHost, dead.Port())) ++misses.dead;
         link.Open(kHost, closing.Port());
         for (int i = 0; i < n; ++i) {
-            ok = WaitFor([&] { return !link.IsChannelOpen(); }) && ok;
+            if (!WaitFor([&] { return !link.IsChannelOpen(); })) ++misses.drops;
             link.EnsureSession();   // нову сесію слухач теж одразу закриває, тож результат не певний
         }
         link.Close();
-        return ok;
+        return misses;
+    };
+    const auto check = [](const Misses& m, int n, const std::string& what) {
+        const auto of = [n](int k) { return std::to_string(k) + " з " + std::to_string(n); };
+        CHECK(!m.opens, "17. " + what + ": відкриття вдаються (невдалих " + of(m.opens) + ")");
+        CHECK(!m.dead, "17. " + what + ": мертвий порт не відповідає (вдалих відкриттів " + of(m.dead) + ")");
+        CHECK(!m.drops, "17. " + what + ": закриття слухачем помічено (пропущено " + of(m.drops) + ")");
     };
 
-    const bool warm = cycle(1);   // перший цикл піднімає службові потоки ОС
+    const Misses warm = cycle(1);   // перший цикл піднімає службові потоки ОС
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     const int before = ProcessThreads();
-    const bool ran = cycle(20);
+    const Misses ran = cycle(20);
     const bool back = WaitFor([&] { return ProcessThreads() <= before; });
-    CHECK(warm && ran && closing.Accepted() >= 22, "17. Цикли відкриттів і закриттів пройшли як задумано");
+    check(warm, 1, "Прогрів");
+    check(ran, 20, "Цикли");
+    CHECK(closing.Accepted() >= 22, "17. Слухач, що закриває, прийняв щонайменше 22 з'єднання (прийняв " +
+                                    std::to_string(closing.Accepted()) + ")");
     CHECK(back, "17. Потоків стільки ж, скільки до циклів: було " + std::to_string(before) +
                 ", стало " + std::to_string(ProcessThreads()));
 }
@@ -1403,6 +1405,7 @@ static void TestTargets() {
               && rig.emulator.Count("GetResultByUid") == searches,
               "О24: інша адреса завершує «очікує», хоч запис є; повернення не поновлює");
     }
+    const DeadPort dead;   // раніше за rig: драйвер перепідключається на нього і після Open
     Rig rig(10);
     SsiTerminalEmulator second;
     second.SetStepMs(50, 50);
@@ -1411,7 +1414,7 @@ static void TestTargets() {
     const bool started = listening && rig.AwaitStatus("S04");
     rig.emulator.SetOnline(false);
     const bool lost = WaitFor([&] { return !rig.driver.IsReady(); });
-    const bool silent = !rig.driver.Open(kHost, Listener::FreePort()).ok;
+    const bool silent = !rig.driver.Open(kHost, dead.Port()).ok;
     CHECK(silent && IsResolved(Inquired(rig.driver), "TARGET_CHANGED"),
           "О34: нова адреса не відповіла - «очікує» однаково завершено");
     const bool opened = rig.driver.Open(kHost, second.Port()).ok;
@@ -1426,13 +1429,14 @@ static void TestTargets() {
 static void TestMaturity() {
     {
         Rig rig(10);
-        rig.emulator.SetStepMs(400, 100);
+        rig.emulator.SetStepMs(1500, 100);   // запас: перевідкриття й питання мають скінчитись раніше за операцію
         rig.emulator.DropAfter("Purchase", true);
         rig.BreakAndClose("Purchase", "S02", [&] { return rig.driver.Purchase(1.0); });
         const bool ready = rig.Reopen();
         const ResultEnvelope early = Inquired(rig.driver);
         const bool busy = rig.emulator.Status() != "S00";
-        CHECK(ready && busy && IsPending(early, "STOPPED"), "О25: операція ще йде - «очікує»");
+        CHECK(ready && busy, "О25: стан - зв'язок відкрито, операція ще йде");
+        CHECK(IsPending(early, "STOPPED"), "О25: операція ще йде - «очікує»");
         CHECK(rig.AwaitStatus("S00") && IsResolved(Inquired(rig.driver), "OK"), "О25: операція була - факти");
     }
     for (const bool repeated : { false, true }) {

@@ -91,7 +91,7 @@ void SetConnectionStateCallback(ConnectionStateCallback);
 | Клас | Файл | Канал | Ключове |
 |---|---|---|---|
 | `TransportCOM` | `Transport_COM.*` | Послідовний порт | конструктор `(portName, baud=9600, dataBits=8, parity='N', stopBits=1.0f)`; **дефолт baud 9600** — драйвер зазвичай передає свій |
-| `TransportTCP` | `Transport_TCP.*` | TCP | лише клієнт `(host, port, connectTimeoutMs=10000)`; `SetTimeout(ms)`; `SetAbortiveClose` (§3.1 п.3) |
+| `TransportTCP` | `Transport_TCP.*` | TCP | лише клієнт `(host, port, connectTimeoutMs=10000)`; `SetAbortiveClose` (§3.1 п.3) |
 | `TransportSpoolerRaw` | `Transport_SpoolerRaw.*` | RAW-черга спулера Windows | односпрямований друк (`LabelPrinter`); device-core не задіяний |
 
 Компонента завжди **клієнт** щодо обладнання. Власний фоновий reader живе в `DeviceSession`, тож
@@ -122,7 +122,8 @@ EXE-міст чи WebSocket-сервер (як у вендорських `generi
 5. **`state(false)` — рівно один раз на розрив** і лише тоді, коли перед тим доставлено
    `state(true)` (прапорець `m_upDelivered`, `exchange` дає і «up був», і «рівно раз»): невдалий
    `Open` не породжує фантомного `state(false)`, а `state(false)` ніколи не випереджає
-   `state(true)`.
+   `state(true)`. Тому потік читання чекає, доки `state(true)` доставлено: другий бік може закрити
+   з'єднання одразу, і такий розрив теж має дійти.
 6. **`Send()` — «все або помилка»**: повертає рівно `data.size()` або `<0`; часткова відправка
    дописується циклом і ніколи не рахується успіхом. Порожній `data` — `0` без відправки.
 7. **Колбеки не викликаються під внутрішнім м'ютексом транспорту.** Колбек помилки з `Send` іде

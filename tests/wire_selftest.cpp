@@ -1624,31 +1624,6 @@ static void TestComRoundtripSkip() {
     std::printf("[SKIP] ComRoundtrip: потрібна пара com0com + ехо-заглушка (ручний смоук)\n");
 }
 
-// Вільний ефемерний порт: bind(0)+getsockname сирим Winsock, потім звільняємо.
-// Використовується TCP-тестами (напр. «мертвий» порт, який ніхто не слухає).
-static int ProbeFreePort() {
-    WSADATA w;
-    if (WSAStartup(MAKEWORD(2, 2), &w) != 0) return 0;
-    int port = 0;
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s != INVALID_SOCKET) {
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        a.sin_port = 0;
-        if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) {
-            int len = sizeof(a);
-            if (getsockname(s, reinterpret_cast<sockaddr*>(&a), &len) == 0) {
-                port = ntohs(a.sin_port);
-            }
-        }
-        closesocket(s);
-    }
-    WSACleanup();
-    return port;
-}
-
-
 // === Регресії TransportTCP ================
 
 // Колбек помилки Send викликається ПОЗА m_sendMutex. Реентрантний Close із
@@ -1759,7 +1734,8 @@ static void TestTcpCleanCloseNoPhantomError() {
 // попереднього state(true). До фіксу наступний Close/деструктор емітив фантомний
 // state(false) (m_stateDownEmitted стартував false). Тепер гейтить m_upDelivered.
 static void TestTcpStateUpGate() {
-    int deadPort = ProbeFreePort();   // порт звільнено — ніхто не слухає
+    const DeadPort dead;
+    const int deadPort = dead.Port();
     if (deadPort == 0) {
         std::printf("[SKIP] TcpStateUpGate: не вдалося отримати вільний порт\n");
         return;
@@ -1778,6 +1754,52 @@ static void TestTcpStateUpGate() {
     CHECK(downs.load() == 0, "TcpStateUpGate: state(false) не зʼявився і після деструкції");
 }
 
+// Другий бік закрив з'єднання одразу (#137): state(false) не губиться й не випереджає state(true). Обробник навмисно
+// повільний: доки він віддає state(true), розрив уже стався.
+static void TestTcpImmediateCloseAfterUp() {
+    TestTcpServer server;
+    CHECK(server.Start(0, [](TestTcpConnection&) {}), "TcpImmediateClose: слухач стартував");   // прийняв і закрив
+    std::mutex m;
+    std::string seen;
+    TransportTCP transport("127.0.0.1", server.Port());
+    transport.SetConnectionStateCallback([&](bool up) {
+        if (up) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::lock_guard<std::mutex> lock(m);
+        seen += up ? "up " : "down ";
+    });
+    const bool opened = transport.Open();
+    bool down = false;
+    for (int i = 0; i < 300 && !down; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::lock_guard<std::mutex> lock(m);
+        down = seen.find("down") != std::string::npos;
+    }
+    std::lock_guard<std::mutex> lock(m);
+    CHECK(opened && seen == "up down ", ("TcpImmediateClose: порядок станів - " + seen).c_str());
+}
+
+// Тиха втрата лінії: recv повертає WSAETIMEDOUT, і це розрив, а не привід читати далі. Код викликаємо тайм-аутом
+// прийому: справжнього зникнення лінії на loopback не буває.
+static void TestTcpRecvTimeoutIsDown() {
+    TestTcpServer server;
+    std::atomic<bool> release{ false };
+    CHECK(server.Start(0, [&](TestTcpConnection& c) {
+        c.Send("x");
+        while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }), "TcpRecvTimeout: слухач стартував");
+    std::atomic<int> downs{ 0 };
+    TransportTCP transport("127.0.0.1", server.Port());
+    transport.SetConnectionStateCallback([&](bool up) {
+        if (!up) { ++downs; return; }
+        const DWORD ms = 50;   // до першого recv: reader чекає кінця цього обробника
+        setsockopt(transport.GetSocketForTest(), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+    });
+    const bool opened = transport.Open();
+    for (int i = 0; i < 200 && !downs; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(opened && downs == 1 && !transport.IsOpen(), "TcpRecvTimeout: WSAETIMEDOUT - з'єднання закрито, state(false) один");
+    release = true;
+}
+
 // Stop не чекає спроби з'єднання, що вже триває: термінал вимкнено, а Отключить тримав би потік 1С (#138).
 // Порт без слухача: Windows повторює SYN, і Open триває близько 2 с.
 static void TestTcpStopCancelsConnect() {
@@ -1787,7 +1809,8 @@ static void TestTcpStopCancelsConnect() {
     };
     SessionConfig config;
     config.reconnectDelayMs = 1;
-    DeviceSession session(std::make_unique<TransportTCP>("127.0.0.1", ProbeFreePort()), std::make_unique<NullTerminatedFramer>(),
+    const DeadPort dead;   // раніше за session: супервізор повторює спроби на цей порт
+    DeviceSession session(std::make_unique<TransportTCP>("127.0.0.1", dead.Port()), std::make_unique<NullTerminatedFramer>(),
                           std::make_unique<EchoClassifier>(), config);
     auto t = Clock::now();
     CHECK(!session.Start(), "TcpStopCancelsConnect: слухача немає");
@@ -1863,6 +1886,8 @@ int main(){ std::printf("=== wire_selftest ===\n"); TestNullTerminatedFramer();
     RunGuarded("TestTcpReopenReaderReset", TestTcpReopenReaderReset);
     RunGuarded("TestTcpCleanCloseNoPhantomError", TestTcpCleanCloseNoPhantomError);
     RunGuarded("TestTcpStateUpGate", TestTcpStateUpGate);
+    RunGuarded("TestTcpImmediateCloseAfterUp", TestTcpImmediateCloseAfterUp);
+    RunGuarded("TestTcpRecvTimeoutIsDown", TestTcpRecvTimeoutIsDown);
     RunGuarded("TestTcpKeepAliveEnabled", TestTcpKeepAliveEnabled);
     RunGuarded("TestTcpStopCancelsConnect", TestTcpStopCancelsConnect);
     RunGuarded("TestComSendAllOrError", TestComSendAllOrError);
