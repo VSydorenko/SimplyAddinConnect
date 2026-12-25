@@ -292,7 +292,7 @@ virtual bool StartRefund(double amount, const OriginalRef& orig);
 Чому — ADR-0015.
 
 - `TransportTCP` отримує параметр тайм-ауту з'єднання; дефолт — нинішні 10 с, тож інші драйвери не змінюються.
-  Драйвер SSI ставить 3 с. Тайм-аут DNS (5 с) не змінюється; `Host` SSI — зазвичай IP-адреса.
+  Драйвер SSI ставить 3 с. Межа одна на весь `Open`: пошук імені (не довше 5 с) і всі адреси разом (#151).
 - `Open(host, port)` відкриває `DeviceSession` (`TransportTCP`, `SsiFramer`, `SsiClassifier`, `autoReconnect = false`),
   шле `PingDevice` і лишає сесію відкритою.
 - Перед кожним запитом драйвер перевіряє сесію: закрита або без запитів понад 20 с — закрити й відкрити нову (одна

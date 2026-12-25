@@ -199,7 +199,7 @@ public:
         }
         if (fail) {
             // Модель TCP-Send, що детектує обрив: провал (<0) + опційно СИНХРОННИЙ state(false)
-            // (Transport_TCP.cpp:371). Без захоплення в sent_ (all-or-error: не «успіх»).
+            // (TransportTCP::Send). Без захоплення в sent_ (all-or-error: не «успіх»).
             if (failState) ForceRemoteClose();     // state(false) рівно раз (sync у Inline)
             return -1;
         }
@@ -1827,6 +1827,85 @@ static void TestTcpStopCancelsConnect() {
     CHECK(stop < 500, "TcpStopCancelsConnect: Stop перериває спробу");
 }
 
+static sockaddr_in LoopbackAddr(int port) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(static_cast<u_short>(port));
+    return a;
+}
+
+// connectTimeoutMs - одна межа на весь Open, а не на кожну адресу (#151). Порт без слухача: Windows повторює SYN близько
+// 2 с, тож адреса мовчить довше за межу. Зміряно: 3 адреси по 600 мс кожна - близько 1800 мс, разом - близько 600 мс.
+static void TestTcpOpenSharedDeadline() {
+    using Clock = std::chrono::steady_clock;
+    const DeadPort dead;
+    CHECK(dead.Port() != 0, "TcpOpenDeadline: порт без слухача зайнято");
+    {
+        TransportTCP transport("127.0.0.1", dead.Port(), 600);
+        transport.SetAddressesForTest({ LoopbackAddr(dead.Port()), LoopbackAddr(dead.Port()), LoopbackAddr(dead.Port()) });
+        const auto t = Clock::now();
+        const bool opened = transport.Open();
+        const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count();
+        std::printf("  ВИМІР: Open з трьома мертвими адресами, межа 600 мс - %lld мс\n", ms);
+        if (ms < 500) {
+            std::printf("[SKIP] TcpOpenDeadline: порт без слухача відмовив раніше за межу\n");
+            return;
+        }
+        CHECK(!opened && ms < 1100, "TcpOpenDeadline: три мертві адреси вклались в одну межу");
+    }
+    // Мертва адреса перша не з'їдає час решти.
+    TcpEchoServer server;
+    CHECK(server.Start(), "TcpOpenDeadline: ехо-сервер піднявся");
+    TransportTCP transport("127.0.0.1", server.Port(), 1000);
+    transport.SetAddressesForTest({ LoopbackAddr(dead.Port()), LoopbackAddr(server.Port()) });
+    const auto t = Clock::now();
+    const bool opened = transport.Open();
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count();
+    // Зміряно: з діленням залишку - близько 500 мс, без ділення мертва забирає всі 1000 мс.
+    std::printf("  ВИМІР: мертва й жива адреса, межа 1000 мс - %lld мс\n", ms);
+    CHECK(opened && ms < 800, "TcpOpenDeadline: мертва перша адреса забрала лише свою частку");
+    transport.Close();
+    server.Stop();
+}
+
+// Open без Close після розриву закриває старий сокет (#151). Розрив робимо тайм-аутом прийому: тоді другий бік своє
+// з'єднання не закривав і може побачити, чи закрили його ми.
+static void TestTcpReopenClosesOldSocket() {
+    std::atomic<int> accepted{ 0 };
+    std::atomic<bool> firstAlive{ false }, firstClosed{ false };
+    TestTcpServer server;
+    CHECK(server.Start(0, [&](TestTcpConnection& c) {
+        const bool first = accepted++ == 0;
+        char buf[16];
+        for (;;) {
+            const int n = c.Read(buf, static_cast<int>(sizeof(buf)), 20);
+            if (n < 0) break;
+            if (first && n == 0) firstAlive = true;
+        }
+        if (first) firstClosed = true;
+    }), "TcpReopenSocket: слухач стартував");
+
+    std::atomic<int> ups{ 0 }, downs{ 0 };
+    TransportTCP transport("127.0.0.1", server.Port());
+    transport.SetConnectionStateCallback([&](bool up) {
+        if (!up) { ++downs; return; }
+        if (ups++ != 0) return;
+        const DWORD ms = 200;
+        setsockopt(transport.GetSocketForTest(), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+    });
+    CHECK(transport.Open(), "TcpReopenSocket: перший Open");
+    for (int i = 0; i < 200 && !(downs && firstAlive); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(downs == 1 && !transport.IsOpen() && firstAlive && !firstClosed,
+          "TcpReopenSocket: розрив на нашому боці, старий сокет ще відкритий");
+
+    CHECK(transport.Open(), "TcpReopenSocket: другий Open без Close");
+    for (int i = 0; i < 100 && !firstClosed; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(firstClosed, "TcpReopenSocket: другий бік побачив закриття старого сокета");
+    transport.Close();
+    server.Stop();
+}
+
 // Keepalive увімкнено завжди: без нього тихий обрив у простої не виявляється ніколи
 // (recv висить, FIN/RST не буде). Перевіряємо сам факт увімкнення - виявлення мертвої
 // лінії за ~20 с перевіряється лише на залізі (ecrprivatjson.md §9.2).
@@ -1890,6 +1969,8 @@ int main(){ std::printf("=== wire_selftest ===\n"); TestNullTerminatedFramer();
     RunGuarded("TestTcpRecvTimeoutIsDown", TestTcpRecvTimeoutIsDown);
     RunGuarded("TestTcpKeepAliveEnabled", TestTcpKeepAliveEnabled);
     RunGuarded("TestTcpStopCancelsConnect", TestTcpStopCancelsConnect);
+    RunGuarded("TestTcpOpenSharedDeadline", TestTcpOpenSharedDeadline);
+    RunGuarded("TestTcpReopenClosesOldSocket", TestTcpReopenClosesOldSocket);
     RunGuarded("TestComSendAllOrError", TestComSendAllOrError);
     RunGuarded("TestComCloseCleansHandle", TestComCloseCleansHandle);
     RunGuarded("TestComStateUpGate", TestComStateUpGate);
