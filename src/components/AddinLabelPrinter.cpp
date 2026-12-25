@@ -86,7 +86,7 @@ BpoFacadeBase::DriverInfo AddinLabelPrinter::BuildDriverInfo() const {
 // Джерела: ІТС «Разработка драйвера для подключения оборудования локально к устройству
 // пользователя» (розділ ТаблицаПараметров) + розбір парсера у конфігурації УНФ.
 std::string AddinLabelPrinter::BuildSettingsXml() const {
-    return
+    return std::string(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
         "<Settings>"
         "<Page Caption=\"Параметри\">"
@@ -120,7 +120,8 @@ std::string AddinLabelPrinter::BuildSettingsXml() const {
         " Description=\"0 — не задавати (^PW)\"/>"
         "<Parameter Name=\"LabelHeightMm\" Caption=\"Висота етикетки, мм\" TypeValue=\"Number\" DefaultValue=\"0\""
         " Description=\"0 — не задавати (^LL)\"/>"
-        "</Group>"
+        "</Group>")
+        + ServiceTools::LogSettingsGroupXml() +
         "</Page>"
         "</Settings>";
 }

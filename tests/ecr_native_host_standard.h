@@ -317,7 +317,7 @@ static void TestJournalFacades(GetClassObjectPtr create, DestroyObjectPtr destro
     second->Set("LogPath", "");
     check(second->Connect() && passport(*second, false, ""), "порожній LogPath і Подключить вимикають журнал");
 
-    auto bare = PrivatDevice(create, destroy, 3004, privat.emu.Port());   // як принтер: LogPath не передано
+    auto bare = PrivatDevice(create, destroy, 3004, privat.emu.Port());   // LogPath не передано
     bare->Call(L"ИспользоватьЛогирование", { "info", path });
     check(bare->Connect() && passport(*bare, true, path), "LogPath не передано: Подключить журналу не чіпає");
 

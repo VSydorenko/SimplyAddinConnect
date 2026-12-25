@@ -301,9 +301,8 @@ void BpoFacadeBase::RegisterSystemMethods() {
         Ret([this](VH deviceIdOut) -> bool {
             try {
                 // Журнал вмикаємо ДО OpenDevice — щоб діагностика самого підключення потрапила у файл.
-                // Порожній LogPath — рівень off: закриває журнал, який вмикав цей об'єкт. Параметра не передали
-                // (у формі принтера його немає) — журналу не чіпаємо. Результат не перевіряється: Подключить і
-                // lastError від журналу не залежать.
+                // Порожній LogPath — рівень off: закриває журнал, який вмикав цей об'єкт. Параметра не передали —
+                // журналу не чіпаємо. Результат не перевіряється: Подключить і lastError від журналу не залежать.
                 const auto logPath = params_.find("LogPath");
                 if (logPath != params_.end())
                     ServiceTools::EnableComponentLogging(

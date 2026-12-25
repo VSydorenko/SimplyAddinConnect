@@ -763,6 +763,15 @@ const Rule& PrintQueue() {
 }
 } // namespace Device
 
+const Rule& FieldName() {
+    static const Rule rule = [] {
+        const std::string letter = "(?:[A-Za-z]|\xD0.|\xD1.|\xD2.)";   // другі-треті байти UTF-8 - кирилиця
+        const std::string tail = "(?:" + letter + "|_)*";
+        return Rule::Pattern(letter + tail + "(?:[0-9]{1,4}_*" + letter + tail + ")*[0-9]{0,4}");
+    }();
+    return rule;
+}
+
 const Rule& LogLevel() {
     static const Rule rule = Rule::Words({ "off", "error", "warn", "info", "debug", "trace",
                                            "Off", "Error", "Warn", "Info", "Debug", "Trace", "0", "1", "2", "3", "4", "5" });

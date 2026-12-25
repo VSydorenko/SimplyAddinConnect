@@ -67,11 +67,10 @@ void DrawBorder(Graphics& g, const FieldGeom& geom, int borderWidth, int dotsPer
 
 // Декодує Base64-картинку у Gdiplus::Image через IStream поверх HGLOBAL.
 // Власник HGLOBAL передається потоку (GMEM_MOVEABLE + fDeleteOnRelease=TRUE).
-// Повертає nullptr на будь-яку помилку (лог усередині).
+// Повертає nullptr на будь-яку помилку; непридатну картинку викликач віддає як дані (FieldIssue).
 Image* LoadImageFromBase64(const std::string& b64) {
     std::vector<uint8_t> bytes;
     if (!LabelRaster::DecodeBase64(b64, bytes) || bytes.empty()) {
-        NEUTRAL_REPORT_WARN("LabelRaster", "Некоректний або порожній Base64 картинки");
         return nullptr;
     }
     HGLOBAL hMem = ::GlobalAlloc(GMEM_MOVEABLE, bytes.size());
@@ -98,7 +97,6 @@ Image* LoadImageFromBase64(const std::string& b64) {
     stream->Release();                        // разом із ним і HGLOBAL (fDeleteOnRelease)
     if (!img || img->GetLastStatus() != Ok) {
         delete img;
-        NEUTRAL_REPORT_WARN("LabelRaster", "GDI+ не розпізнав формат картинки");
         return nullptr;
     }
     return img;
@@ -158,7 +156,8 @@ static void ApplyTextFormat(StringFormat& sf, const TextField& t) {
 
 // LabelRaster::Render
 // ---------------------------------------------------------------------------
-Bitmap1 LabelRaster::Render(const LabelFormatting& fmt, const ValueOf& valueOf, int dotsPerMm, bool& ok) {
+Bitmap1 LabelRaster::Render(const LabelFormatting& fmt, const ValueOf& valueOf, int dotsPerMm, bool& ok,
+                            std::vector<FieldIssue>* issues) {
     ok = false;                                                      // успіх підтверджуємо лише в кінці
     Bitmap1 out;
     const int W = (int)mmToDots(fmt.width, dotsPerMm);
@@ -196,10 +195,18 @@ Bitmap1 LabelRaster::Render(const LabelFormatting& fmt, const ValueOf& valueOf, 
         g.SetTextRenderingHint(TextRenderingHintSingleBitPerPixelGridFit); // без антиаліасу — чисте 1-біт
         SolidBrush black(Color(255, 0, 0, 0));
 
+        const auto skipped = [issues](FieldIssue::Element element, size_t number, const std::string& name,
+                                      FieldIssue::Reason reason) {
+            if (issues) issues->push_back({ element, number, name, reason });
+        };
+
         // --- Текст ---
+        size_t textNumber = 0;
         for (const auto& t : fmt.texts) {
+            ++textNumber;
             std::optional<std::string> v = t.isStatic ? t.defaultOrStaticValue : valueOf(t.fieldName);
             if (!v) v = t.defaultOrStaticValue;                      // дефолт при відсутньому записі
+            if (!v || v->empty()) skipped(FieldIssue::Element::Text, textNumber, t.fieldName, FieldIssue::Reason::EmptyValue);
             if (v) {
                 std::wstring text = ServiceTools::U16StringToWString(ServiceTools::SafeMB2WCHAR(v->c_str()));
                 std::string famU8 = t.fontName.empty() ? std::string("Arial") : t.fontName;
@@ -208,6 +215,9 @@ Bitmap1 LabelRaster::Render(const LabelFormatting& fmt, const ValueOf& valueOf, 
                 REAL px = (REAL)ptToDots((double)t.fontSize, dotsPerMm);
                 if (px < (REAL)1) px = (REAL)1;
                 Font font(&ff, px, ParseFontStyle(t.fontStyle), UnitPixel);
+                // Шрифту (чи його накреслення) немає - DrawString нижче нічого не малює.
+                if (!v->empty() && !font.IsAvailable())
+                    skipped(FieldIssue::Element::Text, textNumber, t.fieldName, FieldIssue::Reason::NoFont);
                 RectF rc((REAL)mmToDots(t.geom.left, dotsPerMm), (REAL)mmToDots(t.geom.top, dotsPerMm),
                          (REAL)mmToDots(t.geom.width, dotsPerMm), (REAL)mmToDots(t.geom.height, dotsPerMm));
                 StringFormat sf;
@@ -218,7 +228,9 @@ Bitmap1 LabelRaster::Render(const LabelFormatting& fmt, const ValueOf& valueOf, 
         }
 
         // --- Картинки ---
+        size_t imageNumber = 0;
         for (const auto& im : fmt.images) {
+            ++imageNumber;
             std::optional<std::string> b64 = im.isStatic ? im.staticValueBase64 : valueOf(im.fieldName);
             if (!b64) b64 = im.staticValueBase64;                    // дефолт при відсутньому записі
             if (b64 && !b64->empty()) {
@@ -226,9 +238,14 @@ Bitmap1 LabelRaster::Render(const LabelFormatting& fmt, const ValueOf& valueOf, 
                 if (img) {
                     RectF rc((REAL)mmToDots(im.geom.left, dotsPerMm), (REAL)mmToDots(im.geom.top, dotsPerMm),
                              (REAL)mmToDots(im.geom.width, dotsPerMm), (REAL)mmToDots(im.geom.height, dotsPerMm));
-                    g.DrawImage(img, rc);
+                    if (g.DrawImage(img, rc) != Ok)
+                        skipped(FieldIssue::Element::Image, imageNumber, im.fieldName, FieldIssue::Reason::BadImage);
                     delete img;
+                } else {
+                    skipped(FieldIssue::Element::Image, imageNumber, im.fieldName, FieldIssue::Reason::BadImage);
                 }
+            } else {
+                skipped(FieldIssue::Element::Image, imageNumber, im.fieldName, FieldIssue::Reason::EmptyValue);
             }
             if (HasBorder(im.border)) DrawBorder(g, im.geom, im.borderWidth, dotsPerMm);
         }

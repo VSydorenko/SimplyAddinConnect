@@ -6,6 +6,7 @@
 #include "../../transport/Transport_SpoolerRaw.h"
 #include "../../helpers/ServiceTools.h"
 #include "../../platform/HidingRules.h"
+#include <algorithm>
 #include <chrono>
 #include <exception>
 
@@ -35,6 +36,60 @@ Hiding::Json AddressFields(const DeviceProfile& profile) {
     if (tcp) fields["port"] = profile.port;
     return fields;
 }
+
+/// Поле в тексті попередження: вид елемента й ім'я; ім'я, яке правило FieldName не пускає, замінює номер.
+std::string FieldTitle(const FieldIssue& issue) {
+    const char* const element = issue.element == FieldIssue::Element::Text    ? "текст"
+                                : issue.element == FieldIssue::Element::Image ? "картинка"
+                                                                              : "штрихкод";
+    if (!issue.name.empty() && Hiding::Allows(Hiding::FieldName(), issue.name))
+        return std::string(element) + " " + issue.name;
+    return std::string(element) + " №" + std::to_string(issue.number) + (issue.name.empty() ? "" : " [приховано]");
+}
+
+std::string ReasonText(FieldIssue::Reason reason) {
+    switch (reason) {
+    case FieldIssue::Reason::BadImage: return "картинка непридатна, не надрукована";
+    case FieldIssue::Reason::NoFont:   return "шрифту немає, текст не надруковано";
+    default:                           return "значення порожнє чи відсутнє";
+    }
+}
+
+/// Пропущені поля за весь виклик друку: один Warn на (поле, причина) з кількістю етикеток. Пише деструктор, тобто на
+/// кожному виході з друку.
+class FieldWarnings {
+public:
+    FieldWarnings() = default;
+    FieldWarnings(const FieldWarnings&) = delete;
+    FieldWarnings& operator=(const FieldWarnings&) = delete;
+
+    ~FieldWarnings() {
+        try {
+            for (const Line& line : lines_) {
+                const std::string title = FieldTitle(line.issue);
+                const std::string reason = ReasonText(line.issue.reason);
+                NEUTRAL_REPORT_WARN(kTag, "Пропущене поле: " + title + " - " + reason + "; етикеток: " +
+                                          std::to_string(line.labels));
+            }
+        } catch (...) {   // попередження не змінює результату друку
+        }
+    }
+
+    void Add(const std::vector<FieldIssue>& issues, size_t label) {
+        for (const FieldIssue& issue : issues) {
+            const auto same = std::find_if(lines_.begin(), lines_.end(), [&](const Line& line) {
+                return line.issue.element == issue.element && line.issue.number == issue.number
+                       && line.issue.reason == issue.reason;
+            });
+            if (same == lines_.end()) lines_.push_back({ issue, label, 1 });
+            else if (same->lastLabel != label) { same->lastLabel = label; ++same->labels; }
+        }
+    }
+
+private:
+    struct Line { FieldIssue issue; size_t lastLabel; size_t labels; };
+    std::vector<Line> lines_;
+};
 }
 
 // Конструктор/деструктор — поза класом: unique_ptr<ITransport> у DeviceContext вимагає
@@ -211,6 +266,7 @@ ResultEnvelope LabelPrinterDriver::PrintLabels(const std::string& deviceId,
     if (!ctx)
         return ResultEnvelope::Fail("NOT_CONNECTED", "Пристрій не підключено: " + ServiceTools::WorkAddress(deviceId));
 
+    FieldWarnings warnings;   // перед замком: рядки пишуться, коли пристрій уже вільний
     std::lock_guard<std::mutex> lk(ctx->m);
 
     const bool isFirst = (packageStatus == "first");
@@ -237,6 +293,7 @@ ResultEnvelope LabelPrinterDriver::PrintLabels(const std::string& deviceId,
             const LabelInstance& inst = batch.labels[i];
 
             GenResult gr = LabelZplGenerator::BuildLabel(fmt, inst, ctx->profile);
+            warnings.Add(gr.issues, i);
             if (!gr.ok) {
                 ResultEnvelope r = ResultEnvelope::Fail(gr.errCode, gr.errDesc);
                 r.payload["failedIndex"] = static_cast<int>(i);

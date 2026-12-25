@@ -17,13 +17,6 @@ Rule Version() {   // до 12 цифр разом: номер картки в ш
     return Rule::Pattern("[0-9]{1,2}\\.[0-9]{1,3}(\\.[0-9]{1,3}(\\.[0-9]{1,4})?)?");
 }
 
-/// Ім'я поля макета: латиниця чи кирилиця, "_" і групи до 4 цифр, між якими є літера, тож номер не складається.
-Rule FieldName() {
-    const std::string letter = "(?:[A-Za-z]|\xD0.|\xD1.|\xD2.)";   // другі-треті байти UTF-8 - кирилиця
-    const std::string tail = "(?:" + letter + "|_)*";
-    return Rule::Pattern(letter + tail + "(?:[0-9]{1,4}_*" + letter + tail + ")*[0-9]{0,4}");
-}
-
 /// Методи, однакові в БПО-фасадів і в паспорта ПРРО.
 void System(Entries& out) {
     out.push_back({ "GetInterfaceRevision", Place::Result, "", Rule::Integer() });
@@ -79,7 +72,7 @@ Hiding::Table BuildLabelPrinter() {
     const auto field = [&](const std::string& path, const Rule& rule) {
         rules.push_back({ "PrintLabels", Place::Args, path, rule });
     };
-    const Rule fieldName = FieldName();
+    const Rule& fieldName = Hiding::FieldName();
     const Rule border = Rule::Pattern("((None|none|Left|Top|Right|Bottom)[, ]{0,2}){1,4}");
     const auto geometry = [&](const std::string& at) {
         for (const char* size : { "Left", "Top", "Width", "Height" }) field(at + size, Rule::Decimal());

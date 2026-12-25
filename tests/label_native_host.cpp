@@ -28,6 +28,7 @@ int main() {
 
 #include "support/LabelEmulator.h"
 #include <windows.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <cstdio>
@@ -572,6 +573,86 @@ static void TestExchange(GetClassObjectPtr create, DestroyObjectPtr destroy, Hos
     else DeleteFileW(file.c_str());
 }
 
+// ========================================================================
+// Форма журналювання й попередження про пропущені поля (#129 B3).
+// ========================================================================
+static void TestFieldWarnings(GetClassObjectPtr create, DestroyObjectPtr destroy, HostConnect& conn, HostMemoryManager& mem) {
+    wchar_t temp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring file = std::wstring(temp) + L"saj_label_fields_" + std::to_wstring(GetCurrentProcessId()) + L".jsonl";
+    DeleteFileW(file.c_str());
+    LabelEmulator emu;
+    CHECK(emu.Start(), "поля: емулятор стартував");
+    IComponentBase* printer = nullptr;
+    create(L"LabelPrinter", &printer);
+    printer->Init((void*)&conn);
+    printer->setMemManager((void*)&mem);
+
+    // ---- Форма ----
+    const Reply form = Invoke(printer, L"ПолучитьПараметры", { "" });
+    const std::string xml = form.texts.empty() ? std::string() : form.texts[0];
+    CHECK(xml.find("<Group Caption=\"Журналювання\"><Parameter Name=\"LogLevel\" Caption=\"Рівень деталізації\""
+                   " TypeValue=\"String\" DefaultValue=\"Info\">") != std::string::npos
+          && xml.find("<Item Value=\"Info\">Звичайний, з обміном</Item>") != std::string::npos
+          && xml.find("<Item Value=\"Trace\">Повний, з кожним опитуванням</Item>") != std::string::npos
+          && xml.find("<Parameter Name=\"LogPath\" Caption=\"Файл журналу (порожньо — журнал не ведеться)\""
+                      " TypeValue=\"String\" DefaultValue=\"\"/></Group></Page></Settings>") != std::string::npos,
+          "поля: форма принтера має LogLevel і LogPath");
+
+    for (const auto& [name, value] : std::vector<std::pair<std::string, json>>{
+             { "EquipmentType", "ПринтерЭтикеток" }, { "TransportKind", "tcp" }, { "Host", "127.0.0.1" },
+             { "Port", (double)emu.Port() }, { "LogPath", w2u8(file) }, { "LogLevel", "Info" } })
+        Invoke(printer, L"УстановитьПараметр", { name, value });
+    const std::string id = Invoke(printer, L"Подключить", { "" }).texts.at(0);
+
+    const auto label = [](const std::string& code, int quantity) {
+        return "<Label Quantity=\"" + std::to_string(quantity) + "\"><Record FieldName=\"Name\" Value=\"\"/>"
+               "<Record FieldName=\"Logo\" Value=\"AAAA\"/><Record FieldName=\"Code\" Value=\"" + code + "\"/></Label>";
+    };
+    const std::string first =
+        "<Data><Formatting Width=\"60\" Height=\"40\">"
+        "<Text FieldName=\"Name\" Left=\"1\" Top=\"1\" Width=\"55\" Height=\"8\" FontName=\"Arial\" FontSize=\"8\"/>"
+        "<Text FieldName=\"Title\" Static=\"true\" Value=\"MARK-title\" Left=\"1\" Top=\"9\" Width=\"55\" Height=\"5\""
+        " FontName=\"No Such Font\" FontSize=\"8\"/>"
+        "<Text FieldName=\"Поле 1\" Left=\"1\" Top=\"14\" Width=\"55\" Height=\"5\" FontName=\"Arial\" FontSize=\"8\"/>"
+        "<Image FieldName=\"Logo\" Left=\"40\" Top=\"28\" Width=\"8\" Height=\"8\"/>"
+        "<Image FieldName=\"Photo\" Left=\"50\" Top=\"28\" Width=\"8\" Height=\"8\"/>"
+        "<Barcode FieldName=\"Bar\" Type=\"EAN13\" Left=\"1\" Top=\"20\" Height=\"8\"/>"
+        "<Barcode FieldName=\"Code\" Type=\"Code128\" Left=\"1\" Top=\"30\" Width=\"30\" Height=\"8\"/>"
+        "</Formatting><Labels>" + label("12", 5) + label("12", 1) + "</Labels></Data>";
+    const std::string failing = "<Data><Labels>" + label(std::string(60, 'Z'), 1) + "</Labels></Data>";
+    const bool printed = Invoke(printer, L"ПечатьЭтикеток", { id, first, "first" }).ok;
+    const bool refused = !Invoke(printer, L"ПечатьЭтикеток", { id, failing, "regular" }).ok;
+    CHECK(printed && refused, "поля: пропущені поля друку не спиняють, задовгий штрихкод - спиняє");
+    destroy(&printer);
+
+    const std::string raw = ReadFile(file);
+    std::vector<std::string> warnings, expected;
+    bool rasterWarn = false;
+    for (const json& msg : Exchange(raw, "msg")) {
+        if (msg.value("lvl", "") != "warn") continue;
+        rasterWarn = rasterWarn || msg.value("src", "") == "LabelRaster";
+        const std::string text = msg.value("text", "");
+        if (text.rfind("Пропущене поле", 0) == 0) warnings.push_back(text);
+    }
+    for (const char* count : { "2", "1" })   // перший виклик - дві етикетки (шість копій), другий - одна, невдала
+        for (const char* line : { "текст Name - значення порожнє чи відсутнє",
+                                  "текст Title - шрифту немає, текст не надруковано",
+                                  "текст №3 [приховано] - значення порожнє чи відсутнє",
+                                  "картинка Logo - картинка непридатна, не надрукована",
+                                  "картинка Photo - значення порожнє чи відсутнє",
+                                  "штрихкод Bar - значення порожнє чи відсутнє" })
+            expected.push_back(std::string("Пропущене поле: ") + line + "; етикеток: " + count);
+    std::sort(warnings.begin(), warnings.end());
+    std::sort(expected.begin(), expected.end());
+    CHECK(warnings == expected && !rasterWarn, "поля: один warn на (поле, причина) за виклик, з кількістю етикеток");
+    CHECK(Absent(raw, "MARK-") && Absent(raw, "Поле 1"), "поля: значень і прихованого імені поля у файлі немає");
+    if (g_failed) {
+        for (const auto& w : warnings) std::printf("  %s\n", w.c_str());
+        std::printf("  журнал лишено для розбору: %s\n", w2u8(file).c_str());
+    } else DeleteFileW(file.c_str());
+}
+
 int main() {
     // %ls у діагностиці нижче конвертує wchar_t за LC_CTYPE: у дефолтній
     // локалі "C" кирилиця не конвертується й printf МОВЧКИ обриває рядок —
@@ -933,6 +1014,7 @@ int main() {
 
     TestJournal(pGetClassObject, pDestroyObject, conn, mem, emu);   // останніми: журнал один на процес
     TestExchange(pGetClassObject, pDestroyObject, conn, mem);
+    TestFieldWarnings(pGetClassObject, pDestroyObject, conn, mem);
 
     FreeLibrary(h);
     emu.Stop();
