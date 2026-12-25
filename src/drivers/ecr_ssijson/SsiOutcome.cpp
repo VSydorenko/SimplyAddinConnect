@@ -3,6 +3,7 @@
 #include "SsiLink.h"
 #include "SsiMoney.h"
 #include "../AcquiringFields.h"
+#include "../../platform/HidingRules.h"
 #include "../../platform/JsonDepth.h"
 
 #include <algorithm>
@@ -148,11 +149,12 @@ nlohmann::json RecordFields(const SsiResponse& r, const Verdict& v) {
         { "pan",            Str(r.params, "pan") } };
 }
 
-/// Слова термінала: подробиця точніша за загальний опис коду.
+/// Слова термінала: подробиця точніша за загальний опис коду. Текст з номером картки чи доріжкою - як порожній.
 std::string TerminalText(const SsiResponse& r, const char* fallback) {
-    const std::string details = Str(r.params, "errorDetails");
+    const std::string details = Hiding::CleanDeviceText(Str(r.params, "errorDetails"));
     if (!details.empty()) return details;
-    return r.errorDescription.empty() ? std::string(fallback) : r.errorDescription;
+    const std::string description = Hiding::CleanDeviceText(r.errorDescription);
+    return description.empty() ? std::string(fallback) : description;
 }
 
 const char* FallbackText(const std::string& code) {
@@ -197,7 +199,7 @@ std::string UnclearText(const AcquiringIntent& intent, const SsiResponse& r, con
             + (amount.empty() ? std::string("не розпізнано") : amount) + " замість " + intent.amount;
     }
     return "Термінал дав суперечливий результат"
-        + (v.deviceCode.empty() ? std::string{} : " (код " + v.deviceCode + ")")
+        + (v.deviceCode.empty() ? std::string{} : " (код " + AcquiringPrintable(v.deviceCode) + ")")
         + "; " + kAcquiringUnproven;
 }
 
@@ -331,7 +333,7 @@ std::string ReviewText(const AcquiringEvidence& evidence, const std::string& cod
     if (code == "NOT_FOUND") return "Термінал не знає операції з цим номером";
     if (evidence.resolution && !facts.is_object()) return "Термінал не віддав результату операції (код " + code + ")";
     return "Термінал дав суперечливий результат операції"
-        + (deviceCode.empty() ? std::string{} : " (код " + deviceCode + ")");
+        + (deviceCode.empty() ? std::string{} : " (код " + AcquiringPrintable(deviceCode) + ")");
 }
 } // namespace
 

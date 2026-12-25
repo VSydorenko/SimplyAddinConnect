@@ -163,6 +163,16 @@ std::vector<size_t> SessionNumbers(const std::wstring& text) {
     return starts;
 }
 
+/// Дата з часом разом - 14 цифр, і кожна десята така пара проходить перевірку Луна. Справжні дату й час замінено літерою:
+/// вона розриває ланцюжок груп. Вигляд - той, що дають термінали й AcquiringRecordText.
+std::wstring WithoutMoments(const std::wstring& text) {
+    static const std::wregex kMoment(
+        L"(^|[^0-9])((19|20)[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
+        L"|(0[1-9]|[12][0-9]|3[01])([./])(0[1-9]|1[0-2])\\7(19|20)[0-9]{2})"
+        L"([ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?)?(?![0-9])");
+    return std::regex_replace(text, kMoment, L"$1D");
+}
+
 std::vector<DigitRun> DigitRuns(const std::wstring& text) {
     std::vector<WORD> types(text.size());
     if (!text.empty()) GetStringTypeW(CT_CTYPE1, text.data(), static_cast<int>(text.size()), types.data());
@@ -602,8 +612,17 @@ private:
     static bool Holds(const Condition& when, const Json* siblings) {
         if (when.field.empty()) return true;
         if (!siblings || !siblings->is_object()) return false;
-        const auto field = siblings->find(when.field);
-        if (field == siblings->end() || field->is_null() || field->is_structured() || field->is_binary()) return false;
+        const Json* field = siblings;
+        for (size_t from = 0; from != std::string::npos;) {
+            const size_t dot = when.field.find('.', from);
+            const std::string name = when.field.substr(from, dot == std::string::npos ? dot : dot - from);
+            if (!field->is_object()) return false;
+            const auto next = field->find(name);
+            if (next == field->end()) return false;
+            field = &*next;
+            from = dot == std::string::npos ? dot : dot + 1;
+        }
+        if (field->is_null() || field->is_structured() || field->is_binary()) return false;
         return Contains(when.values, Text(*field)) == when.expected;
     }
 
@@ -817,7 +836,7 @@ Json HidePath(const std::string& path) {
 
 std::string CleanDeviceText(std::string_view text, size_t maxChars) {
     const std::wstring wide = FoldDigits(Wide(text));
-    const std::vector<DigitRun> runs = DigitRuns(wide);
+    const std::vector<DigitRun> runs = DigitRuns(WithoutMoments(wide));
     if (HasCard(runs) || HasLongNumber(runs) || HasTrack(wide)) return {};
     return FirstChars(text, maxChars);
 }

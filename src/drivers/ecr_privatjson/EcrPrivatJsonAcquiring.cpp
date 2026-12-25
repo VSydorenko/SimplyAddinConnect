@@ -74,7 +74,7 @@ ResultEnvelope EcrPrivatJsonAcquiring::Open(const std::map<std::string, std::str
         return ResultEnvelope::Fail("BAD_INPUT",
             "Індекс мерчанта (MerchantIndex) має бути порожнім або цілим числом від 1; 0 і нечислові значення не допускаються");
     if (!drv_.Connect(conn))
-        return ResultEnvelope::Fail("NOT_CONNECTED", "Не вдалося підключитися до термінала: " + conn);
+        return ResultEnvelope::Fail("NOT_CONNECTED", "Не вдалося підключитися до термінала: " + ServiceTools::WorkAddress(conn));
     // Мерчант і ключ цілі - лише ПІСЛЯ успішного Connect: невдалий Connect може лишити живою стару
     // сесію (docs/tech-debt.md), і наступна оплата пішла б на старий термінал з новим merchantId, а
     // навчання відповідності записало б номер старого мерчанта під новим ключем.
@@ -238,28 +238,28 @@ ResultEnvelope EcrPrivatJsonAcquiring::TerminalIdentity() {
             // UNSUPPORTED: термінал не знає getMaskList - межу маски підтвердити нічим, serial лишається "".
         }
         if (serial.empty())
-            NEUTRAL_REPORT_WARN(kTag, "Серійний номер з відповіді термінала не виділено, version: " + version);
+            NEUTRAL_REPORT_WARN(kTag, "Серійний номер з відповіді термінала не виділено, version: " + ServiceTools::Foreign(version));
         return ResultEnvelope::Ok({ { "serialNumber", serial }, { "version", version } });
     }
     catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка TerminalIdentity: ") + e.what());
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка TerminalIdentity: ") + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
     }
 }
 
 AcquiringReply EcrPrivatJsonAcquiring::Purchase(double amount) {
     try { return drv_.Purchase(MoneyToString(amount), MerchantExtra()); }
     catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка Purchase: ") + e.what());
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка Purchase: ") + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
     }
 }
 
 AcquiringReply EcrPrivatJsonAcquiring::Refund(double amount, const OriginalRef& orig) {
     try { return drv_.Refund(MoneyToString(amount), orig.rrn, MerchantExtra()); }
     catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка Refund: ") + e.what());
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка Refund: ") + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
     }
 }
 
@@ -274,8 +274,8 @@ AcquiringReply EcrPrivatJsonAcquiring::Void(double, const OriginalRef& orig) {
 AcquiringReply EcrPrivatJsonAcquiring::CancelByReceipt(const std::string& invoiceNumber, const std::string&) {
     try { return drv_.Withdrawal(AcquiringTrim(invoiceNumber)); }
     catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка CancelByReceipt: ") + e.what());
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка CancelByReceipt: ") + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
     }
 }
 
@@ -283,16 +283,16 @@ AcquiringReply EcrPrivatJsonAcquiring::DayTotals() {
     // ИтогиДняПоКартам = підсумки на хост для звірки = Verify драйвера (протокол §5.18).
     try { return drv_.Verify(merchantIndex_.empty() ? std::string("0") : merchantIndex_); }
     catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка DayTotals: ") + e.what());
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка DayTotals: ") + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
     }
 }
 
 ResultEnvelope EcrPrivatJsonAcquiring::Audit() {
     try { return drv_.Audit(merchantIndex_.empty() ? std::string("0") : merchantIndex_); }
     catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка Audit: ") + e.what());
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка Audit: ") + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
     }
 }
 
@@ -301,8 +301,8 @@ std::string EcrPrivatJsonAcquiring::ReferenceProtocol() const { return "privat";
 std::optional<AcquiringReply> EcrPrivatJsonAcquiring::InquireOutcomeOf(std::uint64_t generation) {
     try { return drv_.InquireOutcomeOf(generation); }
     catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка InquireOutcomeOf: ") + e.what());
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка InquireOutcomeOf: ") + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
     }
 }
 

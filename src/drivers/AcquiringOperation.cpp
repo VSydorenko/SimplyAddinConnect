@@ -13,8 +13,8 @@ ResultEnvelope Concurrent() {
 
 /// Виняток замість відповіді команди; у фінансовій - лише до відправки. Конверт несе його касі, а журнал - єдиний слід для розбору.
 ResultEnvelope ExceptionEnvelope(const std::string& what, const std::string& method = {}) {
-    NEUTRAL_REPORT_ERROR(kLog, "Виняток у команді" + (method.empty() ? std::string{} : " " + method) + ": " + what);
-    return ResultEnvelope::Fail("EXCEPTION", what);
+    NEUTRAL_REPORT_ERROR(kLog, "Виняток у команді" + (method.empty() ? std::string{} : " " + method) + ": " + ServiceTools::Foreign(what));
+    return ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(what));
 }
 
 /// Звичайна команда наміру не має, тож порт за неї не судить: вердикт - той самий, що дає ознака.
@@ -138,7 +138,7 @@ void AcquiringOperation::ResolveIfFree(std::uint64_t generation) {
         sameTarget = s->intent.targetKey == port_.TargetKey();
         resolution = port_.TryResolve(AcquiringQuery{ s->intent, generation, sameTarget, limits_.inquire }, ctx);
     } catch (const std::exception& e) {
-        NEUTRAL_REPORT_WARN(kLog, std::string("З'ясування долі перервано винятком: ") + e.what());
+        NEUTRAL_REPORT_WARN(kLog, std::string("З'ясування долі перервано винятком: ") + ServiceTools::Foreign(e.what()));
     } catch (...) {
         NEUTRAL_REPORT_WARN(kLog, "З'ясування долі перервано невідомим винятком");
     }
@@ -197,7 +197,7 @@ AcquiringJudgement AcquiringOperation::SafeJudge(const AcquiringEvidence& eviden
         judgement = port_.Judge(evidence);
     } catch (const std::exception& e) {
         judgement = AcquiringJudgement{};
-        NEUTRAL_REPORT_ERROR(kLog, std::string("Вердикт не винесено, операція йде на розбір: ") + e.what());
+        NEUTRAL_REPORT_ERROR(kLog, std::string("Вердикт не винесено, операція йде на розбір: ") + ServiceTools::Foreign(e.what()));
     } catch (...) {
         judgement = AcquiringJudgement{};
         NEUTRAL_REPORT_ERROR(kLog, "Вердикт не винесено, операція йде на розбір");
@@ -213,7 +213,8 @@ AcquiringReply AcquiringOperation::Conduct(AcquiringIntent& intent) {
     try {
         outcome = port_.Perform(intent, ctx);
     } catch (const std::exception& e) {
-        failure = *e.what() ? e.what() : "exception";
+        failure = ServiceTools::Foreign(e.what());
+        if (failure == ServiceTools::Foreign({})) failure = "exception";
     } catch (...) {
         failure = "Unknown";
     }
@@ -282,7 +283,7 @@ void AcquiringOperation::NotifyPending(std::uint64_t generation, const Acquiring
     try {
         port_.OnPending(generation, intent);
     } catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kLog, std::string("Фонове з'ясування не запущено: ") + e.what());
+        NEUTRAL_REPORT_ERROR(kLog, std::string("Фонове з'ясування не запущено: ") + ServiceTools::Foreign(e.what()));
     } catch (...) {
         NEUTRAL_REPORT_ERROR(kLog, "Фонове з'ясування не запущено");
     }
@@ -307,7 +308,7 @@ std::string AcquiringOperation::UnknownText(const Snapshot& s) {
     try {
         text = port_.UnknownOutcomeText(s.intent, s.reason, s.Known());
     } catch (const std::exception& e) {
-        NEUTRAL_REPORT_WARN(kLog, std::string("Текст порту про невідому долю недоступний: ") + e.what());
+        NEUTRAL_REPORT_WARN(kLog, std::string("Текст порту про невідому долю недоступний: ") + ServiceTools::Foreign(e.what()));
     } catch (...) {
         NEUTRAL_REPORT_WARN(kLog, "Текст порту про невідому долю недоступний");
     }

@@ -120,6 +120,109 @@ Hiding::Table BuildLabelPrinter() {
                       "LabelWidthMm", "LabelHeightMm" }, std::move(rules));
 }
 
+/// ИтогОперацииJSON: поля AcquiringFacadeBase SummaryJson і ключі diagnostic, які ставлять фасад і драйвери.
+void Summary(Entries& out) {
+    const auto add = [&](const std::string& path, const Rule& rule, Condition when = {}) {
+        out.push_back({ "OperationSummaryJSON", Place::Result, path, rule, std::move(when) });
+    };
+    const Rule code = Rule::Pattern("[A-Z][A-Z_]{1,30}|-?[0-9]{1,4}");
+    const Rule number = Rule::Number(100);
+    add("", Rule::JsonText());
+    add("status", Rule::Words({ "found", "unknown_request", "error" }));
+    add("requestId", number);
+    add("verdict", Rule::Words({ "approved", "rejected", "pending", "review" }));
+    add("operation", Rule::Words({ "sale", "refund", "void" }));
+    add("requestedAmount", Rule::Decimal());
+    add("amount", Rule::Decimal());
+    add("description", Rule::Words({ "Не передано ИдентификаторЗапроса", "Внутрішній збій компоненти, підсумку операції немає" }),
+        Condition::Is("status", { "error" }));
+    // Текст тут уже без позначок Foreign: де в нього міг потрапити виняток чи значення від 1С, каже категорія.
+    add("description", Rule::Words({ "Обладнання не підключено", "Термінал не підключено",
+                                     "Немає зв'язку з терміналом. Команду не надіслано" }),
+        Condition::Is("diagnostic.category", { "NOT_CONNECTED" }));
+    add("description", Rule::DeviceText(1000), Condition::Not("diagnostic.category", { "EXCEPTION" }));
+    for (const char* name : { "rrn", "approvalCode", "invoiceNumber", "terminalId", "merchantId" }) add(name, number);
+    add("pan", Rule::Pan({ "*" }));
+    add("dateTime", Rule::Pattern("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"));
+    add("receiptText", Rule::Data());                    // видно, чи порожні
+    add("reference", Rule::Secret());
+
+    for (const char* name : { "category", "code", "factsCode", "cancelCode" }) add(std::string("diagnostic.") + name, code);
+    add("diagnostic.deviceCode", Rule::Pattern("[A-Z]?[0-9]{1,4}"));
+    add("diagnostic.reason", Rule::Pattern("[A-Z][A-Z_]{1,30}"));
+    add("diagnostic.merchantCheck", Rule::Words({ "match", "mismatch", "unknown" }));
+    for (const std::string at : { "diagnostic.receipt.", "diagnostic.reversed." })
+        for (const char* name : { "responseCode", "amount", "txnType", "rrn", "invoiceNumber", "date", "time" }) add(at + name, number);
+}
+
+/// Спільне обох банків: платіжні команди обох ревізій, методи стандарту й можливості термінала.
+Hiding::Table BuildAcquiring(const std::string& name, const std::string& description, std::vector<std::string> settings,
+                             Entries rules) {
+    const Rule& address = Hiding::Device::Address();
+    const auto add = [&](const char* method, Place place, const char* path, const Rule& rule) {
+        rules.push_back({ method, place, path, rule });
+    };
+    Passport(rules, name, description, "POSTerminal");
+    add("SetParameter/VoidAsRefund", Place::Args, "Value", Rule::Flag());
+    settings.push_back("VoidAsRefund");
+
+    for (const char* method : { "PayByPaymentCard", "ReturnPaymentByPaymentCard", "CancelPaymentByPaymentCard",
+                                "PayByPaymentCardWithCashWithdrawal" })
+        for (const Place place : { Place::Args, Place::Out }) {
+            add(method, place, "DeviceID", address);
+            for (const char* sum : { "Amount", "OriginalAmount", "CashAmount" }) add(method, place, sum, Rule::Decimal());
+            for (const char* number : { "MerchantID", "ReceiptNumber", "RRN", "AuthCode" }) add(method, place, number, Rule::Number());
+            add(method, place, "CardNumber", Rule::Pan({ "*" }));
+            add(method, place, "CardQRData", Rule::Secret());
+            add(method, place, "SlipText", Rule::Data());
+        }
+    for (const char* method : { "GetCardTransactions", "TerminalParameters", "CardDayTotals", "EmergencyCancelOperation" })
+        add(method, Place::Args, "DeviceID", address);
+    add("GetCardTransactions", Place::Out, "Transactions", Rule::Data());
+    add("CardDayTotals", Place::Out, "SlipText", Rule::Data());
+
+    add("TerminalParameters", Place::Out, "Parameters", Rule::XmlText());
+    add("TerminalParameters", Place::Out, "Parameters.TerminalParameters.@TerminalID", Rule::Number());
+    for (const char* flag : { "PrintSlipOnTerminal", "ShortSlip", "CashWithdrawal", "ElectronicCertificates", "PartialCancellation",
+                              "ConsumerPresentedQR", "ListCardTransactions" })
+        rules.push_back({ "TerminalParameters", Place::Out, std::string("Parameters.TerminalParameters.@") + flag, Rule::Flag() });
+    add("AcquiringContractVersion", Place::Result, "", Rule::Integer());
+    add("GetTerminalSerialNumber", Place::Out, "SerialNumber", Rule::Number());
+    add("GetTerminalSerialNumber", Place::Out, "FirmwareVersion", Rule::DeviceText(100));
+
+    add("SetRequestId", Place::Args, "Id", Rule::Number(100));
+    add("OperationSummaryJSON", Place::Args, "Id", Rule::Number(100));
+    add("SetOriginalRef", Place::Args, "JSON", Rule::JsonText());
+    for (const char* number : { "JSON.rrn", "JSON.approvalCode", "JSON.invoiceNumber" })
+        add("SetOriginalRef", Place::Args, number, Rule::Number());
+    add("SetOriginalRef", Place::Args, "JSON.reference", Rule::Secret());
+    Summary(rules);
+    return BpoTable(std::move(settings), std::move(rules));
+}
+
+Hiding::Table BuildAcquiringPrivat() {
+    Entries rules;
+    const auto setting = [&](const char* name, const Rule& rule) {
+        rules.push_back({ std::string("SetParameter/") + name, Place::Args, "Value", rule });
+    };
+    setting("TransportKind", Rule::Words({ "tcp", "com", "Tcp", "Com", "TCP", "COM" }));
+    setting("Host", Hiding::Device::Address());
+    setting("ComPort", Hiding::Device::ComPort());
+    for (const char* name : { "Port", "Baud", "MerchantIndex" }) setting(name, Rule::Integer());
+    return BuildAcquiring("Драйвер еквайрингового термінала (SimplyAddinConnect)",
+                          "Платіжний термінал ПриватБанк, JSON-протокол, TCP/COM",
+                          { "TransportKind", "Host", "Port", "ComPort", "Baud", "MerchantIndex" }, std::move(rules));
+}
+
+Hiding::Table BuildAcquiringSsi() {
+    Entries rules{ { "SetParameter/Host", Place::Args, "Value", Hiding::Device::Address() },
+                   { "SetParameter/Port", Place::Args, "Value", Rule::Integer() },
+                   { "SetParameter/MerchantId", Place::Args, "Value", Rule::Number() } };
+    return BuildAcquiring("Драйвер еквайрингового термінала SSI (SimplyAddinConnect)",
+                          "Платіжний термінал із застосунком SSI, протокол SSI ECR JSON, TCP",
+                          { "Host", "Port", "MerchantId" }, std::move(rules));
+}
+
 Hiding::Table BuildPrroDriverInfo() {
     const std::string name = "simplyPRRO";
     const std::string description = "Програмний реєстратор розрахункових операцій simplyConnect";
@@ -176,6 +279,16 @@ Hiding::Table BpoTable(std::vector<std::string> settings, Entries own) {
 
 const Hiding::Table& LabelPrinter() {
     static const Hiding::Table table = BuildLabelPrinter();
+    return table;
+}
+
+const Hiding::Table& AcquiringPrivat() {
+    static const Hiding::Table table = BuildAcquiringPrivat();
+    return table;
+}
+
+const Hiding::Table& AcquiringSsi() {
+    static const Hiding::Table table = BuildAcquiringSsi();
     return table;
 }
 

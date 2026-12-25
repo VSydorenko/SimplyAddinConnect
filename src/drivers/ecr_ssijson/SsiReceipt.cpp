@@ -77,7 +77,7 @@ std::string SsiReceiptToText(const std::string& receipt, std::size_t width) {
         } else if (type != "DynamicImageItem" && !warned) {
             warned = true;
             NEUTRAL_REPORT_WARN("SsiReceipt",
-                "Невідомий чи неповний елемент чека пропущено: " + type);
+                "Невідомий чи неповний елемент чека пропущено: " + ServiceTools::WorkAddress(type));
         }
     }
 

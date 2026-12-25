@@ -15,12 +15,13 @@ from live_run import core, rules_privat, rules_ssi  # noqa: E402
 
 CASES = ROOT / "tests/data/journal/hiding-cases.json"
 PROTOCOLS = {"privat": rules_privat.PROTOCOL, "ssi": rules_ssi.PROTOCOL}      # лише в них є правила git
-TABLES = {"test", "empty", "text", "zpl", "uapki", "label", "prro", "testcomponent"} | set(PROTOCOLS)
+TABLES = {"test", "empty", "text", "zpl", "uapki", "label", "prro", "testcomponent", "acqprivat", "acqssi"} | set(PROTOCOLS)
 PLACES = {"args", "result", "out", "frame", "text"}
 # Загальновідомі тестові номери, зокрема найкоротший і найдовший; інших у прикладах бути не сміє.
 CARDS = {"4111111111111111", "5555555555554444", "4222222222222", "6799990100000000019"}
-# Те, що рушій приймає за виглядом до перевірки картки: UUID і IPv4 з портом.
-NOT_CARDS = re.compile(r"(?<![\w.-])(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\d{1,3}(?:\.\d{1,3}){3}:\d{1,5})(?![\w.-])")
+# Те, що рушій приймає за виглядом до перевірки картки: UUID, IPv4 з портом, дата з часом.
+NOT_CARDS = re.compile(r"(?<![\w.-])(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}"
+                       r"|(?:19|20)\d\d-\d\d-\d\d[ T]\d\d:\d\d:\d\d)(?![\w.-])")
 
 
 def is_mark(v):

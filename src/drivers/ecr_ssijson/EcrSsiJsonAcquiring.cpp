@@ -55,8 +55,8 @@ template <class F>
 auto Guarded(const char* operation, F&& call) -> decltype(call()) {
     try { return call(); }
     catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка ") + operation + ": " + e.what());
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        NEUTRAL_REPORT_ERROR(kTag, std::string("Помилка ") + operation + ": " + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
     }
 }
 
@@ -97,15 +97,17 @@ ResultEnvelope EcrSsiJsonAcquiring::Open(const std::map<std::string, std::string
         std::string known;
         for (const auto& merchant : merchants) {
             const std::string id = merchant.value("merchantId", std::string{});
+            const std::string shownId = ServiceTools::WorkAddress(id);
             const std::string name = merchant.value("merchantName", std::string{});
             if (!known.empty()) known += ", ";
-            known += name.empty() ? id : id + " (" + name + ")";
+            known += name.empty() ? shownId : shownId + " (" + ServiceTools::Foreign(name) + ")";
             if (wanted.empty() ? merchants.size() == 1 : id == wanted) chosen = &merchant;
         }
         if (!chosen) {
             const std::string text = merchants.empty() ? std::string("Термінал не повернув жодного мерчанта")
                 : wanted.empty() ? "На терміналі кілька мерчантів, а параметр MerchantId порожній: " + known
-                                 : "Мерчанта " + wanted + " на терміналі немає. Є: " + known;
+                                 : "Мерчанта " + ServiceTools::WorkAddress(wanted) + " на терміналі немає. Є: " + known;
+            NEUTRAL_REPORT_WARN(kTag, text);   // конверт з назвами мерчантів журнал ховає цілком
             return ResultEnvelope::Fail("BAD_INPUT", text);
         }
         const std::string merchantId = chosen->value("merchantId", std::string{});
