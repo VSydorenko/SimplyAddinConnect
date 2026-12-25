@@ -11,7 +11,7 @@ std::string OutcomeText(const AcquiringReply& reply, const nlohmann::json::json_
 }
 }
 
-void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal, const std::string& factsCode) {
+void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict reversal) {
     if (reversal == AcquiringVerdict::Pending) {
         payment.verdict = AcquiringVerdict::Pending;
         payment.reversal = AcquiringReversal::Pending;
@@ -35,12 +35,8 @@ void AcquiringSettleReversal(AcquiringJudgement& payment, AcquiringVerdict rever
     payment.verdict = AcquiringVerdict::Review;
     payment.cashierMayConfirm = false;
     payment.reversal = AcquiringReversal::None;
-    // Оплата - на попередньому терміналі; на підключеному зараз оператор її не знайде.
-    const bool targetChanged = factsCode == "TARGET_CHANGED";
-    if (targetChanged) payment.diagnostic["factsCode"] = factsCode;
-    payment.description = what + (targetChanged ? ", касу перемкнено на інший термінал, і" : ",")
-        + " скасування не підтверджено (чек " + payment.invoiceNumber + "). Розберіть операцію "
-        + (targetChanged ? "на ПОПЕРЕДНЬОМУ терміналі" : "вручну") + ", НЕ повторюйте оплату карткою";
+    payment.description = what + ", скасування не підтверджено (чек " + payment.invoiceNumber
+        + "). Розберіть операцію вручну, НЕ повторюйте оплату карткою";
 }
 
 std::string AcquiringOutcomeReason(const AcquiringReply& reply) {
@@ -73,8 +69,7 @@ void AcquiringMemory::Observe(const AcquiringReply& reply) {
     const Ptr record = FindGeneration(reply.generation);
     if (!record || record->judgement.verdict != AcquiringVerdict::Pending) return;
     if (record->judgement.reversal == AcquiringReversal::Pending)
-        AcquiringSettleReversal(record->judgement, reply.judgement.verdict,
-                                OutcomeText(reply, nlohmann::json::json_pointer("/outcome/factsCode")));
+        AcquiringSettleReversal(record->judgement, reply.judgement.verdict);
     else
         record->judgement = reply.judgement;
 }

@@ -33,7 +33,7 @@ void SsiLink::Close() {
     answered_ = false;
 }
 
-bool SsiLink::EnsureSession() {
+bool SsiLink::EnsureSession(int limitMs) {
     if (closed_) return false;
     if (session_) {
         if (session_->IsConnected() &&
@@ -41,13 +41,15 @@ bool SsiLink::EnsureSession() {
             return true;
         Drop(/*abortive=*/false);
     }
+    const int connectMs = (std::min)(timings_.connectMs, limitMs);
+    if (connectMs <= 0) return false;
 
-    auto transport = std::make_unique<TransportTCP>(host_, port_, timings_.connectMs);
+    auto transport = std::make_unique<TransportTCP>(host_, port_, connectMs);
     TransportTCP* const raw = transport.get();
     SessionConfig config;
     config.autoReconnect = false;   // перевідкриває лише EnsureSession, до відправки
     config.primaryTimeoutMs = timings_.replyMs;
-    config.connectDeadlineMs = timings_.connectMs;
+    config.connectDeadlineMs = connectMs;
     auto session = std::make_unique<DeviceSession>(std::move(transport), std::make_unique<SsiFramer>(),
                                                    std::make_unique<SsiClassifier>(), config);
     if (!session->Start()) {
@@ -72,14 +74,19 @@ SsiAskResult SsiLink::Send(const std::string& method, const nlohmann::ordered_js
         result.status = SsiAskStatus::TooLarge;
         return result;
     }
-    const int timeout = (std::min)(timings_.replyMs, limitMs);
-    if (timeout <= 0) return result;
+    if (limitMs <= 0) return result;
     if (!session_) {
         answered_ = false;
         return result;
     }
 
-    std::this_thread::sleep_until(lastReply_ + std::chrono::milliseconds(timings_.pauseMs));
+    // Пауза теж витрачає ліміт викликача.
+    const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(limitMs);
+    std::this_thread::sleep_until((std::min)(lastReply_ + std::chrono::milliseconds(timings_.pauseMs), deadline));
+    // Угору: відповідь, що вийшла раніше за ліміт, викликач прочитав би як обрив.
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+    const int timeout = static_cast<int>((std::min)(static_cast<long long>(timings_.replyMs), static_cast<long long>(left)));
+    if (timeout <= 0) return result;
     if (trace_) {
         NEUTRAL_REPORT_INFO("SsiLink", "Запит: " + SsiMaskForLog({ payload.begin(), payload.end() }));
     }
@@ -116,7 +123,7 @@ SsiAskResult SsiLink::Send(const std::string& method, const nlohmann::ordered_js
 SsiAskResult SsiLink::Ask(const std::string& method, const nlohmann::ordered_json& params, int limitMs) {
     if (limitMs <= 0) return {};
     const Clock::time_point started = Clock::now();
-    EnsureSession();   // не вдалося - Send віддасть "немає відповіді"
+    EnsureSession(limitMs);   // не вдалося - Send віддасть "немає відповіді"
     // З'єднання теж витрачає ліміт викликача; залишок не додатний - Send нічого не надішле.
     const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
     return Send(method, params, limitMs - static_cast<int>(spent.count()));

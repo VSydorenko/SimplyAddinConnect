@@ -66,20 +66,14 @@ AcquiringResolution SsiResolutionOf(const AcquiringIntent& intent, const SsiResp
 /// Вердикт операції. Відповідь на команду й запис після обриву судяться за тими самими фактами запису:
 /// свій запис доводить номер операції.
 AcquiringJudgement SsiJudgementOf(const AcquiringEvidence& evidence);
-/// Розв'язка без фактів: NOT_FOUND, а коли ціль уже інша - TARGET_CHANGED.
-AcquiringResolution SsiNotFoundResolution(bool sameTarget);
+/// Розв'язка без фактів: термінал операції свого запису про неї не має.
+AcquiringResolution SsiNotFoundResolution();
 /// Розв'язка без фактів: відповіді на пошук стало непридатні, code - код останньої.
 AcquiringResolution SsiCodeResolution(const std::string& code);
 /// SsiLookup::UidTaken після E22: команду не прийнято, номер належить іншій операції.
 AcquiringOutcome SsiUidTakenOutcome();
 
-/// Текст гейта про ПОПЕРЕДНЮ операцію; resolution == nullptr - ще невідомо.
-std::string SsiGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution);
 constexpr int kSsiNeedsZReport = 6;   ///< S06
-/// Текст гейта звірки: ті самі факти, але повторити просить звірку. terminalStatus - останній відомий стан
-/// термінала (S06 -> 6, -1 - невідомий): у S06 невідома доля сама не з'ясується (спека §5.3.9, §5.4.5).
-std::string SsiReportGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution,
-                              int terminalStatus);
 
 /// JSON повідомлення -> рядок для журналу без даних картки. Чек і не-JSON - лише довжина.
 std::string SsiMaskForLog(const std::string& message);

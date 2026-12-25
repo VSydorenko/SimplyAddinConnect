@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -23,8 +24,7 @@ struct EcrSsiTimings {
     int firstPollMs = 500;      ///< від підтвердження команди до першого GetStatus
     int pollMs = 300;           ///< між наступними GetStatus
     int reconnectMs = 700;      ///< між спробами після запиту без відповіді
-    int gateMs = 8000;          ///< з'ясування разом із відкриттям зв'язку
-    int inquireMs = 3000;       ///< з'ясування в InquireOutcomeOf, без відкриття зв'язку
+    int inquireMs = 3000;       ///< увесь InquireOutcomeOf разом із відкриттям зв'язку: доти форма 1С не відповідає
     int reportMs = 15000;       ///< Audit: від XReport до зміни відповіді GetLastReport
 };
 
@@ -37,7 +37,8 @@ public:
     EcrSsiJsonDriver& operator=(const EcrSsiJsonDriver&) = delete;
 
     /// Спершу як Close, потім нова ціль, з'єднання й PingDevice. Невдача ціль не скасовує: наступна команда чи
-    /// InquireOutcomeOf відкриє зв'язок сама. Операцій з невідомою долею зміна цілі не завершує.
+    /// InquireOutcomeOf відкриє зв'язок сама. Операцій з невідомою долею зміна цілі не завершує: вони чекають на свій
+    /// термінал.
     ResultEnvelope Open(const std::string& host, int port);
     /// Чекає активну операцію; перепідключення, з'ясування й очікування звіту перериває (§5.3.10 п. 8).
     void Close();
@@ -47,7 +48,7 @@ public:
     /// Ключ цілі, за яким Open відрізняє інший термінал.
     static std::string TargetKeyOf(const std::string& host, int port);
 
-    /// Мерчант наступних команд; з ним же знімок звіряє merchantCheck.
+    /// Мерчант наступних команд. Уже проведених не стосується: merchantCheck звіряє запис із мерчантом операції.
     void SetMerchant(const std::string& merchantId);
     void SetRequestId(const std::string& id, bool repeated);
 
@@ -59,7 +60,8 @@ public:
     AcquiringReply CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn);
 
     int LastStatus() const;   ///< номер стану термінала: S00 -> 0; -1 - ще не було
-    /// Доля операції покоління generation з однією спробою з'ясування; nullopt - клас її не пам'ятає.
+    /// Доля операції покоління generation з однією спробою з'ясування; nullopt - клас її не пам'ятає. Операція іншого
+    /// термінала - «очікує» одразу: на дріт не йде нічого.
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation);
     void SetTrace(bool on);
 
@@ -73,13 +75,14 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
 
-    /// Що відомо про відправлену команду. Живе між Perform і пізнішими TryResolve; доступ - лише у
-    /// власника слота. uid прив'язує стан до операції: чужого не застосовуємо.
+    /// Що відомо про відправлену команду. Живе між Perform і пізнішими TryResolve, свій у кожної операції. Змінює лише
+    /// власник слота.
     struct Trail {
-        std::string uid;
+        std::string target;              ///< ціль, на яку пішла команда; далі не змінюється
         SsiAck ack = SsiAck::Unknown;
         bool sessionAlive = false;       ///< сесія, якою пішла команда, ще відкрита
-        bool leftIdle = false;           ///< після відправки бачили стан, відмінний від S00
+        bool latest = true;              ///< після неї на цю ціль команд не слали: зайнятий стан може бути її
+        bool leftIdle = false;           ///< після відправки бачили стан, відмінний від S00, поки вона була останньою
         Clock::time_point matureAt{};    ///< далі неуспіх остаточний, навіть якщо іншого стану не бачили
         std::optional<Clock::time_point> unusableSince;   ///< перша з непридатних відповідей поспіль
     };
@@ -91,7 +94,6 @@ private:
         Clock::time_point silentUntil;   ///< рухає кожна відповідь
         bool breakable = false;          ///< зупинка перериває й на живому зв'язку: з'ясування і очікування звіту
         bool single = false;             ///< одна спроба: після запиту без відповіді далі не йти
-        Clock::time_point reopenUntil{}; ///< лише single: пізніше сесії не перевідкривати - з'єднання вийшло б за gateMs
         bool answered = true;            ///< останній запит дістав відповідь, хоч би й непридатну
         int LeftMs() const;
         /// Фінансову операцію, що отримує відповіді, зупинка не перериває.
@@ -114,23 +116,30 @@ private:
     std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& query, const AcquiringContext& ctx) override;
     AcquiringJudgement Judge(const AcquiringEvidence& evidence) override;
     AcquiringLinkInfo Describe(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
-    std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) override;
+    void OnPending(std::uint64_t generation, const AcquiringIntent& intent) override;
 
     AcquiringIntent MakeIntent(const char* method, double amount, const OriginalRef& orig = {}) const;
     std::string Merchant() const;
 
     AcquiringOutcome Await(const AcquiringIntent& intent, Watch& watch);
     AcquiringOutcome Conclude(const AcquiringIntent& intent, const Finding& found, Watch& watch);
-    /// Єдине місце, де вирішується, чи досить доказів: дозрілість і відлік непридатних відповідей.
-    Finding Search(const AcquiringIntent& intent, Watch& watch);
+    /// Єдине місце, де вирішується, чи досить доказів: дозрілість і відлік непридатних відповідей. Операцію називають
+    /// лише номер і метод з intent, стан її пошуку - trail.
+    Finding Search(const AcquiringIntent& intent, Trail& trail, Watch& watch);
     std::string OwnReceipt(Watch& watch);
 
     SsiAskResult Request(Watch& watch, const std::string& method, const nlohmann::ordered_json& params = nullptr);
     std::string AskStatus(Watch& watch);   ///< порожньо - стану не дізнались
     void Pause(const Watch& watch, int ms) const;
     void NoteStatus(const std::string& status);
+    /// Закриту сесію врахувати в усіх операціях, чия команда нею пішла.
     void NoteCommandSession();
+    /// Кликати перед відправкою команди на target_: зайнятий стан термінала попереднім уже не належить.
+    void NoteNewCommand();
     void CloseLink();
+    void SetTarget(const std::string& target);
+    /// Операція чекає на інший термінал. З будь-якого потоку.
+    bool IsElsewhere(std::uint64_t generation) const;
 
     // Звичайні команди
     /// Запит наявною чи новою сесією. nullopt - з'єднання немає, нічого не надіслано.
@@ -161,7 +170,10 @@ private:
     std::atomic<int> lastStatus_{ -1 };   ///< стан термінала target_: інша ціль його скидає
     mutable std::mutex merchantMutex_;
     std::string merchant_;
-    std::string target_;   ///< пише дія Open; доступ - лише у власника слота
-    Trail trail_;
+    /// Змінює target_ і склад trails_ лише власник слота, під замком; сам він читає без замка, решта потоків - під ним.
+    mutable std::mutex targetMutex_;
+    std::string target_;
+    std::map<std::uint64_t, Trail> trails_;   ///< за поколінням, лише операції, чию долю ще не з'ясовано
+    Trail active_;   ///< команда, що йде: покоління вона дістає, коли її доля лишилась невідомою
     AcquiringOperation op_;   ///< останнім: зупиняється раніше за все, чим користується порт
 };
