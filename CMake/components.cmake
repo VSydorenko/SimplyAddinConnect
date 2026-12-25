@@ -37,6 +37,7 @@ set(HEADER_FILES
     src/platform/JsonDepth.h
     src/platform/JournalFile.h
     src/platform/Journal.h
+    src/platform/ExchangeJournal.h
     src/platform/HidingRules.h
     src/components/BpoFacadeBase.h
     src/components/FacadeHidingRules.h
@@ -65,6 +66,7 @@ set(SOURCE_FILES
     src/helpers/ServiceTools_Log.cpp
     src/platform/JournalFile.cpp
     src/platform/Journal.cpp
+    src/platform/ExchangeJournal.cpp
     src/platform/HidingRules.cpp
     src/transport/Transport_COM.cpp
     src/transport/Transport_TCP.cpp
@@ -136,6 +138,8 @@ add_library(helpers_component OBJECT
     src/platform/JournalFile.cpp
     src/platform/Journal.h
     src/platform/Journal.cpp
+    src/platform/ExchangeJournal.h
+    src/platform/ExchangeJournal.cpp
     # Приховування даних журналу; XML розбирає pugixml, його ж бере драйвер принтера.
     src/platform/HidingRules.h
     src/platform/HidingRules.cpp

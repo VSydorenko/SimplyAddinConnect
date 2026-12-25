@@ -22,10 +22,12 @@
 #include "../src/core/AddInNative.h"
 #include "../src/components/BpoFacadeBase.h"
 #include "../src/helpers/ServiceTools.h"
+#include "../src/platform/Journal.h"
 #include <windows.h>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 using namespace labelprinter;
 
 static int g_failures = 0;
@@ -693,6 +695,45 @@ static void TestDriverProbe() {
     drv.Disconnect(id);
 }
 
+// Збій запису обміну (#129 B3, І8): виняток у потоці журналу до друку не доходить.
+static void TestJournalFailureKeepsPrint() {
+    const char* const temp = std::getenv("TEMP");
+    const std::string path = std::string(temp ? temp : ".") + "\\label_selftest_exchange_"
+        + std::to_string(GetCurrentProcessId()) + ".log";
+    std::atomic<bool> thrown{ false };
+    const std::thread::id author = std::this_thread::get_id();
+    Journal::Params params;
+    params.file.beforeWrite = [&] {
+        if (std::this_thread::get_id() == author) return;   // решту журналу пише потік автора
+        thrown = true;
+        throw std::runtime_error("write");
+    };
+    Journal::SetParams(params);
+    const unsigned object = Journal::NewObject();
+    Journal::ObjectCreated(object, "LabelPrinter", "");
+    CHECK(Journal::Enable(object, Journal::Level::Info, std::wstring(path.begin(), path.end())), "exchange journal enabled");
+    LabelEmulator emu;
+    CHECK(emu.Start(0), "emulator started");
+    bool ok = false;
+    {
+        LabelPrinterDriver drv(object);
+        DeviceProfile dp;
+        dp.transport = DeviceProfile::Transport::Tcp;
+        dp.host = "127.0.0.1"; dp.port = emu.Port();
+        const std::string id = drv.Connect(dp);
+        LabelBatch b; LabelFormatting fmt; fmt.width = 60; fmt.height = 40; b.formatting = fmt;
+        b.labels.push_back({1, {}});
+        ok = drv.PrintLabels(id, b, "first").ok;
+        drv.Disconnect(id);
+    }
+    CHECK(thrown && !Journal::State().open, "journal writer threw, journal closed");
+    CHECK(ok, "print ok despite journal failure");
+    Journal::ObjectDone(object);
+    Journal::SetParams({});
+    emu.Stop();
+    std::remove(path.c_str());
+}
+
 int main() {
     // %ls у діагностиці нижче конвертує wchar_t за LC_CTYPE: у дефолтній
     // локалі "C" кирилиця не конвертується й printf МОВЧКИ обриває рядок —
@@ -723,7 +764,8 @@ int main() {
     TestTransportE2E();
     TestRasterFontStyle();
     TestPartialPrintAccounting();
-    TestUnknownCodeInJournal();   // останнім: вмикає журнал процесу
+    TestUnknownCodeInJournal();   // останніми: вмикають журнал процесу
+    TestJournalFailureKeepsPrint();
     std::printf(g_failures ? "\nFAILED: %d\n" : "\nALL PASS\n", g_failures);
     return g_failures ? 1 : 0;
 }

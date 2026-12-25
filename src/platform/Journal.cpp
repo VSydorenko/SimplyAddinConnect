@@ -183,6 +183,8 @@ void WriteLocked(const Event& event) noexcept {
         if (!Enabled(event.level)) return;   // за час чекання журнал закрили або рівень змінили
         Process& process = Current();
         Opened& opened = *process.opened;
+        // Подія з черги сталась до цього відкриття: журнал тим часом перемкнули чи відкрили знову.
+        if (event.at && event.at->steady < opened.origin) return;
         opened.moment = event.at ? *event.at : Now();
         std::string line = opened.Line(event.ev, event.object, event.fields);
         // Половина частини: друга лишається на meta і живі об'єкти. Довша подія щоразу починала б нову частину.

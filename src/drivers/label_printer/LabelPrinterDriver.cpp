@@ -5,25 +5,48 @@
 #include "../../transport/Transport_TCP.h"
 #include "../../transport/Transport_SpoolerRaw.h"
 #include "../../helpers/ServiceTools.h"
+#include "../../platform/HidingRules.h"
+#include <chrono>
 #include <exception>
 
 namespace labelprinter {
 
 namespace {
 constexpr const char* kTag = "LabelPrinterDriver";
+
+/// Причина невдалого connect у журналі.
+std::string ConnectError(const TransportFailure& failure) {
+    switch (failure.kind) {
+    case TransportFailureKind::Timeout:   return "timeout";
+    case TransportFailureKind::Refused:   return "refused";
+    case TransportFailureKind::Address:   return "address";
+    case TransportFailureKind::Cancelled: return "cancelled";
+    case TransportFailureKind::None:      return "error:-1";   // транспорт причини не назвав
+    default:                              return "error:" + std::to_string(failure.code);
+    }
+}
+
+/// Адреса пристрою тими самими правилами, що PrinterName і Host в args.
+Hiding::Json AddressFields(const DeviceProfile& profile) {
+    const bool tcp = profile.transport == DeviceProfile::Transport::Tcp;
+    const std::string& address = tcp ? profile.host : profile.printerName;
+    const Hiding::Rule& rule = tcp ? Hiding::Device::Address() : Hiding::Device::PrintQueue();
+    Hiding::Json fields{ { "addr", Hiding::Allows(rule, address) ? Hiding::Json(address) : Hiding::Marker(address) } };
+    if (tcp) fields["port"] = profile.port;
+    return fields;
+}
 }
 
 // Конструктор/деструктор — поза класом: unique_ptr<ITransport> у DeviceContext вимагає
 // повного типу ITransport при знищенні map, а він відомий лише в цьому TU.
-LabelPrinterDriver::LabelPrinterDriver() = default;
+LabelPrinterDriver::LabelPrinterDriver(unsigned journalObject) : exchange_(journalObject) {}
 
 LabelPrinterDriver::~LabelPrinterDriver() {
     // Закриваємо всі транспорти, що лишилися. Реєстр більше ніхто не чіпає (dtor).
     std::lock_guard<std::mutex> lk(registryMutex_);
     for (auto& kv : devices_) {
         auto& ctx = kv.second;
-        if (ctx && ctx->transport && ctx->transport->IsOpen())
-            ctx->transport->Close();
+        if (ctx && ctx->transport) CloseChannel(*ctx);
     }
     devices_.clear();
 }
@@ -73,7 +96,7 @@ void LabelPrinterDriver::Disconnect(const std::string& deviceId) {
     // лишається валідною. lock(ctx->m) серіалізує закриття з будь-яким активним Send.
     if (ctx && ctx->transport) {
         std::lock_guard<std::mutex> lk(ctx->m);
-        if (ctx->transport->IsOpen()) ctx->transport->Close();
+        CloseChannel(*ctx);
     }
     NEUTRAL_REPORT_INFO(kTag, "Відключено пристрій: " + ServiceTools::WorkAddress(deviceId));
 }
@@ -83,19 +106,60 @@ bool LabelPrinterDriver::IsConnected(const std::string& deviceId) const {
     return devices_.count(deviceId) > 0;
 }
 
+void LabelPrinterDriver::NoteLostChannel(DeviceContext& ctx) {
+    if (!ctx.linked || ctx.transport->IsOpen()) return;
+    ctx.linked = false;
+    exchange_.Put("close", [] { return Hiding::Json{ { "by", "peer" } }; });
+}
+
+bool LabelPrinterDriver::OpenChannel(DeviceContext& ctx) {
+    NoteLostChannel(ctx);
+    const auto start = std::chrono::steady_clock::now();
+    const bool opened = ctx.transport->Open();
+    // Причина - thread_local, чинна до наступного звернення до транспорту: забираємо одразу.
+    const TransportFailure failure = opened ? TransportFailure{} : ctx.transport->LastFailure();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    ctx.linked = opened;
+    exchange_.PutConnect([&] {
+        Hiding::Json fields = AddressFields(ctx.profile);
+        fields["ms"] = ms;
+        fields["error"] = opened ? Hiding::Json() : Hiding::Json(ConnectError(failure));
+        return fields;
+    });
+    return opened;
+}
+
+void LabelPrinterDriver::CloseChannel(DeviceContext& ctx) {
+    // Стан питаємо раз: між двома запитами потік читання може побачити розрив, і події не було б жодної.
+    if (!ctx.transport->IsOpen()) return NoteLostChannel(ctx);
+    ctx.transport->Close();
+    ctx.linked = false;
+    exchange_.Put("close", [] { return Hiding::Json{ { "by", "component" } }; });
+}
+
 ResultEnvelope LabelPrinterDriver::SendBytes(DeviceContext& ctx, const std::vector<uint8_t>& bytes) {
     // Усі транспортні відмови зводимо до єдиного коду TRANSPORT_ERROR (таксономія §9);
     // конкретику лишаємо в description.
     if (!ctx.transport)
         return ResultEnvelope::Fail("TRANSPORT_ERROR", "Транспорт пристрою не ініціалізовано");
     if (!ctx.transport->IsOpen()) {
-        if (!ctx.transport->Open())
+        if (!OpenChannel(ctx))
             return ResultEnvelope::Fail("TRANSPORT_ERROR", "Не вдалося відкрити канал до принтера");
     }
+    exchange_.Put("tx", [&] {
+        const std::string_view zpl(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        return Hiding::Json{ { "len", bytes.size() }, { "zpl", Hiding::HideZpl(zpl) } };
+    });
     const int sent = ctx.transport->Send(bytes);
-    if (sent != static_cast<int>(bytes.size()))
+    if (sent != static_cast<int>(bytes.size())) {
+        // Неповна відправка причини не ставить: LastFailure тоді від попередньої невдачі.
+        const TransportFailure failure = sent < 0 ? ctx.transport->LastFailure() : TransportFailure{};
+        const int code = failure.kind == TransportFailureKind::None ? -1 : failure.code;
+        exchange_.Put("rx", [&] { return Hiding::Json{ { "state", "error:" + std::to_string(code) } }; });
+        NoteLostChannel(ctx);
         return ResultEnvelope::Fail("TRANSPORT_ERROR",
             "Транспорт прийняв " + std::to_string(sent) + " з " + std::to_string(bytes.size()) + " байтів");
+    }
     return ResultEnvelope::Ok();
 }
 
@@ -111,9 +175,9 @@ ResultEnvelope LabelPrinterDriver::Probe(const std::string& deviceId) {
         NEUTRAL_REPORT_INFO(kTag, "Канал до пристрою вже відкритий: " + ServiceTools::WorkAddress(deviceId));
         return ResultEnvelope::Ok();
     }
-    if (!ctx->transport->Open())
+    if (!OpenChannel(*ctx))
         return ResultEnvelope::Fail("TRANSPORT_ERROR", "Не вдалося відкрити канал до принтера");
-    ctx->transport->Close();   // повертаємо ліниво-закритий стан
+    CloseChannel(*ctx);   // повертаємо ліниво-закритий стан
     NEUTRAL_REPORT_INFO(kTag, "Канал до пристрою доступний: " + ServiceTools::WorkAddress(deviceId));
     return ResultEnvelope::Ok();
 }

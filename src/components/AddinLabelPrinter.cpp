@@ -53,7 +53,7 @@ bool SameTarget(const DeviceProfile& a, const DeviceProfile& b) {
 
 } // namespace
 
-AddinLabelPrinter::AddinLabelPrinter() {
+AddinLabelPrinter::AddinLabelPrinter() : driver_(JournalId()) {
     REPORT_INFO("Ініціалізація компоненти LabelPrinter");
     RegisterSystemMethods();
     RegisterPrinterMethods();
@@ -166,6 +166,7 @@ bool AddinLabelPrinter::OpenDevice(std::string& deviceIdOut) {
 
 void AddinLabelPrinter::CloseDevice() {
     if (!DeviceId().empty()) driver_.Disconnect(DeviceId());
+    driver_.FlushExchange();
 }
 
 bool AddinLabelPrinter::ProbeDevice(std::string& resultOut, bool& demoOut) {

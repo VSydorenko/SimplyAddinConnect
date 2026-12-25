@@ -26,7 +26,7 @@ struct Event {
     const char* ev = "";
     unsigned object = 0;             ///< 0 - нічия
     nlohmann::ordered_json fields;   ///< об'єкт; ev, t, wall, obj додає журнал
-    std::optional<Moment> at;        ///< немає - момент запису
+    std::optional<Moment> at;        ///< немає - момент запису; старша за відкриття журналу подія не пишеться
 };
 
 /// Одна атомарна перевірка: кликати до побудови події. Журналу немає - false.
