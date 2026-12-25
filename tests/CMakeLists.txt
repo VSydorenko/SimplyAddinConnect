@@ -91,7 +91,7 @@ target_include_directories(wire_selftest PRIVATE
     ${CMAKE_SOURCE_DIR}/src
 )
 target_compile_definitions(wire_selftest PRIVATE _WINDOWS UNICODE _UNICODE)
-# ws2_32 — Winsock для TransportTCP із transport_component і для ProbeFreePort.
+# ws2_32 — Winsock для TransportTCP із transport_component.
 target_link_libraries(wire_selftest PRIVATE ws2_32)
 if(MSVC)
     target_compile_options(wire_selftest PRIVATE /utf-8)

@@ -125,6 +125,7 @@ private:
     // callback(true); EmitStateDown эмитит state(false) только при exchange(false)==true,
     // что даёт up-gate (нет state(false) без state(true)) и exactly-once (device-core.md §3.1 п.5).
     std::atomic<bool> m_upDelivered;
+    std::atomic<bool> m_upAnnounced{false};   ///< обработчик state(true) отработал: reader может читать
 
     // Потоки и синхронизация
     std::thread m_readThread;
