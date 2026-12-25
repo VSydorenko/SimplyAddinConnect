@@ -81,7 +81,8 @@
 
 Чому вердикт дає драйвер — [ADR-0021](../adr/0021-component-gives-operation-verdict.md); значення для 1С —
 [acquiring-contract.md §4](../integration-1c/acquiring-contract.md). Тип — `AcquiringJudgement`
-(`src/drivers/AcquiringJudgement.h`); за замовчуванням `review`, вирішує оператор, тож забутий випадок безпечний.
+(`src/drivers/AcquiringJudgement.h`); за замовчуванням `review`, тож забутий випадок безпечний. Що робити з
+вердиктом, вирішує 1С ([ADR-0028](../adr/0028-component-does-not-decide.md)).
 
 - **Носій** — `AcquiringReply`: конверт з ознакою (`AcquiringMarks`), поколінням операції, причиною невідомої долі й
   вердиктом. Копія через `ResultEnvelope` губить їх мовчки: на шляху від класу до фасаду тип — `AcquiringReply`.
