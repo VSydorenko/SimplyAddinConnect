@@ -425,10 +425,13 @@ static void TestJournal(GetClassObjectPtr create, DestroyObjectPtr destroy, Host
               && At(xml, "/@Description").is_string(), "журнал: паспорт ПРРО, XML");
     }
 
-    // ---- Фасад еквайрингу таблиці не має: спільні правила БПО до нього не доходять ----
-    set(terminal, "Host", "MARK-terminal");
+    // ---- Фасад еквайрингу ----
+    set(terminal, "Host", "10.0.0.7");
+    CHECK(At(Last(file, "call", "SetParameter", "ECRPrivatBPO3004"), "/args/Value") == "10.0.0.7",
+          "журнал: фасад еквайрингу - адресу термінала видно");
+    set(terminal, "MARK-terminal-name", "MARK-terminal");
     call = Last(file, "call", "SetParameter", "ECRPrivatBPO3004");
-    CHECK(Marked(call, "/args/Name") && Marked(call, "/args/Value"), "журнал: фасад еквайрингу - параметрів у call немає");
+    CHECK(Marked(call, "/args/Name") && Marked(call, "/args/Value"), "журнал: фасад еквайрингу - незнайомий параметр приховано");
 
     // ---- Увесь файл ----
     destroy(&printer);
