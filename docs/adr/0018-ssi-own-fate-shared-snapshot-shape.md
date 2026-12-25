@@ -2,6 +2,7 @@
 
 Status: superseded by ADR-0020 (2026-12-23)
 Decided by: architect
+Amended: 2026-12-25, гейта немає (ADR-0028)
 Spec: docs/specs/2026-12-18-ssi-json-acquiring-design.md §5.3.5, §5.3.6
 
 ## Context

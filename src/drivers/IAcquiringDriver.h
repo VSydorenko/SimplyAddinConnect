@@ -3,6 +3,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include "../platform/MoneyFormat.h"
 #include "../platform/ResultEnvelope.h"
 #include "AcquiringJudgement.h"
@@ -31,6 +32,9 @@ struct OriginalRef {
     std::string rrn;            ///< СсылочныйНомер
     std::string approvalCode;   ///< КодАвторизации
     std::string invoiceNumber;  ///< НомерЧека - номер чека ТЕРМІНАЛА
+    // Лише з посилання на оплату: сама 1С їх не передає.
+    std::optional<long long> amount;   ///< фактична сума оплати, копійки; порожньо - невідома
+    std::string terminalId;            ///< термінал оплати; порожньо - невідомий
 };
 
 /// Чесна відмова у формі, якої вимагає ІТС §1.3: в описі помилки має бути прямо
@@ -38,6 +42,14 @@ struct OriginalRef {
 inline ResultEnvelope AcquiringUnsupported(const std::string& method) {
     return ResultEnvelope::Fail("UNSUPPORTED",
         "Операція \"" + method + "\" не підтримується обладнанням");
+}
+
+/// Відмова до дроту. Відповідь без вердикту - review, тож rejected треба назвати явно.
+inline AcquiringReply AcquiringRefused(ResultEnvelope envelope) {
+    AcquiringReply reply = std::move(envelope);
+    reply.judgement.verdict = AcquiringVerdict::Rejected;
+    reply.judgement.description = reply.description;
+    return reply;
 }
 
 /// Запитана сума мусить дорівнювати переданій (спека стандарту §5.2.4): частку копійки відхиляємо, а не округлюємо.
@@ -135,7 +147,9 @@ public:
     virtual AcquiringReply Refund(double amount, const OriginalRef& orig) {
         (void)amount; (void)orig; return AcquiringUnsupported("Повернення");
     }
-    /// Власна операція скасування протоколу. Немає — фасад піде шляхом VoidAsRefund.
+    /// Власна операція скасування протоколу. UNSUPPORTED - сам скасувати не може, але за orig можна повернути amount:
+    /// фасад піде шляхом VoidAsRefund, а description - чому не сам - напише в журнал. Лише до дроту (ADR-0004). Інша
+    /// відмова до дроту - через AcquiringRefused.
     virtual AcquiringReply Void(double amount, const OriginalRef& orig) {
         (void)amount; (void)orig; return AcquiringUnsupported("Скасування");
     }
@@ -154,16 +168,15 @@ public:
     /// роками, тож НЕ міняється ніколи. Без типової реалізації: дві однакові ознаки пустили б чужу оплату на дріт.
     virtual std::string ReferenceProtocol() const = 0;
 
-    /// Доля фінансової операції покоління generation (AcquiringReply::generation) у вигляді конверта
-    /// (ecrprivatjson.md §6.7). ПриватБанк мережею не ходить; SSI робить одну коротку спробу з'ясування. nullopt - доля
-    /// вже не її: нічого не змінено, і чужої долі касі не віддано.
+    /// Доля фінансової операції покоління generation (AcquiringReply::generation), хоч би скільки команд пройшло після
+    /// неї. ПриватБанк чекає фонового з'ясування не довше за залишок його межі (ecrprivatjson.md §6.7); SSI робить одну
+    /// коротку спробу. Доки доля невідома, вердикт - pending, а його текст - факт на мить питання. nullopt - драйвер цієї
+    /// операції вже не пам'ятає.
     virtual std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) {
         (void)generation; return std::nullopt;
     }
-    /// Що має зробити касир, коли доля операції в теперішньому стані термінала сама не з'ясується; порожньо - чекати.
-    virtual std::string StuckOutcomeAdvice() const { return {}; }
-    /// Correlation id каси (ИдентификаторЗапроса БПО), що має пройти у знімок прозорим рядком. repeated - каса ним
-    /// уже позначала операцію, яка могла рухати гроші: команда на дріт не йде (AcquiringOperation::SetRequestId).
-    /// Без типової реалізації: драйвер, що мовчки відкинув би repeated, списав би гроші вдруге.
-    virtual void SetRequestId(const std::string& id, bool repeated) = 0;
+    /// Correlation id каси (ИдентификаторЗапроса БПО), прозорим рядком, на одну наступну фінансову команду. Драйвер, чий
+    /// протокол має номер операції, бере його номером: повтор на тому самому терміналі дає результат тієї самої операції.
+    /// Без типової реалізації: без цього номера термінал SSI провів би повтор удруге.
+    virtual void SetRequestId(const std::string& id) = 0;
 };

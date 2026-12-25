@@ -36,7 +36,7 @@ struct SsiAskResult {
 /**
  * @brief З'єднання з терміналом SSI на вимогу, без фонового утримання.
  * @details Open, Close, EnsureSession, Send і Ask кличе один потік (власник слота операції).
- *          IsChannelOpen, LastAnswered, IsClosed і SetTrace - з будь-якого потоку: вони не чекають запиту.
+ *          IsChannelOpen, LastAnswered і SetTrace - з будь-якого потоку: вони не чекають запиту.
  *          Після запиту без відповіді чи з непридатною відповіддю сесія закривається скиданням.
  */
 class SsiLink {
@@ -54,18 +54,18 @@ public:
     void Close();
 
     /// Жива й не застаріла сесія лишається, інакше - одна спроба відкрити нову. Нічого не надсилає.
-    bool EnsureSession();
+    /// limitMs - залишок ліміту викликача: з'єднуватись не довше; не додатний - нової не відкривати.
+    bool EnsureSession(int limitMs = kNoLimit);
     /// Запит наявною сесією; сам її не відкриває, тож команда не піде двічі.
-    /// limitMs - залишок ліміту викликача: чекати не довше; не додатний - нічого не надсилати.
+    /// limitMs - залишок ліміту викликача: чекати не довше разом із паузою; вичерпано - нічого не надсилати.
     SsiAskResult Send(const std::string& method, const nlohmann::ordered_json& params = nullptr,
                       int limitMs = kNoLimit);
-    /// EnsureSession + Send: перевідкриває лише до відправки. Час відкриття віднімається від limitMs.
+    /// EnsureSession + Send у межах одного limitMs: перевідкриває лише до відправки.
     SsiAskResult Ask(const std::string& method, const nlohmann::ordered_json& params = nullptr,
                      int limitMs = kNoLimit);
 
     bool IsChannelOpen() const;   ///< канал відкрито зараз
     bool LastAnswered() const;    ///< останній запит дістав відповідь
-    bool IsClosed() const;        ///< Close() або ще не було Open()
 
     /// Писати повідомлення обох напрямків у журнал, без даних картки.
     void SetTrace(bool on);

@@ -683,12 +683,14 @@ static void TestSecondPrimaryConcurrent() {
     RequestResult second = session.RequestPrimary(B("REQ2"));
     CHECK(second.status == RequestStatus::Concurrent,
           "SecondPrimaryConcurrent: second primary {Concurrent}");
-    CHECK(tp->SentCount() == 1, "SecondPrimaryConcurrent: concurrent request not sent to wire");
+    CHECK(tp->SentCount() == 1 && !second.sent, "SecondPrimaryConcurrent: concurrent request not sent to wire, sent=false");
 
     session.Stop();   // звільнити перший
     th.join();
-    CHECK(first.status == RequestStatus::Stopped,
-          "SecondPrimaryConcurrent: first released by Stop");
+    CHECK(first.status == RequestStatus::Stopped && first.sent,
+          "SecondPrimaryConcurrent: first released by Stop, sent=true");
+    const RequestResult late = session.RequestPrimary(B("REQ3"));
+    CHECK(late.status == RequestStatus::Stopped && !late.sent, "SecondPrimaryConcurrent: request after Stop, sent=false");
 }
 
 // Другий service під час активного першого → {Concurrent} (без відправки в мережу).
@@ -814,7 +816,7 @@ static void TestDesyncBlocksPrimaryNotService() {
 
     // Ввести desync через таймаут primary (короткий timeout, без відповіді).
     RequestResult t = session.RequestPrimary(B("X"), 100);
-    CHECK(t.status == RequestStatus::Timeout, "DesyncBlocks: inducer primary timed out");
+    CHECK(t.status == RequestStatus::Timeout && t.sent, "DesyncBlocks: inducer primary timed out, sent=true");
     CHECK(session.IsDesynchronized(), "DesyncBlocks: desynchronized");
     tp->WaitForSend();   // спожити send індьюсера X
 
@@ -822,7 +824,7 @@ static void TestDesyncBlocksPrimaryNotService() {
     size_t sentBefore = tp->SentCount();
     RequestResult p = session.RequestPrimary(B("Y"), 100);
     CHECK(p.status == RequestStatus::Desynchronized, "DesyncBlocks: primary rejected {Desynchronized}");
-    CHECK(tp->SentCount() == sentBefore, "DesyncBlocks: desynced primary not sent to wire");
+    CHECK(tp->SentCount() == sentBefore && !p.sent, "DesyncBlocks: desynced primary not sent to wire, sent=false");
 
     // Service дозволено навіть у desync (для відновлення).
     RequestResult sr{};
@@ -1117,8 +1119,8 @@ static void TestDisconnectDuringPending() {
 
     tp->ForceRemoteClose();   // обрив під час очікування відповіді
     th.join();
-    CHECK(r.status == RequestStatus::Disconnected,
-          "DisconnectDuringPending: pending completes {Disconnected}");
+    CHECK(r.status == RequestStatus::Disconnected && r.sent,
+          "DisconnectDuringPending: pending completes {Disconnected}, sent=true");
     CHECK(sw.WaitUps(2), "DisconnectDuringPending: supervisor reconnected after drop");
     session.Stop();
 }
@@ -1176,6 +1178,8 @@ static void TestReconnectMaxTries() {
     CHECK(tp->OpenCount() == 1 + 3,
           "ReconnectMaxTries: supervisor idles after maxTries (no infinite Close+Open)");
     CHECK(!session.IsConnected(), "ReconnectMaxTries: remains disconnected after giving up");
+    const RequestResult r = session.RequestPrimary(B("REQ"));
+    CHECK(r.status == RequestStatus::Disconnected && !r.sent, "ReconnectMaxTries: request without a link, sent=false");
     session.Stop();
 }
 
@@ -1323,8 +1327,8 @@ static void TestSendFailedVsDisconnected() {
     // Обидва статуси — валідне завершення РІВНО одним джерелом; тут детерміновано SendFailed.
     CHECK(r.status == RequestStatus::SendFailed || r.status == RequestStatus::Disconnected,
           "SendFailedVsDisconnected: pending completed by exactly one source");
-    CHECK(r.status == RequestStatus::SendFailed,
-          "SendFailedVsDisconnected: SendFailed wins (precedence, no double-complete)");
+    CHECK(r.status == RequestStatus::SendFailed && r.sent,
+          "SendFailedVsDisconnected: SendFailed wins (precedence, no double-complete), sent=true");
     CHECK(!session.IsConnected(),
           "SendFailedVsDisconnected: sync state(false) registered the disconnect");
     session.Stop();

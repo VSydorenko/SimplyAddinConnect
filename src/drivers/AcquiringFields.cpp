@@ -75,6 +75,15 @@ std::string AcquiringTrim(const std::string& s) {
     return begin == std::string::npos ? std::string() : s.substr(begin, s.find_last_not_of(" \t\r\n") - begin + 1);
 }
 
+std::string AcquiringRecordText(const std::string& amount, const std::string& invoiceNumber, std::string dateTime) {
+    std::replace(dateTime.begin(), dateTime.end(), 'T', ' ');
+    std::string text;
+    for (const std::string& part : { amount.empty() ? amount : amount + " грн",
+                                     invoiceNumber.empty() ? invoiceNumber : "чек " + invoiceNumber, dateTime })
+        if (!part.empty()) text += (text.empty() ? "" : ", ") + part;
+    return text;
+}
+
 std::string AcquiringPrintable(const std::string& s) {
     constexpr int kLimit = 32;
     std::string out;

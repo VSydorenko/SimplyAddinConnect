@@ -170,10 +170,10 @@ RequestResult DeviceSession::DoRequest(Pending& pending, bool isPrimary,
     // Під m_ — перевірки та резервація pending. Без мережі, якщо відмова.
     {
         std::unique_lock<std::mutex> lk(m_);
-        if (stopping_)                     return { RequestStatus::Stopped, {} };
-        if (!connected_)                   return { RequestStatus::Disconnected, {} };
-        if (isPrimary && desynchronized_)  return { RequestStatus::Desynchronized, {} };
-        if (pending.active)                return { RequestStatus::Concurrent, {} };
+        if (stopping_)                     return { RequestStatus::Stopped, {}, false };
+        if (!connected_)                   return { RequestStatus::Disconnected, {}, false };
+        if (isPrimary && desynchronized_)  return { RequestStatus::Desynchronized, {}, false };
+        if (pending.active)                return { RequestStatus::Concurrent, {}, false };
 
         pending.active  = true;
         pending.done    = false;

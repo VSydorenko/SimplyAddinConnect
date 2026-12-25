@@ -33,6 +33,10 @@ public:
     void DropConnection() { server_.DropAll(); }
     int Connections() const { return server_.Connections(); }   ///< прийнято від старту
 
+    /// Надіслати кадр (JSON без термінатора) у теперішнє з'єднання без запиту: пізня відповідь термінала на команду,
+    /// яку він отримав раніше, можливо ще в попередньому з'єднанні. false - з'єднання немає.
+    bool SendLate(const std::string& response);
+
     /// Закрити з'єднання ОДРАЗУ після відправки наступної відповіді: «термінал відповів
     /// і зник». Без цього сценарій «Ping-відповідь + негайний обрив» недетермінований.
     void DropAfterNextResponse() { dropAfterResponse_.store(true); }
@@ -61,6 +65,7 @@ private:
 
     FrameObserver observer_;
     int connections_ = 0;        ///< номер прийнятого з'єднання (під serveMutex_)
+    TestTcpConnection* current_ = nullptr;   ///< з'єднання, яке зараз читають (під sendMutex_)
 
     std::atomic<bool> dropAfterResponse_{ false };
     TestTcpServer server_;       ///< останнім: руйнується першим, доки живі поля обробника

@@ -225,36 +225,44 @@ static void TestSsiFacade(GetClassObjectPtr create, DestroyObjectPtr destroy, in
 
     // Оплата: OUT на своїх позиціях.
     D::Slots paid;
+    d.SetRequestId("paid");
     check(d.Command(D::Pay, 12.34, paid), "оплата -> Истина");
     check(paid.pan.find('*') != std::string::npos && paid.invoice.size() == 6 && paid.rrn.size() == 12
               && !paid.auth.empty() && paid.auth[0] == 'A' && paid.amount > 12.33 && paid.amount < 12.35,
           "оплата: НомерКарты, НомерЧека, СсылочныйНомер, КодАвторизации, сума на своїх позиціях");
     check(!paid.slip.empty(), "оплата: ТекстСлипЧека непорожній");
 
-    // Скасування за номером чека; рядки 1С доповнено пробілами.
+    // Власне скасування за посиланням; рядки 1С доповнено пробілами.
     D::Slots cancel;
+    d.Call(L"SetOriginalRef", { json{ { "reference", Str(Summary(d, "paid"), "reference") } }.dump() });
     cancel.invoice = paid.invoice + "  "; cancel.rrn = paid.rrn + "  ";
     check(d.Command(D::Void, 12.34, cancel) && emu.Count("Void") == 1 && emu.Count("Refund") == 0
               && LastParam(emu, "Void", "invoiceNum") == paid.invoice,
-          "скасування з НомерЧека -> Void на дроті, крайні пробіли обрізано");
+          "скасування всієї оплати за reference -> Void на дроті, крайні пробіли обрізано");
 
-    // Скасування без номера чека -> повернення з ідентифікатором «Отмены».
+    // Скасування без посилання -> повернення з ідентифікатором «Отмены».
     D::Slots sale;
     check(d.Command(D::Pay, 5.00, sale), "друга оплата");
     D::Slots back;
-    back.invoice = "   "; back.rrn = sale.rrn; back.auth = sale.auth;
+    back.invoice = sale.invoice; back.rrn = sale.rrn; back.auth = sale.auth;
     const std::string id = "void-as-refund-" + std::to_string(rev);
     d.SetRequestId(id);
     check(d.Command(D::Void, 5.00, back) && emu.Count("Void") == 1 && emu.Count("Refund") == 1
               && LastParam(emu, "Refund", "transactionUid") == id && LastParam(emu, "Refund", "authCode") == sale.auth,
-          "скасування без НомерЧека -> Refund з ідентифікатором команди «Отмена»");
+          "скасування без reference, код авторизації є -> Refund з ідентифікатором команди «Отмена»");
+    // 1С покладається на це: ідентифікатор живе одну команду, без нього номер операції створює драйвер.
+    check(d.Command(D::Pay, 1.00) && LastParam(emu, "Purchase", "transactionUid") != id
+              && LastParam(emu, "Purchase", "transactionUid").size() == 36,
+          "друга команда без сетера -> власний номер, а не ідентифікатор першої");
 
     // Команда до драйвера не дійшла - її ідентифікатор не прилипає до наступної.
     int refusals = 0;
     const auto refused = [&](const std::string& what, long code, const std::function<bool()>& command) {
         const std::string stale = "stale-" + std::to_string(++refusals) + "-" + std::to_string(rev);
         d.SetRequestId(stale);
-        check(!command() && (code == 0 || d.Error() == code), what + " -> відмова " + std::to_string(code));
+        const std::size_t wire = emu.Received().size();
+        check(!command() && d.Error() == code && emu.Received().size() == wire && Str(Summary(d, stale), "verdict") == "rejected",
+              what + " -> відмова " + std::to_string(code) + ", rejected, на дроті нічого");
         check(d.Command(D::Pay, 1.00) && LastParam(emu, "Purchase", "transactionUid") != stale,
               what + ": ідентифікатор погашено");
     };
@@ -262,6 +270,10 @@ static void TestSsiFacade(GetClassObjectPtr create, DestroyObjectPtr destroy, in
         refused("чужий ИДУстройства, команда " + std::to_string(kind), 1,
                 [&] { D::Slots s; return d.Command(kind, 1.00, s, "НЕ-ТОЙ"); });
     refused("скасування без НомерЧека й RRN", 12, [&] { return d.Command(D::Void, 5.00); });
+    refused("скасування за НомерЧека й RRN без reference", 12, [&] {
+        D::Slots s; s.invoice = sale.invoice; s.rrn = sale.rrn;
+        return d.Command(D::Void, 5.00, s);
+    });
     refused("суперечливі реквізити", 12, [&] {
         d.Call(L"SetOriginalRef", { R"({"rrn":"X"})" });
         D::Slots s; s.rrn = sale.rrn;
@@ -269,8 +281,10 @@ static void TestSsiFacade(GetClassObjectPtr create, DestroyObjectPtr destroy, in
     });
     refused("оплата, сума рядком", 12, [&] { D::Slots s; s.amountAs = D::As::Text; return d.Command(D::Pay, 1.00, s); });
     d.Set("VoidAsRefund", "false");
-    refused("скасування зі знятим VoidAsRefund", 3, [&] { D::Slots s; s.rrn = sale.rrn; return d.Command(D::Void, 5.00, s); });
+    check(d.Connect(), "Подключить зі знятим VoidAsRefund");
+    refused("скасування зі знятим VoidAsRefund, лише RRN", 12, [&] { D::Slots s; s.rrn = sale.rrn; return d.Command(D::Void, 5.00, s); });
     d.Set("VoidAsRefund", "true");
+    check(d.Connect(), "Подключить з VoidAsRefund");
     if (rev == 4000) {
         refused("часткове скасування", 3, [&] { D::Slots s; s.invoice = sale.invoice; return d.Command(D::Void, 1.00, s, {}, 5.00); });
         refused("видача готівки", 3, [&] {

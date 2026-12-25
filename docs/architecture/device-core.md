@@ -217,8 +217,13 @@ RequestResult RequestService(payload, timeoutMs=-1, FrameOptions={});
 `src/transport/RequestTypes.h`:
 
 ```cpp
-struct RequestResult { RequestStatus status; std::vector<uint8_t> frame; };  // frame порожній, якщо status != Response
+struct RequestResult { RequestStatus status; std::vector<uint8_t> frame; bool sent = true; };  // frame порожній, якщо status != Response
 ```
+
+`sent` — чи міг кадр піти на дріт. `false` дають лише відмови до зайняття доріжки: сесію зупинено, зв'язку немає, desync,
+доріжка зайнята. Сам статус цього не каже: `Disconnected` і `Stopped` бувають і до відправки, і після неї, а для команди, що рухає
+гроші, це різниця між «відмовлено» й «доля невідома». `SendFailed` — `true`: частина кадру могла піти. Типове значення — `true`,
+безпечний бік.
 
 | `RequestStatus` | Коли |
 |---|---|
@@ -226,9 +231,9 @@ struct RequestResult { RequestStatus status; std::vector<uint8_t> frame; };  // 
 | `Busy` | пристрій зайнятий (протокольний reject конкурентного запиту) |
 | `Unsupported` | метод не підтримується пристроєм |
 | `Timeout` | вичерпано час очікування |
-| `Disconnected` | обрив під час in-flight |
+| `Disconnected` | обрив під час in-flight (`sent`) або зв'язку немає (не `sent`) |
 | `SendFailed` | помилка відправки (`Send()<0`) |
-| `Stopped` | `Stop()`/деструктор перервав запит |
+| `Stopped` | `Stop()`/деструктор перервав запит (`sent`) або сесію вже зупинено (не `sent`) |
 | `Concurrent` | друга операція тієї ж доріжки |
 | `Desynchronized` | сесія в desync — новий primary заборонено (§5.5) |
 
@@ -275,7 +280,7 @@ void MarkSynchronized();         // драйвер знімає desync ПІСЛ�
 `Desynchronized` знімається **лише** `MarkSynchronized()` — реконект його не знімає. **Service-доріжка
 в desync НЕ блокується**, тож драйвер з'ясовує наслідок операції по service-запитах (опитати
 статус пристрою), викликає `MarkSynchronized()` і лише тоді відновлює primary. Конкретна
-процедура — протокол-специфічна (приклад — `CaptureOutcome` у ECR-драйвері,
+процедура — протокол-специфічна (приклад — `EnsureReady` і `PassBarrier` у ECR-драйвері,
 [ecrprivatjson.md](ecrprivatjson.md) §6.6).
 
 #### Межа шарів: що відновлення НЕ має права робити
@@ -291,8 +296,8 @@ void MarkSynchronized();         // драйвер знімає desync ПІСЛ�
 > (перевірка `desynchronized_` на початку `DeviceSession::DoRequest`) — драйвер має зняти
 > прапорець **перед** ним сам, і робити це перед
 > **кожною** спробою, бо `Timeout` власного Ping ставить `desync` знову. Захист грошей при цьому
-> тримає **власний гейт драйвера**, а не `desync` (драйвер ПриватБанку: `ecrprivatjson.md` §6.7 —
-> нова фінансова операція не йде на дріт, поки доля попередньої невідома чи не віддана касі).
+> тримає **драйвер**, а не `desync` (драйвер ПриватБанку: `ecrprivatjson.md` §6.6 — нова команда після команди
+> без відповіді спершу чекає, доки термінал звільниться).
 
 ### 5.6. Інваріанти `DeviceSession`
 
@@ -441,7 +446,8 @@ struct ResultEnvelope {
 ### 7.2. `JobEngine` — одне фонове завдання
 
 `src/platform/JobEngine.h`. Машина одного фонового завдання: worker-потік виконує `op` і ставить `Done`, а після
-винятку — `Error`. Результат і зупинка — справа самого `op`:
+винятку — `Error`. Потоку не створено — `Start` кидає виняток, а стан стає `Error`, тож наступний `Start` можливий.
+Результат і зупинка — справа самого `op`:
 
 ```cpp
 enum class JobState { Idle, Running, Done, Error };

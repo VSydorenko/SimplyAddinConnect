@@ -3,7 +3,6 @@
 //   Порт А з'ясовує долю в TryResolve.
 //   Порт Б відповідає «ще невідомо» й завершує через Complete з потоку, який запускає OnPending.
 #include "../src/drivers/AcquiringOperation.h"
-#include "../src/drivers/ecr_privatjson/EcrPrivatJsonDriver.h"
 
 #include <atomic>
 #include <chrono>
@@ -17,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using Json = nlohmann::json;
@@ -57,6 +57,7 @@ struct FakePort : IAcquiringPort {
     std::atomic<bool> resolveStopped{ false };
     AcquiringIntent   lastIntent;
     std::uint64_t     queryGeneration = 0;
+    std::string       queryAmount;
     bool              querySameTarget = false;
 
     // Порт Б: фонова робота починається в OnPending і чекає, доки тест дозволить її завершити (Settle).
@@ -72,7 +73,7 @@ struct FakePort : IAcquiringPort {
     // Додаткові методи порту; не задано - як у порту, що їх не перекриває.
     std::function<std::string(const std::string& reason, const AcquiringResolution*)> unknownText;
     std::function<AcquiringJudgement(const AcquiringEvidence&)> judge;
-    Json performData, gateData;                  // portData, з якими прийшли Perform і GateText
+    Json performData;                            // portData, з якими прийшов Perform
 
     void OnPending(std::uint64_t generation, const AcquiringIntent&) override {
         ++pendings;
@@ -112,7 +113,11 @@ struct FakePort : IAcquiringPort {
     }
 
     AcquiringJudgement Judge(const AcquiringEvidence& evidence) override {
-        return judge ? judge(evidence) : AcquiringCommonJudgement(evidence);
+        AcquiringJudgement j = judge ? judge(evidence) : AcquiringCommonJudgement(evidence);
+        // За чим судили - у вердикт, як у справжніх драйверів: клас сам фактів не віддає.
+        j.diagnostic["amount"] = evidence.intent.amount;
+        if (evidence.resolution) j.diagnostic["factsCode"] = evidence.resolution->factsCode;
+        return j;
     }
 
     AcquiringOutcome Perform(AcquiringIntent& intent, AcquiringContext& ctx) override {
@@ -126,6 +131,7 @@ struct FakePort : IAcquiringPort {
 
     std::optional<AcquiringResolution> TryResolve(const AcquiringQuery& q, const AcquiringContext& ctx) override {
         queryGeneration = q.generation;
+        queryAmount = q.intent.amount;
         querySameTarget = q.sameTarget;
         ++resolves;
         if (resolveHangs) {
@@ -133,15 +139,6 @@ struct FakePort : IAcquiringPort {
             return std::nullopt;
         }
         return background ? std::nullopt : answer;
-    }
-
-    AcquiringLinkInfo Describe(const AcquiringIntent&, const AcquiringResolution* r) override {
-        return { true, "ready", r && r->facts.is_object() ? "match" : "unknown" };
-    }
-
-    std::string GateText(const AcquiringIntent& intent, const AcquiringResolution* r) override {
-        gateData = intent.portData;
-        return "гейт:" + intent.method + ":" + (r ? r->factsCode : std::string("?"));
     }
 };
 
@@ -156,8 +153,11 @@ static AcquiringResolution Approved(const std::string& code = "OK") {
     AcquiringResolution r;
     r.facts = Json{ { "amount", "1.00" } };
     r.factsCode = code;
-    r.terminalIdle = true;
     return r;
+}
+
+static AcquiringOutcome Busy() {   // відмова обладнання: до дроту не дійшло
+    return AcquiringOutcome::Known(ResultEnvelope::Fail("DEVICE_BUSY", ""));
 }
 
 static AcquiringOutcome Success(const std::string& mark = "sync") {
@@ -169,13 +169,18 @@ static AcquiringOutcome Lost(AcquiringContext& ctx, const std::string& reason = 
     return AcquiringOutcome::Unknown(reason);
 }
 
-static Json OutcomeOf(const ResultEnvelope& env) {
-    return env.payload.is_object() && env.payload.contains("outcome") ? env.payload["outcome"] : Json::object();
+// Усе, що клас каже про долю операції.
+static Json OutcomeOf(const AcquiringReply& r) {
+    return { { "code", r.code }, { "generation", r.generation }, { "reason", r.reason },
+             { "verdict", static_cast<int>(r.judgement.verdict) }, { "diagnostic", r.judgement.diagnostic } };
 }
-static std::string StateOf(const ResultEnvelope& env) { return OutcomeOf(env).value("state", std::string("?")); }
-static int GenerationOf(const ResultEnvelope& env) { return OutcomeOf(env).value("generation", -1); }
-static bool IsUnknown(const ResultEnvelope& env, const std::string& state) {
-    return !env.ok && env.code == "UNKNOWN_OUTCOME" && StateOf(env) == state;
+static std::string FactsCode(const AcquiringReply& r) { return r.judgement.diagnostic.value("factsCode", ""); }
+static std::string AmountOf(const AcquiringReply& r) { return r.judgement.diagnostic.value("amount", ""); }
+// Доля невідома: «очікує» або вже з'ясована.
+static bool IsUnknown(const AcquiringReply& r, const std::string& state) {
+    const bool pending = r.judgement.verdict == AcquiringVerdict::Pending;
+    return !r.ok && r.code == "UNKNOWN_OUTCOME" && r.generation != 0 && r.payload.empty()
+        && state == (pending ? "pending" : "resolved") && pending == FactsCode(r).empty();
 }
 
 // Complete з довільним поколінням з іншого потоку.
@@ -185,14 +190,14 @@ static bool CompleteFromThread(AcquiringOperation& op, std::uint64_t generation,
     return accepted;
 }
 
-// Питання каси про операцію; порожня відповідь - знімок не її.
+// Питання каси про операцію; порожня відповідь - клас її не пам'ятає.
 static AcquiringReply Inquired(AcquiringOperation& op, std::uint64_t generation) {
     return op.InquireOf(generation).value_or(AcquiringReply{});
 }
 
-// Довести знімок до «з'ясовано» й віддати касі: так гейт відкривається штатно.
-static ResultEnvelope ResolveAndDeliver(AcquiringOperation& op, FakePort& port, std::uint64_t generation = 1) {
-    ResultEnvelope env = Inquired(op, generation);
+// Довести долю останньої операції до «з'ясовано».
+static AcquiringReply Resolve(AcquiringOperation& op, FakePort& port, std::uint64_t generation = 1) {
+    AcquiringReply env = Inquired(op, generation);
     if (port.background) {
         port.Settle(op, *port.answer);
         env = Inquired(op, generation);
@@ -200,7 +205,7 @@ static ResultEnvelope ResolveAndDeliver(AcquiringOperation& op, FakePort& port, 
     return env;
 }
 
-// Фонове з'ясування покоління generation принесло факти, каса про них не знає.
+// Фонове з'ясування останньої операції принесло факти, каса про них не питала.
 static bool SettleUnseen(AcquiringOperation& op, FakePort& port, std::uint64_t generation, const AcquiringResolution& r) {
     return port.background ? port.Settle(op, r) : CompleteFromThread(op, generation, r);
 }
@@ -233,7 +238,7 @@ static void TestOneSlot(bool background) {   // п. 1
         port.answer = Approved();
         port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
         op.Run(Payment());
-        const Json before = OutcomeOf(ResolveAndDeliver(op, port));
+        const Json before = OutcomeOf(Resolve(op, port));
 
         port.perform = [&](AcquiringIntent&, AcquiringContext& ctx) {
             ctx.OnWire();
@@ -249,14 +254,14 @@ static void TestOneSlot(bool background) {   // п. 1
         const ResultEnvelope plain = op.RunPlain([&](const AcquiringContext&) { plainRan = true; return ResultEnvelope::Ok(); });
         CHECK(run.code == "CONCURRENT" && plain.code == "CONCURRENT" && !plainRan && port.performs == sent + 1,
               "п. 1: Run і RunPlain під час активної - відмова, на порту одна команда");
-        CHECK(OutcomeOf(Inquired(op, 1)) == before, "п. 1: знімок не змінився");
+        CHECK(OutcomeOf(Inquired(op, 1)) == before, "п. 1: доля попередньої не змінилась");
         hold.release = true;
         const ResultEnvelope done = running.get();
         CHECK(done.ok && done.payload.value("mark", "") == "aside" && !op.Busy(),
               "п. 1: результат активної цілий, слот вільний");
     }
     {
-        // Питання при зайнятому слоті: знімок без звернення до порту.
+        // Питання при зайнятому слоті: відома доля без звернення до порту.
         FakePort port(background);
         AcquiringOperation op(port);
         port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
@@ -266,9 +271,9 @@ static void TestOneSlot(bool background) {   // п. 1
             op.RunPlain([&](const AcquiringContext&) { entered = true; WaitFor([&] { return release.load(); }); return ResultEnvelope::Ok(); });
         });
         const bool held = WaitFor([&] { return entered.load(); });
-        const ResultEnvelope env = Inquired(op, 1);
+        const AcquiringReply env = Inquired(op, 1);
         CHECK(held && IsUnknown(env, "pending") && port.resolves == 0,
-              "п. 1: InquireOf при зайнятому слоті віддає знімок без з'ясування");
+              "п. 1: InquireOf при зайнятому слоті відповідає без з'ясування");
         release = true;
         plain.join();
     }
@@ -304,11 +309,11 @@ static void TestRequestIdIsOneShot(bool background) {   // п. 2
     Hold hold;
     AcquiringOperation op(port);
     port.perform = [&](AcquiringIntent&, AcquiringContext& ctx) { hold.Stand(ctx); return Success(); };
-    op.SetRequestId("own", false);
+    op.SetRequestId("own");
     std::future<AcquiringReply> running = RunAside(op);
     CHECK(WaitFor([&] { return hold.entered.load(); }), "п. 2: операція йде");
 
-    op.SetRequestId("burnt-by-run", false);
+    op.SetRequestId("burnt-by-run");
     const ResultEnvelope run = op.Run(Payment());
     hold.release = true;
     running.get();
@@ -317,53 +322,105 @@ static void TestRequestIdIsOneShot(bool background) {   // п. 2
     CHECK(port.performs == 2 && port.lastIntent.requestId.empty(), "п. 2: наступна не бачить ідентифікатора відбитої Run");
 }
 
-static void TestGate(bool background) {   // п. 3
-    {
+// І3: доля попередньої невідома або відома й непрочитана - команда йде на дріт у тому самому виклику.
+static void TestPreviousDoesNotStop(bool background) {
+    for (const bool settled : { false, true }) {
+        const std::string how = settled ? " (відома, непрочитана)" : " (невідома)";
         FakePort port(background);
         AcquiringOperation op(port);
-        port.answer = Approved();
         port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
-        const auto command = [&] { return op.Run(Payment("2.00")); };
-        CHECK(IsUnknown(op.Run(Payment()), "pending"), "п. 3: доля невідома");
-        port.perform = [](AcquiringIntent&, AcquiringContext&) { return Success(); };
+        bool ready = IsUnknown(op.Run(Payment()), "pending");
+        if (settled) ready = ready && SettleUnseen(op, port, 1, Approved());
 
-        if (background) {
-            const ResultEnvelope waiting = command();
-            CHECK(IsUnknown(waiting, "pending") && waiting.description == "гейт:Purchase:?" && port.performs == 1,
-                  "п. 3: ще невідомо - 17, команди на порту немає");
-            port.Settle(op, *port.answer);
-        }
-        const ResultEnvelope gate = command();
-        CHECK(IsUnknown(gate, "resolved") && OutcomeOf(gate)["facts"] == port.answer->facts
-              && OutcomeOf(gate)["intent"]["amount"] == "1.00" && port.performs == 1,
-              "п. 3: з'ясовано - 17 з фактами попередньої, команди на порту немає");
-        CHECK(gate.description == "гейт:Purchase:OK", "п. 3: текст гейта - на схваленій оплаті");
-        CHECK(command().ok && port.performs == 2, "п. 3: наступна команда проходить");
+        port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { ctx.OnWire(); return Success("second"); };
+        const AcquiringReply second = op.Run(Payment("2.00"));
+        CHECK(ready && second.ok && second.payload.value("mark", "") == "second" && second.generation == 0
+              && port.performs == 2 && port.lastIntent.amount == "2.00" && port.resolves == 0,
+              "І3: друга оплата на дроті в тому самому виклику" + how);
+        int ran = 0;
+        const ResultEnvelope report = op.RunPlain([&](const AcquiringContext&) { ++ran; return ResultEnvelope::Ok(); });
+        CHECK(ready && report.ok && ran == 1 && port.resolves == 0, "І3: звірка йде в тому самому виклику" + how);
+        CHECK(op.PendingOperations().size() == (settled ? 0u : 1u) && IsUnknown(Inquired(op, 1), settled ? "resolved" : "pending"),
+              "І3: доля попередньої лишилась своєю" + how);
     }
+}
 
-    // Звичайна команда з гейтом (звірка): порт Б на першому виклику ще не знає долі.
+// І2: команда, якій відмовило обладнання, не змінює долі попередньої; звільнилось - попередню з'ясовано.
+static void TestHardwareRefusal(bool background) {
     FakePort port(background);
     AcquiringOperation op(port);
-    port.answer = Approved();
     port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
-    op.Run(Payment());
-    int ran = 0;
-    const auto report = [&] {
-        return op.RunPlain([&](const AcquiringContext&) { ++ran; return ResultEnvelope::Ok(); },
-                           [](const AcquiringIntent&, const AcquiringResolution* r) {
-                               return "звірка:" + (r ? r->factsCode : std::string("?"));
-                           });
+    const bool lost = IsUnknown(op.Run(Payment()), "pending");
+    port.perform = [](AcquiringIntent&, AcquiringContext&) { return Busy(); };
+    const AcquiringReply refused = op.Run(Payment("2.00"));
+    const AcquiringReply first = Inquired(op, 1);
+    CHECK(lost && refused.code == "DEVICE_BUSY" && refused.judgement.verdict == AcquiringVerdict::Rejected
+          && refused.marks.moneyUntouched && refused.generation == 0, "І2: зайнятий термінал - rejected");
+    CHECK(IsUnknown(first, "pending") && first.judgement.verdict == AcquiringVerdict::Pending,
+          "І2: доля попередньої досі «очікує»");
+    port.answer = Approved();
+    const AcquiringReply after = Resolve(op, port);
+    CHECK(IsUnknown(after, "resolved") && FactsCode(after) == "OK" && AmountOf(after) == "1.00",
+          "І2: термінал звільнився - попередню з'ясовано");
+}
+
+// Питання й факти за поколінням діють на операцію, після якої вже були інші, і лише на неї.
+static void TestOlderOperation(bool background) {
+    FakePort port(background);
+    AcquiringOperation op(port);
+    port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
+    op.Run(Payment("1.00"));
+    port.target = "tcp://target-b:1";
+    op.Run(Payment("2.00"));
+    const bool three = op.Run(Payment("3.00")).generation == 3;
+
+    port.answer = Approved("FIRST");
+    const AcquiringReply asked = Inquired(op, 1);
+    CHECK(three && port.resolves == 1 && port.queryGeneration == 1 && port.queryAmount == "1.00" && !port.querySameTarget,
+          "Не остання: спроба з'ясування - саме про неї і її ціль");
+    if (background) CompleteFromThread(op, 1, Approved("FIRST"));
+    const AcquiringReply first = background ? Inquired(op, 1) : asked;
+    CHECK(IsUnknown(first, "resolved") && first.generation == 1 && FactsCode(first) == "FIRST"
+          && AmountOf(first) == "1.00", "Не остання: InquireOf віддає її долю");
+
+    port.answer.reset();
+    const bool accepted = CompleteFromThread(op, 2, Approved("SECOND"));
+    const bool again = CompleteFromThread(op, 2, Approved("LATE"));
+    CHECK(accepted && !again && FactsCode(Inquired(op, 2)) == "SECOND",
+          "Не остання: Complete діє раз, друге завершення відкинуто");
+    CHECK(IsUnknown(Inquired(op, 3), "pending") && port.querySameTarget && FactsCode(Inquired(op, 1)) == "FIRST",
+          "Не остання: чужих доль не зачеплено");
+
+    // Друге завершення вклинюється, доки порт судить перше.
+    bool inner = false;
+    port.judge = [&](const AcquiringEvidence& e) {
+        if (!std::exchange(inner, true)) CompleteFromThread(op, 3, Approved("INNER"));
+        return AcquiringCommonJudgement(e);
     };
-    const ResultEnvelope first = report();
-    ResultEnvelope gate = first;
-    if (background) {
-        port.Settle(op, *port.answer);
-        gate = report();
-    }
-    const bool held = ran == 0 && IsUnknown(first, background ? "pending" : "resolved") && IsUnknown(gate, "resolved")
-        && gate.description == "звірка:OK" && GenerationOf(gate) == 1;
-    CHECK(held && report().ok && ran == 1,
-          "п. 3: звичайна команда з гейтом - 17 без виклику, після відданої розв'язки викликається");
+    const bool outer = CompleteFromThread(op, 3, Approved("OUTER"));
+    CHECK(inner && !outer && FactsCode(Inquired(op, 3)) == "INNER",
+          "Гонка завершень: діє перше, друге відкинуто");
+}
+
+// Р-138-2: переповнений перелік забуває найстаршу з відомою долею, а коли таких немає - найстаршу.
+static void TestEviction(bool background) {
+    FakePort port(background);
+    AcquiringOperation op(port);
+    port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
+    const int limit = static_cast<int>(AcquiringOperation::kRemembered);
+    for (int i = 0; i < limit; ++i) op.Run(Payment());
+    bool all = true;
+    for (int g = 1; g <= limit; ++g) all = all && op.InquireOf(g).has_value();
+    CHECK(all && CompleteFromThread(op, 5, Approved()) && CompleteFromThread(op, 2, Approved()),
+          "Витіснення: до межі пам'ятає всі");
+    op.Run(Payment());
+    CHECK(!op.InquireOf(2) && op.InquireOf(1) && op.InquireOf(5) && op.InquireOf(limit + 1),
+          "Витіснення: першою йде найстарша з відомою долею");
+    op.Run(Payment());
+    op.Run(Payment());
+    CHECK(!op.InquireOf(5) && !op.InquireOf(1) && !CompleteFromThread(op, 1, Approved())
+          && IsUnknown(Inquired(op, 3), "pending") && IsUnknown(Inquired(op, limit + 3), "pending"),
+          "Витіснення: відомих немає - йде найстарша, її факти відкинуто");
 }
 
 static void TestGeneration(bool background) {   // п. 4
@@ -371,57 +428,57 @@ static void TestGeneration(bool background) {   // п. 4
     AcquiringOperation op(port);
     port.answer = Approved();
     port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
-    CHECK(GenerationOf(op.Run(Payment())) == 1, "п. 4: «очікує» - покоління 1");
-    const int gate = GenerationOf(op.Run(Payment()));
-    const int inquire = GenerationOf(ResolveAndDeliver(op, port));
-    CHECK(gate == 1 && inquire == 1 && port.pendings == 1, "п. 4: гейт і InquireOf покоління не змінюють, OnPending - рівно раз");
+    CHECK(op.Run(Payment()).generation == 1, "п. 4: «очікує» - покоління 1");
+    CHECK(Resolve(op, port).generation == 1 && port.pendings == 1, "п. 4: InquireOf покоління не змінює, OnPending - рівно раз");
 
     port.perform = [](AcquiringIntent&, AcquiringContext& ctx) {
         ctx.OnWire();
         return AcquiringOutcome::Unknown("", Approved("UNKNOWN_OUTCOME"), "свій текст");
     };
-    // На порті А знімок віддав ще гейт, на порті Б - InquireOf; далі гейт відкрито на обох.
-    const ResultEnvelope at_once = op.Run(Payment());
-    CHECK(IsUnknown(at_once, "resolved") && GenerationOf(at_once) == 2 && at_once.description == "свій текст"
-          && port.pendings == 1, "п. 4: одразу «з'ясовано» - покоління 2, OnPending не кличеться");
+    const AcquiringReply at_once = op.Run(Payment());
+    CHECK(IsUnknown(at_once, "resolved") && at_once.generation == 2 && at_once.reason.empty()
+          && at_once.description == "свій текст" && port.pendings == 1,
+          "п. 4: одразу «з'ясовано» - покоління 2, причини немає, OnPending не кличеться");
 }
 
 static void TestExceptions(bool background) {   // п. 5
     FakePort port(background);
     AcquiringOperation op(port);
     port.perform = [](AcquiringIntent&, AcquiringContext&) -> AcquiringOutcome { throw std::runtime_error("до"); };
-    const ResultEnvelope before = op.Run(Payment());
-    CHECK(before.code == "EXCEPTION" && op.PeekOutcome()["state"] == "none", "п. 5: виняток до OnWire - відмова, знімка немає");
+    const AcquiringReply before = op.Run(Payment());
+    CHECK(before.code == "EXCEPTION" && before.generation == 0 && op.PendingOperations().empty(),
+          "п. 5: виняток до OnWire - відмова, долі немає");
     port.perform = [](AcquiringIntent&, AcquiringContext& ctx) -> AcquiringOutcome {
         ctx.OnWire();
         throw std::runtime_error("після");
     };
-    const ResultEnvelope after = op.Run(Payment());
-    CHECK(IsUnknown(after, "pending") && OutcomeOf(after)["reason"] == "STOPPED" && GenerationOf(after) == 1
-          && OutcomeOf(after)["intent"]["operationNumber"] == "N-1",
+    const AcquiringReply after = op.Run(Payment());
+    CHECK(IsUnknown(after, "pending") && after.reason == "STOPPED" && after.generation == 1
+          && op.PendingOperations().at(0).intent.fields["operationNumber"] == "N-1",
           "п. 5: виняток після OnWire - 17, «очікує», STOPPED");
 }
 
-static void TestKnownResultKeepsSnapshot(bool background) {   // п. 6
+static void TestKnownResultKeepsOutcome(bool background) {   // п. 6
     FakePort port(background);
     AcquiringOperation op(port);
     port.answer = Approved();
     port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
     op.Run(Payment());
-    const Json before = OutcomeOf(ResolveAndDeliver(op, port));
-    CHECK(before.value("state", "") == "resolved", "п. 6: знімок є");
+    const AcquiringReply settled = Resolve(op, port);
+    const Json before = OutcomeOf(settled);
+    CHECK(IsUnknown(settled, "resolved"), "п. 6: доля попередньої є");
     for (const char* code : { "OK", "PARTIAL_APPROVED", "BANK_DECLINED" }) {
         port.perform = [&](AcquiringIntent&, AcquiringContext& ctx) {
             ctx.OnWire();
             ResultEnvelope env = ResultEnvelope::Ok();
             env.code = code;
             env.ok = std::string(code) != "BANK_DECLINED";
-            // Успіх несе факти: вони доказ для вердикту, а не знімок, і гейта не тримають.
+            // Успіх несе факти: вони доказ для вердикту, а не доля.
             return AcquiringOutcome::Known(env, env.ok ? std::make_optional(Approved()) : std::nullopt);
         };
         const ResultEnvelope env = op.Run(Payment("9.00"));
         CHECK(env.code == code && OutcomeOf(Inquired(op, 1)) == before,
-              std::string("п. 6: відомий результат не чіпає знімка: ") + code);
+              std::string("п. 6: відомий результат не чіпає долі попередньої: ") + code);
     }
 }
 
@@ -431,29 +488,25 @@ static void TestBackgroundCompletion(bool background) {   // п. 7
     port.answer = Approved();
     port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
     op.Run(Payment());
-    ResolveAndDeliver(op, port);
-    CHECK(GenerationOf(op.Run(Payment())) == 2, "п. 7: друга операція «очікує», покоління 2");
+    Resolve(op, port);
+    CHECK(op.Run(Payment()).generation == 2, "п. 7: друга операція «очікує», покоління 2");
 
     AcquiringResolution foreign = Approved("FOREIGN");
     CHECK(!CompleteFromThread(op, 1, foreign) && !CompleteFromThread(op, 3, foreign),
-          "п. 7: факти чужого покоління відкинуто");
+          "п. 7: факти з'ясованої чи невідомої операції відкинуто");
     port.answer.reset();
-    CHECK(IsUnknown(Inquired(op, 2), "pending"), "п. 7: після чужих фактів знімок «очікує»");
+    CHECK(IsUnknown(Inquired(op, 2), "pending"), "п. 7: після чужих фактів друга досі «очікує»");
 
     CHECK(SettleUnseen(op, port, 2, Approved()), "п. 7: факти свого покоління прийнято");
-    const int sent = port.performs;
     Hold hold;
     port.perform = [&](AcquiringIntent&, AcquiringContext& ctx) { hold.Stand(ctx); return Success(); };
-    const ResultEnvelope first = op.Run(Payment());
-    CHECK(IsUnknown(first, "resolved") && port.performs == sent, "п. 7: перша команда після фонового Complete - 17 з фактами");
-
     const Json before = OutcomeOf(Inquired(op, 2));
     std::future<AcquiringReply> running = RunAside(op);
-    CHECK(WaitFor([&] { return hold.entered.load(); }), "п. 7: друга команда йде на порт");
+    CHECK(WaitFor([&] { return hold.entered.load(); }), "п. 7: наступна команда йде на порт");
     CHECK(!CompleteFromThread(op, 2, foreign) && OutcomeOf(Inquired(op, 2)) == before,
-          "п. 7: Complete під час активної команди знімка не псує");
+          "п. 7: Complete під час активної команди долі не псує");
     hold.release = true;
-    CHECK(running.get().ok, "п. 7: друга команда проходить");
+    CHECK(running.get().ok, "п. 7: наступна команда проходить");
 
     if (!background) return;
     // Complete з іншого потоку ще до повернення з OnPending: слот зайнято, факти йдуть у відповідь операції.
@@ -463,12 +516,10 @@ static void TestBackgroundCompletion(bool background) {   // п. 7
         ctx.OnWire();
         return AcquiringOutcome::Unknown("TIMEOUT", std::nullopt, "ще з'ясовується");
     };
-    const ResultEnvelope own = op.Run(Payment());
-    CHECK(port.busyInPending && port.accepted && IsUnknown(own, "resolved") && GenerationOf(own) == 3
-          && OutcomeOf(own)["facts"] == port.answer->facts && own.description != "ще з'ясовується",
+    const AcquiringReply own = op.Run(Payment());
+    CHECK(port.busyInPending && port.accepted && IsUnknown(own, "resolved") && own.generation == 3
+          && FactsCode(own) == port.answer->factsCode && own.description != "ще з'ясовується",
           "п. 7: Complete під час OnPending - факти у відповіді самої операції");
-    port.perform = [](AcquiringIntent&, AcquiringContext&) { return Success(); };
-    CHECK(op.Run(Payment()).ok, "п. 7: ці факти вважаються відданими, гейт відкрито");
 }
 
 static void TestClose(bool background) {   // п. 8
@@ -491,7 +542,7 @@ static void TestClose(bool background) {   // п. 8
         hold.release = true;
         runner.join();
         closer.join();
-        CHECK(env.ok && op.PeekOutcome()["state"] == "none", "п. 8: жива операція дійшла до свого результату");
+        CHECK(env.ok && op.PendingOperations().empty(), "п. 8: жива операція дійшла до свого результату");
     }
     {
         // Перепідключення: Close його перериває, доля - «очікує». Далі - те саме з Close(exclusive).
@@ -508,10 +559,10 @@ static void TestClose(bool background) {   // п. 8
         CHECK(WaitFor([&] { return entered.load(); }), "п. 8: перепідключення йде");
         op.Close();
         AcquiringReply env = running.get();
-        CHECK(IsUnknown(env, "pending") && OutcomeOf(env)["reason"] == "STOPPED",
+        CHECK(IsUnknown(env, "pending") && env.reason == "STOPPED",
               "п. 8: Close перервав перепідключення - «очікує», STOPPED");
 
-        // З'ясування: теж переривається, знімок лишається «очікує».
+        // З'ясування: теж переривається, доля лишається «очікує».
         port.resolveHangs = true;
         std::thread inquirer([&] { env = Inquired(op, 1); });
         const bool resolving = WaitFor([&] { return port.resolves == 1; });
@@ -521,159 +572,35 @@ static void TestClose(bool background) {   // п. 8
             port.target = "tcp://target-b:1";
         });
         inquirer.join();
-        CHECK(resolving && port.resolveStopped && IsUnknown(env, "pending") && GenerationOf(env) == 1,
-              "п. 8: Open (Close з дією) перервав з'ясування, знімок «очікує»");
+        CHECK(resolving && port.resolveStopped && IsUnknown(env, "pending") && env.generation == 1,
+              "п. 8: Open (Close з дією) перервав з'ясування, доля «очікує»");
         CHECK(insideCode == "CONCURRENT", "п. 8: дія Open виконується під слотом");
         port.resolveHangs = false;
         port.answer = Approved();
-        CHECK(IsUnknown(ResolveAndDeliver(op, port), "resolved"), "п. 8: після Open долю з'ясовано");
+        CHECK(IsUnknown(Resolve(op, port), "resolved"), "п. 8: після Open долю з'ясовано");
         bool stopLeft = true;
         port.perform = [&](AcquiringIntent&, AcquiringContext& ctx) { stopLeft = ctx.StopRequested(); return Success(); };
         CHECK(op.Run(Payment()).ok && !stopLeft, "п. 8: після Close клас приймає команди");
     }
 }
 
-static void TestTarget(bool background) {   // п. 9
-    for (const bool gate : { false, true }) {
-        const std::string how = gate ? " (гейт)" : " (InquireOf)";
-        FakePort port(background);
-        AcquiringOperation op(port);
-        const auto resolve = [&] { return gate ? op.Run(Payment()) : Inquired(op, 1); };
-        port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
-        op.Run(Payment());
-        resolve();
-        CHECK(port.resolves == 1 && port.querySameTarget && port.queryGeneration == 1, "п. 9: та сама ціль" + how);
-        port.target = "tcp://target-b:1";
-        ResultEnvelope env = resolve();
-        CHECK(port.resolves == 2 && !port.querySameTarget, "п. 9: інша ціль - порт бачить ознаку" + how);
-
-        AcquiringResolution changed;
-        changed.factsCode = "TARGET_CHANGED";
-        port.answer = changed;
-        if (background) port.Settle(op, changed);
-        env = resolve();
-        CHECK(IsUnknown(env, "resolved") && OutcomeOf(env)["facts"].is_null()
-              && OutcomeOf(env)["factsCode"] == "TARGET_CHANGED", "п. 9: розв'язку порту збережено як є" + how);
-        port.perform = [](AcquiringIntent&, AcquiringContext&) { return Success(); };
-        CHECK(op.Run(Payment()).ok, "п. 9: гейт знято" + how);
-    }
-}
-
-// Зміна цілі в дії Close: «очікує» завершується відданим, а чого каса ще не бачила - лишається під гейтом.
-static void TestAbandon(bool background) {
-    enum class Before { Pending, Resolved };
-    const struct { Before before; const char* name; const char* facts; } rows[] = {
-        { Before::Pending, "«очікує» -> віддано, гейт відкрито", "TARGET_CHANGED" },
-        { Before::Resolved, "з'ясоване, але не віддане лишається під гейтом", "OK" } };
-    for (const auto& row : rows) {
-        FakePort port(background);
-        AcquiringOperation op(port);
-        port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
-        bool ready = IsUnknown(op.Run(Payment()), "pending");
-        if (row.before == Before::Resolved) ready = ready && CompleteFromThread(op, 1, Approved());
-
-        AcquiringResolution changed;
-        changed.factsCode = "TARGET_CHANGED";
-        op.Close([&] { op.Abandon(changed); });
-        port.perform = [](AcquiringIntent&, AcquiringContext&) { return Success(); };
-        const bool late = CompleteFromThread(op, 1, Approved("LATE"));
-        const AcquiringReply next = op.Run(Payment());
-        const AcquiringReply first = Inquired(op, 1);
-        const bool open = row.before == Before::Pending;
-        CHECK(ready && !late && next.ok == open && next.marks.heldByGate == !open && port.resolves == 0
-              && StateOf(first) == "resolved" && GenerationOf(first) == 1 && first.generation == 1
-              && OutcomeOf(first)["factsCode"] == row.facts && first.judgement.verdict == AcquiringVerdict::Review,
-              std::string("Зміна цілі: ") + row.name);
-        if (!open) continue;
-
-        // Знімок зайняла операція нової цілі: підсумок завершеної читають далі, гейта нової це не відкриває.
-        port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
-        const bool replaced = GenerationOf(op.Run(Payment())) == 2 && SettleUnseen(op, port, 2, Approved("SECOND"));
-        const AcquiringReply lateRead = Inquired(op, 1);
-        const AcquiringReply held = op.Run(Payment());
-        CHECK(replaced && OutcomeOf(lateRead)["factsCode"] == row.facts && lateRead.generation == 1
-              && held.marks.heldByGate && held.generation == 2, "Зміна цілі: пізній підсумок завершеної, гейт нової тримає");
-    }
-}
-
-// Факти з фонового Complete, яких каса не бачила, один раз зупиняють фінансову команду й звірку.
-static void TestUnseenFacts(bool background) {
-    const auto gateText = [](const AcquiringIntent&, const AcquiringResolution*) { return std::string("звірка"); };
-    const auto leaveUnseen = [](FakePort& port, AcquiringOperation& op) {
-        port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
-        op.SetRequestId("unseen", false);
-        const bool settled = IsUnknown(op.Run(Payment("7.00")), "pending") && SettleUnseen(op, port, 1, Approved());
-        port.perform = [](AcquiringIntent&, AcquiringContext&) { return Success(); };
-        return settled;
-    };
-    const auto isUnseen = [](const ResultEnvelope& env) {
-        const Json o = OutcomeOf(env);
-        return IsUnknown(env, "resolved") && o["intent"]["requestId"] == "unseen"
-            && o["intent"]["amount"] == "7.00" && o["intent"]["operationNumber"] == "N-1"
-            && o["facts"] == Approved().facts && GenerationOf(env) == 1;
-    };
-
-    const struct { const char* name; std::function<ResultEnvelope(AcquiringOperation&, int& plain)> call; } entries[] = {
-        { "Run", [](AcquiringOperation& op, int&) { return op.Run(Payment()); } },
-        { "звірка", [&](AcquiringOperation& op, int& plain) {
-            return op.RunPlain([&](const AcquiringContext&) { ++plain; return ResultEnvelope::Ok(); }, gateText); } } };
-    for (const auto& entry : entries) {
-        const std::string how = std::string(" (") + entry.name + ")";
-        FakePort port(background);
-        AcquiringOperation op(port);
-        int plain = 0;
-        const bool unseen = leaveUnseen(port, op);
-        const ResultEnvelope held = entry.call(op, plain);
-        CHECK(unseen && isUnseen(held) && port.performs == 1 && plain == 0,
-              "Незабрані факти: 17 з ними, нової команди немає" + how);
-        CHECK(entry.call(op, plain).ok && port.performs + plain == 2, "Незабрані факти: наступна команда проходить" + how);
-    }
-    FakePort port(background);
-    AcquiringOperation op(port);
-    const bool unseen = leaveUnseen(port, op);
-    CHECK(unseen && isUnseen(Inquired(op, 1)) && op.Run(Payment()).ok, "Незабрані факти: InquireOf віддає їх, гейт відкрито");
-}
-
-// Форма знімка: ключі верхнього рівня й типи - як у живого драйвера ПриватБанку.
-static void TestSnapshotShape(bool background) {
-    FakePort port(background);
-    AcquiringOperation op(port);
-    EcrPrivatJsonDriver reference;
-    const Json want = OutcomeOf(reference.MarkPendingForTest("Purchase", "1.00", "TIMEOUT"));
-    const Json none = op.PeekOutcome();
-    port.perform = [](AcquiringIntent& i, AcquiringContext& ctx) { i.fields["method"] = "чуже"; return Lost(ctx); };
-    op.SetRequestId("id-1", false);
-    const Json pending = OutcomeOf(op.Run(Payment()));
-    for (const Json* got : { &none, &pending }) {
-        bool same = want.size() == 10 && got->size() == want.size();
-        for (const auto& [key, value] : want.items())
-            same = same && got->contains(key) && (*got)[key].type() == value.type();
-        CHECK(same, "Знімок: ключі й типи ПриватБанку, state " + (*got)["state"].get<std::string>());
-    }
-    CHECK(none["state"] == "none", "Знімок: операцій не було - none");
-    const Json intent = pending.value("intent", Json::object());
-    CHECK(intent.size() == 5 && intent["method"] == "Purchase" && intent["amount"] == "1.00"
-          && intent["requestId"] == "id-1" && intent["operationNumber"] == "N-1"
-          && intent["startedAt"].get<std::string>().size() == 24,
-          "Знімок: спільні поля intent і поля протоколу - один об'єкт");
-    CHECK(pending.dump().find("target-a") == std::string::npos, "Знімок: ключ цілі не виходить");
-    CHECK(pending["facts"].is_null() && pending["factsCode"] == ""
-          && pending["terminalIdle"] == false, "Знімок: «очікує» фактів не має");
-}
-
-// Читання знімка нічого не змінює, зокрема «віддано».
-static void TestPeek(bool background) {
+// п. 9: зміна цілі операцій не завершує, а порт бачить, чи ціль та сама.
+static void TestTarget(bool background) {
     FakePort port(background);
     AcquiringOperation op(port);
     port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
     op.Run(Payment());
-    const Json pending = op.PeekOutcome();
-    CHECK(pending["state"] == "pending" && port.resolves == 0, "Читання знімка: «очікує», з'ясування не кличеться");
-    const bool settled = SettleUnseen(op, port, 1, Approved());
-    const Json seen = op.PeekOutcome();
-    const ResultEnvelope gate = op.Run(Payment());
-    CHECK(settled && seen["state"] == "resolved" && IsUnknown(gate, "resolved") && OutcomeOf(gate) == seen
-          && port.performs == 1, "Читання знімка: форма payload.outcome, гейта не відкриває");
+    Inquired(op, 1);
+    CHECK(port.resolves == 1 && port.querySameTarget && port.queryGeneration == 1, "п. 9: та сама ціль");
+    op.Close([&] { port.target = "tcp://target-b:1"; });
+    const AcquiringReply other = Inquired(op, 1);
+    CHECK(port.resolves == 2 && !port.querySameTarget && IsUnknown(other, "pending"),
+          "п. 9: інша ціль - порт бачить ознаку, доля досі «очікує»");
+    op.Close([&] { port.target = "tcp://target-a:1"; });
+    port.answer = Approved();
+    const AcquiringReply back = Resolve(op, port);
+    CHECK(port.querySameTarget && IsUnknown(back, "resolved") && FactsCode(back) == port.answer->factsCode,
+          "п. 9: ціль повернули - долю з'ясовано");
 }
 
 static void TestPortDataAndText(bool background) {
@@ -689,16 +616,19 @@ static void TestPortDataAndText(bool background) {
 
     AcquiringIntent intent = Payment();
     intent.portData = Json{ { "secret", "port-only" } };
-    const ResultEnvelope lost = op.Run(intent);
-    const ResultEnvelope gate = op.Run(Payment());
-    CHECK(port.performData == intent.portData && port.gateData == intent.portData
-          && Dump(lost).find("port-only") == std::string::npos && OutcomeOf(lost)["intent"].size() == 5,
-          "Дані порту: доходять до Perform і живуть із наміром, у знімок не виходять");
-    CHECK(lost.description == "порт:TIMEOUT:?" && gate.description.rfind("гейт:", 0) == 0,
-          "Текст 17: результат команди - текст порту, на гейті - текст гейта");
+    Json judgeData;
+    port.judge = [&](const AcquiringEvidence& e) { judgeData = e.intent.portData; return AcquiringCommonJudgement(e); };
+    const AcquiringReply lost = op.Run(intent);
+    const bool performed = port.performData == intent.portData;
+    judgeData = nullptr;
     port.answer = Approved();
     if (background) port.Settle(op, Approved());
-    CHECK(Inquired(op, 1).description == "порт:TIMEOUT:OK", "Текст 17: InquireOf - текст порту з розв'язкою");
+    const AcquiringReply known = Inquired(op, 1);
+    CHECK(performed && judgeData == intent.portData
+          && Dump(lost).find("port-only") == std::string::npos,
+          "Дані порту: доходять до Perform і живуть із наміром, у відповідь не виходять");
+    CHECK(lost.description == "порт:TIMEOUT:?" && known.description == "порт:TIMEOUT:OK",
+          "Текст 17: текст порту - без розв'язки й з нею");
 
     port.unknownText = [](const std::string&, const AcquiringResolution*) -> std::string { throw std::runtime_error("збій"); };
     const std::string failed = Inquired(op, 1).description;
@@ -729,8 +659,7 @@ static void TestMarks(bool background) {
         AcquiringOperation op(port);
         port.perform = [&](AcquiringIntent&, AcquiringContext& ctx) { return c.perform(ctx); };
         const AcquiringReply reply = op.Run(Payment());
-        CHECK(reply.judgement.verdict == c.verdict && reply.marks.moneyUntouched == c.untouched
-              && !reply.marks.heldByGate && !reply.marks.repeatRefused,
+        CHECK(reply.judgement.verdict == c.verdict && reply.marks.moneyUntouched == c.untouched,
               std::string("Ознака: ") + c.name);
     }
 }
@@ -745,42 +674,19 @@ static void JudgeBySource(FakePort& port, const std::atomic<AcquiringVerdict>& a
     };
 }
 
-// Гейт: ознака - про нову команду, вердикт і покоління - про попередню. Повтор відбиває клас, і лише після гейта.
-static void TestGateVerdictAndRepeat(bool background) {
-    std::atomic<AcquiringVerdict> afterBreak{ AcquiringVerdict::Approved };
+static void TestLostVerdict(bool background) {
     FakePort port(background);
-    JudgeBySource(port, afterBreak);
     AcquiringOperation op(port);
     port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
     AcquiringIntent refund = Payment();
     refund.method = "Refund";
-    op.SetRequestId("first", false);
     const AcquiringReply lost = op.Run(refund);
-    CHECK(lost.judgement.verdict == AcquiringVerdict::Pending && lost.generation == 1 && !lost.marks.Any(),
-          "Вердикт: доля невідома - pending");
-
-    port.perform = [](AcquiringIntent&, AcquiringContext&) { return Success(); };
-    const auto heldFirst = [&](const AcquiringReply& r, AcquiringVerdict verdict) {
-        return r.marks.heldByGate && !r.marks.moneyUntouched && !r.marks.repeatRefused && r.generation == 1
-            && r.judgement.verdict == verdict && r.judgement.operation == "refund" && port.performs == 1;
-    };
-    CHECK(heldFirst(op.Run(Payment()), AcquiringVerdict::Pending), "Вердикт: гейт, «очікує» - pending попередньої");
-    port.answer = Approved();
-    if (background) port.Settle(op, *port.answer);
-    op.SetRequestId("first", true);
-    CHECK(heldFirst(op.Run(Payment()), AcquiringVerdict::Approved),
-          "Вердикт: гейт раніше за повтор, з'ясовано - вердикт попередньої");
-
-    op.SetRequestId("first", true);
-    const AcquiringReply repeat = op.Run(Payment());
-    CHECK(repeat.code == "UNKNOWN_OUTCOME" && !repeat.payload.contains("outcome") && repeat.marks.repeatRefused
-          && repeat.marks.moneyUntouched && !repeat.marks.heldByGate && repeat.generation == 0
-          && port.performs == 1, "Повтор після гейта: 17 без знімка, команди на порту немає");
-    CHECK(op.Run(Payment()).ok && port.performs == 2, "Повтор: ознака діє один раз");
+    CHECK(lost.judgement.verdict == AcquiringVerdict::Pending && lost.judgement.operation == "refund"
+          && lost.generation == 1 && !lost.marks.moneyUntouched, "Вердикт: доля невідома - pending");
 }
 
-// Питання про названу операцію не віддає фактів іншої й не відкриває її гейта, а винесений вердикт не змінюється.
-static void TestInquireOfAndStableVerdict(bool background) {
+// Винесений вердикт не змінюється, хоч би що порт сказав би тепер.
+static void TestStableVerdict(bool background) {
     std::atomic<AcquiringVerdict> afterBreak{ AcquiringVerdict::Approved };
     FakePort port(background);
     JudgeBySource(port, afterBreak);
@@ -788,20 +694,11 @@ static void TestInquireOfAndStableVerdict(bool background) {
     port.answer = Approved();
     port.perform = [](AcquiringIntent&, AcquiringContext& ctx) { return Lost(ctx); };
     op.Run(Payment());
-    ResolveAndDeliver(op, port);
+    Resolve(op, port);
     afterBreak = AcquiringVerdict::Review;   // тепер порт сказав би інше
     const AcquiringReply again = Inquired(op, 1);
-    CHECK(StateOf(again) == "resolved" && again.generation == 1 && again.judgement.verdict == AcquiringVerdict::Approved,
+    CHECK(IsUnknown(again, "resolved") && again.generation == 1 && again.judgement.verdict == AcquiringVerdict::Approved,
           "Вердикт: після розв'язки не змінюється");
-
-    afterBreak = AcquiringVerdict::Approved;
-    const bool unseen = GenerationOf(op.Run(Payment())) == 2 && SettleUnseen(op, port, 2, Approved("SECOND"));
-    afterBreak = AcquiringVerdict::Review;
-    CHECK(unseen && !op.InquireOf(1) && !op.InquireOf(3), "InquireOf: знімок іншого покоління не її - відповіді немає");
-    const AcquiringReply held = op.Run(Payment());
-    CHECK(held.marks.heldByGate && held.generation == 2 && OutcomeOf(held)["factsCode"] == "SECOND" && port.performs == 2
-          && held.judgement.verdict == AcquiringVerdict::Approved,
-          "InquireOf: питання про іншу операцію гейта не відкрило, вердикт - винесений раз");
 }
 
 int main() {
@@ -817,21 +714,20 @@ int main() {
         g_port = background ? "[Б] " : "[А] ";
         TestOneSlot(background);
         TestRequestIdIsOneShot(background);
-        TestGate(background);
+        TestPreviousDoesNotStop(background);
+        TestHardwareRefusal(background);
+        TestOlderOperation(background);
+        TestEviction(background);
         TestGeneration(background);
         TestExceptions(background);
-        TestKnownResultKeepsSnapshot(background);
+        TestKnownResultKeepsOutcome(background);
         TestBackgroundCompletion(background);
         TestClose(background);
         TestTarget(background);
-        TestAbandon(background);
-        TestUnseenFacts(background);
-        TestSnapshotShape(background);
-        TestPeek(background);
         TestPortDataAndText(background);
         TestMarks(background);
-        TestGateVerdictAndRepeat(background);
-        TestInquireOfAndStableVerdict(background);
+        TestLostVerdict(background);
+        TestStableVerdict(background);
     }
     std::printf("\n%s (FAIL: %d)\n", g_failed ? "FAILED" : "OK", g_failed.load());
     return g_failed ? 1 : 0;

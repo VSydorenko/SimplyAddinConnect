@@ -683,6 +683,15 @@ int main(int argc, char** argv) {
                     if (v.vt == VTYPE_PWSTR && v.pwstrVal) free(v.pwstrVal);
             }
 
+            // Параметр пристрою діє з наступного Подключить.
+            auto connectWith = [&](const char* name, const std::string& value) -> bool {
+                setParam(name, value);
+                tVariant p, ret; tVarInit(&p); tVarInit(&ret);
+                bpo->CallAsFunc(idxBpoConnect, &ret, &p, 1);
+                if (p.vt == VTYPE_PWSTR && p.pwstrVal) free(p.pwstrVal);
+                return ret.vt == VTYPE_BOOL && ret.bVal;
+            };
+
             // Скасування (сторно). Власної операції void термінал не має, тож за
             // дефолтним VoidAsRefund воно має піти ПОВЕРНЕННЯМ за RRN і вдатися;
             // зі знятим параметром — чесно відмовити.
@@ -720,10 +729,7 @@ int main(int argc, char** argv) {
                 CHECK(!rbEmpty, "L3-bpo: скасування без RRN відхилено");
 
                 // Вимикаємо VoidAsRefund → має спрацювати чесна відмова (ІТС §1.3).
-                if (idxSetParam >= 0) {
-                    bool sb = false; std::string ss; bool sg = false;
-                    callFunc(bpo, idxSetParam, { "VoidAsRefund", "false" }, sb, ss, sg);
-                }
+                CHECK(connectWith("VoidAsRefund", "false"), "L3-bpo: Подключить зі знятим VoidAsRefund");
                 bool rbOff = false; std::string slipOff;
                 callVoid("555000111", rbOff, slipOff);
                 CHECK(!rbOff, "L3-bpo: зі знятим VoidAsRefund скасування відмовило");
@@ -747,7 +753,6 @@ int main(int argc, char** argv) {
             }
 
             // ---- Таксономія 19..24 і автоскасування часткового схвалення (docs/architecture/bpo-contract.md §4.3) ----
-            // Стоїть ДО блоку обриву з 17: там лишається намір, гейт якого відбив би оплати тут.
             if (idxPay >= 0 && !deviceId.empty()) {
                 long idxLastErr = bpo->FindMethod(L"GetLastError");
                 const long idxBpoConnM = bpo->FindMethod(L"Connect");
@@ -873,7 +878,7 @@ int main(int argc, char** argv) {
                     const bool rb = pay(100.50);
                     CHECK(!rb && lastErr() == 24, "L3-bpo: часткове + Withdrawal 1000 -> 24");
                 }
-                // Обрив на Withdrawal: 24, а не 17 і не 23; наміру немає: підсумок не pending, а наступну оплату гейт не тримає.
+                // Обрив на Withdrawal: 24, а не 17 і не 23; долі скасування драйвер не веде, тож підсумок не pending.
                 emu.OnRequest("Withdrawal", [&emu](const json&) -> std::string {
                     emu.DropConnection();
                     return "";
@@ -883,9 +888,9 @@ int main(int argc, char** argv) {
                     const bool rb = pay(100.50);
                     const long code = lastErr();
                     const json s = summaryOf("withdraw-cut");
-                    CHECK(s.value("verdict", std::string{}) == "review" && !s.value("cashierMayConfirm", true)
+                    CHECK(s.value("verdict", std::string{}) == "review"
                           && s["amount"] == 30.00 && s["rrn"] == "555000333",
-                          ("L3-bpo: часткове + обрив на Withdrawal -> review, оператор: " + s.dump()).c_str());
+                          ("L3-bpo: часткове + обрив на Withdrawal -> review: " + s.dump()).c_str());
                     CHECK(!rb && code == 24 && s["diagnostic"].value("cancelCode", std::string{}) == "DISCONNECTED",
                           "L3-bpo: часткове + обрив на Withdrawal -> 24, cancelCode DISCONNECTED");
                 }
@@ -897,7 +902,7 @@ int main(int argc, char** argv) {
                 emu.OnRequest("Withdrawal", [](const json&) {
                     return std::string(R"({"method":"Withdrawal","params":{"responseCode":"0000","invoiceNumber":"91"},"error":false})");
                 });
-                // Доки зв'язок відновлюється, оплата відмовляє до дроту: 1 (сокет закрито) або 18. Гейт дав би 17.
+                // Доки зв'язок відновлюється, оплата відмовляє до дроту: 1 (сокет закрито) або 18.
                 {
                     bool paid = false;
                     long code = 0;
@@ -907,7 +912,7 @@ int main(int argc, char** argv) {
                         if (!paid && code != 1 && code != 18) break;
                         if (!paid) Sleep(100);
                     }
-                    CHECK(paid, "L3-bpo: після реконекту Оплата -> true, гейт її не тримає");
+                    CHECK(paid, "L3-bpo: після реконекту Оплата -> true");
                 }
 
                 // Повернення з частковим схваленням -> 23; той самий шлях і для відкату «Отмена».
@@ -917,11 +922,10 @@ int main(int argc, char** argv) {
                 });
                 CHECK(!refund(100.50, "555000111") && lastErr() == 23, "L3-bpo: Возврат з 0010 -> 23");
                 {
-                    bool sb = false; std::string ss; bool sg = false;
-                    callFunc(bpo, idxSetParam, { "VoidAsRefund", "true" }, sb, ss, sg);
+                    const bool connected = connectWith("VoidAsRefund", "true");
                     bool rb = false; std::string slip;
                     callVoid("555000111", rb, slip);
-                    CHECK(!rb && lastErr() == 23, "L3-bpo: Отмена (відкат на Refund) з 0010 -> 23");
+                    CHECK(connected && !rb && lastErr() == 23, "L3-bpo: Отмена (відкат на Refund) з 0010 -> 23");
                 }
                 // Запобіжник MapEnvToBool: часткова відповідь не з оплати/повернення -> 24, не успіх.
                 emu.OnRequest("Verify", [](const json&) {
@@ -949,7 +953,7 @@ int main(int argc, char** argv) {
                 });
 
                 // ---- Мерчант (#34, docs/architecture/ecrprivatjson.md §6.9): merchantId на дроті для п'яти шляхів ----
-                // Обробники in-process запам'ятовують merchantId запиту (тест не залежить від консольного емулятора). Стоїть ДО блоку обриву з 17.
+                // Обробники in-process запам'ятовують merchantId запиту (тест не залежить від консольного емулятора).
                 {
                     std::mutex mm;
                     std::map<std::string, std::string> seen;   // метод -> merchantId останнього запиту

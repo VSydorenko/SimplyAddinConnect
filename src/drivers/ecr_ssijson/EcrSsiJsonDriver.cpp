@@ -52,7 +52,7 @@ std::optional<ResultEnvelope> RefuseInput(const AcquiringIntent& intent, bool re
         if (Field(intent, "invoiceNumber").empty())
             return ResultEnvelope::Fail("BAD_INPUT", "Для скасування потрібен номер чека оплати");
         if (!reversal && Field(intent, "rrn").empty())
-            return ResultEnvelope::Fail("BAD_INPUT", "Немає RRN вихідної оплати, звірити скасування нічим. Оформіть повернення");
+            return ResultEnvelope::Fail("BAD_INPUT", "Немає RRN вихідної оплати, звірити скасування нічим");
         return std::nullopt;
     }
     if (WireAmount(intent).empty()) return ResultEnvelope::Fail("BAD_INPUT", "Некоректна сума операції");
@@ -109,7 +109,7 @@ std::string Text(const nlohmann::ordered_json& object, const char* key) {
 
 /// Команда звірки закриває зміну: після її відправки без повтору, лише «невідомо». Від причини лишаються коди.
 ResultEnvelope ZReportUnknown(ResultEnvelope cause) {
-    cause.description = "Результат звірки невідомий, перевірте на терміналі";
+    cause.description = "Результат звірки невідомий";
     return cause;
 }
 
@@ -132,7 +132,7 @@ bool ReadyForReport(const std::string& status) { return status == kIdle || statu
 
 EcrSsiJsonDriver::EcrSsiJsonDriver(EcrSsiTimings timings)
     : timings_(timings), link_(timings.link),
-      op_(*this, AcquiringLimits{ Ms(timings.gateMs), Ms(timings.inquireMs) }) {}
+      op_(*this, AcquiringLimits{ Ms(timings.inquireMs) }) {}
 
 EcrSsiJsonDriver::~EcrSsiJsonDriver() { Close(); }
 
@@ -149,14 +149,8 @@ ResultEnvelope EcrSsiJsonDriver::Open(const std::string& host, int port) {
     const std::string target = TargetKeyOf(host, port);
     bool answered = false;
     op_.Close([&] {
-        CloseLink();
-        if (target != target_) {
-            // До з'єднання: і тоді, коли нова адреса не відповість. Інший термінал про цю операцію нічого не доведе
-            // (ADR-0023).
-            op_.Abandon(SsiNotFoundResolution(/*sameTarget=*/false));
-            lastStatus_ = -1;
-        }
-        target_ = target;
+        CloseLink();   // до зміни цілі: сесію старої адреси закрито для її операцій
+        if (target != target_) SetTarget(target);
         answered = link_.Open(host, port) && link_.Ask("PingDevice").status == SsiAskStatus::Answer;
     });
     if (!answered) return ResultEnvelope::Fail("NOT_CONNECTED", "Термінал не відповідає: " + target);
@@ -172,9 +166,21 @@ void EcrSsiJsonDriver::CloseLink() {
     NoteCommandSession();
 }
 
+void EcrSsiJsonDriver::SetTarget(const std::string& target) {
+    // Непридатні відповіді по різні боки паузи не доводять, що вони сталі.
+    for (auto& known : trails_) known.second.unusableSince.reset();
+    std::lock_guard<std::mutex> lock(targetMutex_);
+    target_ = target;
+}
+
+bool EcrSsiJsonDriver::IsElsewhere(std::uint64_t generation) const {
+    std::lock_guard<std::mutex> lock(targetMutex_);
+    const auto known = trails_.find(generation);
+    return known != trails_.end() && known->second.target != target_;
+}
+
 bool EcrSsiJsonDriver::IsReady() const { return link_.LastAnswered(); }
 void EcrSsiJsonDriver::SetTrace(bool on) { link_.SetTrace(on); }
-int EcrSsiJsonDriver::LastStatus() const { return lastStatus_; }
 
 void EcrSsiJsonDriver::SetMerchant(const std::string& merchantId) {
     std::lock_guard<std::mutex> lock(merchantMutex_);
@@ -196,11 +202,11 @@ AcquiringIntent EcrSsiJsonDriver::MakeIntent(const char* method, double amount, 
     if (TrySsiAmountToWire(amount, wire)) TrySsiAmountFromWire(wire, intent.amount);
     intent.fields = { { "rrn", orig.rrn }, { "approvalCode", orig.approvalCode },
                       { "invoiceNumber", orig.invoiceNumber }, { "transactionUid", "" },
-                      { "merchantId", Merchant() }, { "merchantIndex", "" } };
+                      { "merchantId", Merchant() } };
     return intent;
 }
 
-void EcrSsiJsonDriver::SetRequestId(const std::string& id, bool repeated) { op_.SetRequestId(id, repeated); }
+void EcrSsiJsonDriver::SetRequestId(const std::string& id) { op_.SetRequestId(id); }
 
 AcquiringReply EcrSsiJsonDriver::Purchase(double amount) { return op_.Run(MakeIntent("Purchase", amount)); }
 
@@ -209,8 +215,6 @@ AcquiringReply EcrSsiJsonDriver::Refund(double amount, const OriginalRef& orig) 
 }
 
 AcquiringReply EcrSsiJsonDriver::Void(double amount, const OriginalRef& orig) {
-    // До входу в клас: ідентифікатор мусить дістатись відкатному Refund.
-    if (orig.invoiceNumber.empty()) return AcquiringUnsupported("Скасування без номера чека");
     AcquiringIntent intent = MakeIntent("Void", amount, orig);
     // Порожня сума - ознака автоскасування, і її не звіряють: суму поза межами протоколу назвати однаково треба.
     if (intent.amount.empty()) intent.amount = MoneyToString(amount);
@@ -227,7 +231,13 @@ AcquiringReply EcrSsiJsonDriver::CancelByReceipt(const std::string& invoiceNumbe
 }
 
 std::optional<AcquiringReply> EcrSsiJsonDriver::InquireOutcomeOf(std::uint64_t generation) {
-    return op_.InquireOf(generation);
+    std::optional<AcquiringReply> reply = op_.InquireOf(generation);
+    // Вердикт винесено ще на обриві, про теперішній термінал він не знає.
+    if (reply && reply->judgement.verdict == AcquiringVerdict::Pending && IsElsewhere(generation)) {
+        reply->description = "Операція на іншому терміналі; її результат з'ясовується лише за підключення до нього";
+        reply->judgement.description = reply->description;
+    }
+    return reply;
 }
 
 // ---- порт: провести команду ----
@@ -235,7 +245,8 @@ std::optional<AcquiringReply> EcrSsiJsonDriver::InquireOutcomeOf(std::uint64_t g
 std::string EcrSsiJsonDriver::TargetKey() { return target_; }
 
 AcquiringOutcome EcrSsiJsonDriver::Perform(AcquiringIntent& intent, AcquiringContext& ctx) {
-    trail_ = Trail{};
+    active_ = Trail{};
+    active_.target = target_;
     const bool ownUid = !Field(intent, "transactionUid").empty();
     if (ownUid) intent.requestId.clear();
     if (auto refusal = RefuseInput(intent, ownUid)) return AcquiringOutcome::Known(std::move(*refusal));
@@ -255,27 +266,28 @@ AcquiringOutcome EcrSsiJsonDriver::Perform(AcquiringIntent& intent, AcquiringCon
             NEUTRAL_REPORT_WARN(kLog, "Ідентифікатор запиту каси непридатний як номер операції, згенеровано новий");
         intent.fields["transactionUid"] = usable ? intent.requestId : NewUid();
     }
-    trail_.uid = Field(intent, "transactionUid");
     const nlohmann::ordered_json params = CommandParams(intent);
 
+    NoteCommandSession();   // нова сесія приховала б закриття тієї, якою пішла попередня команда
     const bool connected = link_.EnsureSession();
     const int left = watch.LeftMs();
     // Зупинка до відправки - звичайна відмова: інакше Close чекав би операцію, яку можна було не починати.
     if (!connected || left <= 0 || ctx.StopRequested()) return AcquiringOutcome::Known(NotConnected());
 
-    NEUTRAL_REPORT_INFO(kLog, "Команда " + intent.method + ", сума " + intent.amount + ", номер операції " + trail_.uid);
-    trail_.sessionAlive = true;
-    trail_.matureAt = Clock::now() + Ms(timings_.maturityMs);
+    NEUTRAL_REPORT_INFO(kLog, "Команда " + intent.method + ", сума " + intent.amount + ", номер операції " + Field(intent, "transactionUid"));
+    NoteNewCommand();
+    active_.sessionAlive = true;
+    active_.matureAt = Clock::now() + Ms(timings_.maturityMs);
     ctx.OnWire();
     const SsiAskResult reply = link_.Send(intent.method, params, left);
     // Відправка - десь до цієї миті; помилка в пізній бік безпечна.
-    trail_.matureAt = Clock::now() + Ms(timings_.maturityMs);
+    active_.matureAt = Clock::now() + Ms(timings_.maturityMs);
     NoteCommandSession();
     watch.answered = reply.status != SsiAskStatus::NoAnswer;
     if (watch.answered) watch.silentUntil = Clock::now() + Ms(timings_.offlineMs);
 
     SsiAckVerdict verdict = SsiClassifyAck(reply);
-    trail_.ack = verdict.ack;
+    active_.ack = verdict.ack;
     if (verdict.ack == SsiAck::Rejected) return AcquiringOutcome::Refused(std::move(verdict.envelope));
     if (verdict.ack == SsiAck::Accepted && intent.method != "Purchase")
         NEUTRAL_REPORT_INFO(kLog, "Прикладіть картку покупця до термінала");
@@ -283,7 +295,7 @@ AcquiringOutcome EcrSsiJsonDriver::Perform(AcquiringIntent& intent, AcquiringCon
 }
 
 AcquiringOutcome EcrSsiJsonDriver::Await(const AcquiringIntent& intent, Watch& watch) {
-    const bool duplicate = trail_.ack == SsiAck::Duplicate;   // операція вже була: спокою не чекаємо
+    const bool duplicate = active_.ack == SsiAck::Duplicate;   // операція вже була: спокою не чекаємо
     std::optional<SsiResponse> reserve;
     int pause = duplicate ? 0 : timings_.firstPollMs;
     for (;;) {
@@ -295,18 +307,18 @@ AcquiringOutcome EcrSsiJsonDriver::Await(const AcquiringIntent& intent, Watch& w
             const std::string status = AskStatus(watch);
             if (status.empty()) continue;
             if (status != kIdle) {
-                trail_.leftIdle = true;
+                active_.leftIdle = true;
                 continue;
             }
         }
-        const Finding found = Search(intent, watch);
+        const Finding found = Search(intent, active_, watch);
         if (found.kind != Finding::Kind::Unknown) return Conclude(intent, found, watch);
         if (found.record) reserve = found.record;
     }
 
     if (reserve) {
         NEUTRAL_REPORT_WARN(kLog, "GetLastResult не відповів; результат - схвалений запис за номером операції, без чека");
-        return SsiOutcomeOf(intent, *reserve, trail_.ack, {});
+        return SsiOutcomeOf(intent, *reserve, active_.ack, {});
     }
     if (watch.Stopped()) return AcquiringOutcome::Unknown("STOPPED");
     const bool silent = !watch.answered || Clock::now() >= watch.silentUntil;
@@ -316,13 +328,13 @@ AcquiringOutcome EcrSsiJsonDriver::Await(const AcquiringIntent& intent, Watch& w
 AcquiringOutcome EcrSsiJsonDriver::Conclude(const AcquiringIntent& intent, const Finding& found, Watch& watch) {
     switch (found.kind) {
     case Finding::Kind::Record:
-        return SsiOutcomeOf(intent, *found.record, trail_.ack, found.receiptIsOwn ? OwnReceipt(watch) : std::string{});
+        return SsiOutcomeOf(intent, *found.record, active_.ack, found.receiptIsOwn ? OwnReceipt(watch) : std::string{});
     case Finding::Kind::UidTaken:
         return SsiUidTakenOutcome();
     case Finding::Kind::Code:
         return AcquiringOutcome::Unknown({}, SsiCodeResolution(found.code));
-    default:   // NotFound; ціль та сама: слот тримає ця операція
-        return AcquiringOutcome::Unknown({}, SsiNotFoundResolution(/*sameTarget=*/true));
+    default:   // NotFound
+        return AcquiringOutcome::Unknown({}, SsiNotFoundResolution());
     }
 }
 
@@ -346,59 +358,69 @@ std::string EcrSsiJsonDriver::OwnReceipt(Watch& watch) {
 
 std::optional<AcquiringResolution> EcrSsiJsonDriver::TryResolve(const AcquiringQuery& query,
                                                                 const AcquiringContext& ctx) {
-    const std::string uid = Field(query.intent, "transactionUid");
-    if (trail_.uid != uid) {   // стан чужої операції не застосовуємо: дозрілість рахуємо заново
-        trail_ = Trail{};
-        trail_.uid = uid;
-        trail_.matureAt = Clock::now() + Ms(timings_.maturityMs);
-    }
-    if (ctx.StopRequested()) return std::nullopt;
+    // Про операцію знає лише її термінал: на інший не йде нічого, навіть з'єднання.
+    if (!query.sameTarget || ctx.StopRequested()) return std::nullopt;
 
-    const Clock::time_point started = Clock::now();
+    auto known = trails_.find(query.generation);
+    if (known == trails_.end()) {   // стану немає - дозрілість рахуємо від цієї миті
+        Trail fresh;
+        fresh.target = target_;
+        fresh.latest = false;
+        fresh.matureAt = Clock::now() + Ms(timings_.maturityMs);
+        std::lock_guard<std::mutex> lock(targetMutex_);
+        known = trails_.emplace(query.generation, std::move(fresh)).first;
+    }
+    Trail& trail = known->second;
+    const Clock::time_point deadline = Clock::now() + query.limit;
+    Watch watch{ ctx, deadline, deadline, /*breakable=*/true, /*single=*/true };
     NoteCommandSession();
-    if (!link_.EnsureSession()) return std::nullopt;
-    // Ліміт - на запити; гейт обмежує ще й усе разом зі з'єднанням, для InquireOf ця межа недосяжна.
-    const Clock::time_point deadline = (std::min)(Clock::now() + query.limit, started + Ms(timings_.gateMs));
-    Watch watch{ ctx, deadline, deadline, /*breakable=*/true, /*single=*/true,
-                 started + Ms(timings_.gateMs - timings_.link.connectMs) };
+    if (!link_.EnsureSession(watch.LeftMs())) return std::nullopt;
 
     const std::string status = AskStatus(watch);
     if (status.empty()) return std::nullopt;
     if (status != kIdle) {
-        // Запобіжник: зміна цілі в Open завершує «очікує», а стан іншого термінала про нашу команду не каже нічого.
-        if (query.sameTarget) trail_.leftIdle = true;
+        if (trail.latest) trail.leftIdle = true;
         return std::nullopt;
     }
 
-    const Finding found = Search(query.intent, watch);
+    std::optional<AcquiringResolution> resolution;
+    const Finding found = Search(query.intent, trail, watch);
     if (found.record) {
         if (found.kind == Finding::Kind::Unknown)
             NEUTRAL_REPORT_WARN(kLog, "GetLastResult не відповів; факти - зі схваленого запису за номером операції");
-        return SsiResolutionOf(query.intent, *found.record, trail_.ack);
+        resolution = SsiResolutionOf(query.intent, *found.record, trail.ack);
+    } else if (found.kind == Finding::Kind::Code) {
+        resolution = SsiCodeResolution(found.code);
+    } else if (found.kind == Finding::Kind::NotFound
+               || found.kind == Finding::Kind::UidTaken) {   // команду не прийнято: операції з нашим номером і методом немає
+        resolution = SsiNotFoundResolution();
     }
-    switch (found.kind) {
-    case Finding::Kind::Code:
-        return SsiCodeResolution(found.code);
-    case Finding::Kind::NotFound:
-    case Finding::Kind::UidTaken:   // команду не прийнято: операції з нашим номером і методом немає
-        return SsiNotFoundResolution(query.sameTarget);
-    default:
-        return std::nullopt;
+    if (resolution) {
+        std::lock_guard<std::mutex> lock(targetMutex_);
+        trails_.erase(known);
     }
+    return resolution;
 }
 
-EcrSsiJsonDriver::Finding EcrSsiJsonDriver::Search(const AcquiringIntent& intent, Watch& watch) {
-    const SsiAskResult byUid = Request(watch, "GetResultByUid", { { "transactionUid", trail_.uid } });
+void EcrSsiJsonDriver::OnPending(std::uint64_t generation, const AcquiringIntent&) {
+    std::lock_guard<std::mutex> lock(targetMutex_);
+    trails_.insert_or_assign(generation, active_);
+    // Витіснення клас не називає. Тут лише «очікує», тож зайва - найстарша, і саме її він уже забув.
+    if (trails_.size() > AcquiringOperation::kRemembered) trails_.erase(trails_.begin());
+}
+
+EcrSsiJsonDriver::Finding EcrSsiJsonDriver::Search(const AcquiringIntent& intent, Trail& trail, Watch& watch) {
+    const SsiAskResult byUid = Request(watch, "GetResultByUid", { { "transactionUid", Field(intent, "transactionUid") } });
     const SsiAskResult last = Request(watch, "GetLastResult");
-    const SsiSearchVerdict verdict = SsiJudgeSearch(intent, byUid, last, trail_.ack);
+    const SsiSearchVerdict verdict = SsiJudgeSearch(intent, byUid, last, trail.ack);
     const Clock::time_point now = Clock::now();
 
     // Відлік - за вердиктом пари: інакше придатна відповідь одного запиту скидала б його щоразу.
-    if (verdict.kind != SsiLookup::NoAnswer && verdict.kind != SsiLookup::Unusable) trail_.unusableSince.reset();
-    else if (!verdict.code.empty() && !trail_.unusableSince) trail_.unusableSince = now;
+    if (verdict.kind != SsiLookup::NoAnswer && verdict.kind != SsiLookup::Unusable) trail.unusableSince.reset();
+    else if (!verdict.code.empty() && !trail.unusableSince) trail.unusableSince = now;
     // E22 доводить, що операція вже була, тож почнеться пізніше нічому.
-    const bool mature = trail_.ack == SsiAck::Duplicate || trail_.leftIdle || now >= trail_.matureAt;
-    const bool steady = trail_.unusableSince && now - *trail_.unusableSince >= Ms(timings_.unusableMs);
+    const bool mature = trail.ack == SsiAck::Duplicate || trail.leftIdle || now >= trail.matureAt;
+    const bool steady = trail.unusableSince && now - *trail.unusableSince >= Ms(timings_.unusableMs);
 
     Finding found;
     found.record = verdict.record;
@@ -442,7 +464,7 @@ SsiAskResult EcrSsiJsonDriver::Request(Watch& watch, const std::string& method, 
     NoteCommandSession();
     // Непридатна відповідь теж закриває сесію, але термінал живий: решту пари треба дочитати, інакше сталий
     // збій не став би доведеним ніколи, а схвалений запис - прочитаним.
-    if (watch.single && !link_.IsChannelOpen() && (!watch.answered || Clock::now() > watch.reopenUntil)) return {};
+    if (watch.single && !link_.IsChannelOpen() && !watch.answered) return {};
 
     const Clock::time_point started = Clock::now();
     SsiAskResult reply = link_.Ask(method, params, left);
@@ -459,13 +481,7 @@ SsiAskResult EcrSsiJsonDriver::Request(Watch& watch, const std::string& method, 
 std::string EcrSsiJsonDriver::AskStatus(Watch& watch) {
     const SsiAskResult reply = Request(watch, "GetStatus");
     if (reply.status != SsiAskStatus::Answer || reply.response.error) return {};
-    NoteStatus(reply.response.status);
     return reply.response.status;
-}
-
-void EcrSsiJsonDriver::NoteStatus(const std::string& status) {
-    if (status.size() == 3 && status[0] == 'S' && status[1] == '0' && status[2] >= '0' && status[2] <= '9')
-        lastStatus_ = status[2] - '0';
 }
 
 void EcrSsiJsonDriver::Pause(const Watch& watch, int ms) const {
@@ -478,29 +494,28 @@ void EcrSsiJsonDriver::Pause(const Watch& watch, int ms) const {
 
 /// Стара сесія могла ще везти команду, тож дозрілість рахуємо від її закриття. Уже дозріле не «молодшає».
 void EcrSsiJsonDriver::NoteCommandSession() {
-    if (!trail_.sessionAlive || link_.IsChannelOpen()) return;
-    trail_.sessionAlive = false;
+    if (link_.IsChannelOpen()) return;
     const Clock::time_point now = Clock::now();
-    if (now < trail_.matureAt) trail_.matureAt = now + Ms(timings_.maturityMs);
+    const auto closed = [&](Trail& trail) {
+        if (!trail.sessionAlive) return;
+        trail.sessionAlive = false;
+        if (now < trail.matureAt) trail.matureAt = now + Ms(timings_.maturityMs);
+    };
+    closed(active_);
+    for (auto& known : trails_) closed(known.second);
+}
+
+void EcrSsiJsonDriver::NoteNewCommand() {
+    for (auto& known : trails_)
+        if (known.second.target == target_) known.second.latest = false;
 }
 
 AcquiringJudgement EcrSsiJsonDriver::Judge(const AcquiringEvidence& evidence) {
     AcquiringJudgement judgement = SsiJudgementOf(evidence);
-    judgement.diagnostic["merchantCheck"] = Describe(evidence.intent, evidence.resolution).merchantCheck;
+    const AcquiringResolution* const found = evidence.resolution;
+    judgement.diagnostic["merchantCheck"] = !found || !found->facts.is_object() ? "unknown"
+        : found->facts.value("merchant", std::string{}) == Field(evidence.intent, "merchantId") ? "match" : "mismatch";
     return judgement;
-}
-
-AcquiringLinkInfo EcrSsiJsonDriver::Describe(const AcquiringIntent&, const AcquiringResolution* resolution) {
-    AcquiringLinkInfo info;
-    info.channelConnected = link_.IsChannelOpen();
-    info.linkState = link_.IsClosed() ? "disconnected" : link_.LastAnswered() ? "ready" : "connecting";
-    if (resolution && resolution->facts.is_object())
-        info.merchantCheck = resolution->facts.value("merchant", std::string{}) == Merchant() ? "match" : "mismatch";
-    return info;
-}
-
-std::string EcrSsiJsonDriver::GateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) {
-    return SsiGateText(intent, resolution);
 }
 
 // ---- звичайні команди ----
@@ -511,7 +526,6 @@ ResultEnvelope EcrSsiJsonDriver::Probe() {
         if (auto failure = AskPlain("PingDevice", response)) return *failure;
         if (auto failure = AskPlain("GetStatus", response)) return *failure;
         if (response.status.empty()) return BadReply();
-        NoteStatus(response.status);
         ResultEnvelope env = ResultEnvelope::Ok();
         env.description = "на зв'язку, стан " + response.status;
         return env;
@@ -551,13 +565,10 @@ ResultEnvelope EcrSsiJsonDriver::Audit() {
     return op_.RunPlain([this](const AcquiringContext& ctx) { return RunAudit(ctx); });
 }
 
-/// Гейт: чи знаходить термінал операцію за номером після Z-звіту - (unverified), тож звірка під невідомою
-/// долею могла б знищити доказ списаної оплати (§5.3.9).
+/// Чи знаходить термінал операцію за номером після Z-звіту - (unverified). Звірка під невідомою долею однаково йде:
+/// чи робити її, вирішує 1С.
 AcquiringReply EcrSsiJsonDriver::DayTotals() {
-    return op_.RunPlain([this](const AcquiringContext& ctx) { return RunZReport(ctx); },
-                        [this](const AcquiringIntent& intent, const AcquiringResolution* resolution) {
-                            return SsiReportGateText(intent, resolution, lastStatus_);
-                        });
+    return op_.RunPlain([this](const AcquiringContext& ctx) { return RunZReport(ctx); });
 }
 
 ResultEnvelope EcrSsiJsonDriver::RunAudit(const AcquiringContext& ctx) {
@@ -613,6 +624,7 @@ EcrSsiJsonDriver::ReportRun EcrSsiJsonDriver::RunReport(const AcquiringContext& 
 
     NoteCommandSession();
     const bool connected = link_.EnsureSession();
+    NoteNewCommand();   // зайнятий стан під час звіту не доводить, що стартувала попередня оплата
     // Пристрій закривають: команду, яку можна не починати, не шлемо.
     const std::optional<SsiAskResult> sent =
         connected && !ctx.StopRequested() ? SendPlain(method, ReportParams()) : std::nullopt;
@@ -663,7 +675,6 @@ std::optional<ResultEnvelope> EcrSsiJsonDriver::RefuseReport() {
     if (reply->response.error) return PlainFailure(*reply);
     const std::string& status = reply->response.status;
     if (status.empty()) return NotConnected();
-    NoteStatus(status);
     if (ReadyForReport(status)) return std::nullopt;
     ResultEnvelope busy = ResultEnvelope::Fail("DEVICE_BUSY", "Термінал зайнятий іншою операцією (стан " + status + ")");
     return busy;

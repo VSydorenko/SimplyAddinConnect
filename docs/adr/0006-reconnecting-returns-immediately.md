@@ -2,7 +2,8 @@
 
 Status: accepted 2026-09-05
 Decided by: architect
-Amended: 2026-12-23, перевірки на вході веде `AcquiringOperation` (#100)
+Amended: 2026-12-23, перевірки на вході веде `AcquiringOperation` (#100); 2026-12-25, гейта немає, команда після команди
+без відповіді спершу чекає (ADR-0028)
 Spec: docs/architecture/ecrprivatjson.md §5.2, §6.5
 
 ## Context
@@ -44,3 +45,10 @@ Spec: docs/architecture/ecrprivatjson.md §5.2, §6.5
 (`EcrPrivatJsonDriver::RefuseByLink`).
 - Гейт тримає фінансову операцію не лише при `Pending`, а й тоді, коли долю з'ясовано, але касі ще не віддано.
 - Раніше за всі три перевірки — зайнятий слот (`CONCURRENT`).
+
+## Amendment 2026-12-25 (#138)
+Гейта немає ([ADR-0028](0028-component-does-not-decide.md)): пункт 1 порядку (`UNKNOWN_OUTCOME` за `Pending`) і
+посилання на гейт вище не діють. `NOT_CONNECTED` і `RECONNECTING` лишаються. Виняток із «не чекаємо»: команда після
+команди без відповіді спершу чекає, доки термінал звільниться (стан 0 і відповідь на первинний запит), не довше за межу
+`ecrprivatjson.md` §6.6; не дочекалась — `DEVICE_BUSY`, `RECONNECTING` чи `NOT_CONNECTED`. Без такої команди 18
+повертається негайно.

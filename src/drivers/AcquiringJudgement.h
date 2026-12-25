@@ -18,14 +18,12 @@ enum class AcquiringVerdict {
 /// Автоскасування оплати, проведеної на іншу суму (§5.2.4). Веде його лише фасад, драйвер про нього не знає.
 enum class AcquiringReversal {
     None,
-    Pending,   ///< долю скасування ще з'ясовують: покоління запису належить скасуванню, а не оплаті
-    Done       ///< проведено й скасовано: вердикт rejected, а повторювати ідентифікатор однаково не можна
+    Pending    ///< долю скасування ще з'ясовують: покоління запису належить скасуванню, а не оплаті
 };
 
 /// Стан за замовчуванням - review, вирішує оператор: забути заповнити безпечно.
 struct AcquiringJudgement {
     AcquiringVerdict verdict = AcquiringVerdict::Review;
-    bool             cashierMayConfirm = false;   ///< лише разом із Review: вирішує касир, а не оператор
 
     std::string              operation;   ///< sale | refund | void; порожнє клас заповнює за intent.method
     std::optional<long long> requested;   ///< запитана сума, копійки
@@ -41,7 +39,7 @@ struct AcquiringJudgement {
     std::string merchantId;
     std::string receiptText;
 
-    std::string    description;                             ///< готовий текст касиру
+    std::string    description;                             ///< готовий текст касиру: лише факти, без вказівок, що робити
     nlohmann::json diagnostic = nlohmann::json::object();   ///< для журналу 1С; рішень за ним не ухвалюють
 
     /// Термінал підтвердив саме цю команду, але не суму, рівну запитаній: назвав іншу, нерозбірливу або жодної. Лише у
@@ -49,6 +47,9 @@ struct AcquiringJudgement {
     bool otherAmountConfirmed = false;
     std::string amountText;              ///< сума словами термінала, коли її не розібрано; порожньо - розібрано або не названо
     AcquiringReversal reversal = AcquiringReversal::None;
+    /// Лише за reversal == Pending, на мить обриву: текст оплати й що драйвер сказав про її скасування.
+    std::string reversalPaymentText;
+    std::string reversalDriverText;
 
     /// Реквізити посилання на оплату; усі порожні - посилання не видавати.
     struct Reference {
@@ -56,15 +57,13 @@ struct AcquiringJudgement {
         std::string approvalCode;
         std::string invoiceNumber;
         std::string terminalId;
+        std::optional<long long> amount;   ///< фактична сума оплати, копійки; порожньо - невідома
     } reference;
 };
 
 /// Факти про КОМАНДУ, яких конверт не несе. Ставить лише AcquiringOperation.
 struct AcquiringMarks {
-    bool heldByGate = false;       ///< зупинив гейт попередньої операції
     bool moneyUntouched = false;   ///< доведено: команда грошей не рухала
-    bool repeatRefused = false;    ///< каса повторила ідентифікатор, команда на дріт не пішла
-    bool Any() const { return heldByGate || moneyUntouched || repeatRefused; }
 };
 
 /// Конверт разом із вердиктом.
@@ -76,16 +75,20 @@ struct AcquiringReply : ResultEnvelope {
     AcquiringReply(ResultEnvelope envelope) : ResultEnvelope(std::move(envelope)) {}
 
     AcquiringMarks     marks;
-    /// Покоління знімка, про операцію якого judgement; 0 - вердикт про саму команду. Команда, яку зупинив гейт,
-    /// несе покоління й вердикт ПОПЕРЕДНЬОЇ операції.
+    /// Покоління операції, доля якої була невідома: за ним питають про неї далі. 0 - результат відомий одразу.
     std::uint64_t      generation = 0;
+    std::string        reason;           ///< чому доля невідома; порожньо - одразу з'ясовано або результат відомий
     AcquiringJudgement judgement;
 };
+
+/// Чому вердикт review, коли решта тексту цього не каже: сам лише факт «чека немає» читається як «не проведено».
+inline constexpr const char* kAcquiringUnproven = "чи проведено операцію, не доведено";
 
 /// «X замість Y» для тексту касиру. Рядок «не названу терміналом суму» сталий: за ним у журналі шукають операції,
 /// де термінал суми не назвав (спека §5.2.4). Суми рівні - пояснення про часткове схвалення.
 std::string AcquiringAmountsText(const AcquiringJudgement& judgement);
+/// Номер чека для тексту 22-24 або факт, що термінал його не назвав.
+std::string AcquiringReceiptText(const std::string& invoiceNumber);
 
-/// Термінал підтвердив саме цю команду, але не суму, рівну запитаній. Відповідь гейта несе вердикт ПОПЕРЕДНЬОЇ операції:
-/// за ним скасували б чужу оплату або приписали б новій команді чужі гроші.
+/// Термінал підтвердив саме цю команду, але не суму, рівну запитаній.
 bool AcquiringChargedOtherAmount(const AcquiringReply& reply);

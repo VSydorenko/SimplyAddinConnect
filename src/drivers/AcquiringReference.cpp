@@ -18,6 +18,8 @@ constexpr const char* kHex = "0123456789ABCDEF";
 struct Key { char name; std::string Requisites::* field; };
 constexpr Key kKeys[] = { { 'r', &Requisites::rrn }, { 'a', &Requisites::approvalCode },
                           { 'i', &Requisites::invoiceNumber }, { 't', &Requisites::terminalId } };
+constexpr char kAmountKey = 's';
+constexpr std::size_t kMaxAmountDigits = 18;   // більше не вміщає long long
 
 bool IsDigit(char c) { return c >= '0' && c <= '9'; }
 
@@ -66,9 +68,21 @@ std::optional<std::string> Unescape(const std::string& text) {
     return out;
 }
 
+/// Копійки: додатне ціле без провідного нуля.
+std::optional<long long> ReadAmount(const std::string& text) {
+    if (text.empty() || text.size() > kMaxAmountDigits || text[0] == '0'
+        || text.find_first_not_of("0123456789") != std::string::npos) return std::nullopt;
+    return std::stoll(text);
+}
+
 /// Одна пара; false - ключ невідомий чи повторений, значення порожнє чи зламане.
 bool ReadPair(const std::string& pair, Requisites& requisites) {
     if (pair.size() < 3 || pair[1] != '=') return false;
+    if (pair[0] == kAmountKey) {
+        if (requisites.amount) return false;
+        requisites.amount = ReadAmount(pair.substr(2));
+        return requisites.amount.has_value();
+    }
     for (const Key& key : kKeys) {
         if (pair[0] != key.name) continue;
         std::string& field = requisites.*key.field;
@@ -89,6 +103,8 @@ std::string AcquiringEncodeReference(const std::string& protocol, const Requisit
         pairs += std::string(".") + key.name + "=" + Escape(value);
     }
     if (pairs.empty()) return {};
+    if (requisites.amount && *requisites.amount > 0)
+        pairs += std::string(".") + kAmountKey + "=" + std::to_string(*requisites.amount);
     std::string text = std::string(kPrefix) + kVersion + "." + protocol + pairs;
     text += "." + Checksum(text);
     return text.size() > kMaxLength ? std::string() : text;

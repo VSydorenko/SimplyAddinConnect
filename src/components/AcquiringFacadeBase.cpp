@@ -7,14 +7,6 @@
 #include <utility>
 
 namespace {
-/// Відмова фасаду до дроту. Відповідь без вердикту - review, тож rejected треба назвати явно.
-AcquiringReply Refused(ResultEnvelope envelope) {
-    AcquiringReply reply = std::move(envelope);
-    reply.judgement.verdict = AcquiringVerdict::Rejected;
-    reply.judgement.description = reply.description;
-    return reply;
-}
-
 double Hryvnias(long long kopecks) { return static_cast<double>(kopecks) / 100.0; }
 
 const char* VerdictName(AcquiringVerdict verdict) {
@@ -26,11 +18,8 @@ const char* VerdictName(AcquiringVerdict verdict) {
     }
 }
 
-/// Підсумок операції без previous (спека стандарту §5.2.2). У журнал не писати: тут reference і текст чека.
+/// Підсумок операції (спека стандарту §5.2.2). У журнал не писати: тут reference і текст чека.
 nlohmann::json SummaryJson(const AcquiringRecord& record, const std::string& protocol) {
-    if (record.repeatRefusal)
-        return { { "status", "error" }, { "requestId", record.requestId }, { "description", *record.repeatRefusal } };
-
     const auto money = [](const std::optional<long long>& kopecks) {
         return kopecks ? nlohmann::json(Hryvnias(*kopecks)) : nlohmann::json(nullptr);
     };
@@ -48,7 +37,6 @@ nlohmann::json SummaryJson(const AcquiringRecord& record, const std::string& pro
         { "status", "found" },
         { "requestId", record.requestId },
         { "verdict", VerdictName(j.verdict) },
-        { "cashierMayConfirm", j.cashierMayConfirm && j.verdict == AcquiringVerdict::Review },
         { "description", j.description },
         { "operation", record.operation },
         { "requestedAmount", money(record.requested) },
@@ -65,8 +53,6 @@ nlohmann::json SummaryJson(const AcquiringRecord& record, const std::string& pro
         { "diagnostic", std::move(diagnostic) }
     };
 }
-
-constexpr const char* kOperatorAdvice = "перевірте операцію на терміналі, не повторюйте";
 }
 
 AcquiringFacadeBase::AcquiringFacadeBase() = default;
@@ -118,19 +104,17 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
             // Виняток міг вилетіти вже після дроту - доля скасування невідома (рядок 24).
             cancel = ResultEnvelope::Fail("EXCEPTION", e.what());
         }
-        memory_.Observe(cancel);
     }
     // Чим скінчилось скасування: у підсумок оплати за всіх чисел 22-24.
     const auto note = [&cancel](AcquiringReply& reply) {
         reply.judgement.diagnostic["cancelCode"] = cancel.code;
-        const std::string reason = AcquiringOutcomeReason(cancel);
-        if (!reason.empty()) reply.judgement.diagnostic["reason"] = reason;
+        if (!cancel.reason.empty()) reply.judgement.diagnostic["reason"] = cancel.reason;
     };
 
     if (cancel.ok && cancel.code == "OK") {
         AcquiringReply reply = Composed(payment, PartialEnvelope("PARTIAL_REVERSED",
-            what + ", операцію скасовано. Оберіть інший спосіб оплати", payment));
-        AcquiringSettleReversal(reply.judgement, AcquiringVerdict::Approved);
+            what + ", операцію скасовано (" + AcquiringReceiptText(invoice) + ")", payment));
+        AcquiringSettleReversal(reply.judgement, AcquiringVerdict::Approved, {});
         reply.judgement.description = reply.description;
         note(reply);
         return reply;
@@ -140,16 +124,14 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
     // BANK_DECLINED з protocolViolation (відмова при error:false) однозначним не є - рядок 24.
     const bool declinedClean = cancel.code == "BANK_DECLINED"
         && !(cancel.payload.is_object() && cancel.payload.value("protocolViolation", false));
-    const bool notReversed = declinedClean || cancel.code == "CANCELLED_ON_TERMINAL"
+    // Термінал зайнятий чи недоступний: відповідь однозначна, лише коли доводить, що скасування не взято до роботи.
+    const bool notTaken = cancel.marks.moneyUntouched
+        && (cancel.code == "DEVICE_BUSY" || cancel.code == "NOT_CONNECTED" || cancel.code == "RECONNECTING");
+    const bool notReversed = declinedClean || notTaken || cancel.code == "CANCELLED_ON_TERMINAL"
         || cancel.code == "BAD_INPUT" || cancel.code == "UNSUPPORTED";
     if (notReversed) {
         const std::string why = cancel.deviceCode.empty() ? cancel.code : cancel.deviceCode;
-        const bool silent = invoice.empty() && !payment.judgement.amount && payment.judgement.amountText.empty();
-        const std::string text = silent
-            ? what + ", номера чека немає. Перевірте операцію на терміналі, НЕ повторюйте оплату карткою. "
-                     "Термінал має надсилати касі повні дані, це налаштовує банк"
-            : what + ", скасувати не вдалося (чек " + invoice + ", код " + why
-                + "). Розберіть операцію вручну, НЕ повторюйте оплату карткою";
+        const std::string text = what + ", скасувати не вдалося (" + AcquiringReceiptText(invoice) + ", код " + why + ")";
         REPORT_ERROR(text);
         AcquiringReply reply = Composed(payment, PartialEnvelope("PARTIAL_NOT_REVERSED", text, payment));
         note(reply);
@@ -157,15 +139,13 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
     }
 
     // Рядок 24: відповіді немає або вона не виключає, що скасування пройшло.
-    const std::string text = what + ", результат скасування невідомий (чек " + invoice
-        + "). Перевірте останній чек на терміналі, НЕ повторюйте оплату карткою";
+    const std::string text = what + ", результат скасування невідомий (" + AcquiringReceiptText(invoice) + ")";
     REPORT_ERROR(text + " (результат скасування: " + cancel.code + ")");
     AcquiringReply reply = Composed(payment, PartialEnvelope("PARTIAL_REVERSAL_UNKNOWN", text, payment));
-    // Скасування йде без ідентифікатора каси, тож зв'язати його знімок з оплатою можна лише зараз. Під гейтом знімок
-    // чужий: про наше скасування він не каже нічого.
-    if (cancel.generation != 0 && !cancel.marks.heldByGate) {
+    // Скасування йде без ідентифікатора каси, тож зв'язати його долю з оплатою можна лише зараз.
+    if (cancel.generation != 0) {
         reply.generation = cancel.generation;
-        AcquiringSettleReversal(reply.judgement, cancel.judgement.verdict);
+        AcquiringSettleReversal(reply.judgement, cancel.judgement.verdict, cancel.judgement.description);
     }
     note(reply);
     return reply;
@@ -175,8 +155,7 @@ AcquiringReply AcquiringFacadeBase::NotReversible(const AcquiringReply& answer) 
     const bool cancel = answer.judgement.operation == "void";   // що пішло на дріт: скасування поверненням тут - refund
     const std::string invoice = AcquiringTrim(PayloadStr(answer, "invoiceNumber"));
     const std::string text = (cancel ? "Скасовано " : "Повернено ") + AcquiringAmountsText(answer.judgement)
-        + (invoice.empty() ? std::string{} : " (чек " + invoice + ")") + ", розберіть вручну, НЕ повторюйте "
-        + (cancel ? "скасування" : "повернення");
+        + " (" + AcquiringReceiptText(invoice) + "), зворотної операції не проведено";
     REPORT_ERROR(text);
     return Composed(answer, PartialEnvelope("PARTIAL_NOT_REVERSED", text, answer));
 }
@@ -217,7 +196,7 @@ AcquiringReply AcquiringFacadeBase::RunRefund(double amount, const OriginalRef& 
 }
 
 AcquiringReply AcquiringFacadeBase::RunVoid(double amount, const OriginalRef& orig) {
-    // Є власна операція скасування — вона й правильна.
+    // Чи скасує протокол цю оплату сам, вирішує драйвер.
     AcquiringReply env = Driver().Void(amount, orig);
     // ⚠️⚠️ ВІДКАТ НА ПОВЕРНЕННЯ — ТІЛЬКИ при UNSUPPORTED. Це про гроші.
     // TIMEOUT/DISCONNECTED/DESYNC/SEND_FAILED означають «НЕВІДОМО, чи виконалось»:
@@ -227,13 +206,9 @@ AcquiringReply AcquiringFacadeBase::RunVoid(double amount, const OriginalRef& or
     // Під тестом: TestVoidFallbackOnlyOnUnsupported у ecr_privatjson_selftest.
     if (env.code != "UNSUPPORTED") return AcquiringChargedOtherAmount(env) ? NotReversible(env) : env;
 
-    if (!VoidAsRefundEnabled())
-        return Refused(Unsupported("ОтменитьПлатежПоПлатежнойКарте"));
-    // Скасування посилається на конкретну оплату: без RRN повернення пішло б «ні за чим».
-    if (orig.rrn.empty())
-        return Refused(ResultEnvelope::Fail("BAD_INPUT",
-            "Скасування виконується поверненням за RRN, але СсылочныйНомер порожній"));
-    REPORT_INFO("Скасування виконується поверненням (VoidAsRefund), RRN " + orig.rrn);
+    if (!voidAsRefund_)
+        return AcquiringRefused(Unsupported("ОтменитьПлатежПоПлатежнойКарте"));
+    REPORT_INFO("Скасування виконується поверненням (VoidAsRefund): " + env.description);
     return RunRefund(amount, orig);
 }
 
@@ -243,18 +218,13 @@ bool AcquiringFacadeBase::RunPayment(const PaymentCommand& command, const FillOu
     const SetterRef fromSetter = TakeOriginalRef();
     const std::string requestId = TakeRequestId();
 
-    // Повтор не відкриває запису: інакше відмова прикрила б операцію, що могла рухати гроші, і третя команда з тим
-    // самим номером пішла б на дріт (§5.2.5).
-    const AcquiringMemory::Ptr known = memory_.Find(requestId);
-    const bool repeated = known && known->ForbidsRepeat();
     const char* const operation = command.kind == PaymentCommand::Kind::Refund ? "refund"
                                 : command.kind == PaymentCommand::Kind::Void   ? "void" : "sale";
     const std::optional<long long> requested = command.amount ? std::make_optional(std::llround(*command.amount * 100.0)) : std::nullopt;
-    const AcquiringMemory::Ptr record = repeated ? nullptr : memory_.Open(requestId, operation, requested);
 
     AcquiringReply reply;
     try {
-        reply = ConductPayment(command, fromSetter, requestId, repeated);
+        reply = ConductPayment(command, fromSetter, requestId);
     } catch (const std::exception& e) {
         // Чи дійшла команда до термінала, звідси не видно: вердикт лишається review.
         REPORT_ERROR(std::string("Помилка платіжної команди: ") + e.what());
@@ -264,99 +234,63 @@ bool AcquiringFacadeBase::RunPayment(const PaymentCommand& command, const FillOu
         reply = ResultEnvelope::Fail("EXCEPTION", "Невідомий виняток");
     }
 
-    memory_.Observe(reply);
-    ExplainHeldReversal(reply, "Нову команду не виконано", "повторіть команду");
-    // Лише відмова самого класу, після гейта: повтор, зупинений раніше, про першу операцію нічого не каже.
-    if (repeated && reply.marks.repeatRefused) known->repeatRefusal = reply.description;
-    if (!ConcludePayment(command, reply, record)) return false;
+    // Після команди: чи замістить запис попередню операцію з цим ідентифікатором, каже вердикт. І до ConcludePayment:
+    // виняток там не сміє лишити проведену операцію без запису.
+    const AcquiringMemory::Ptr record = memory_.Remember({ requestId, operation, requested, reply.judgement, reply.generation });
+    if (!ConcludePayment(reply, *record)) return false;
     fillOut(reply);
     return true;
 }
 
 AcquiringReply AcquiringFacadeBase::ConductPayment(const PaymentCommand& command, const SetterRef& fromSetter,
-                                                   const std::string& requestId, bool repeated) {
+                                                   const std::string& requestId) {
     using Kind = PaymentCommand::Kind;
     if (!CheckDeviceId(command.deviceId)) return RefusedByLastError();
-    if (command.kind == Kind::SaleWithCash) return Refused(Unsupported("ОплатитьПлатежнойКартойCВыдачейНаличных"));
-    if (!command.originalAmount) return Refused(ResultEnvelope::Fail("BAD_INPUT", "СуммаОригинальнойОперации має бути числом"));
+    if (command.kind == Kind::SaleWithCash) return AcquiringRefused(Unsupported("ОплатитьПлатежнойКартойCВыдачейНаличных"));
+    if (!command.originalAmount) return AcquiringRefused(ResultEnvelope::Fail("BAD_INPUT", "СуммаОригинальнойОперации має бути числом"));
     // Конфігурація мала б відсіяти часткове скасування ДО драйвера за прапорцем PartialCancellation, але якщо
     // виклик усе-таки дійшов (інша гілка, інша збірка) - відмовляємо явно, а не скасовуємо на іншу суму.
     if (*command.originalAmount > 0.0 && !Capabilities().partialCancellation)
-        return Refused(Unsupported("Часткове скасування"));
+        return AcquiringRefused(Unsupported("Часткове скасування"));
     if (!AcceptAmount(command.amount)) return RefusedByLastError();
     // Одна перевірка для власного скасування й відкату на повернення; решту сум судить драйвер.
     if (command.kind == Kind::Void && std::llround(*command.amount * 100.0) <= 0)
-        return Refused(ResultEnvelope::Fail("BAD_INPUT", "Некоректна сума операції"));
+        return AcquiringRefused(ResultEnvelope::Fail("BAD_INPUT", "Некоректна сума операції"));
     OriginalRef orig;
-    if (command.kind != Kind::Sale && !ResolveOriginalRef(command.kind, fromSetter, command.original, orig))
+    if (command.kind != Kind::Sale && !ResolveOriginalRef(fromSetter, command.original, orig))
         return RefusedByLastError();
 
-    const RequestIdGuard guard(Driver(), requestId, repeated);
+    const RequestIdGuard guard(Driver(), requestId);
     if (command.kind == Kind::Refund) return RunRefund(*command.amount, orig);
     if (command.kind == Kind::Void) return RunVoid(*command.amount, orig);
     return RunPurchase(*command.amount);
 }
 
-bool AcquiringFacadeBase::ConcludePayment(const PaymentCommand& command, const AcquiringReply& reply,
-                                          const AcquiringMemory::Ptr& record) {
-    const bool held = reply.marks.heldByGate;
-    AcquiringJudgement judgement;
-    if (held) {   // вердикт у відповіді - про ПОПЕРЕДНЮ операцію; сама команда на дріт не пішла
-        judgement.verdict = AcquiringVerdict::Rejected;
-        judgement.description = reply.description;
-    } else {
-        judgement = reply.judgement;
-    }
-
+bool AcquiringFacadeBase::ConcludePayment(const AcquiringReply& reply, AcquiringRecord& record) {
+    AcquiringJudgement judgement = reply.judgement;
     bool done = false;
     if (reply.ok && reply.code != "PARTIAL_APPROVED" && judgement.verdict != AcquiringVerdict::Approved) {
         // Гроші рухались, але це не та операція, яку просила 1С: Истина закрила б чек на запитану суму (§5.1.1 п. 6).
         if (judgement.description.empty())
-            judgement.description = std::string("Термінал провів операцію, але її не підтверджено; ") + kOperatorAdvice;
+            judgement.description = std::string("Термінал повідомив про успіх без підтвердження; ") + kAcquiringUnproven;
         REPORT_ERROR(judgement.description);
         SetErrorFromEnv(PartialEnvelope("PARTIAL_NOT_REVERSED", judgement.description, reply));
     } else {
         done = MapEnvToBool(reply);
     }
 
-    if (record) {
-        if (judgement.description.empty()) {
-            judgement.description = LastErrorText();
-            if (judgement.verdict == AcquiringVerdict::Review)
-                judgement.description += (judgement.description.empty() ? "" : "; ") + std::string(kOperatorAdvice);
-        }
-        if (judgement.reversal == AcquiringReversal::Pending) {
-            record->reversalAmounts = AcquiringAmountsText(judgement);
-            record->reversalInvoice = judgement.invoiceNumber;
-        }
-        record->judgement = std::move(judgement);
-        record->number = LastErrorCode();
-        const std::string category = CodeName(record->number);
-        record->category = category.empty() ? reply.code : category;
-        if (held) {
-            record->previous = memory_.HolderOf(reply);
-        } else {
-            record->generation = reply.generation;
-            record->reason = AcquiringOutcomeReason(reply);
-        }
-        memory_.Close(record);
+    if (judgement.description.empty()) {
+        judgement.description = LastErrorText();
+        if (judgement.verdict == AcquiringVerdict::Review)
+            judgement.description += (judgement.description.empty() ? "" : "; ") + std::string(kAcquiringUnproven);
     }
+    record.judgement = std::move(judgement);
+    record.number = LastErrorCode();
+    const std::string category = CodeName(record.number);
+    record.category = category.empty() ? reply.code : category;
+    record.generation = reply.generation;
+    record.reason = reply.reason;
     return done;
-}
-
-void AcquiringFacadeBase::ExplainHeldReversal(AcquiringReply& reply, const char* notDone, const char* retry) const {
-    if (!reply.marks.heldByGate) return;
-    const AcquiringMemory::Ptr payment = memory_.HolderOf(reply);
-    if (payment->reversalAmounts.empty()) return;
-    std::string text = "Попередню оплату проведено на " + payment->reversalAmounts;
-    if (payment->judgement.verdict == AcquiringVerdict::Pending)
-        text += std::string(", результат скасування ще з'ясовується. ") + notDone + ", НЕ повторюйте оплату карткою";
-    else if (payment->judgement.reversal == AcquiringReversal::Done)
-        text += std::string(", її скасовано. ") + notDone + ", " + retry;
-    else
-        text += ", скасування не підтверджено (чек " + payment->reversalInvoice + "). " + notDone
-            + ". Розберіть попередню операцію вручну, НЕ повторюйте оплату карткою";
-    reply.description = std::move(text);
 }
 
 bool AcquiringFacadeBase::AcceptAmount(const std::optional<double>& amount) {
@@ -367,7 +301,7 @@ bool AcquiringFacadeBase::AcceptAmount(const std::optional<double>& amount) {
 }
 
 AcquiringReply AcquiringFacadeBase::RefusedByLastError() const {
-    return Refused(ResultEnvelope::Fail(CodeName(LastErrorCode()), LastErrorText()));
+    return AcquiringRefused(ResultEnvelope::Fail(CodeName(LastErrorCode()), LastErrorText()));
 }
 
 // ---------------------------- підсумок операції ----------------------------
@@ -382,11 +316,7 @@ std::string AcquiringFacadeBase::OperationSummary(const std::string& requestId) 
             summary = { { "status", "unknown_request" }, { "requestId", requestId } };
         } else {
             RefreshPending(*record);
-            if (record->previous) RefreshPending(*record->previous);
-            const std::string protocol = Driver().ReferenceProtocol();
-            summary = SummaryJson(*record, protocol);
-            if (!record->repeatRefusal)
-                summary["previous"] = record->previous ? SummaryJson(*record->previous, protocol) : nlohmann::json(nullptr);
+            summary = SummaryJson(*record, Driver().ReferenceProtocol());
         }
         return summary.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     } catch (const std::exception& e) {
@@ -401,19 +331,18 @@ std::string AcquiringFacadeBase::OperationSummary(const std::string& requestId) 
 void AcquiringFacadeBase::RefreshPending(AcquiringRecord& record) {
     if (record.judgement.verdict != AcquiringVerdict::Pending) return;
     try {
-        // Лише за поколінням: знімок іншої операції касі не віддаємо, інакше її гейт відкрився б.
         const std::optional<AcquiringReply> reply = Driver().InquireOutcomeOf(record.generation);
         if (reply) {
-            memory_.Observe(*reply);   // виняток адаптера покоління не має, і запис лишається pending
+            record.Observe(*reply);
             return;
         }
         if (record.judgement.reversal == AcquiringReversal::Pending) {
-            AcquiringSettleReversal(record.judgement, AcquiringVerdict::Review);
+            AcquiringSettleReversal(record.judgement, AcquiringVerdict::Review, {});
         } else {
             record.judgement.verdict = AcquiringVerdict::Review;
-            record.judgement.description = std::string("Результат операції вже не з'ясувати; ") + kOperatorAdvice;
+            record.judgement.description = std::string("Результату операції вже не з'ясувати; ") + kAcquiringUnproven;
         }
-        REPORT_WARN("Знімок операції замінено іншим, долі не з'ясовано: ідентифікатор запиту " + record.requestId);
+        REPORT_WARN("Драйвер операції вже не пам'ятає, долі не з'ясовано: ідентифікатор запиту " + record.requestId);
     } catch (const std::exception& e) {
         REPORT_WARN(std::string("Долю операції не з'ясовано: ") + e.what());
     }
@@ -427,36 +356,26 @@ AcquiringFacadeBase::SetterRef AcquiringFacadeBase::TakeOriginalRef() {
 
 std::string AcquiringFacadeBase::TakeRequestId() { return std::exchange(pendingRequestId_, std::string{}); }
 
-std::string AcquiringFacadeBase::ReadReference(PaymentCommand::Kind kind, const SetterRef& fromSetter,
-                                               OriginalRef& out) const {
+std::string AcquiringFacadeBase::ReadReference(const SetterRef& fromSetter, OriginalRef& out) const {
     using Status = AcquiringDecodedReference::Status;
     if (fromSetter.unreadable) return "Реквізити вихідної операції передано з помилкою, операцію виконати не можна";
     const AcquiringDecodedReference decoded = AcquiringDecodeReference(fromSetter.reference);
     if (decoded.status == Status::Empty) return {};
     if (decoded.status == Status::NewerVersion)
-        return "Посилання на вихідну оплату створено новішою версією компоненти. Оновіть компоненту на цій касі";
+        return "Посилання на вихідну оплату створено новішою версією компоненти, ця його не читає";
     if (decoded.status != Status::Usable)
         return "Посилання на вихідну оплату пошкоджене, за ним операцію виконати не можна";
     if (decoded.protocol != Driver().ReferenceProtocol())
-        return "Вихідну оплату проведено через термінал іншого банку. Оберіть термінал, яким її проводили";
+        return "Вихідну оплату проведено через термінал іншого банку";
 
-    // Номер чека діє лише на своєму терміналі: на чужому він скасував би іншу оплату. Повернення йде не за ним.
-    if (kind == PaymentCommand::Kind::Void && !decoded.requisites.terminalId.empty()) {
-        const std::string connected = AcquiringTrim(Capabilities().terminalId);
-        if (connected.empty())
-            return "Підключений термінал не назвав свого номера, і не доведено, що оплату проведено на ньому. "
-                   "Оформіть повернення";
-        if (connected != AcquiringTrim(decoded.requisites.terminalId))
-            return "Вихідну оплату проведено на іншому терміналі. Скасуйте її на ньому або оформіть повернення";
-    }
-    out = { decoded.requisites.rrn, decoded.requisites.approvalCode, decoded.requisites.invoiceNumber };
+    const AcquiringJudgement::Reference& known = decoded.requisites;
+    out = { known.rrn, known.approvalCode, known.invoiceNumber, known.amount, known.terminalId };
     return {};
 }
 
-bool AcquiringFacadeBase::ResolveOriginalRef(PaymentCommand::Kind kind, const SetterRef& fromSetter,
-                                             OriginalRef fromCommand, OriginalRef& out) {
+bool AcquiringFacadeBase::ResolveOriginalRef(const SetterRef& fromSetter, OriginalRef fromCommand, OriginalRef& out) {
     OriginalRef fromReference;
-    std::string refusal = ReadReference(kind, fromSetter, fromReference);
+    std::string refusal = ReadReference(fromSetter, fromReference);
 
     // Порівняння без крайніх пробілів: доповнений пробілами рядок 1С - не суперечність.
     const auto merge = [&](std::string OriginalRef::* field, const char* name) {
@@ -478,6 +397,8 @@ bool AcquiringFacadeBase::ResolveOriginalRef(PaymentCommand::Kind kind, const Se
         SetErrorFromEnv(ResultEnvelope::Fail("BAD_INPUT", refusal));
         return false;
     }
+    fromCommand.amount = fromReference.amount;
+    fromCommand.terminalId = std::move(fromReference.terminalId);
     out = std::move(fromCommand);
     return true;
 }
@@ -501,13 +422,6 @@ ResultEnvelope AcquiringFacadeBase::RunEmergencyVoid() {
 AcquiringReply AcquiringFacadeBase::RunDayTotals() {
     try {
         AcquiringReply env = Driver().DayTotals();
-        memory_.Observe(env);
-        const std::string driverText = env.description;
-        ExplainHeldReversal(env, "Звірку не виконано", "повторіть звірку");
-        if (env.marks.heldByGate && env.judgement.verdict == AcquiringVerdict::Pending && env.description != driverText) {
-            const std::string advice = Driver().StuckOutcomeAdvice();   // текст драйвера з цією порадою щойно замінено
-            if (!advice.empty()) env.description += ". " + advice;
-        }
         if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
         return env;
     }
@@ -540,14 +454,16 @@ bool AcquiringFacadeBase::AcceptEquipmentType(const std::string& value) const {
 }
 
 bool AcquiringFacadeBase::OpenDevice(std::string& deviceIdOut) {
+    const bool voidAsRefund = ParamBool("VoidAsRefund", true);
     const ResultEnvelope env = Driver().Open(Params());
-    if (!env.ok) {
+    if (!env.ok) {   // канал міг лишитись попередній, і його voidAsRefund_ теж
         // Відмова могла закрити й попередній канал: тоді ТестУстройства не має питати закритий драйвер.
         if (!Driver().HasSomethingToClose()) activeTarget_.clear();
         SetErrorFromEnv(env);
         return false;
     }
     activeTarget_ = Driver().TargetKey(Params());   // ціль живого каналу — її ж перевіряє ТестУстройства
+    voidAsRefund_ = voidAsRefund;
     deviceIdOut = Driver().DeviceIdentity();
     return true;
 }
@@ -762,9 +678,9 @@ void AcquiringFacadeBase::RegisterAcquiringMethods() {
 // доступ до нього МОНОПОЛЬНИЙ.
 void AcquiringFacadeBase::RegisterStandardMethods() {
 
-    // Підсумок ОПЕРАЦІЇ за її ідентифікатором: вердикт, поля результату й операція, що зупинила команду на гейті
-    // (спека стандарту §5.2.2). 1С читає його після кожної платіжної команди, зокрема після Истина. Параметр не
-    // required: порожній ядро відбило б ще до хендлера, а контракт обіцяє status error.
+    // Підсумок ОПЕРАЦІЇ за її ідентифікатором: вердикт і поля результату (спека стандарту §5.2.2). 1С читає його після
+    // кожної платіжної команди, зокрема після Истина. Параметр не required: порожній ядро відбило б ще до хендлера, а
+    // контракт обіцяє status error.
     AddFunction(u"OperationSummaryJSON", u"ИтогОперацииJSON",
         Ret([this](VH id) -> std::string { return OperationSummary(VariantToString(id)); }),
         std::vector<ParamSpec>{ ParamSpec{ u"Id", u"ИдентификаторЗапроса", /*required*/false, {} } });

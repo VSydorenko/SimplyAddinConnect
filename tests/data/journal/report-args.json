@@ -22,6 +22,7 @@
   ["src/TestComponent_COM.cpp", "TestComponent::OpenPort", "errorMsg", 1, "складено в TestComponent::OpenPort"],
   ["src/TestComponent_COM.cpp", "TestComponent::OpenPort", "std::to_string(baudRateInt)", 1, "число"],
   ["src/TestComponent_COM.cpp", "TestComponent::OpenPort", "std::to_string(errorCode)", 1, "число"],
+  ["src/components/AcquiringMemory.cpp", "AcquiringMemory::Remember", "ServiceTools::WorkAddress((*oldest)->requestId)", 1, "робочий номер"],
   ["src/components/AddinLabelPrinter.cpp", "AddinLabelPrinter::OpenDevice", "err", 2, "складено в ValidateProfile"],
   ["src/components/AddinLabelPrinter.cpp", "AddinLabelPrinter::OpenDevice", "text", 2, "складено в AddinLabelPrinter::OpenDevice"],
   ["src/components/AddinLabelPrinter.cpp", "AddinLabelPrinter::ProbeDevice", "description", 2, "складено в AddinLabelPrinter::ProbeDevice"],

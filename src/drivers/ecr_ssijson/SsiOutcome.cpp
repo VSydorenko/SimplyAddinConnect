@@ -109,7 +109,8 @@ Verdict Judge(const AcquiringIntent& intent, const SsiResponse& r, SsiAck ack) {
     v.deviceCode = r.errorCode.empty() ? rc : r.errorCode;
 
     if (v.success) {
-        v.deviceCode = rc;
+        // E22: запис - про операцію, яку термінал провів раніше під цим номером, а не про щойно списані гроші.
+        v.deviceCode = ack == SsiAck::Duplicate ? "E22" : rc;
         v.matched = MatchesIntent(intent, r);
         if (v.matched) {
             v.code = "OK";
@@ -171,8 +172,7 @@ AcquiringResolution MakeResolution(const SsiResponse& r, const Verdict& v) {
     res.facts["partial"]           = v.success && !v.matched;
     if (v.protocolViolation) res.facts["protocolViolation"] = true;
     res.factsCode = v.code;
-    res.terminalIdle = true;   // запис шукають у S00; після E22 - без GetStatus, S00 бачили перед відправкою
-    // Те, чого facts не несуть, а вердикт потребує: форма facts - контракт із 1С.
+    // Те, чого facts не несуть, а вердикт потребує.
     res.portData = { { "terminalId", Str(r.params, "terminalId") }, { "amountText", UnparsedAmount(r) },
                      { "deviceCode", v.deviceCode },
                      { "refusal", v.success ? std::string{} : TerminalText(r, FallbackText(v.code)) } };
@@ -182,45 +182,23 @@ AcquiringResolution MakeResolution(const SsiResponse& r, const Verdict& v) {
 AcquiringResolution NoFacts(std::string code) {
     AcquiringResolution res;
     res.factsCode = std::move(code);
-    res.terminalIdle = true;
     return res;
-}
-
-/// Назви операції для тексту касиру.
-struct MethodWords {
-    const char* approved;   ///< «<...> СХВАЛЕНО»
-    const char* genitive;   ///< «доля <...>»
-    const char* failed;     ///< чим скінчилась неуспішна, без заклику повторити; nullptr - стверджувати не можна
-};
-
-MethodWords WordsOf(const std::string& method) {
-    if (method == "Purchase")
-        return { "Попередню оплату", "попередньої оплати", "Попередня оплата не пройшла, гроші не списано" };
-    if (method == "Refund")
-        return { "Попереднє повернення", "попереднього повернення",
-                 "Попереднє повернення не пройшло, гроші не повернуто" };
-    if (method == kVoid)
-        return { "Попереднє скасування", "попереднього скасування",
-                 "Попереднє скасування не пройшло, оплату не скасовано, вона чинна" };
-    return { "Попередню операцію", "попередньої операції", nullptr };
 }
 
 /// Текст команди, чий свій запис не дав однозначного результату.
 std::string UnclearText(const AcquiringIntent& intent, const SsiResponse& r, const Verdict& v) {
     if (v.success && VoidedOther(intent, Str(r.params, "rrn")))
-        return "Скасовано операцію з іншим RRN - звірте з терміналом";
+        return "Скасовано операцію з іншим RRN";
     if (v.success && !NamesAmount(r))
-        return "Операцію з цим номером схвалено, але суму термінал не назвав; запитано " + intent.amount
-            + ". Перевірте операцію на терміналі, перш ніж повторювати";
+        return "Операцію з цим номером схвалено, але суму термінал не назвав; запитано " + intent.amount;
     if (v.success) {
         const std::string amount = RecordAmount(r);
         return "Термінал схвалив операцію на іншу суму: "
-            + (amount.empty() ? std::string("не розпізнано") : amount) + " замість " + intent.amount
-            + ". Перевірте операцію на терміналі, перш ніж повторювати";
+            + (amount.empty() ? std::string("не розпізнано") : amount) + " замість " + intent.amount;
     }
     return "Термінал дав суперечливий результат"
         + (v.deviceCode.empty() ? std::string{} : " (код " + v.deviceCode + ")")
-        + ". Перевірте операцію на терміналі, перш ніж повторювати";
+        + "; " + kAcquiringUnproven;
 }
 
 // ---- маскування ----
@@ -327,10 +305,16 @@ void FillResult(AcquiringJudgement& j, const AcquiringEvidence& evidence) {
     if (evidence.envelope) j.receiptText = Str(evidence.envelope->payload, "receiptText");
     if (evidence.intent.method == "Purchase" && !AcquiringTrim(j.approvalCode).empty()
         && !AcquiringTrim(j.invoiceNumber).empty() && !AcquiringTrim(j.terminalId).empty())
-        j.reference = { j.rrn, j.approvalCode, j.invoiceNumber, j.terminalId };
+        j.reference = { j.rrn, j.approvalCode, j.invoiceNumber, j.terminalId, j.amount };
 }
 
-/// Що сталось, коли вирішує оператор; далі йде порада.
+/// Сума, номер чека й час зі свого запису: лише те, що термінал назвав.
+std::string RecordText(const nlohmann::json& facts) {
+    return AcquiringRecordText(Str(facts, "amount"), AcquiringInvoiceNumber(Str(facts, "invoiceNumber")),
+                               AcquiringDateTime(Str(facts, "date"), Str(facts, "time")));
+}
+
+/// Що сталось, коли вердикт - review.
 std::string ReviewText(const AcquiringEvidence& evidence, const std::string& code, const std::string& deviceCode) {
     const nlohmann::json none;
     const nlohmann::json& facts = evidence.resolution ? evidence.resolution->facts : none;
@@ -345,15 +329,9 @@ std::string ReviewText(const AcquiringEvidence& evidence, const std::string& cod
             + evidence.intent.amount + " грн";
     }
     if (code == "NOT_FOUND") return "Термінал не знає операції з цим номером";
-    if (code == "TARGET_CHANGED") return "Касу перемкнено на інший термінал, і результату операції вже не з'ясувати";
     if (evidence.resolution && !facts.is_object()) return "Термінал не віддав результату операції (код " + code + ")";
     return "Термінал дав суперечливий результат операції"
         + (deviceCode.empty() ? std::string{} : " (код " + deviceCode + ")");
-}
-
-std::string AdviceFor(const std::string& method, const char* where = "терміналі") {
-    return std::string("перевірте операцію на ") + where + ", не повторюйте "
-        + (method == "Refund" ? "повернення" : method == kVoid ? "скасування" : "оплату");
 }
 } // namespace
 
@@ -408,7 +386,7 @@ SsiLookupVerdict SsiClassifyLookup(const AcquiringIntent& intent, const SsiAskRe
         if (response.error && (response.errorCode == "E20" || response.errorCode == "E21"))
             return { SsiLookup::None, {} };
     }
-    // Код чужої форми («OK», «BANK_DECLINED») у factsCode став би нашою категорією і змінив би текст гейта.
+    // Код чужої форми («OK», «BANK_DECLINED») у factsCode став би нашою категорією.
     return { SsiLookup::Unusable, IsTerminalCode(response.errorCode) ? response.errorCode : std::string("BAD_RESPONSE") };
 }
 
@@ -497,7 +475,7 @@ AcquiringJudgement SsiJudgementOf(const AcquiringEvidence& evidence) {
     if (resolution) j.diagnostic["factsCode"] = resolution->factsCode;
 
     if (j.verdict == AcquiringVerdict::Pending) {
-        j.description = "Результат операції ще з'ясовується; " + AdviceFor(intent.method);
+        j.description = "Результат операції ще з'ясовується";
         return j;
     }
     if (j.verdict == AcquiringVerdict::Rejected) {   // ознака класу; термінал міг і не відповідати
@@ -512,6 +490,8 @@ AcquiringJudgement SsiJudgementOf(const AcquiringEvidence& evidence) {
         j.verdict = AcquiringVerdict::Approved;
         j.description = intent.method == "Refund" ? "Повернення проведено"
                       : intent.method == kVoid    ? "Оплату скасовано" : "Оплату схвалено";
+        const std::string named = RecordText(resolution->facts);
+        if (!named.empty()) j.description += ": " + named;
         FillResult(j, evidence);
         return j;
     }
@@ -526,15 +506,15 @@ AcquiringJudgement SsiJudgementOf(const AcquiringEvidence& evidence) {
         FillResult(j, evidence);
         j.otherAmountConfirmed = answer != nullptr;
     }
-    // Операція - на попередньому терміналі; на підключеному зараз її не знайдуть і повторять.
-    j.description = ReviewText(evidence, code, deviceCode) + "; "
-        + (code == "TARGET_CHANGED" ? AdviceFor(intent.method, "ПОПЕРЕДНЬОМУ терміналі") : AdviceFor(intent.method));
+    const std::string named = hasRecord ? RecordText(resolution->facts) : std::string{};
+    const bool conducted = hasRecord && resolution->facts.value("partial", false);   // проведено, та не те, що просили
+    j.description = ReviewText(evidence, code, deviceCode)
+        + (named.empty() ? std::string{} : "; запис термінала: " + named)
+        + (conducted ? std::string{} : std::string("; ") + kAcquiringUnproven);
     return j;
 }
 
-AcquiringResolution SsiNotFoundResolution(bool sameTarget) {
-    return NoFacts(sameTarget ? "NOT_FOUND" : "TARGET_CHANGED");
-}
+AcquiringResolution SsiNotFoundResolution() { return NoFacts("NOT_FOUND"); }
 
 AcquiringResolution SsiCodeResolution(const std::string& code) { return NoFacts(code); }
 
@@ -542,51 +522,6 @@ AcquiringOutcome SsiUidTakenOutcome() {
     ResultEnvelope env = ResultEnvelope::Fail("BAD_INPUT", "Номер операції вже використано іншою операцією");
     env.deviceCode = "E22";
     return AcquiringOutcome::Refused(std::move(env));
-}
-
-namespace {
-/// Чим закінчити текст гейта: факти про попередню операцію ті самі, дія касира - різна.
-struct GateEndings {
-    const char* held;     ///< що не виконано
-    const char* retry;    ///< після неуспішної попередньої
-    const char* check;    ///< після «перевірте операцію на терміналі,»
-};
-constexpr GateEndings kCommandGate{ "Нову команду не виконано", "Повторіть команду", "перш ніж повторювати" };
-constexpr GateEndings kReportGate{ "Звірку не виконано, повторіть звірку", "Повторіть звірку",
-                                   "потім повторіть звірку" };
-
-std::string GateTextWith(const AcquiringIntent& intent, const AcquiringResolution* resolution,
-                         const GateEndings& endings) {
-    const MethodWords words = WordsOf(intent.method);
-    if (!resolution)
-        return std::string("Доля ") + words.genitive + " ще з'ясовується. " + endings.held;
-
-    const std::string& code = resolution->factsCode;
-    if (code == "OK") {
-        const std::string amount = Str(resolution->facts, "amount");
-        const std::string invoice = Str(resolution->facts, "invoiceNumber");
-        return std::string(words.approved) + " СХВАЛЕНО"
-            + (amount.empty() ? std::string{} : ", сума " + amount + " грн")
-            + (invoice.empty() ? std::string{} : ", чек " + invoice)
-            + ". " + endings.held;
-    }
-    if (IsCleanRefusal(*resolution) && words.failed) return std::string(words.failed) + ". " + endings.retry;
-    // Решта кодів, зокрема незнайомі: чи рухались гроші, не доведено.
-    return std::string("Результат ") + words.genitive
-        + " не підтверджено. Перевірте операцію на терміналі, " + endings.check;
-}
-} // namespace
-
-std::string SsiGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution) {
-    return GateTextWith(intent, resolution, kCommandGate);
-}
-
-std::string SsiReportGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution,
-                              int terminalStatus) {
-    if (!resolution && terminalStatus == kSsiNeedsZReport)
-        return "Доля попередньої операції невідома. Перевірте її на терміналі, "
-               "потім зробіть Z-звіт на терміналі й повторіть звірку";
-    return GateTextWith(intent, resolution, kReportGate);
 }
 
 std::string SsiMaskForLog(const std::string& message) {

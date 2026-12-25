@@ -14,7 +14,7 @@ public:
     JobEngine(const JobEngine&) = delete;
     JobEngine& operator=(const JobEngine&) = delete;
 
-    bool Start(std::function<void()> op);   ///< false, якщо вже Running
+    bool Start(std::function<void()> op);   ///< false, якщо вже Running; потік не створено - виняток, стан Error
     JobState State() const;
     void Join();                            ///< дочекатися worker (Disconnect/dtor)
 

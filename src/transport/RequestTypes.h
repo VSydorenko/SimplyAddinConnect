@@ -28,4 +28,7 @@ enum class RequestStatus {
 struct RequestResult {
     RequestStatus status;
     std::vector<uint8_t> frame;
+    /// false - кадр на дріт не пішов: сесія відмовила до зайняття доріжки. Типово true: забути поставити безпечно, запит
+    /// вважатимуть надісланим. SendFailed - теж true: частина кадру могла піти.
+    bool sent = true;
 };
