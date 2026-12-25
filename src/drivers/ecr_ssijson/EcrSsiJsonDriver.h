@@ -24,7 +24,7 @@ struct EcrSsiTimings {
     int pollMs = 300;           ///< між наступними GetStatus
     int reconnectMs = 700;      ///< між спробами після запиту без відповіді
     int gateMs = 8000;          ///< з'ясування на гейті, разом із відкриттям зв'язку
-    int inquireMs = 3000;       ///< з'ясування в InquireLastOutcome, без відкриття зв'язку
+    int inquireMs = 3000;       ///< з'ясування в InquireOutcomeOf, без відкриття зв'язку
     int reportMs = 15000;       ///< Audit: від XReport до зміни відповіді GetLastReport
 };
 
@@ -37,7 +37,7 @@ public:
     EcrSsiJsonDriver& operator=(const EcrSsiJsonDriver&) = delete;
 
     /// Спершу як Close, потім нова ціль, з'єднання й PingDevice. Невдача ціль не скасовує: наступна команда чи
-    /// InquireLastOutcome відкриє зв'язок сама. Та сама ціль - знімок долі лишається. Інша - «очікує» завершується
+    /// InquireOutcomeOf відкриє зв'язок сама. Та сама ціль - знімок долі лишається. Інша - «очікує» завершується
     /// як TARGET_CHANGED і гейта не тримає, навіть коли нова адреса не відповіла (ADR-0023).
     ResultEnvelope Open(const std::string& host, int port);
     /// Чекає активну операцію; перепідключення, з'ясування й очікування звіту перериває (§5.3.10 п. 8).
@@ -59,15 +59,8 @@ public:
     /// Скасувати оплату, проведену на іншу суму: номер операції завжди новий, ідентифікатор каси не вживається.
     AcquiringReply CancelByReceipt(const std::string& invoiceNumber, const std::string& rrn);
 
-    bool StartPurchase(double amount);
-    bool StartRefund(double amount, const OriginalRef& orig);
-    void CancelOperation();
-    JobState OperationState() const;
-    bool TryGetOperationResult(AcquiringReply& out) const;
-
     int LastStatus() const;   ///< номер стану термінала: S00 -> 0; -1 - ще не було
-    AcquiringReply InquireLastOutcome();
-    /// Те саме, але лише про операцію покоління generation; nullopt - знімок уже не її, нічого не змінено.
+    /// Доля операції покоління generation з однією спробою з'ясування; nullopt - знімок уже не її, нічого не змінено.
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation);
     void SetTrace(bool on);
 

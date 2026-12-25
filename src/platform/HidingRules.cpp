@@ -719,7 +719,7 @@ bool Allows(const Rule& rule, std::string_view value) {
 
 namespace Device {
 const Rule& ComPort() {
-    static const Rule rule = Rule::Pattern("COM[0-9]{1,3}");
+    static const Rule rule = Rule::Pattern("[Cc][Oo][Mm][0-9]{1,3}");
     return rule;
 }
 const Rule& Address() {
@@ -731,6 +731,12 @@ const Rule& PrintQueue() {
     return rule;
 }
 } // namespace Device
+
+const Rule& LogLevel() {
+    static const Rule rule = Rule::Words({ "off", "error", "warn", "info", "debug", "trace",
+                                           "Off", "Error", "Warn", "Info", "Debug", "Trace", "0", "1", "2", "3", "4", "5" });
+    return rule;
+}
 
 std::string MethodKey(const Table& table, const std::string& method, const Json& args) {
     const MethodByArgument* one = FindByArgument(table, method);

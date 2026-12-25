@@ -28,8 +28,8 @@
 **Драйвери обладнання** будуються на спільному **фундаменті device-core** (`src/transport/`:
 `ITransport` → `IFramer`/`NullTerminatedFramer` → `IFrameClassifier` → `DeviceSession`) поверх
 платформи-каркаса (`src/platform/`: `ResultEnvelope`, `JobEngine`). Фундамент драйвер-незалежний —
-див. [device-core.md](device-core.md). Драйвери на ньому — **ECRPrivatJSON**
-([ecrprivatjson.md](ecrprivatjson.md), клас компоненти `ECRPrivatJSON`) і **LabelPrinter**
+див. [device-core.md](device-core.md). Драйвери на ньому — еквайринг **ПриватБанку**
+([ecrprivatjson.md](ecrprivatjson.md)) і **SSI** ([ecrssijson.md](ecrssijson.md)) та **LabelPrinter**
 ([label_printer.md](label_printer.md), клас компоненти `LabelPrinter`, БПО-фасад): друк
 односпрямований і синхронний, тож `DeviceSession` LabelPrinter **не** задіює — перевикористовує лише
 `ResultEnvelope` та `ITransport`.
@@ -49,7 +49,7 @@ UAPKI — **лише одна з підсистем**, а не суть усьо
 |---|---|---|---|
 | 01 | Ядро (`AddInNative`) | [core.md](core.md) | Міст до SDK 1С, реєстр класів компоненти, `VariantHelper`, модель методів/властивостей |
 | 02 | Фундамент драйверів (device-core) | [device-core.md](device-core.md) | Транспорт/framer/класифікатор/`DeviceSession` + платформа `ResultEnvelope`/`JobEngine`; контракт для нових драйверів |
-| 03 | Драйвер ECRPrivatJSON | [ecrprivatjson.md](ecrprivatjson.md) | Платіжний термінал ПриватБанк: кодек/класифікатор, `Connect`, операції/poller/interrupt/async, фасад `ECRPrivatJSON` |
+| 03 | Драйвер ПриватБанку | [ecrprivatjson.md](ecrprivatjson.md) | Платіжний термінал ПриватБанк: кодек/класифікатор, `Connect`, операції/poller, доля операції, БПО-фасади `ECRPrivatBPO3004`/`4000` |
 | 03a | Драйвер SSI JSON | [ecrssijson.md](ecrssijson.md) | Термінали на застосунку SSI: протокол, зв'язок на запит, хід операції, з'ясування долі за номером операції, БПО-фасади `ECRSSIBPO3004`/`4000` |
 | 03b | `AcquiringOperation` | [acquiring-operation.md](acquiring-operation.md) | Спільний життєвий цикл фінансової операції: слот, ідентифікатор, гейт, покоління, знімок долі |
 | 04 | Драйвер LabelPrinter | [label_printer.md](label_printer.md) | Принтер етикеток (ZPL): БПО-фасад `LabelPrinter`, гібридний рендер (нативні штрихкоди + растр GDI+ у `^GF`), batch state machine, spooler-RAW/TCP:9100 |
@@ -74,9 +74,9 @@ flowchart TD
         B["Ядро-міст: AddInNative<br/>SDK 1С + реєстр класів компоненти"]
         B --> C2["AddinUAPKIConnect"]
         B --> C3["TestComponent"]
-        B --> C4["AddinECRPrivatJSON<br/>(клас компоненти ECRPrivatJSON)"]
+        B --> C4["ECRPrivatBPO3004 / ECRPrivatBPO4000<br/>(БПО-фасади)"]
 
-        C4 --> DRV["EcrPrivatJsonDriver<br/>операції/poller/interrupt/async (AcquiringOperation)"]
+        C4 --> DRV["EcrPrivatJsonDriver<br/>операції/poller (AcquiringOperation)"]
         DRV --> W["device-core (фундамент драйверів)<br/>DeviceSession → IFramer → IFrameClassifier → ITransport"]
         W --> T["ITransport"]
         T --> T1["COM"] & T2["TCP"] & T3["RAW-спулер"]
@@ -107,8 +107,7 @@ flowchart TD
 | Компоненти | `src/components/*` | Фасади, що реєструють методи для 1С. Фасади **БПО** шаровані: `BpoFacadeBase` (контракт «Подключаемое оборудование») → `AcquiringFacadeBase` (семантика еквайрингу поверх `IAcquiringDriver`) → ревізійний шар (`AcquiringBpo3004`/`4000` — розкладка параметрів) → конкретний протокол (`EcrPrivatBpo3004`/`4000`). `AddinLabelPrinter` стоїть прямо на `BpoFacadeBase` — див. [bpo-contract.md §2.6](bpo-contract.md) |
 | Device-core | `src/transport/{IFramer,NullTerminatedFramer,IFrameClassifier,DeviceSession}` | Фундамент драйверів: кадрування → класифікація → сесія запит/відповідь |
 | Платформа-каркас | `src/platform/*` | Спільний каркас драйверів (`ResultEnvelope` — єдиний конверт результату операції) і [журнал компоненти](journal.md) (`Journal`, `JournalFile`) |
-| Драйвери обладнання | `src/drivers/ecr_privatjson/*` | ECRPrivatJSON: кодек JSON, класифікатор кадрів, `Connect`, операції/poller/interrupt поверх `AcquiringOperation` |
-| Фасад ECR | `src/components/AddinECRPrivatJSON.*` | Клас компоненти `ECRPrivatJSON`: реєструє методи, делегує драйверу; poll-based стан операції (`OperationState`/`OperationResult`/`LastStatus`), `EnableTrace` — wire-трасування з наступного `Connect` |
+| Драйвери обладнання | `src/drivers/ecr_privatjson/*` | Драйвер ПриватБанку: кодек JSON, класифікатор кадрів, `Connect`, операції/poller поверх `AcquiringOperation` |
 | Хелпери | `src/helpers/*` | Допоміжна логіка (JSON, буфери, обгортки бібліотек) |
 | Транспорт | `src/transport/*` | Канали зв'язку (COM/TCP/RAW-черга спулера) |
 | Сервіси | `src/helpers/ServiceTools*` | Наскрізне логування та конвертації рядків |

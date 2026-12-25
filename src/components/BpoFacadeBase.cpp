@@ -7,28 +7,17 @@ BpoFacadeBase::BpoFacadeBase() = default;
 
 // ============================ помилки ============================
 
-void BpoFacadeBase::SetError(int code, const std::string& description,
-                             const std::string& source, const std::string& deviceCode,
-                             const nlohmann::json& machine) {
+void BpoFacadeBase::SetError(int code, const std::string& description) {
     lastErrorCode_ = code;
     // Позначки чужих фрагментів (Foreign) дістає лише журнал; 1С - чистий текст.
     lastErrorDesc_ = ServiceTools::SplitForeign(description).clean;
-    // Невідома категорія (-1): таблиця її не знає, тож і джерело не стверджуємо.
-    lastErrorName_ = code < 0 ? std::string("UNKNOWN") : CodeName(code);
-    lastErrorSource_ = (code < 0 || source.empty()) ? std::string("component") : source;
-    lastErrorDeviceCode_ = deviceCode;
-    lastErrorMachine_ = machine.is_object() ? machine : nlohmann::json::object();
-    CallErrorSet(lastErrorName_, description);
+    CallErrorSet(ErrorName(code), description);
 }
 
 void BpoFacadeBase::ClearError() {
     CallErrorCleared();
     lastErrorCode_ = 0;
     lastErrorDesc_.clear();
-    lastErrorName_.clear();
-    lastErrorSource_.clear();
-    lastErrorDeviceCode_.clear();
-    lastErrorMachine_ = nlohmann::json::object();
 }
 
 namespace {
@@ -111,18 +100,9 @@ void BpoFacadeBase::SetErrorFromEnv(const ResultEnvelope& env) {
         const std::string prefix = std::string(lead) + " (код " + FromDevice(env.deviceCode) + ")";
         text = bare ? prefix : prefix + ": " + description;
     }
-    // Машинні поля - лише для 22/23/24: їх кладе AcquiringFacadeBase у payload конверта.
-    nlohmann::json machine = nlohmann::json::object();
-    if (code >= 22 && code <= 24 && env.payload.is_object()) {
-        for (const char* key : { "invoiceNumber", "rrn", "approvedAmount", "requestedAmount", "cancelCode" })
-            machine[key] = PayloadStr(env, key);
-    }
-    // Відмова з порушенням протоколу (error:false) не однозначна: синхронний БПО бачить ознаку лише тут.
-    if (env.payload.is_object() && env.payload.value("protocolViolation", false)) machine["protocolViolation"] = true;
-    SetError(code, text, env.source, env.deviceCode, machine);
+    SetError(code, text);
     // Ознака конверта ховає в журналі весь текст, а не лише позначений фрагмент.
-    // lastErrorName_, а не CodeName(code): для категорії поза таблицею це UNKNOWN.
-    if (env.foreign) CallErrorSet(lastErrorName_, text, true);
+    if (env.foreign) CallErrorSet(ErrorName(code), text, true);
 }
 
 bool BpoFacadeBase::MapEnvToBool(const ResultEnvelope& env) {
@@ -131,31 +111,17 @@ bool BpoFacadeBase::MapEnvToBool(const ResultEnvelope& env) {
     // іншої операції. Там стан грошей неоднозначний, тож 24 («звірте чек»), а не 23 («X списано»).
     if (env.code == "PARTIAL_APPROVED") {
         const std::string invoice = PayloadStr(env, "invoiceNumber");
-        const std::string approved = PayloadStr(env, "approvedAmount");
+        const std::string amount = PayloadStr(env, "amount");
         const std::string text = "Термінал несподівано відповів частковим схваленням (код "
-            + FromDevice(env.deviceCode) + ", сума " + FromDevice(approved) + ", чек " + FromDevice(invoice)
+            + FromDevice(env.deviceCode) + ", сума " + FromDevice(amount) + ", чек " + FromDevice(invoice)
             + "). Перевірте останній чек на терміналі";
         REPORT_ERROR(text);
-        SetError(CodeToInt("PARTIAL_REVERSAL_UNKNOWN"), text, "bank", env.deviceCode,
-                 nlohmann::json{ {"invoiceNumber", invoice}, {"rrn", PayloadStr(env, "rrn")},
-                                 {"approvedAmount", approved}, {"requestedAmount", PayloadStr(env, "requestedAmount")},
-                                 {"cancelCode", ""} });
+        SetError(CodeToInt("PARTIAL_REVERSAL_UNKNOWN"), text);
         return false;
     }
     if (env.ok) { ClearError(); return true; }
     SetErrorFromEnv(env);
     return false;
-}
-
-std::string BpoFacadeBase::LastErrorJson() const {
-    nlohmann::json j = {
-        {"code",        lastErrorCode_},
-        {"name",        lastErrorCode_ == 0 ? std::string("OK") : lastErrorName_},
-        {"source",      lastErrorSource_.empty() ? std::string("component") : lastErrorSource_},
-        {"deviceCode",  lastErrorDeviceCode_},
-        {"description", lastErrorDesc_}};
-    for (auto it = lastErrorMachine_.begin(); it != lastErrorMachine_.end(); ++it) j[it.key()] = it.value();
-    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 // ============================ хелпери ============================
@@ -404,12 +370,6 @@ void BpoFacadeBase::RegisterSystemMethods() {
             return lastErrorCode_;
         }),
         std::vector<ParamSpec>{ ParamSpec{ u"ErrorDescription", u"ОписаниеОшибки", false, {} } });
-
-    // Машинний вигляд тієї самої помилки: число, категорія, джерело, код пристрою, а для
-    // 22/23/24 - номер чека й суми часткової оплати. ІНВАРІАНТ: lastError НЕ чіпає (ні
-    // ClearError, ні SetError) - 1С читає його й ПолучитьОшибку в довільному порядку.
-    AddFunction(u"LastErrorJSON", u"ПоследняяОшибкаJSON",
-        Ret([this]() -> std::string { return LastErrorJson(); }));
 
     // Додаткові дії — пункти меню «Функції» форми налаштувань обладнання
     // (форма АДМІНІСТРАТОРА, не робоче місце касира).

@@ -51,13 +51,6 @@ void Passport(Entries& out, const std::string& name, const std::string& descript
     add("LogPath", Rule::Path());
 }
 
-const std::vector<std::string>& LogLevels() {
-    static const std::vector<std::string> levels = {
-        "off", "error", "warn", "info", "debug", "trace", "Off", "Error", "Warn", "Info", "Debug", "Trace",
-        "0", "1", "2", "3", "4", "5" };
-    return levels;
-}
-
 Hiding::Table BuildLabelPrinter() {
     Entries rules;
     Passport(rules, "Драйвер принтера этикеток (SimplyAddinConnect)",
@@ -178,7 +171,7 @@ Hiding::Table BpoTable(std::vector<std::string> settings, Entries own) {
     rules.push_back({ "SetParameter/EquipmentType", Place::Args, "Value",
                       Rule::Words({ "ПринтерЭтикеток", "LabelPrinter", "ЭквайринговыйТерминал" }) });
     rules.push_back({ "SetParameter/LogPath", Place::Args, "Value", Rule::Path() });
-    rules.push_back({ "SetParameter/LogLevel", Place::Args, "Value", Rule::Words(LogLevels()) });
+    rules.push_back({ "SetParameter/LogLevel", Place::Args, "Value", Hiding::LogLevel() });
     rules.push_back({ "Connect", Place::Args, "DeviceID", Hiding::Device::Address() });   // журнал відкрив сам виклик
     rules.push_back({ "Connect", Place::Out, "DeviceID", Hiding::Device::Address() });
     rules.push_back({ "Disconnect", Place::Args, "DeviceID", Hiding::Device::Address() });

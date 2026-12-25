@@ -390,7 +390,7 @@ else {
 }
 
 # =====================================================================
-# ЕТАП 0.7 (L0.7): ecr_privatjson_selftest — пілотний драйвер ECRPrivatJSON
+# ЕТАП 0.7 (L0.7): ecr_privatjson_selftest — драйвер термінала ПриватБанку
 # (кодек/класифікатор/емулятор/transport-e2e). Не залежить від UAPKI: збирається
 # завжди при BUILD_TESTS=ON. Критерій — exit-код 0 (усі CHECK — PASS).
 # =====================================================================
@@ -590,13 +590,14 @@ $HidingRuns = @(
     @{ Level = 'L0.15'; Name = 'check-report-args'; File = "$($hidingPython.Source)"; Args = @('scripts/check-report-args.py')
        Missing = 'немає python у PATH: перелік переглянутих повідомлень не перевірено. Встановіть Python 3' })
 foreach ($run in $HidingRuns) {
+    $p = $null    # exe, що не запустився, не сміє дістати exit попереднього
     if (-not $run.File -or -not (Test-Path $run.File)) { Add-Result $run.Level $run.Name 'FAIL' $run.Missing; continue }
     $outF = Join-Path ([System.IO.Path]::GetTempPath()) ('hiding_' + [guid]::NewGuid().ToString('N').Substring(0,6) + '.out')
     $p = Start-Process -FilePath $run.File -ArgumentList $run.Args -WorkingDirectory $Root `
             -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outF -RedirectStandardError "$outF.err"
     $txt = "$(Get-Content -Raw -Encoding UTF8 $outF)"
     $done = ([regex]::Matches($txt, '(?m)^(виконано|expect\.git:) .*$') | ForEach-Object { $_.Value.Trim() }) -join '; '
-    if ($p.ExitCode -eq 0) { Add-Result $run.Level $run.Name 'PASS' $done }
+    if ($p -and $p.ExitCode -eq 0) { Add-Result $run.Level $run.Name 'PASS' $done }
     else {
         $fails = ([regex]::Matches($txt, '(?m)^(\[FAIL\]|FAIL) .*$') | ForEach-Object { $_.Value.Trim() }) -join ' | '
         Add-Result $run.Level $run.Name 'FAIL' "exit=$($p.ExitCode) $done $fails $(Get-Content -Raw -Encoding UTF8 "$outF.err")"
@@ -605,12 +606,12 @@ foreach ($run in $HidingRuns) {
 }
 
 # =====================================================================
-# ЕТАП 2-ecr (L2-ecr): ecr_native_host — компонента ECRPrivatJSON через ГОЛОВНУ DLL
-# (LoadLibraryW+GetClassObject → IComponentBase) проти in-process емулятора термінала.
+# ЕТАП 2-ecr (L2-ecr): ecr_native_host — БПО-фасади еквайрингу через ГОЛОВНУ DLL
+# (LoadLibraryW+GetClassObject → IComponentBase) проти in-process емуляторів термінала.
 # Не залежить від UAPKI: проходить і в режимі -NoUapki (потребує головну DLL + exe з
 # -WithTests). Критерій — exit-код 0 (усі CHECK — PASS).
 # =====================================================================
-Section 'ЕТАП 2-ecr (L2-ecr): ecr_native_host компоненти ECRPrivatJSON через DLL'
+Section 'ЕТАП 2-ecr (L2-ecr): ecr_native_host БПО-фасадів еквайрингу через DLL'
 
 if (-not (Test-Path $MainDll)) {
     Add-Result 'L2-ecr' 'ecr_native_host' 'BLOCKED' "немає головної DLL: $MainDll — зберіть build_project.ps1"

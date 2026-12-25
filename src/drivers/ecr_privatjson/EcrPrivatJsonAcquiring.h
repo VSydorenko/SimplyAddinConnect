@@ -43,14 +43,6 @@ public:
     // Void/EmergencyVoid НЕ перевизначені: власних операцій протокол не має,
     // працює дефолтна чесна відмова (скасування фасад робить поверненням за RRN).
 
-    bool StartPurchase(double amount) override;
-    bool StartRefund(double amount, const OriginalRef& orig) override;
-    int  OperationState() const override;
-    bool TryGetOperationResult(AcquiringReply& out) const override;
-    int  LastStatus() const override;
-    void CancelOperation() override;
-
-    AcquiringReply InquireLastOutcome() override;
     std::optional<AcquiringReply> InquireOutcomeOf(std::uint64_t generation) override;
     void SetRequestId(const std::string& id, bool repeated) override;
 

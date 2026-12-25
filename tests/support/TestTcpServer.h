@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -22,6 +23,21 @@ private:
     struct State;
     explicit TestTcpConnection(State& state) : state_(state) {}
     State& state_;
+};
+
+/// Порт, на якому ніхто не слухає. Зайнятий bind без listen, доки живий об'єкт: connect на нього відмовляє,
+/// а інший сокет, слухач зокрема, його не отримає (#137).
+class DeadPort {
+public:
+    DeadPort();
+    ~DeadPort();
+    DeadPort(const DeadPort&) = delete;
+    DeadPort& operator=(const DeadPort&) = delete;
+    int Port() const { return port_; }         // 0 - зайняти не вдалося
+
+private:
+    std::uintptr_t socket_;
+    int port_ = 0;
 };
 
 class TestTcpServer {

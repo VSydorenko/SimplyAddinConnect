@@ -81,9 +81,6 @@ constexpr int kSsiNeedsZReport = 6;   ///< S06
 std::string SsiReportGateText(const AcquiringIntent& intent, const AcquiringResolution* resolution,
                               int terminalStatus);
 
-/// Чи можна слати Interrupt у цьому стані термінала (S02, S03, S08).
-bool SsiCanInterrupt(const std::string& status);
-
 /// JSON повідомлення -> рядок для журналу без даних картки. Чек і не-JSON - лише довжина.
 std::string SsiMaskForLog(const std::string& message);
 

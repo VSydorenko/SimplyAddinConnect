@@ -1,6 +1,6 @@
 {
 "waiting": {
-  "7": ["src/components/AcquiringFacadeBase.cpp", "src/components/AddinECRPrivatJSON.cpp", "src/drivers/AcquiringFields.cpp", "src/drivers/AcquiringOperation.cpp", "src/drivers/IAcquiringDriver.h", "src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.cpp", "src/drivers/ecr_privatjson/EcrPrivatJsonDriver.cpp", "src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.cpp", "src/drivers/ecr_ssijson/EcrSsiJsonDriver.cpp", "src/drivers/ecr_ssijson/SsiClassifier.cpp", "src/drivers/ecr_ssijson/SsiFramer.cpp", "src/drivers/ecr_ssijson/SsiLink.cpp", "src/drivers/ecr_ssijson/SsiOutcome.cpp", "src/drivers/ecr_ssijson/SsiReceipt.cpp", "src/platform/JobEngine.cpp"]
+  "7": ["src/components/AcquiringFacadeBase.cpp", "src/drivers/AcquiringFields.cpp", "src/drivers/AcquiringOperation.cpp", "src/drivers/IAcquiringDriver.h", "src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.cpp", "src/drivers/ecr_privatjson/EcrPrivatJsonDriver.cpp", "src/drivers/ecr_ssijson/EcrSsiJsonAcquiring.cpp", "src/drivers/ecr_ssijson/EcrSsiJsonDriver.cpp", "src/drivers/ecr_ssijson/SsiClassifier.cpp", "src/drivers/ecr_ssijson/SsiFramer.cpp", "src/drivers/ecr_ssijson/SsiLink.cpp", "src/drivers/ecr_ssijson/SsiOutcome.cpp", "src/drivers/ecr_ssijson/SsiReceipt.cpp"]
 },
 "entries": [
   ["src/TestComponent.cpp", "TestComponent::GenerateTestError", "ServiceTools::Foreign(e.what())", 1, "чуже"],
@@ -144,8 +144,6 @@
   ["src/transport/Transport_TCP.cpp", "TransportTCP::ResolveWithDeadline", "errorMsg", 2, "складено в TransportTCP::ResolveWithDeadline"],
   ["src/transport/Transport_TCP.cpp", "TransportTCP::Send", "cbErrorMsg", 3, "складено в TransportTCP::Send"],
   ["src/transport/Transport_TCP.cpp", "TransportTCP::Send", "std::to_string(written)", 1, "число"],
-  ["src/transport/Transport_TCP.cpp", "TransportTCP::SetTimeout", "errorMsg", 4, "складено в TransportTCP::SetTimeout"],
-  ["src/transport/Transport_TCP.cpp", "TransportTCP::SetTimeout", "std::to_string(timeoutMs)", 1, "число"],
   ["src/transport/Transport_TCP.cpp", "TransportTCP::StartReadThread", "errorMsg", 2, "складено в TransportTCP::StartReadThread"],
   ["src/transport/Transport_TCP.cpp", "TransportTCP::TransportTCP", "ServiceTools::WorkAddress(m_host)", 1, "робочий номер"],
   ["src/transport/Transport_TCP.cpp", "TransportTCP::TransportTCP", "std::to_string(m_port)", 1, "число"],

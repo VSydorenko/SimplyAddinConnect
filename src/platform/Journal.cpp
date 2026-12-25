@@ -30,7 +30,7 @@ struct Object {
 /// Одне відкриття журналу. Усе - під fileMutex.
 struct Opened {
     Opened(uint64_t number, Level level, std::wstring asked, const JournalFileParams& params)
-        : number(number), level(level), enabledLevel(level), asked(std::move(asked)),
+        : number(number), level(level), asked(std::move(asked)),
           file([this](int part) { return FirstLines(part); }, params) {}
 
     std::vector<std::string> FirstLines(int part);
@@ -38,7 +38,6 @@ struct Opened {
 
     const uint64_t number;
     Level level;
-    Level enabledLevel;              // рівень останнього ввімкнення
     const std::wstring asked;        // заданий шлях, повний
     steady_clock::time_point origin; // момент meta з part = 1
     Moment moment;                   // момент події, яку пишемо; його ж бере meta нової частини
@@ -297,7 +296,7 @@ bool Enable(unsigned object, Level level, const std::wstring& path) noexcept {
         Opened* const old = process.opened.get();
         if (path.empty() && !old) return Refuse("шлях не задано");
         if (path.empty() || (old && (SamePath(asked, old->asked) || SamePath(asked, old->file.Path())))) {
-            old->level = old->enabledLevel = level;
+            old->level = level;
             if (!path.empty()) ExchangeEnabledJournal(object, true);
             return ChangeLevel(old->number, level);
         }
@@ -327,14 +326,6 @@ void Disable(unsigned object) noexcept {
     if (!ExchangeEnabledJournal(object, false)) return;
     FileLock lock;
     if (lock) MarkClosed(NumberOf(active.load()));
-}
-
-void SetLevel(Level level) noexcept {
-    FileLock lock;
-    if (!lock || !Current().opened) return;
-    Opened& opened = *Current().opened;
-    opened.level = level == Level::Off ? opened.enabledLevel : level;
-    ChangeLevel(opened.number, opened.level);
 }
 
 Status State() noexcept {
