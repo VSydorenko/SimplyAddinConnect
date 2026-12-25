@@ -75,7 +75,7 @@ def opened(journal, git, source, whole, path=""):
         for n, (j, g, s) in enumerate(zip(journal, git, source)): yield from opened(j, g, s, whole, "%s[%d]" % (path, n))
 
 
-# Пошук відкритого мусить уміти впасти: доки прикладів із git мало, це єдиний його доказ.
+# Пошук відкритого мусить уміти впасти: приклади показують лише збіг.
 SELF_CHECK = (      # назва, журнал, git, вхід, відкрите
     ("об'єкт відкрито частково", {"app": {core.MARK: "obj"}}, {"app": {"name": "com.example", "~key2": {core.MARK: "str", "len": 6}}},
      {"app": {"name": "com.example", "new": "secret"}}, [".app.name (назва)", ".app.name"]),
@@ -105,7 +105,8 @@ def strangers(text):
                 if len(digits) > 19: break
                 if len(digits) >= 13 and luhn(digits) and digits not in CARDS: yield digits
     for head, tail in re.findall(r"([0-9]{4,})[*xX•]{3,}([0-9]{4})", text):
-        if not any(c.startswith(head) and c.endswith(tail) for c in CARDS): yield "%s***%s" % (head, tail)
+        if head.strip("0") and not any(c.startswith(head) and c.endswith(tail) for c in CARDS):      # з нулів - заміна анонімайзера
+            yield "%s***%s" % (head, tail)
 
 
 def leaves(o):
@@ -149,7 +150,8 @@ def main():
     if not isinstance(cases, list) or not cases:
         print("FAIL прикладів немає: %s" % path)
         return 1
-    failed = done = git = 0
+    failed = done = 0
+    git = dict.fromkeys(PROTOCOLS, 0)
     for name, journal, out, source, wanted in SELF_CHECK:
         good = list(opened(journal, out, source, core.dump(out))) == wanted
         failed += not good
@@ -159,11 +161,13 @@ def main():
         reason = malformed(case)
         found = [reason] if reason else list(problems(case))
         done += reason is None
-        git += reason is None and "git" in case["expect"]
+        if reason is None and "git" in case["expect"]: git[case["table"]] += 1
         failed += bool(found)
         print("\n".join("FAIL %s: %s" % (name, x) for x in found) or "PASS %s" % name)
     print("виконано %d з %d" % (done, len(cases)))
-    print("expect.git: %d з %d%s" % (git, len(cases), "" if git else " - прикладів немає, звірку з правилами git не виконано"))
+    print("expect.git: %s" % ", ".join("%s - %d" % x for x in git.items()))
+    for table, count in git.items():
+        if not count: failed += 1; print("FAIL %s: немає прикладів з expect.git, звірку з правилами git не виконано" % table)
     print("ЗБОЇВ: %d" % failed)
     return 1 if failed else 0
 

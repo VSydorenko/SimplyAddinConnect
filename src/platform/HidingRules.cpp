@@ -226,8 +226,9 @@ bool HasTrack(const std::wstring& text) {
 bool IsMaskedPan(const std::string& text) {
     if (text.size() < kMinCard || text.size() > kMaxCard) return false;
     for (size_t i = 0; i < text.size(); ++i) {
-        const bool open = i < 6 || i >= text.size() - 4;
-        if (open ? !IsDigit(text[i]) : text[i] != '*' && text[i] != 'x' && text[i] != 'X') return false;
+        const bool mask = text[i] == '*' || text[i] == 'x' || text[i] == 'X';
+        const bool open = i < 4 || i >= text.size() - 4, either = i == 4 || i == 5;     // буває 6+4 і 4+4
+        if (open ? !IsDigit(text[i]) : !mask && !(either && IsDigit(text[i]))) return false;
     }
     return true;
 }
@@ -732,7 +733,7 @@ Rule Rule::Integer() { return Rule(Kind::Integer); }
 Rule Rule::Decimal() { return Rule(Kind::Decimal); }
 Rule Rule::Number(size_t maxLength) { return Rule(Kind::Number, {}, maxLength); }
 Rule Rule::QueueName(size_t maxChars) { return Rule(Kind::QueueName, {}, maxChars); }
-Rule Rule::Pan() { return Rule(Kind::Pan); }
+Rule Rule::Pan(std::vector<std::string> words) { return Rule(Kind::Pan, std::move(words)); }
 Rule Rule::Path(std::vector<std::string> words) { return Rule(Kind::Path, std::move(words)); }
 Rule Rule::Secret() { return Rule(Kind::Secret); }
 Rule Rule::Data() { return Rule(Kind::Data); }
@@ -740,7 +741,7 @@ Rule Rule::Base64() { return Rule(Kind::Base64); }
 Rule Rule::Document() { return Rule(Kind::Document); }
 Rule Rule::DeviceText(size_t maxChars) { return Rule(Kind::DeviceText, {}, maxChars); }
 Rule Rule::ErrorCode(std::vector<std::string> phrases) { return Rule(Kind::ErrorCode, std::move(phrases)); }
-Rule Rule::JsonText() { return Rule(Kind::JsonText); }
+Rule Rule::JsonText(std::vector<std::string> words) { return Rule(Kind::JsonText, std::move(words)); }
 Rule Rule::XmlText() { return Rule(Kind::XmlText); }
 Rule Rule::JsonOrPairs() { return Rule(Kind::JsonOrPairs); }
 

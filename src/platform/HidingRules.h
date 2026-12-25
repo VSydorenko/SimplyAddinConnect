@@ -36,7 +36,8 @@ public:
     /// Ім'я черги друку: будь-які знаки, крім керівних, без "@" і "://", без номера картки, доріжки й понад 19 цифр
     /// поспіль. Довше за межу - позначка, а не обрізок.
     static Rule QueueName(size_t maxChars = 120);
-    static Rule Pan();                               ///< лише вже маскований 6+4
+    /// Лише вже маскований: відкрито щонайбільше 6 перших і рівно 4 останні цифри; words - сталі замість номера.
+    static Rule Pan(std::vector<std::string> words = {});
     static Rule Path(std::vector<std::string> words = {});   ///< вид місця й розширення; words - сталі замість шляху
     // ---- Чуже ----
     static Rule Secret();                            ///< позначка без довжини
@@ -47,7 +48,7 @@ public:
     /// КОД; "КОД: хвіст" -> "КОД: [приховано]"; стала фраза з переліку. Решта - позначка.
     static Rule ErrorCode(std::vector<std::string> phrases = {});
     // ---- Рядок, що має поля. Не розібрано, обірвано чи надто глибоко - одна позначка ----
-    static Rule JsonText();
+    static Rule JsonText(std::vector<std::string> words = {});   ///< words - сталі, що JSON не є
     static Rule XmlText();                           ///< атрибут - "@Ім'я", текст вузла - "#text"
     static Rule JsonOrPairs();                       ///< починається з '{' - JSON, інакше ключ=значення
 
