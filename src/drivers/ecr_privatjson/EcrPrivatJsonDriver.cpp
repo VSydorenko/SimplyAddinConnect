@@ -11,6 +11,7 @@
 #include "../AcquiringFields.h"
 #include "../IAcquiringDriver.h"
 #include "../../helpers/ServiceTools.h"
+#include "../../platform/HidingRules.h"
 #include <algorithm>
 #include <thread>
 #include <cstdio>
@@ -506,7 +507,7 @@ bool EcrPrivatJsonDriver::Connect(const std::string& connString) {
     vendor_.clear();
     model_.clear();
     if (!ParseConnString(connString, params_)) {
-        NEUTRAL_REPORT_ERROR("ECRPrivatJSON", "Невірний рядок підключення: " + connString);
+        NEUTRAL_REPORT_ERROR("ECRPrivatJSON", "Невірний рядок підключення: " + ServiceTools::WorkAddress(connString));
         return false;
     }
     closing_.store(true);
@@ -684,11 +685,11 @@ ResultEnvelope EcrPrivatJsonDriver::MapResult(const RequestResult& r, const std:
     const std::string rc = ResponseCodeText(pr.params);
     const long long rcNum = ResponseCodeNumber(rc);
     const bool rcNumeric = rcNum >= 0;
-    const std::string rcText = rc.empty() ? std::string{} : " (код " + rc + ")";
+    const std::string rcText = rc.empty() ? std::string{} : " (код " + AcquiringPrintable(rc) + ")";
 
     ResultEnvelope env;
     env.payload = pr.params;
-    env.description = pr.errorDescription;
+    env.description = Hiding::CleanDeviceText(pr.errorDescription);   // порожньо - нижче діє запасний текст з кодом
 
     // GetReceiptInfo: responseCode - код ТРАНЗАКЦІЇ, про яку питали (факт чека), а error належить самому методу.
     // Загальна таблиця тут не діє, rc лишається лише в payload.responseCode.
@@ -731,7 +732,7 @@ ResultEnvelope EcrPrivatJsonDriver::MapResult(const RequestResult& r, const std:
     } else if (!pr.error) {
         // rc непорожній і нечисловий при error:false
         env.ok = false; env.code = "BAD_RESPONSE"; env.deviceCode.clear();
-        if (env.description.empty()) env.description = "Невалідний код відповіді термінала: " + rc;
+        if (env.description.empty()) env.description = "Невалідний код відповіді термінала: " + AcquiringPrintable(rc);
     } else {
         // error:true, rc порожній, нечисловий або 0
         env.ok = false; env.code = "TERMINAL_ERROR";
@@ -797,7 +798,7 @@ void EcrPrivatJsonDriver::PollerLoop(std::atomic<bool>& stop) {
     bool failureLogged = false;
     const auto logFailure = [&failureLogged](const char* what) {
         if (std::exchange(failureLogged, true)) return;   // раз на операцію: опитування йде двічі на секунду
-        NEUTRAL_REPORT_ERROR("ECRPrivatJSON", std::string("Збій опитування статусу термінала: ") + what);
+        NEUTRAL_REPORT_ERROR("ECRPrivatJSON", std::string("Збій опитування статусу термінала: ") + ServiceTools::Foreign(what));
     };
     while (!stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
@@ -1043,7 +1044,7 @@ AcquiringOutcome EcrPrivatJsonDriver::Perform(AcquiringIntent& intent, Acquiring
         return AcquiringOutcome::Unknown(why);
     };
     if (intent.method == "Purchase" && !barrier.barrierRrn.empty() && FactText(env.payload, "rrn") == barrier.barrierRrn) {
-        NEUTRAL_REPORT_WARN("ECRPrivatJSON", "Відповідь на оплату має RRN попереднього чека " + AcquiringPrintable(barrier.barrierRrn)
+        NEUTRAL_REPORT_WARN("ECRPrivatJSON", "Відповідь на оплату має RRN попереднього чека " + ServiceTools::WorkAddress(barrier.barrierRrn)
                             + ": це запізніла відповідь, доля нової оплати невідома");
         return notOurs(kStaleReason, "Термінал надіслав відповідь на попередню операцію");
     }
@@ -1185,7 +1186,7 @@ void EcrPrivatJsonDriver::EnsureRecoveryRunning() {
     try {
         started = recoveryJob_.Start([this] { RecoveryJob(); });
     } catch (const std::exception& e) {
-        NEUTRAL_REPORT_ERROR("ECRPrivatJSON", std::string("Відновлення зв'язку не запущено: ") + e.what());
+        NEUTRAL_REPORT_ERROR("ECRPrivatJSON", std::string("Відновлення зв'язку не запущено: ") + ServiceTools::Foreign(e.what()));
     }
     // Доріжку звільняє сам джоб; без нього вона лишилась би зайнятою назавжди, і кожна команда діставала б відмову.
     if (!started) jobOnLane_ = false;
@@ -1352,10 +1353,10 @@ bool EcrPrivatJsonDriver::SettleByReceipt(const std::vector<AcquiringPending>& p
         // Єдиний слід фактів, якщо каса про операцію так і не спитала. БЕЗ pan і без тексту чека. Обидва часи -
         // startedAt і capturedAt - на прохання боку 1С: спільний якір із їхнім реєстром при розборі.
         LogAmount(p.intent.method, p.intent.amount, receipt.payload);
-        const auto fact = [&](const char* key) { return FactText(receipt.payload, key); };
+        const auto fact = [&](const char* key) { return ServiceTools::WorkAddress(FactText(receipt.payload, key)); };
         NEUTRAL_REPORT_WARN("ECRPrivatJSON",
             "Доля операції з'ясована: generation=" + std::to_string(p.generation)
-            + " reason=" + p.reason + " requestId=" + p.intent.requestId
+            + " reason=" + p.reason + " requestId=" + ServiceTools::WorkAddress(p.intent.requestId)
             + " intent=" + p.intent.method + "/" + p.intent.amount
             + " startedAt=" + IsoUtc(p.intent.startedAt)
             + " capturedAt=" + IsoUtc(std::chrono::system_clock::now())
@@ -1434,7 +1435,7 @@ void EcrPrivatJsonDriver::LearnMerchant(const std::string& targetKey, const std:
     }
     if (mismatch)
         NEUTRAL_REPORT_WARN("ECRPrivatJSON", "Номер мерчанта для індексу " + merchantIndex + " змінився ("
-                            + previous + " -> " + merchantName + "); відповідність скинуто");
+                            + ServiceTools::WorkAddress(previous) + " -> " + ServiceTools::WorkAddress(merchantName) + "); відповідність скинуто");
 }
 
 void EcrPrivatJsonDriver::SetTransportFactoryForTest(TransportFactory f) { transportFactory_ = std::move(f); }

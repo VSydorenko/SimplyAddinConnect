@@ -36,7 +36,8 @@ public:
     /// Ім'я черги друку: будь-які знаки, крім керівних, без "@" і "://", без номера картки, доріжки й понад 19 цифр
     /// поспіль. Довше за межу - позначка, а не обрізок.
     static Rule QueueName(size_t maxChars = 120);
-    static Rule Pan();                               ///< лише вже маскований 6+4
+    /// Лише вже маскований: відкрито щонайбільше 6 перших і рівно 4 останні цифри; words - сталі замість номера.
+    static Rule Pan(std::vector<std::string> words = {});
     static Rule Path(std::vector<std::string> words = {});   ///< вид місця й розширення; words - сталі замість шляху
     // ---- Чуже ----
     static Rule Secret();                            ///< позначка без довжини
@@ -47,7 +48,7 @@ public:
     /// КОД; "КОД: хвіст" -> "КОД: [приховано]"; стала фраза з переліку. Решта - позначка.
     static Rule ErrorCode(std::vector<std::string> phrases = {});
     // ---- Рядок, що має поля. Не розібрано, обірвано чи надто глибоко - одна позначка ----
-    static Rule JsonText();
+    static Rule JsonText(std::vector<std::string> words = {});   ///< words - сталі, що JSON не є
     static Rule XmlText();                           ///< атрибут - "@Ім'я", текст вузла - "#text"
     static Rule JsonOrPairs();                       ///< починається з '{' - JSON, інакше ключ=значення
 
@@ -82,7 +83,8 @@ const Rule& FieldName();
 /// Значення рівня журналу, які приймають ИспользоватьЛогирование та параметр LogLevel: один перелік для таблиць.
 const Rule& LogLevel();
 
-/// Умова на сусіднє поле того самого об'єкта. Поля немає чи воно не скаляр - умова не виконана.
+/// Умова на сусіднє поле того самого об'єкта або на поле всередині сусіднього ("diagnostic.category"). Поля немає чи воно
+/// не скаляр - умова не виконана.
 struct Condition {
     static Condition Is(std::string field, std::vector<std::string> values) { return { std::move(field), std::move(values), true }; }
     static Condition Not(std::string field, std::vector<std::string> values) { return { std::move(field), std::move(values), false }; }
@@ -131,7 +133,8 @@ Json Marker(const Json& value);
 Json HidePath(const std::string& path);
 
 /// Текст термінала: є номер картки, доріжка чи понад 19 цифр поспіль (крім номера сесії) - порожньо; інакше той
-/// самий, до maxChars символів. Перевіряється весь текст, обрізається після перевірки.
+/// самий, до maxChars символів. Перевіряється весь текст, обрізається після перевірки. Дата й час цифр сусідніх чисел не
+/// продовжують: "чек 000139, 2024-02-01 12:13:14" - не номер картки.
 std::string CleanDeviceText(std::string_view text, size_t maxChars = 200);
 
 /// ZPL -> масив команд. Лишаються відомі команди з числовими параметрами; дані полів, растр і решта - позначки.

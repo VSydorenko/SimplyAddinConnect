@@ -79,6 +79,7 @@ protected:
     void ClearError();
     int LastErrorCode() const { return lastErrorCode_; }
     const std::string& LastErrorText() const { return lastErrorDesc_; }
+    bool LastErrorForeign() const { return lastErrorForeign_; }   ///< у LastErrorText є чужий текст (ServiceTools::Foreign)
     /// Хвіст методу: ставить lastError із конверта і повертає значення для 1С.
     bool MapEnvToBool(const ResultEnvelope& env);
     /// ЄДИНА числова таксономія на всю компоненту (таблиця kCodes у BpoFacadeBase.cpp).
@@ -108,4 +109,5 @@ private:
     std::string deviceId_;                        ///< видане при Подключить
     int lastErrorCode_ = 0;
     std::string lastErrorDesc_;
+    bool lastErrorForeign_ = false;
 };

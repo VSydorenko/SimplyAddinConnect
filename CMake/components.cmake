@@ -496,6 +496,10 @@ add_library(hiding_tables_component OBJECT
     src/helpers/UAPKIConnect/UapkiHidingRules.cpp
     src/components/FacadeHidingRules.h
     src/components/FacadeHidingRules.cpp
+    src/drivers/ecr_privatjson/EcrPrivatHidingRules.h
+    src/drivers/ecr_privatjson/EcrPrivatHidingRules.cpp
+    src/drivers/ecr_ssijson/SsiHidingRules.h
+    src/drivers/ecr_ssijson/SsiHidingRules.cpp
 )
 set_target_properties(hiding_tables_component PROPERTIES
     POSITION_INDEPENDENT_CODE ON

@@ -1,6 +1,7 @@
 #include "../core/pch.h"
 #include "AcquiringFields.h"
 #include "../helpers/ServiceTools.h"
+#include "../platform/HidingRules.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -86,6 +87,7 @@ std::string AcquiringRecordText(const std::string& amount, const std::string& in
 
 std::string AcquiringPrintable(const std::string& s) {
     constexpr int kLimit = 32;
+    if (Hiding::CleanDeviceText(s, s.size()).empty()) return {};   // номер картки чи доріжка: перевірка - до обрізання
     std::string out;
     int count = 0;
     for (std::size_t i = 0; i < s.size();) {

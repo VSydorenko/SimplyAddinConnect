@@ -163,6 +163,16 @@ std::vector<size_t> SessionNumbers(const std::wstring& text) {
     return starts;
 }
 
+/// Дата з часом разом - 14 цифр, і кожна десята така пара проходить перевірку Луна. Справжні дату й час замінено літерою:
+/// вона розриває ланцюжок груп. Вигляд - той, що дають термінали й AcquiringRecordText.
+std::wstring WithoutMoments(const std::wstring& text) {
+    static const std::wregex kMoment(
+        L"(^|[^0-9])((19|20)[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
+        L"|(0[1-9]|[12][0-9]|3[01])([./])(0[1-9]|1[0-2])\\7(19|20)[0-9]{2})"
+        L"([ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?)?(?![0-9])");
+    return std::regex_replace(text, kMoment, L"$1D");
+}
+
 std::vector<DigitRun> DigitRuns(const std::wstring& text) {
     std::vector<WORD> types(text.size());
     if (!text.empty()) GetStringTypeW(CT_CTYPE1, text.data(), static_cast<int>(text.size()), types.data());
@@ -226,8 +236,9 @@ bool HasTrack(const std::wstring& text) {
 bool IsMaskedPan(const std::string& text) {
     if (text.size() < kMinCard || text.size() > kMaxCard) return false;
     for (size_t i = 0; i < text.size(); ++i) {
-        const bool open = i < 6 || i >= text.size() - 4;
-        if (open ? !IsDigit(text[i]) : text[i] != '*' && text[i] != 'x' && text[i] != 'X') return false;
+        const bool mask = text[i] == '*' || text[i] == 'x' || text[i] == 'X';
+        const bool open = i < 4 || i >= text.size() - 4, either = i == 4 || i == 5;     // буває 6+4 і 4+4
+        if (open ? !IsDigit(text[i]) : !mask && !(either && IsDigit(text[i]))) return false;
     }
     return true;
 }
@@ -601,8 +612,17 @@ private:
     static bool Holds(const Condition& when, const Json* siblings) {
         if (when.field.empty()) return true;
         if (!siblings || !siblings->is_object()) return false;
-        const auto field = siblings->find(when.field);
-        if (field == siblings->end() || field->is_null() || field->is_structured() || field->is_binary()) return false;
+        const Json* field = siblings;
+        for (size_t from = 0; from != std::string::npos;) {
+            const size_t dot = when.field.find('.', from);
+            const std::string name = when.field.substr(from, dot == std::string::npos ? dot : dot - from);
+            if (!field->is_object()) return false;
+            const auto next = field->find(name);
+            if (next == field->end()) return false;
+            field = &*next;
+            from = dot == std::string::npos ? dot : dot + 1;
+        }
+        if (field->is_null() || field->is_structured() || field->is_binary()) return false;
         return Contains(when.values, Text(*field)) == when.expected;
     }
 
@@ -732,7 +752,7 @@ Rule Rule::Integer() { return Rule(Kind::Integer); }
 Rule Rule::Decimal() { return Rule(Kind::Decimal); }
 Rule Rule::Number(size_t maxLength) { return Rule(Kind::Number, {}, maxLength); }
 Rule Rule::QueueName(size_t maxChars) { return Rule(Kind::QueueName, {}, maxChars); }
-Rule Rule::Pan() { return Rule(Kind::Pan); }
+Rule Rule::Pan(std::vector<std::string> words) { return Rule(Kind::Pan, std::move(words)); }
 Rule Rule::Path(std::vector<std::string> words) { return Rule(Kind::Path, std::move(words)); }
 Rule Rule::Secret() { return Rule(Kind::Secret); }
 Rule Rule::Data() { return Rule(Kind::Data); }
@@ -740,7 +760,7 @@ Rule Rule::Base64() { return Rule(Kind::Base64); }
 Rule Rule::Document() { return Rule(Kind::Document); }
 Rule Rule::DeviceText(size_t maxChars) { return Rule(Kind::DeviceText, {}, maxChars); }
 Rule Rule::ErrorCode(std::vector<std::string> phrases) { return Rule(Kind::ErrorCode, std::move(phrases)); }
-Rule Rule::JsonText() { return Rule(Kind::JsonText); }
+Rule Rule::JsonText(std::vector<std::string> words) { return Rule(Kind::JsonText, std::move(words)); }
 Rule Rule::XmlText() { return Rule(Kind::XmlText); }
 Rule Rule::JsonOrPairs() { return Rule(Kind::JsonOrPairs); }
 
@@ -816,7 +836,7 @@ Json HidePath(const std::string& path) {
 
 std::string CleanDeviceText(std::string_view text, size_t maxChars) {
     const std::wstring wide = FoldDigits(Wide(text));
-    const std::vector<DigitRun> runs = DigitRuns(wide);
+    const std::vector<DigitRun> runs = DigitRuns(WithoutMoments(wide));
     if (HasCard(runs) || HasLongNumber(runs) || HasTrack(wide)) return {};
     return FirstChars(text, maxChars);
 }

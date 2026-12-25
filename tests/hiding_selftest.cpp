@@ -2,6 +2,8 @@
 // Проходить tests/data/journal/hiding-cases.json: expect.journal кожного прикладу. Інший файл - першим аргументом.
 // УВАГА: pch.h тут НЕ підключається (правило tests/).
 #include "../src/components/FacadeHidingRules.h"
+#include "../src/drivers/ecr_privatjson/EcrPrivatHidingRules.h"
+#include "../src/drivers/ecr_ssijson/SsiHidingRules.h"
 #include "../src/platform/HidingRules.h"
 #include "../src/helpers/UAPKIConnect/UapkiHidingRules.h"
 #include <windows.h>
@@ -93,7 +95,9 @@ static bool Run(const Json& one, Json& out) {
     static const std::map<std::string, const Table*> tables = {
         { "test", &TestTable() }, { "empty", &empty }, { "uapki", &UapkiHiding::Rules() },
         { "label", &FacadeHiding::LabelPrinter() }, { "prro", &FacadeHiding::PrroDriverInfo() },
-        { "testcomponent", &FacadeHiding::TestComponent() } };
+        { "testcomponent", &FacadeHiding::TestComponent() },
+        { "acqprivat", &FacadeHiding::AcquiringPrivat() }, { "acqssi", &FacadeHiding::AcquiringSsi() },
+        { "privat", &EcrPrivatHiding::Frames() }, { "ssi", &SsiHiding::Frames() } };
     static const std::map<std::string, Place> places = {
         { "args", Place::Args }, { "result", Place::Result }, { "out", Place::Out }, { "frame", Place::Frame } };
     const std::string table = Str(one, "table"), at = Str(one, "at");

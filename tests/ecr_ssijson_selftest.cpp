@@ -341,6 +341,15 @@ static void TestAck(const LiveRun& run) {
     CHECK(rejected(SsiClassifyAck(Answer(Response(refusal))), "BAD_INPUT", "E19"), "8. E19 - BAD_INPUT");
     refusal["errorCode"] = "E06";
     CHECK(rejected(SsiClassifyAck(Answer(Response(refusal))), "DEVICE_BUSY", "E06"), "8. E06 - DEVICE_BUSY");
+    // Номер картки чи доріжка в словах термінала: 1С дістає запасний текст (#128), решта слів іде як є.
+    refusal["errorCode"] = "E09";
+    refusal["errorDescription"] = "Картка 4111 1111 1111 1111";
+    refusal["params"]["errorDetails"] = "%B4111111111111111^PETRENKO/IVAN";
+    CHECK(SsiClassifyAck(Answer(Response(refusal))).envelope.description == "Термінал не прийняв команду",
+          "8. Картка й доріжка у відмові - запасний текст");
+    refusal["errorDescription"] = "RRN 402719650123, чек 000139";
+    CHECK(SsiClassifyAck(Answer(Response(refusal))).envelope.description == "RRN 402719650123, чек 000139",
+          "8. RRN і номер чека у відмові лишаються");
 }
 
 static void TestLookup(const LiveRun& run) {

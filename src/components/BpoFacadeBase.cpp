@@ -10,7 +10,9 @@ BpoFacadeBase::BpoFacadeBase() = default;
 void BpoFacadeBase::SetError(int code, const std::string& description) {
     lastErrorCode_ = code;
     // Позначки чужих фрагментів (Foreign) дістає лише журнал; 1С - чистий текст.
-    lastErrorDesc_ = ServiceTools::SplitForeign(description).clean;
+    ServiceTools::ForeignSplit text = ServiceTools::SplitForeign(description);
+    lastErrorDesc_ = std::move(text.clean);
+    lastErrorForeign_ = text.foreign;
     CallErrorSet(ErrorName(code), description);
 }
 
@@ -18,6 +20,7 @@ void BpoFacadeBase::ClearError() {
     CallErrorCleared();
     lastErrorCode_ = 0;
     lastErrorDesc_.clear();
+    lastErrorForeign_ = false;
 }
 
 namespace {

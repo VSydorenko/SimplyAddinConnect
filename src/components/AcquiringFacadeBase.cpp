@@ -18,7 +18,8 @@ const char* VerdictName(AcquiringVerdict verdict) {
     }
 }
 
-/// Підсумок операції (спека стандарту §5.2.2). У журнал не писати: тут reference і текст чека.
+/// Підсумок операції (спека стандарту §5.2.2). У повідомлення не писати: тут reference і текст чека. Нове поле чи
+/// ключ diagnostic - ще й рядок у FacadeHiding::Summary, інакше журнал його сховає.
 nlohmann::json SummaryJson(const AcquiringRecord& record, const std::string& protocol) {
     const auto money = [](const std::optional<long long>& kopecks) {
         return kopecks ? nlohmann::json(Hryvnias(*kopecks)) : nlohmann::json(nullptr);
@@ -102,7 +103,7 @@ AcquiringReply AcquiringFacadeBase::CancelPartialApproval(const AcquiringReply& 
         try { cancel = Driver().CancelByReceipt(invoice, PayloadStr(payment, "rrn")); }
         catch (const std::exception& e) {
             // Виняток міг вилетіти вже після дроту - доля скасування невідома (рядок 24).
-            cancel = ResultEnvelope::Fail("EXCEPTION", e.what());
+            cancel = ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
         }
     }
     // Чим скінчилось скасування: у підсумок оплати за всіх чисел 22-24.
@@ -166,7 +167,7 @@ AcquiringReply AcquiringFacadeBase::RunPurchase(double amount) {
         // Адаптер ловить власні винятки в EXCEPTION-конверт (щоб не впасти повз
         // ResultEnvelope), але сам не реєструє помилку для 1С — це робимо тут,
         // так само, як робив REPORT_ERROR до рефакторингу на IAcquiringDriver.
-        if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
+        if (env.code == "EXCEPTION") REPORT_ERROR(ServiceTools::Foreign(env.description));
         // ⚠️ Оплату на іншу суму, хоч яким кодом її схвалено, БПО-фасад успіхом НЕ віддає: штатний БПО фактичну суму до
         // чека не доносить, і «успіх + фактична сума» дав би чек на Y при списаних X (docs/architecture/bpo-contract.md §4.3).
         // Тому - автоскасування й 22/23/24.
@@ -174,15 +175,15 @@ AcquiringReply AcquiringFacadeBase::RunPurchase(double amount) {
         return env;
     }
     catch (const std::exception& e) {
-        REPORT_ERROR(std::string("Помилка ОплатитьПлатежнойКартой: ") + e.what());
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        REPORT_ERROR(std::string("Помилка ОплатитьПлатежнойКартой: ") + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
     }
 }
 
 AcquiringReply AcquiringFacadeBase::RunRefund(double amount, const OriginalRef& orig) {
     try {
         AcquiringReply env = Driver().Refund(amount, orig);
-        if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
+        if (env.code == "EXCEPTION") REPORT_ERROR(ServiceTools::Foreign(env.description));
         // Повернення на іншу суму скасовувати не можна - 23 (docs/architecture/bpo-contract.md §4.3). Сюди ж
         // приходить відкат «Отмена» -> Refund (RunVoid), тож обидва шляхи покриті однією гілкою, а лямбди
         // ревізійних фасадів не чіпаються.
@@ -190,8 +191,8 @@ AcquiringReply AcquiringFacadeBase::RunRefund(double amount, const OriginalRef& 
         return env;
     }
     catch (const std::exception& e) {
-        REPORT_ERROR(std::string("Помилка ВернутьПлатежПоПлатежнойКарте: ") + e.what());
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        REPORT_ERROR(std::string("Помилка ВернутьПлатежПоПлатежнойКарте: ") + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
     }
 }
 
@@ -227,8 +228,8 @@ bool AcquiringFacadeBase::RunPayment(const PaymentCommand& command, const FillOu
         reply = ConductPayment(command, fromSetter, requestId);
     } catch (const std::exception& e) {
         // Чи дійшла команда до термінала, звідси не видно: вердикт лишається review.
-        REPORT_ERROR(std::string("Помилка платіжної команди: ") + e.what());
-        reply = ResultEnvelope::Fail("EXCEPTION", e.what());
+        REPORT_ERROR(std::string("Помилка платіжної команди: ") + ServiceTools::Foreign(e.what()));
+        reply = ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
     } catch (...) {
         REPORT_ERROR("Помилка платіжної команди: невідомий виняток");
         reply = ResultEnvelope::Fail("EXCEPTION", "Невідомий виняток");
@@ -301,7 +302,9 @@ bool AcquiringFacadeBase::AcceptAmount(const std::optional<double>& amount) {
 }
 
 AcquiringReply AcquiringFacadeBase::RefusedByLastError() const {
-    return AcquiringRefused(ResultEnvelope::Fail(CodeName(LastErrorCode()), LastErrorText()));
+    ResultEnvelope refused = ResultEnvelope::Fail(CodeName(LastErrorCode()), LastErrorText());
+    refused.foreign = LastErrorForeign();
+    return AcquiringRefused(std::move(refused));
 }
 
 // ---------------------------- підсумок операції ----------------------------
@@ -321,7 +324,7 @@ std::string AcquiringFacadeBase::OperationSummary(const std::string& requestId) 
         return summary.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     } catch (const std::exception& e) {
         // Не REPORT_ERROR: він показав би 1С помилку, а метод її не має.
-        REPORT_WARN(std::string("Підсумок операції не складено: ") + e.what());
+        REPORT_WARN(std::string("Підсумок операції не складено: ") + ServiceTools::Foreign(e.what()));
     } catch (...) {
         REPORT_WARN("Підсумок операції не складено");
     }
@@ -342,9 +345,9 @@ void AcquiringFacadeBase::RefreshPending(AcquiringRecord& record) {
             record.judgement.verdict = AcquiringVerdict::Review;
             record.judgement.description = std::string("Результату операції вже не з'ясувати; ") + kAcquiringUnproven;
         }
-        REPORT_WARN("Драйвер операції вже не пам'ятає, долі не з'ясовано: ідентифікатор запиту " + record.requestId);
+        REPORT_WARN("Драйвер операції вже не пам'ятає, долі не з'ясовано: ідентифікатор запиту " + ServiceTools::WorkAddress(record.requestId));
     } catch (const std::exception& e) {
-        REPORT_WARN(std::string("Долю операції не з'ясовано: ") + e.what());
+        REPORT_WARN(std::string("Долю операції не з'ясовано: ") + ServiceTools::Foreign(e.what()));
     }
 }
 
@@ -410,24 +413,24 @@ ResultEnvelope AcquiringFacadeBase::RunEmergencyVoid() {
         // підміняємо опис на те ім'я, яке справді викликав користувач, щоб
         // повідомлення лишилось таким самим інформативним, як до рефакторингу.
         if (env.code == "UNSUPPORTED") return Unsupported("АварийнаяОтменаОперации");
-        if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
+        if (env.code == "EXCEPTION") REPORT_ERROR(ServiceTools::Foreign(env.description));
         return env;
     }
     catch (const std::exception& e) {
-        REPORT_ERROR(std::string("Помилка АварийнаяОтменаОперации: ") + e.what());
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        REPORT_ERROR(std::string("Помилка АварийнаяОтменаОперации: ") + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
     }
 }
 
 AcquiringReply AcquiringFacadeBase::RunDayTotals() {
     try {
         AcquiringReply env = Driver().DayTotals();
-        if (env.code == "EXCEPTION") REPORT_ERROR(env.description);
+        if (env.code == "EXCEPTION") REPORT_ERROR(ServiceTools::Foreign(env.description));
         return env;
     }
     catch (const std::exception& e) {
-        REPORT_ERROR(std::string("Помилка ИтогиДняПоКартам: ") + e.what());
-        return ResultEnvelope::Fail("EXCEPTION", e.what());
+        REPORT_ERROR(std::string("Помилка ИтогиДняПоКартам: ") + ServiceTools::Foreign(e.what()));
+        return ResultEnvelope::Fail("EXCEPTION", ServiceTools::Foreign(e.what()));
     }
 }
 
@@ -600,7 +603,7 @@ void AcquiringFacadeBase::RegisterAcquiringMethods() {
                 ClearError();
                 return true;
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
+                SetError(-1, ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),
@@ -638,8 +641,8 @@ void AcquiringFacadeBase::RegisterAcquiringMethods() {
                 ClearError();
                 return true;
             } catch (const std::exception& e) {
-                SetError(-1, e.what());
-                REPORT_ERROR(std::string("Помилка ПолучитьСерийныйНомерТерминала: ") + e.what());
+                SetError(-1, ServiceTools::Foreign(e.what()));
+                REPORT_ERROR(std::string("Помилка ПолучитьСерийныйНомерТерминала: ") + ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),
@@ -724,7 +727,7 @@ void AcquiringFacadeBase::RegisterStandardMethods() {
                             + std::to_string(e.id) + ", позиція " + std::to_string(e.byte));
                 return false;
             } catch (const std::exception& e) {
-                REPORT_WARN(std::string("УстановитьРеквизитыИсходнойОперации: JSON не прийнято: ") + e.what());
+                REPORT_WARN(std::string("УстановитьРеквизитыИсходнойОперации: JSON не прийнято: ") + ServiceTools::Foreign(e.what()));
                 return false;
             }
         }),
