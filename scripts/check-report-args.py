@@ -14,6 +14,8 @@ AddError, Fail, m_errorCallback і пересилачі ExceptionEnvelope та l
     складено в <місце>  - змінна; Foreign ставлять там, де рядок складають
     пересилання         - лише параметр пересилача (перелік PASSES_ON), чиїх викликачів перевіряють
 Крім того, кожен what() і description() (текст pugixml) у src/ мусить стояти у Foreign(...).
+У src/transport/ змінна з робочим номером (RAW_NUMBER) доданком рядка поза помічником Work* - FAIL: транспорт складає
+текст у змінну, і приймач бачить уже готовий рядок. Виняток - шлях пристрою "\\\\.\\" + порт, це не текст повідомлення.
 
 Ключ "waiting": {задача: [файл або "файл::функція"]} - місця, які перевірить пізніша задача; усе в них
 пропущено. Щоб спорожнити свій рядок: видали його, запусти скрипт і для кожного "нема запису" прочитай вираз
@@ -60,6 +62,11 @@ FOREIGN_TEXT = re.compile(r"(?<![A-Za-z0-9_])(?:what|description)\s*\(\s*\)")
 FOREIGN_CALL = re.compile(r"(?<![A-Za-z0-9_])Foreign\s*\(")
 # Помічники робочих номерів: значення дозволеного вигляду - як є, інакше Foreign.
 WORK_NUMBER = r"(?:ServiceTools::)?Work(?:Port|Address|Queue)\s*\("
+# Змінні транспорту з робочими номерами, самі чи в std::string(...), разом із викликами членів.
+RAW_NAME = r"(?:this\s*->\s*)?(?<![\w.])(?:m_host|m_portName|m_printerName|connString)\b(?:\s*\.\s*\w+\s*\([^()]*\))*"
+RAW_NUMBER = re.compile(rf"(?<![\w.])std::(?:u16|w)?string\s*\(\s*{RAW_NAME}\s*\)|{RAW_NAME}")
+RAW_DIR = "src/transport/"
+DEVICE_PATH = r'"\\\\.\\"'   # літерал перед портом у CreateFile
 NOT_A_FUNCTION = {"if", "for", "while", "switch", "catch"}
 
 
@@ -249,7 +256,8 @@ def passes_on(expr, at, bodies):
 
 def scan(path, text):
     """Нелітеральні доданки [(функція, вираз, у Foreign, пересилає параметр)], голі what()/description()
-    [(функція, рядок)], рядки #define з приймачем, кількість викликів приймачів."""
+    [(функція, рядок)], рядки #define з приймачем, кількість викликів приймачів, сирі робочі номери транспорту
+    [(функція, рядок, вираз)]."""
     code = mask(text)
     marks = functions(code)
 
@@ -279,7 +287,15 @@ def scan(path, text):
     macros = [] if path == MACRO_HOME else [
         text.count("\n", 0, m.start()) + 1 for m in MACRO.finditer(MASKED.sub(spaces, text))
         if re.search(NAMES + r"\b", m.group(1))]
-    return found, bare, macros, calls
+    raw = []
+    for m in RAW_NUMBER.finditer(code) if path.startswith(RAW_DIR) else ():
+        before, after = code[:m.start()].rstrip(), code[m.end():].lstrip()
+        joined = before.endswith(("+", "+="))
+        if joined and text[:m.start()].rstrip()[:-1].rstrip().endswith(DEVICE_PATH):
+            continue
+        if joined or after.startswith("+"):
+            raw.append((function_at(m.start()), text.count("\n", 0, m.start()) + 1, normalize(m.group(0))))
+    return found, bare, macros, calls, raw
 
 
 def row(values):
@@ -288,7 +304,7 @@ def row(values):
 
 def check(sources, registry):
     """sources: {шлях: текст}. Повертає (помилки, кількість викликів, кількість переглянутих виразів)."""
-    errors, calls, found, bare = [], 0, {}, []
+    errors, calls, found, bare, raw = [], 0, {}, [], []
     waiting = {}
     for task, places in registry.get("waiting", {}).items():
         if task not in WAITING_TASKS:
@@ -302,16 +318,18 @@ def check(sources, registry):
         return bool(hits)
 
     for path in sorted(sources):
-        operand_list, bare_list, macros, count = scan(path, sources[path])
+        operand_list, bare_list, macros, count, raw_list = scan(path, sources[path])
         calls += count
         for function, expr, flags in operand_list:
             if not waits(path, function):
                 found.setdefault((path, function, expr), []).append(flags)
         errors += [f"приймач у #define: {path}:{line}" for line in macros if not waits(path, "-")]
         bare += [f"{path}:{line} ({function})" for function, line in bare_list if not waits(path, function)]
+        raw += [f"{path}:{line} ({function}) {expr}" for function, line, expr in raw_list if not waits(path, function)]
     if not sources or not calls:
         errors.append("порожній набір: жодного файла чи виклику приймача")
     errors += [f"what()/description() поза Foreign: {place}" for place in bare]
+    errors += [f"сирий робочий номер: {place}" for place in raw]
     errors += [f"waiting {task}: тут нема чого чекати, прибери {place}"
                for place, task in waiting.items() if place not in used]
 
@@ -443,6 +461,9 @@ def self_cases():
          forwarder("NEUTRAL_REPORT_ERROR(kTag, method); " + fail_bare, two, "Foreign(e.what()), secret"),
          forwarded(("method", 1, "пересилання"), ("what", 1, "пересилання"),
                    entries=[[*SAMPLE_ENTRIES[0][:3], 2, "чуже"], *SAMPLE_ENTRIES[1:]]), '"secret", 1'),
+        ("сирий номер у тексті транспорту",
+         {**clean, "src/transport/x.cpp": 'void T::Open() {\n    error = "Немає зв\'язку з " + m_host;\n}\n'}, good,
+         "сирий робочий номер: src/transport/x.cpp:2 (T::Open) m_host"),
         ("прямий ReportComponentEvent", with_line('ServiceTools::ReportComponentEvent(this, "info", "m", secret);'),
          good, '"secret", 1'),
         ("прямий NeutralReportImpl", with_line('ServiceTools::NeutralReportImpl("info", "m", "T", secret);'),

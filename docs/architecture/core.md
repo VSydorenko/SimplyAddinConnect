@@ -497,7 +497,7 @@ VariantHelper&) = delete` — навмисний guard. Без нього
 перетворює таку помилку на помилку компіляції.
 
 `CallAsProc` і `CallAsFunc` НЕ побудовані одне на одному — обидва делегують у
-спільний приватний `Dispatch(n, paParams, lSizeArray)`,
+спільний приватний `Dispatch(n, retValue, paParams, lSizeArray)`,
 який робить межі індексу методу, `ValidateParams`
 (§6.4) і сам виклик хендлера через `Guarded` (§3.7); тут же стоїть запис виклику в журнал (`CallRecord`: `call` до
 обробника, `ret` на кожному виході, [journal.md](journal.md) §3.1); прив'язкою `result`

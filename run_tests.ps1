@@ -590,13 +590,14 @@ $HidingRuns = @(
     @{ Level = 'L0.15'; Name = 'check-report-args'; File = "$($hidingPython.Source)"; Args = @('scripts/check-report-args.py')
        Missing = 'немає python у PATH: перелік переглянутих повідомлень не перевірено. Встановіть Python 3' })
 foreach ($run in $HidingRuns) {
+    $p = $null    # exe, що не запустився, не сміє дістати exit попереднього
     if (-not $run.File -or -not (Test-Path $run.File)) { Add-Result $run.Level $run.Name 'FAIL' $run.Missing; continue }
     $outF = Join-Path ([System.IO.Path]::GetTempPath()) ('hiding_' + [guid]::NewGuid().ToString('N').Substring(0,6) + '.out')
     $p = Start-Process -FilePath $run.File -ArgumentList $run.Args -WorkingDirectory $Root `
             -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outF -RedirectStandardError "$outF.err"
     $txt = "$(Get-Content -Raw -Encoding UTF8 $outF)"
     $done = ([regex]::Matches($txt, '(?m)^(виконано|expect\.git:) .*$') | ForEach-Object { $_.Value.Trim() }) -join '; '
-    if ($p.ExitCode -eq 0) { Add-Result $run.Level $run.Name 'PASS' $done }
+    if ($p -and $p.ExitCode -eq 0) { Add-Result $run.Level $run.Name 'PASS' $done }
     else {
         $fails = ([regex]::Matches($txt, '(?m)^(\[FAIL\]|FAIL) .*$') | ForEach-Object { $_.Value.Trim() }) -join ' | '
         Add-Result $run.Level $run.Name 'FAIL' "exit=$($p.ExitCode) $done $fails $(Get-Content -Raw -Encoding UTF8 "$outF.err")"

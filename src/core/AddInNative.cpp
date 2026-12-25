@@ -396,9 +396,7 @@ thread_local AddInNative::CallRecord* AddInNative::CallRecord::current_ = nullpt
 const Hiding::Table& AddInNative::JournalRules() const
 {
 	static const Hiding::Table table{ {}, {
-		{ "EnableLogging", Place::Args, "0", Hiding::Rule::Words({
-			"off", "error", "warn", "info", "debug", "trace", "Off", "Error", "Warn", "Info", "Debug", "Trace",
-			"0", "1", "2", "3", "4", "5" }) },
+		{ "EnableLogging", Place::Args, "0", Hiding::LogLevel() },
 		{ "EnableLogging", Place::Args, "1", Hiding::Rule::Path() },
 		{ "EnableLogging", Place::Result, "", Hiding::Rule::Flag() } } };
 	return table;

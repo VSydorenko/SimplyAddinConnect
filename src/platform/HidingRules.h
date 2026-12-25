@@ -70,10 +70,13 @@ bool Allows(const Rule& rule, std::string_view value);
 
 /// Вигляд робочих значень пристрою: один і той самий в args (таблиці) і в тексті повідомлень (ServiceTools::Work*).
 namespace Device {
-const Rule& ComPort();        ///< "COM" і до трьох цифр
+const Rule& ComPort();        ///< "COM" (регістр будь-який) і до трьох цифр
 const Rule& Address();        ///< хост і ідентифікатор пристрою
 const Rule& PrintQueue();     ///< ім'я черги друку Windows
 } // namespace Device
+
+/// Значення рівня журналу, які приймають ИспользоватьЛогирование та параметр LogLevel: один перелік для таблиць.
+const Rule& LogLevel();
 
 /// Умова на сусіднє поле того самого об'єкта. Поля немає чи воно не скаляр - умова не виконана.
 struct Condition {

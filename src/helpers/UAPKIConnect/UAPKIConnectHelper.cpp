@@ -462,7 +462,7 @@ bool UAPKIConnectHelper::HandleAlreadyInitialized(const nlohmann::json& params, 
         const std::string probeStr = probeReq.dump();
         char* probeRaw = ::process(probeStr.c_str());
         if (!probeRaw) {
-            NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Проба PROVIDERS не вернула ответ — INIT остаётся с кодом 4106");
+            NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "Проба PROVIDERS не вернула ответ — INIT остаётся с кодом 4106");
             return false;
         }
         const std::string probeResp(probeRaw);
@@ -476,7 +476,7 @@ bool UAPKIConnectHelper::HandleAlreadyInitialized(const nlohmann::json& params, 
         }
 
         if (count < 1) {
-            NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Библиотека уже инициализирована, но провайдеров нет: " + std::to_string(count) + " — INIT остаётся ошибкой");
+            NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "Библиотека уже инициализирована, но провайдеров нет: " + std::to_string(count) + " — INIT остаётся ошибкой");
             return false;
         }
 
@@ -523,11 +523,11 @@ bool UAPKIConnectHelper::HandleAlreadyInitialized(const nlohmann::json& params, 
         return true;
     }
     catch (const std::exception& e) {
-        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Не удалось обработать повторный INIT: " + ServiceTools::Foreign(e.what()));
+        NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "Не удалось обработать повторный INIT: " + ServiceTools::Foreign(e.what()));
         return false;
     }
     catch (...) {
-        NEUTRAL_REPORT_DEBUG("UAPKIConnectHelper", "Неизвестная ошибка при обработке повторного INIT");
+        NEUTRAL_REPORT_INFO("UAPKIConnectHelper", "Неизвестная ошибка при обработке повторного INIT");
         return false;
     }
 }
