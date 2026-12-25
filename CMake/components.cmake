@@ -182,6 +182,7 @@ add_library(transport_component OBJECT
 add_library(wire_component OBJECT
     src/transport/RequestTypes.h
     src/transport/IFramer.h
+    src/transport/ExchangeEvent.h
     src/transport/NullTerminatedFramer.h
     src/transport/NullTerminatedFramer.cpp
     src/transport/IFrameClassifier.h

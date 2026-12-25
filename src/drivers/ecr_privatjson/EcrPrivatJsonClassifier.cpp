@@ -48,3 +48,9 @@ Classification EcrPrivatJsonClassifier::Classify(const PendingView& pending,
 
     return { FrameClass::Unsolicited, RejectReason::Busy };
 }
+
+bool EcrPrivatJsonClassifier::IsPoll(const std::vector<uint8_t>& payload) const {
+    std::string method, msgType;
+    return EcrJsonCodec::PeekMethod(payload, method, msgType) && method == "ServiceMessage"
+        && msgType == "getLastStatMsgCode";
+}

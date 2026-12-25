@@ -44,4 +44,7 @@ public:
     /// Класифікувати вхідний кадр відносно активних pending-запитів.
     virtual Classification Classify(const PendingView& pending,
                                      const std::vector<uint8_t>& frame) = 0;
+
+    /// Чи є запит опитуванням стану. Кличе потік викликача, зокрема одночасно з Classify, тож стану не має.
+    virtual bool IsPoll(const std::vector<uint8_t>& /*payload*/) const { return false; }
 };

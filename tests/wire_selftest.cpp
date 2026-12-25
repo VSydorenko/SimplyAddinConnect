@@ -8,6 +8,7 @@
 #include "../src/transport/Transport_COM.h"   // реальний транспорт для COM-фіксів
 #include "../src/transport/DeviceSession.h"
 #include "support/TestTcpServer.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -18,6 +19,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1183,7 +1185,7 @@ static void TestReconnectMaxTries() {
     session.Stop();
 }
 
-// === Інваріанти сесії (device-core.md §5.6): потокобезпека, precedence, reentrancy, quiescence, wire-trace ===
+// === Інваріанти сесії (device-core.md §5.6): потокобезпека, precedence, reentrancy, quiescence, події обміну ===
 
 // Реентрантний Request з unsolicited-хендлера: хендлер (на dispatcher-потоці) кличе
 // RequestService. НЕ має вішати, бо dispatcher ≠ reader — відповідь класифікується на
@@ -1373,71 +1375,176 @@ static void TestCallbackQuiescenceAfterClose() {
           "Quiescence: no callback during destruction");
 }
 
-// Wire-trace порядок: (A) sendAttempt ставиться в чергу ДО Send, тож присутній навіть
-// коли Send провалюється; (B) incoming-trace чанку — ПЕРЕД unsolicited того ж чанку (FIFO).
-static void TestWireTraceOrder() {
-    // --- (A) sendAttempt присутній навіть при провалі Send ---
+// Клас кадру - за вмістом, а не за станом сесії: пізній кадр доходить до карантину як справжній.
+class ExchangeClassifier : public IFrameClassifier {
+public:
+    Classification Classify(const PendingView&, const std::vector<uint8_t>& frame) override {
+        if (frame == B("pri"))  return { FrameClass::PrimaryResponse, RejectReason::Busy };
+        if (frame == B("srv"))  return { FrameClass::ServiceResponse, RejectReason::Busy };
+        if (frame == B("both")) return { FrameClass::RejectBoth, RejectReason::Unsupported };
+        return { FrameClass::Unsolicited, RejectReason::Busy };
+    }
+    bool IsPoll(const std::vector<uint8_t>& payload) const override { return payload == B("POLL"); }
+};
+
+static std::string Describe(const ExchangeEvent& e) {
+    if (e.kind == ExchangeKind::Connect)
+        return e.failure.kind == TransportFailureKind::None ? "connect" : "connect failed";
+    if (e.kind == ExchangeKind::Close) return e.byPeer ? "close peer" : "close component";
+    const std::string who = std::to_string(e.request) + (e.poll ? " poll " : " ");
+    const std::string data = e.data ? std::string(e.data->begin(), e.data->end()) : "";
+    if (e.kind == ExchangeKind::Tx) return "tx " + who + data;
+    switch (e.state) {
+    case ExchangeRxState::Frame:      return "rx " + who + "frame " + data;
+    case ExchangeRxState::Incomplete: return "rx " + who + "incomplete " + std::to_string(e.bytes);
+    case ExchangeRxState::Closed:     return "rx " + who + "closed";
+    case ExchangeRxState::Timeout:    return "rx " + who + "timeout";
+    case ExchangeRxState::Error:      return "rx " + who + "error " + std::to_string(e.code);
+    default:
+        return "rx " + who + (e.reason == FrameDropReason::Overflow ? "overflow " : "bad ") + std::to_string(e.bytes);
+    }
+}
+
+// Події обміну: кожен кадр - рівно один rx з номером запиту, який він завершив, або 0; кінець запиту без кадру має
+// власний rx.
+static void TestExchangeEvents() {
+    using Events = std::vector<std::string>;
+    std::mutex mtx;
+    Events seen;
+    auto record = [&](const ExchangeEvent& e) {
+        std::lock_guard<std::mutex> lk(mtx);
+        seen.push_back(Describe(e));
+    };
+    // unordered: скільки останніх подій прийшло з різних потоків, тож їхнього порядку не порівнюємо.
+    auto expect = [&](Events expected, std::size_t unordered, const char* name) {
+        std::lock_guard<std::mutex> lk(mtx);
+        Events got = std::move(seen);
+        seen.clear();
+        if (got.size() == expected.size()) std::sort(got.end() - unordered, got.end());
+        CHECK(got == expected, name);
+        if (got != expected) for (const auto& line : got) std::printf("    %s\n", line.c_str());
+    };
+
+    SessionConfig cfg;
+    cfg.autoReconnect    = false;
+    cfg.maxBufferedBytes = 16;
     {
-        SessionConfig cfg; cfg.autoReconnect = false; cfg.primaryTimeoutMs = 2000;
         auto transport = std::make_unique<LoopbackTransport>();
         LoopbackTransport* tp = transport.get();
-        tp->ScriptFailNextSend(/*withSyncState=*/false);   // Send → -1, без зміни стану
-        DeviceSession session(std::move(transport),
-                              std::make_unique<NullTerminatedFramer>(),
-                              std::make_unique<EchoClassifier>(), cfg);
-        std::mutex tmtx; std::condition_variable tcv;
-        std::vector<std::pair<bool, std::vector<uint8_t>>> trace;
-        session.SetWireTraceHandler([&](bool sa, std::vector<uint8_t> b) {
-            std::lock_guard<std::mutex> lk(tmtx); trace.push_back({ sa, std::move(b) }); tcv.notify_all();
-        });
-        CHECK(session.Start(), "WireTrace(A): Start connects");
+        tp->SetStateMode(LoopbackStateMode::Inline);
+        DeviceSession session(std::move(transport), std::make_unique<NullTerminatedFramer>(),
+                              std::make_unique<ExchangeClassifier>(), cfg);
+        session.SetExchangeHandler(record);
+        CHECK(session.Start(), "Exchange: Start connects");
 
-        RequestResult r = session.RequestPrimary(B("REQ"));
-        CHECK(r.status == RequestStatus::SendFailed, "WireTrace(A): Send failed as scripted");
-        {
-            std::unique_lock<std::mutex> lk(tmtx);
-            CHECK(tcv.wait_for(lk, std::chrono::seconds(2), [&] { return !trace.empty(); }),
-                  "WireTrace(A): sendAttempt dispatched despite failed Send");
-            CHECK(trace[0].first == true && trace[0].second == NT("REQ"),
-                  "WireTrace(A): sendAttempt trace precedes/despite Send failure");
-        }
+        std::thread poll([&] { session.RequestService(B("POLL")); });
+        CHECK(tp->WaitForSend(), "Exchange: опитування надіслано");
+        tp->InjectRecv(NT("srv"));
+        poll.join();
+        expect({ "connect", "tx 1 poll POLL", "rx 1 poll frame srv" }, 0, "Exchange: запит із відповіддю");
+
+        std::thread primary([&] { session.RequestPrimary(B("PAY")); });
+        CHECK(tp->WaitForSend(), "Exchange: primary надіслано");
+        std::thread service([&] { session.RequestService(B("ASK")); });
+        CHECK(tp->WaitForSend(), "Exchange: service надіслано");
+        tp->InjectRecv(NT("both"));
+        primary.join();
+        service.join();
+        session.MarkSynchronized();
+        expect({ "tx 2 PAY", "tx 3 ASK", "rx 2 frame both" }, 0, "Exchange: відмова двом запитам - один rx, номер primary");
+
+        tp->InjectRecv(NT("event"));
+        expect({ "rx 0 frame event" }, 0, "Exchange: кадр без запиту");
+
+        CHECK(session.RequestService(B("ASK"), 30).status == RequestStatus::Timeout, "Exchange: service без відповіді");
+        tp->WaitForSend();
+        tp->InjectRecv(NT("srv"));
+        expect({ "tx 4 ASK", "rx 4 timeout", "rx 0 frame srv" }, 0, "Exchange: тайм-аут і пізній проковтнутий кадр");
+
+        tp->InjectRecv(B("12345678901234567890"));
+        expect({ "rx 0 overflow 20" }, 0, "Exchange: переповнення");
+
+        std::thread broken([&] { session.RequestPrimary(B("PAY")); });
+        CHECK(tp->WaitForSend(), "Exchange: primary перед розривом надіслано");
+        tp->InjectRecv(B("abc"));
+        tp->ForceRemoteClose();
+        broken.join();
+        expect({ "tx 5 PAY", "close peer", "rx 5 closed" }, 2, "Exchange: розрив другим боком");
+
         session.Stop();
+        expect({ "rx 0 incomplete 3" }, 0, "Exchange: незавершений кадр, другого close немає");
     }
-
-    // --- (B) incoming-trace ПЕРЕД unsolicited того ж чанку ---
     {
         auto transport = std::make_unique<LoopbackTransport>();
         LoopbackTransport* tp = transport.get();
-        auto session = std::make_unique<DeviceSession>(
-            std::move(transport),
-            std::make_unique<NullTerminatedFramer>(),
-            std::make_unique<ScriptedClassifier>(std::deque<Classification>{
-                { FrameClass::Unsolicited, RejectReason::Busy }
-            }));
-        std::mutex omtx; std::condition_variable ocv;
-        std::vector<int> order;   // 0 = incoming-trace, 1 = unsolicited
-        session->SetWireTraceHandler([&](bool sa, std::vector<uint8_t>) {
-            if (sa) return;       // цікавить лише incoming-trace
-            std::lock_guard<std::mutex> lk(omtx); order.push_back(0); ocv.notify_all();
-        });
-        session->SetUnsolicitedHandler([&](std::vector<uint8_t>) {
-            std::lock_guard<std::mutex> lk(omtx); order.push_back(1); ocv.notify_all();
-        });
-        CHECK(session->Start(), "WireTrace(B): Start connects");
-
-        tp->InjectRecv(NT("EVENT"));   // чанк → incoming-trace, потім unsolicited (той же чанк)
-        {
-            std::unique_lock<std::mutex> lk(omtx);
-            auto findFirst = [&](int v) { for (size_t i = 0; i < order.size(); ++i) if (order[i] == v) return (int)i; return -1; };
-            CHECK(ocv.wait_for(lk, std::chrono::seconds(2),
-                               [&] { return findFirst(0) >= 0 && findFirst(1) >= 0; }),
-                  "WireTrace(B): both incoming-trace and unsolicited dispatched");
-            int ti = findFirst(0), ui = findFirst(1);
-            CHECK(ti >= 0 && ui >= 0 && ti < ui,
-                  "WireTrace(B): incoming-trace precedes unsolicited of same chunk");
-        }
-        session->Stop();
+        tp->SetStateMode(LoopbackStateMode::Inline);
+        DeviceSession session(std::move(transport), std::make_unique<NullTerminatedFramer>(),
+                              std::make_unique<ExchangeClassifier>(), cfg);
+        session.SetExchangeHandler(record);
+        CHECK(session.Start(), "Exchange[Stop]: Start connects");
+        std::thread pending([&] { session.RequestPrimary(B("PAY")); });
+        CHECK(tp->WaitForSend(), "Exchange[Stop]: primary надіслано");
+        session.Stop();
+        pending.join();
+        expect({ "connect", "tx 1 PAY", "close component", "rx 1 closed" }, 2, "Exchange: Stop");
     }
+}
+
+// Виняток обробника обміну не доходить ні до запиту, ні до потоку читання: там він завершив би процес.
+static void TestExchangeHandlerThrows() {
+    SessionConfig cfg; cfg.autoReconnect = false;
+    auto transport = std::make_unique<LoopbackTransport>();
+    LoopbackTransport* tp = transport.get();
+    tp->SetStateMode(LoopbackStateMode::Inline);
+    DeviceSession session(std::move(transport), std::make_unique<NullTerminatedFramer>(),
+                          std::make_unique<ExchangeClassifier>(), cfg);
+    std::atomic<int> thrown{ 0 };
+    session.SetExchangeHandler([&](const ExchangeEvent&) { ++thrown; throw std::runtime_error("обробник"); });
+    CHECK(session.Start(), "ExchangeThrows: Start connects");
+
+    RequestResult reply{};
+    std::thread request([&] { reply = session.RequestPrimary(B("PAY")); });
+    CHECK(tp->WaitForSend(), "ExchangeThrows: primary надіслано");
+    tp->InjectRecv(NT("pri"));
+    request.join();
+    CHECK(reply.status == RequestStatus::Response && reply.frame == B("pri"), "ExchangeThrows: та сама відповідь");
+    session.Stop();
+    CHECK(thrown == 4, "ExchangeThrows: обробник кидав на connect, tx, rx і close");
+}
+
+// Обробник обміну не кличеться під замком сесії. Питає інший потік: повторний замок того самого потоку MSVC перетворює
+// на виняток, а його сесія ковтає.
+static void TestExchangeHandlerOutsideLock() {
+    SessionConfig cfg; cfg.autoReconnect = false;
+    auto transport = std::make_unique<LoopbackTransport>();
+    LoopbackTransport* tp = transport.get();
+    tp->SetStateMode(LoopbackStateMode::Inline);
+    DeviceSession session(std::move(transport), std::make_unique<NullTerminatedFramer>(),
+                          std::make_unique<ExchangeClassifier>(), cfg);
+    std::atomic<int> events{ 0 }, answered{ 0 };
+    std::mutex probesMutex;
+    std::vector<std::thread> probes;
+    session.SetExchangeHandler([&](const ExchangeEvent&) {
+        ++events;
+        auto done = std::make_shared<std::promise<void>>();
+        std::future<void> ready = done->get_future();
+        std::thread probe([&session, done] { session.IsConnected(); done->set_value(); });
+        if (ready.wait_for(std::chrono::seconds(1)) == std::future_status::ready) ++answered;
+        std::lock_guard<std::mutex> lk(probesMutex);
+        probes.push_back(std::move(probe));   // приєднаємо поза обробником: під замком сесії join завис би
+    });
+    CHECK(session.Start(), "ExchangeLock: Start connects");
+
+    std::thread request([&] { session.RequestPrimary(B("PAY")); });
+    CHECK(tp->WaitForSend(), "ExchangeLock: primary надіслано");
+    tp->InjectRecv(NT("pri"));
+    request.join();
+    session.RequestService(B("ASK"), 30);
+    tp->InjectRecv(B("abc"));
+    session.Stop();
+    for (auto& probe : probes) probe.join();
+    CHECK(events == 7, "ExchangeLock: connect, tx, кадр, tx, тайм-аут, close, незавершений кадр");
+    CHECK(answered == events, "ExchangeLock: на кожній події сесія відповідає іншому потоку");
 }
 
 // === Смоук реального TransportTCP через DeviceSession (localhost-echo) ======
@@ -1965,7 +2072,9 @@ int main(){ std::printf("=== wire_selftest ===\n"); TestNullTerminatedFramer();
     RunGuarded("TestStopFromUnsolicitedMidChunk", TestStopFromUnsolicitedMidChunk);
     RunGuarded("TestSendFailedVsDisconnected", TestSendFailedVsDisconnected);
     RunGuarded("TestCallbackQuiescenceAfterClose", TestCallbackQuiescenceAfterClose);
-    RunGuarded("TestWireTraceOrder", TestWireTraceOrder);
+    RunGuarded("TestExchangeEvents", TestExchangeEvents);
+    RunGuarded("TestExchangeHandlerThrows", TestExchangeHandlerThrows);
+    RunGuarded("TestExchangeHandlerOutsideLock", TestExchangeHandlerOutsideLock);
     RunGuarded("TestTcpEchoRoundtrip", TestTcpEchoRoundtrip);
     RunGuarded("TestTcpCloseNoHang", TestTcpCloseNoHang);
     RunGuarded("TestTcpPartialSend", TestTcpPartialSend);

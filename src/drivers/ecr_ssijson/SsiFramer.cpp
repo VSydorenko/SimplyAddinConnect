@@ -3,6 +3,7 @@
 #include "../../helpers/ServiceTools.h"
 
 #include <algorithm>
+#include <utility>
 
 /**
  * @file SsiFramer.cpp
@@ -24,9 +25,9 @@ uint8_t Lrc(const uint8_t* data, std::size_t size) {
 void SsiFramer::Feed(const std::vector<uint8_t>& chunk,
                      std::vector<std::vector<uint8_t>>& out) {
     std::lock_guard<std::mutex> lock(framerMutex_);
+    dropped_.clear();
     buffer_.insert(buffer_.end(), chunk.begin(), chunk.end());
 
-    const std::size_t skippedBefore = skipped_;
     std::size_t pos = 0;   // скільки байтів буфера вже спожито
     for (;;) {
         const auto found = std::search(buffer_.begin() + pos, buffer_.end(),
@@ -36,12 +37,14 @@ void SsiFramer::Feed(const std::vector<uint8_t>& chunk,
             std::size_t keep = (std::min)(buffer_.size() - pos, kHeaderSize - 1);   // дужки - проти макроса min
             while (keep > 0 && !std::equal(buffer_.end() - keep, buffer_.end(), kHeader)) --keep;
             skipped_ += buffer_.size() - pos - keep;
+            Drop(FrameDropReason::Garbage, pos, buffer_.size() - keep);
             pos = buffer_.size() - keep;
             break;
         }
 
         const std::size_t start = static_cast<std::size_t>(found - buffer_.begin());
         skipped_ += start - pos;
+        Drop(FrameDropReason::Garbage, pos, start);
         pos = start;
 
         const std::size_t available = buffer_.size() - pos;
@@ -53,9 +56,7 @@ void SsiFramer::Feed(const std::vector<uint8_t>& chunk,
 
         if (Lrc(buffer_.data() + pos + kPrefixSize, length) != buffer_[pos + total - 1]) {
             ++badLrc_;
-            NEUTRAL_REPORT_WARN("SsiFramer",
-                "Кадр із хибним LRC відкинуто, довжина даних " + std::to_string(length) +
-                ", всього таких " + std::to_string(badLrc_));
+            Drop(FrameDropReason::Lrc, pos, pos + total);
             // Довжині битого кадру не віримо: пошук наступного заголовка - з наступного байта.
             ++pos;
             ++skipped_;
@@ -68,12 +69,14 @@ void SsiFramer::Feed(const std::vector<uint8_t>& chunk,
     }
 
     buffer_.erase(buffer_.begin(), buffer_.begin() + pos);
+    reported_ -= (std::min)(reported_, pos);
+}
 
-    if (skipped_ != skippedBefore) {
-        NEUTRAL_REPORT_WARN("SsiFramer",
-            "Відкинуто байтів поза кадрами: " + std::to_string(skipped_ - skippedBefore) +
-            ", всього " + std::to_string(skipped_));
-    }
+void SsiFramer::Drop(FrameDropReason reason, std::size_t from, std::size_t to) {
+    from = (std::max)(from, reported_);
+    if (from >= to) return;
+    dropped_.push_back({ reason, to - from });
+    reported_ = to;
 }
 
 std::vector<uint8_t> SsiFramer::Wrap(const std::vector<uint8_t>& payload, FrameOptions) {
@@ -92,9 +95,17 @@ std::vector<uint8_t> SsiFramer::Wrap(const std::vector<uint8_t>& payload, FrameO
     return frame;
 }
 
-void SsiFramer::Reset() {
+std::size_t SsiFramer::Reset() {
     std::lock_guard<std::mutex> lock(framerMutex_);
+    const std::size_t unfinished = buffer_.size() - reported_;
     buffer_.clear();
+    reported_ = 0;
+    return unfinished;
+}
+
+std::vector<FrameDrop> SsiFramer::TakeDropped() {
+    std::lock_guard<std::mutex> lock(framerMutex_);
+    return std::exchange(dropped_, {});
 }
 
 std::size_t SsiFramer::SkippedBytes() const {

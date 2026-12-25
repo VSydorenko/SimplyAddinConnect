@@ -1,6 +1,7 @@
 #include "../core/pch.h"
 #include "NullTerminatedFramer.h"
-#include "../helpers/ServiceTools.h"
+
+#include <utility>
 
 /**
  * @file NullTerminatedFramer.cpp
@@ -14,6 +15,7 @@ NullTerminatedFramer::NullTerminatedFramer(std::size_t maxBufferedBytes)
 void NullTerminatedFramer::Feed(const std::vector<uint8_t>& chunk,
                                 std::vector<std::vector<uint8_t>>& out) {
     std::lock_guard<std::mutex> lock(framerMutex_);
+    dropped_.clear();
     buffer_.insert(buffer_.end(), chunk.begin(), chunk.end());
 
     std::size_t start = 0;
@@ -36,10 +38,7 @@ void NullTerminatedFramer::Feed(const std::vector<uint8_t>& chunk,
 
     // Переповнення: буфер без термінатора понад ліміт → скидання (не «отруєний»).
     if (buffer_.size() > max_) {
-        NEUTRAL_REPORT_WARN("NullTerminatedFramer",
-            "Переповнення буфера кадрувальника без термінатора: " +
-            std::to_string(buffer_.size()) + " > " + std::to_string(max_) +
-            ", буфер скинуто");
+        dropped_.push_back({ FrameDropReason::Overflow, buffer_.size() });
         buffer_.clear();
     }
 }
@@ -57,9 +56,16 @@ std::vector<uint8_t> NullTerminatedFramer::Wrap(const std::vector<uint8_t>& payl
     return frame;
 }
 
-void NullTerminatedFramer::Reset() {
+std::size_t NullTerminatedFramer::Reset() {
     std::lock_guard<std::mutex> lock(framerMutex_);
+    const std::size_t unfinished = buffer_.size();
     buffer_.clear();
+    return unfinished;
+}
+
+std::vector<FrameDrop> NullTerminatedFramer::TakeDropped() {
+    std::lock_guard<std::mutex> lock(framerMutex_);
+    return std::exchange(dropped_, {});
 }
 
 void NullTerminatedFramer::SetMaxBufferedBytes(std::size_t maxBufferedBytes) {

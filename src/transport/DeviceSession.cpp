@@ -12,6 +12,11 @@ static RequestStatus MapReject(RejectReason reason) {
                                                : RequestStatus::Busy;
 }
 
+// Транспорт, що причини не назвав, теж мусить дати подію невдачі.
+static TransportFailure Named(TransportFailure failure) {
+    return failure.kind == TransportFailureKind::None ? TransportFailure{ TransportFailureKind::Error, -1 } : failure;
+}
+
 /**
  * @file DeviceSession.cpp
  * @brief Реалізація device-сесії. Інваріанти — docs/architecture/device-core.md §5.6.
@@ -72,12 +77,19 @@ bool DeviceSession::Start() {
 
     // Первинна спроба Open робиться тут (щоб уникнути гонки супервізора з Open, супервізор
     // піднімаємо ПІСЛЯ). Невдалий Open → просимо супервізора ретраїти через reconnectRequested_.
+    BeginConnect();
     bool opened = transport_->Open();
     if (opened) {
-        std::unique_lock<std::mutex> lk(m_);
-        cv_.wait_for(lk, std::chrono::milliseconds(cfg_.connectDeadlineMs),
-                     [this] { return connected_ || stopping_; });
+        bool stopping = false;
+        {
+            std::unique_lock<std::mutex> lk(m_);
+            cv_.wait_for(lk, std::chrono::milliseconds(cfg_.connectDeadlineMs),
+                         [this] { return connected_ || stopping_; });
+            stopping = stopping_;
+        }
+        EndConnect({ stopping ? TransportFailureKind::Cancelled : TransportFailureKind::Timeout, 0 });
     } else {
+        EndConnect(Named(transport_->LastFailure()));
         NEUTRAL_REPORT_WARN("DeviceSession", "Транспорт не відкрився при Start — реконект супервізором");
         std::lock_guard<std::mutex> lk(m_);
         reconnectRequested_ = true;   // прокинути супервізора саме за reconnectRequested_
@@ -137,10 +149,12 @@ void DeviceSession::Stop() {
     }
 
     // Крок 6: скинути кадрувальник.
+    std::size_t unfinished = 0;
     {
         std::lock_guard<std::mutex> fl(framerMutex_);
-        if (framer_) framer_->Reset();
+        if (framer_) unfinished = framer_->Reset();
     }
+    EmitIncomplete(unfinished);
 }
 
 bool DeviceSession::IsConnected() const {
@@ -166,6 +180,11 @@ RequestResult DeviceSession::DoRequest(Pending& pending, bool isPrimary,
         : timeoutMs;
 
     std::uint64_t myEpoch = 0;
+    std::uint64_t number = 0;
+    bool poll = false;
+    if (exchangeHandler_) {   // до m_: розбирає payload
+        try { poll = classifier_->IsPoll(payload); } catch (...) {}
+    }
 
     // Під m_ — перевірки та резервація pending. Без мережі, якщо відмова.
     {
@@ -181,17 +200,30 @@ RequestResult DeviceSession::DoRequest(Pending& pending, bool isPrimary,
         pending.epoch   = epoch_;
         pending.result  = {};
         pending.lateSwallowed = false;
+        pending.number  = ++lastRequest_;
+        pending.poll    = poll;
         myEpoch = epoch_;
+        number = pending.number;
     }
 
-    // Поза m_ — Wrap (під framerMutex_) → wire-trace(sendAttempt) → Send.
+    // Поза m_ — Wrap (під framerMutex_) → подія tx → Send.
     std::vector<uint8_t> frame;
     {
         std::lock_guard<std::mutex> fl(framerMutex_);
         frame = framer_->Wrap(payload, opts);
     }
-    EnqueueWireTrace(/*sendAttempt=*/true, frame);
+    if (exchangeHandler_) {
+        ExchangeEvent tx;
+        tx.kind = ExchangeKind::Tx;
+        tx.at = ExchangeMoment::Now();
+        tx.request = number;
+        tx.poll = poll;
+        tx.data = &payload;
+        Emit(tx);
+    }
     const int sent = transport_->Send(frame);
+    // Одразу: причина чинна лише до наступного звернення цього потоку до транспорту.
+    const TransportFailure sendFailure = sent < 0 ? Named(transport_->LastFailure()) : TransportFailure{};
 
     // Під m_ — precedence + очікування результату.
     std::unique_lock<std::mutex> lk(m_);
@@ -240,25 +272,61 @@ RequestResult DeviceSession::DoRequest(Pending& pending, bool isPrimary,
     pending.done = false;
     pending.payload.clear();
     pending.result = {};
+    ExchangeEvent end;
+    if (exchangeHandler_) end.at = ExchangeMoment::Now();   // під m_: кінець запиту не старший за обрив, що його дав
+    lk.unlock();
+
+    if (exchangeHandler_) {
+        end.request = number;
+        end.poll = poll;
+        switch (result.status) {
+        case RequestStatus::Timeout:
+            end.state = ExchangeRxState::Timeout;
+            break;
+        case RequestStatus::Disconnected:
+        case RequestStatus::Stopped:
+            end.state = ExchangeRxState::Closed;
+            break;
+        case RequestStatus::SendFailed:
+            end.state = ExchangeRxState::Error;
+            end.code = sendFailure.code;
+            break;
+        default:
+            return result;   // запит завершив кадр: він уже дав свій rx
+        }
+        Emit(end);
+    }
     return result;
 }
 
 void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
-    // Incoming-trace чанку — у чергу ДО unsolicited того ж чанку (FIFO).
-    EnqueueWireTrace(/*sendAttempt=*/false, chunk);
+    const bool observed = static_cast<bool>(exchangeHandler_);
+    const ExchangeMoment received = observed ? ExchangeMoment::Now() : ExchangeMoment{};
 
     std::vector<std::vector<uint8_t>> frames;
+    std::vector<FrameDrop> dropped;
+    bool feedFailed = false;
     {
         std::lock_guard<std::mutex> fl(framerMutex_);
         try {
             framer_->Feed(chunk, frames);
+            if (observed) dropped = framer_->TakeDropped();
         } catch (...) {
-            NEUTRAL_REPORT_WARN("DeviceSession", "Виняток кадрувальника у Feed, чанк відкинуто");
-            return;
+            feedFailed = true;
         }
     }
+    if (feedFailed) {
+        NEUTRAL_REPORT_WARN("DeviceSession", "Виняток кадрувальника у Feed, чанк відкинуто");
+        return;
+    }
 
-    for (auto& frame : frames) {
+    // Чий запит завершив кадр. Знімається під m_: після нього доріжку вже може тримати інший запит.
+    struct Finished { std::uint64_t request = 0; bool poll = false; };
+    std::vector<Finished> finished(observed ? frames.size() : 0);
+    std::size_t classifierFailures = 0;
+
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        const auto& frame = frames[i];
         std::lock_guard<std::mutex> lk(m_);
         PendingView pv{
             pendingPrimary_.active ? &pendingPrimary_.payload : nullptr,
@@ -268,9 +336,12 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
         try {
             cls = classifier_->Classify(pv, frame);
         } catch (...) {
-            NEUTRAL_REPORT_WARN("DeviceSession", "Виняток класифікатора, кадр відкинуто");
+            ++classifierFailures;
             continue;
         }
+        auto finishedBy = [&](const Pending& pending) {
+            if (observed) finished[i] = { pending.number, pending.poll };
+        };
 
         // Guard проти stale-кадрів: доріжку завершує лише відповідь ТІЄЇ Ж генерації.
         // Кадр старого epoch (пізня відповідь до реконекту) не завершує новий запит.
@@ -313,6 +384,7 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
             if (primaryLive) {
                 pendingPrimary_.result = { RequestStatus::Response, frame };
                 pendingPrimary_.done = true;
+                finishedBy(pendingPrimary_);
                 cv_.notify_all();
             }
             break;
@@ -323,6 +395,7 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
             if (serviceLive) {
                 pendingService_.result = { RequestStatus::Response, frame };
                 pendingService_.done = true;
+                finishedBy(pendingService_);
                 cv_.notify_all();
             }
             break;
@@ -335,6 +408,7 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
             if (primaryLive) {
                 pendingPrimary_.result = { MapReject(cls.reason), {} };
                 pendingPrimary_.done = true;
+                finishedBy(pendingPrimary_);
                 cv_.notify_all();
             }
             break;
@@ -344,6 +418,7 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
             if (serviceLive) {
                 pendingService_.result = { MapReject(cls.reason), {} };
                 pendingService_.done = true;
+                finishedBy(pendingService_);
                 cv_.notify_all();
             }
             break;
@@ -361,6 +436,8 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
                 pendingService_.result = { MapReject(cls.reason), {} };
                 pendingService_.done = true;
             }
+            if (primaryLive)      finishedBy(pendingPrimary_);
+            else if (serviceLive) finishedBy(pendingService_);
             desynchronized_ = true;
             reconnectRequested_ = true;
             cv_.notify_all();
@@ -380,6 +457,26 @@ void DeviceSession::OnBytes(const std::vector<uint8_t>& chunk) {
             break;
         }
     }
+
+    // Події - коли всі запити шматка вже завершено: обробник не стоїть між кадром і відповіддю.
+    for (std::size_t i = 0; i < finished.size(); ++i) {
+        ExchangeEvent rx;
+        rx.at = received;
+        rx.request = finished[i].request;
+        rx.poll = finished[i].poll;
+        rx.data = &frames[i];
+        Emit(rx);
+    }
+    for (const FrameDrop& drop : dropped) {
+        ExchangeEvent bad;
+        bad.at = received;
+        bad.state = ExchangeRxState::Bad;
+        bad.reason = drop.reason;
+        bad.bytes = drop.bytes;
+        Emit(bad);
+    }
+    for (; classifierFailures > 0; --classifierFailures)
+        NEUTRAL_REPORT_WARN("DeviceSession", "Виняток класифікатора, кадр відкинуто");
 }
 
 void DeviceSession::AddQuarantineLocked(Quarantine& q) {
@@ -396,8 +493,16 @@ bool DeviceSession::TakeQuarantineLocked(Quarantine& q) {
 }
 
 void DeviceSession::OnTransportState(bool up) {
+    // До connected_: інакше tx запиту, що вже чекав на зв'язок, випередив би connect.
+    if (up) EndConnect({});
+
+    ExchangeEvent close;
+    close.kind = ExchangeKind::Close;
     {
         std::lock_guard<std::mutex> lk(m_);
+        if (up) closingByUs_ = false;
+        close.byPeer = !closingByUs_ && !stopping_;
+        if (exchangeHandler_) close.at = ExchangeMoment::Now();
         connected_ = up;
         if (!up) {
             ++epoch_;                 // нова генерація — guard проти stale-кадрів
@@ -413,6 +518,7 @@ void DeviceSession::OnTransportState(bool up) {
         cv_.notify_all();
         supervisorCv_.notify_all();
     }
+    if (!up) Emit(close);
     // Прокинути стан драйверу — лише на dispatcher-потоці.
     Enqueue([this, up] {
         std::function<void(bool)> h;
@@ -467,14 +573,17 @@ void DeviceSession::ReconnectLoop() {
             FinishPendingLocked(RequestStatus::Disconnected);
             connected_ = false;
             expectedClose_ = true;    // наступний Close — навмисний (не хибний reconnectRequested_)
+            closingByUs_ = true;
             cv_.notify_all();
         }
 
         // Кадрувальник — у чисте: старі байти не переносимо в нову генерацію.
+        std::size_t unfinished = 0;
         {
             std::lock_guard<std::mutex> fl(framerMutex_);
-            if (framer_) framer_->Reset();
+            if (framer_) unfinished = framer_->Reset();
         }
+        EmitIncomplete(unfinished);
 
         // Backoff (скасовний через stopping_).
         {
@@ -487,9 +596,12 @@ void DeviceSession::ReconnectLoop() {
 
         // Спроба реконекту: Close → Open (без m_ — транспорт не викликають під локом).
         transport_->Close();
+        BeginConnect();
         const bool opened = transport_->Open();
+        TransportFailure failure = opened ? TransportFailure{} : Named(transport_->LastFailure());
 
         bool ok = false;
+        bool stopping = false;
         {
             std::unique_lock<std::mutex> lk(m_);
             if (opened) {
@@ -498,8 +610,11 @@ void DeviceSession::ReconnectLoop() {
                 ok = connected_ && !stopping_;
             }
             expectedClose_ = false;
-            if (stopping_) return;
+            stopping = stopping_;
         }
+        if (opened) failure = { stopping ? TransportFailureKind::Cancelled : TransportFailureKind::Timeout, 0 };
+        EndConnect(failure);   // успіх уже віддав OnTransportState
+        if (stopping) return;
 
         if (ok) {
             backoff = cfg_.reconnectDelayMs;   // скинути backoff на майбутнє
@@ -513,8 +628,10 @@ void DeviceSession::ReconnectLoop() {
             backoff = (std::min)(backoff * 2, cfg_.reconnectMaxDelayMs);
             ++tries;
             if (cfg_.reconnectMaxTries > 0 && tries >= cfg_.reconnectMaxTries) {
-                std::lock_guard<std::mutex> lk(m_);
-                reconnectGaveUp_ = true;   // латч: цикл Close+Open спиняється (предикат гасне)
+                {
+                    std::lock_guard<std::mutex> lk(m_);
+                    reconnectGaveUp_ = true;   // латч: цикл Close+Open спиняється (предикат гасне)
+                }
                 NEUTRAL_REPORT_WARN("DeviceSession", "Реконект вичерпав спроби: " +
                                     std::to_string(tries));
             }
@@ -556,16 +673,40 @@ void DeviceSession::Enqueue(std::function<void()> fn) {
     dispatchCv_.notify_one();
 }
 
-void DeviceSession::EnqueueWireTrace(bool sendAttempt, std::vector<uint8_t> bytes) {
-    std::function<void(bool, std::vector<uint8_t>)> h;
+void DeviceSession::Emit(const ExchangeEvent& event) const noexcept {
+    if (!exchangeHandler_) return;
+    // Без повідомлення: виняток із reader-а завалив би процес, а msg звідси стояв би на шляху запиту.
+    try { exchangeHandler_(event); } catch (...) {}
+}
+
+void DeviceSession::EmitIncomplete(std::size_t bytes) const noexcept {
+    if (bytes == 0 || !exchangeHandler_) return;
+    ExchangeEvent event;
+    event.at = ExchangeMoment::Now();
+    event.state = ExchangeRxState::Incomplete;
+    event.bytes = bytes;
+    Emit(event);
+}
+
+void DeviceSession::BeginConnect() {
+    std::lock_guard<std::mutex> lk(m_);
+    connectPending_ = true;
+    connectStarted_ = std::chrono::steady_clock::now();
+}
+
+void DeviceSession::EndConnect(TransportFailure failure) {
+    if (!exchangeHandler_) return;
+    ExchangeEvent event;
+    event.kind = ExchangeKind::Connect;
+    event.at = ExchangeMoment::Now();
+    event.failure = failure;
     {
         std::lock_guard<std::mutex> lk(m_);
-        h = wireTraceHandler_;
+        if (!connectPending_) return;
+        connectPending_ = false;
+        event.duration = std::chrono::duration_cast<std::chrono::milliseconds>(event.at.steady - connectStarted_);
     }
-    if (!h) return;
-    Enqueue([h, sendAttempt, bytes = std::move(bytes)]() mutable {
-        h(sendAttempt, std::move(bytes));
-    });
+    Emit(event);
 }
 
 void DeviceSession::MarkSynchronized() {
@@ -596,11 +737,11 @@ void DeviceSession::SetConnectionStateHandler(std::function<void(bool)> h) {
     stateHandler_ = std::move(h);
 }
 
-void DeviceSession::SetWireTraceHandler(std::function<void(bool, std::vector<uint8_t>)> h) {
+void DeviceSession::SetExchangeHandler(ExchangeHandler h) {
     std::lock_guard<std::mutex> lk(m_);
     if (started_) {
-        NEUTRAL_REPORT_WARN("DeviceSession", "SetWireTraceHandler після Start проігноровано");
+        NEUTRAL_REPORT_WARN("DeviceSession", "SetExchangeHandler після Start проігноровано");
         return;
     }
-    wireTraceHandler_ = std::move(h);
+    exchangeHandler_ = std::move(h);
 }

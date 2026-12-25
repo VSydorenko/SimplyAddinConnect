@@ -43,7 +43,6 @@ bool TransportCOM::Open()
     // побайтово в широкую строку для CreateFileW (без кодировочных проблем).
     std::string fullPortName = "\\\\.\\" + m_portName;
     std::wstring widePortName(fullPortName.begin(), fullPortName.end());
-    NEUTRAL_REPORT_INFO("TransportCOM", "Открытие порта: " + ServiceTools::WorkPort(m_portName));
 
     HANDLE handle = CreateFileW(
         widePortName.c_str(),
@@ -112,8 +111,6 @@ bool TransportCOM::Open()
         return false;
     }
 
-    NEUTRAL_REPORT_INFO("TransportCOM", "Порт успешно открыт: " + ServiceTools::WorkPort(m_portName));
-
     // Помечаем «up доставлен» РОВНО перед доставкой state(true), чтобы EmitStateDown эмитил парный state(false)
     // только для реально поднятого соединения: неудачный старт reader выше ушёл в Close ещё до пометки.
     m_upDelivered = true;
@@ -143,7 +140,6 @@ bool TransportCOM::Close()
 
     if (handle != INVALID_HANDLE_VALUE)
     {
-        NEUTRAL_REPORT_INFO("TransportCOM", "Закрытие порта: " + ServiceTools::WorkPort(m_portName));
         // CancelIoEx разблокирует блокирующий ReadFile в reader ДО join.
         CancelIoEx(handle, NULL);
     }
@@ -172,7 +168,6 @@ bool TransportCOM::Close()
     //    здесь no-op; после возврата Close колбеков больше нет (§3.1 п.4).
     EmitStateDown();
 
-    NEUTRAL_REPORT_INFO("TransportCOM", "Порт закрыт: " + ServiceTools::WorkPort(m_portName));
     return true;
 }
 
@@ -439,7 +434,6 @@ int TransportCOM::Send(const std::vector<uint8_t>& data)
 
             if (!failed)
             {
-                NEUTRAL_REPORT_DEBUG("TransportCOM", "Отправлено " + std::to_string(written) + " байт");
                 result = static_cast<int>(written);   // == data.size()
             }
         }
@@ -481,7 +475,6 @@ bool TransportCOM::StartReadThread()
     try
     {
         m_readThread = std::thread(&TransportCOM::ReadThreadFunction, this);
-        NEUTRAL_REPORT_DEBUG("TransportCOM", "Поток чтения запущен для порта: " + ServiceTools::WorkPort(m_portName));
         return true;
     }
     catch (const std::exception& e)
@@ -509,11 +502,8 @@ void TransportCOM::StopReadThread()
     
     if (m_readThread.joinable())
     {
-        NEUTRAL_REPORT_DEBUG("TransportCOM", "Ожидание завершения потока чтения");
         m_readThread.join();
     }
-    
-    NEUTRAL_REPORT_DEBUG("TransportCOM", "Поток чтения остановлен для порта: " + ServiceTools::WorkPort(m_portName));
 }
 
 void TransportCOM::ReadThreadFunction()
@@ -570,8 +560,6 @@ void TransportCOM::ReadThreadFunction()
         // Если данные получены, вызываем callback
         if (bytesRead > 0)
         {
-            NEUTRAL_REPORT_DEBUG("TransportCOM", "Получено " + std::to_string(bytesRead) + " байт");
-
             if (m_dataReceivedCallback)
             {
                 std::vector<uint8_t> receivedData(buffer.begin(), buffer.begin() + bytesRead);
@@ -586,6 +574,4 @@ void TransportCOM::ReadThreadFunction()
     // Close (EmitStateDown идемпотентен), при обрыве — здесь (будит супервизор).
     m_isOpen = false;
     EmitStateDown();
-
-    NEUTRAL_REPORT_DEBUG("TransportCOM", "Поток чтения завершен для порта: " + ServiceTools::WorkPort(m_portName));
 }

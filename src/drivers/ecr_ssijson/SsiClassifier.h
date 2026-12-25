@@ -8,4 +8,5 @@ class SsiClassifier : public IFrameClassifier {
 public:
     Classification Classify(const PendingView& pending,
                             const std::vector<uint8_t>& frame) override;
+    bool IsPoll(const std::vector<uint8_t>& payload) const override;   ///< GetStatus
 };
