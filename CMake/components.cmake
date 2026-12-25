@@ -240,6 +240,8 @@ add_library(driver_ecr_privatjson_component OBJECT
     src/drivers/ecr_privatjson/EcrPrivatJsonDriver.cpp
     src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.h
     src/drivers/ecr_privatjson/EcrPrivatJsonAcquiring.cpp
+    src/drivers/ecr_privatjson/PrivatReceipt.h
+    src/drivers/ecr_privatjson/PrivatReceipt.cpp
 )
 set_target_properties(driver_ecr_privatjson_component PROPERTIES
     POSITION_INDEPENDENT_CODE ON

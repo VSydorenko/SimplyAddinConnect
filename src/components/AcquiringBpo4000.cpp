@@ -45,7 +45,7 @@ void AcquiringBpo4000::RegisterPaymentMethods() {
         if (!rrnValue.empty()) rrn = rrnValue;
         const std::string auth = PayloadStr(env, "approvalCode");
         if (!auth.empty()) authCode = auth;
-        slip = PayloadStr(env, "receiptText");
+        slip = env.judgement.receiptText;   // чистий текст; payload несе чек таким, як його дав термінал
     };
 
     // СуммаОперации читається назад у всіх чотирьох (Параметры[3]). Вона - з вердикту, а не з payload: термінал пише
