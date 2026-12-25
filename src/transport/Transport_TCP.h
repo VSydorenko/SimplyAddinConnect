@@ -77,8 +77,8 @@ private:
     // Клиентское подключение (неблокирующий connect + select + SO_ERROR).
     bool ConnectAsClient();
     // Резолв адреса без бесконечной блокировки: numeric (мгновенно) либо
-    // GetAddrInfoExW, не дольше waitMs (cancellable). Заполняет out.
-    bool ResolveWithDeadline(std::vector<ResolvedAddr>& out, int waitMs);
+    // GetAddrInfoExW до deadline (значення GetTickCount64, cancellable). Заполняет out.
+    bool ResolveWithDeadline(std::vector<ResolvedAddr>& out, ULONGLONG deadline);
 
     // Методы для чтения
     void ReadThreadFunction();

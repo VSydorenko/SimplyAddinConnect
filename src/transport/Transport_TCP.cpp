@@ -58,7 +58,7 @@ bool TransportTCP::Open()
     return ConnectAsClient();
 }
 
-bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out, int waitMs)
+bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out, ULONGLONG deadline)
 {
     out.clear();
     std::string portStr = std::to_string(m_port);
@@ -131,8 +131,10 @@ bool TransportTCP::ResolveWithDeadline(std::vector<ResolvedAddr>& out, int waitM
     else if (rc == WSA_IO_PENDING)
     {
         DWORD wr = WAIT_TIMEOUT;
-        for (int left = waitMs; left > 0 && wr == WAIT_TIMEOUT && !m_openCancelled; left -= CANCEL_STEP_MS)
-            wr = WaitForSingleObject(overlapped.hEvent, (std::min)(left, static_cast<int>(CANCEL_STEP_MS)));
+        // За годинником, а не лічбою кроків: кожне очікування триває довше за крок, і похибка накопичувалась би.
+        for (ULONGLONG now = GetTickCount64(); now < deadline && wr == WAIT_TIMEOUT && !m_openCancelled; now = GetTickCount64())
+            wr = WaitForSingleObject(overlapped.hEvent,
+                                     static_cast<DWORD>((std::min)(deadline - now, static_cast<ULONGLONG>(CANCEL_STEP_MS))));
         if (wr == WAIT_OBJECT_0)
         {
             int err = GetAddrInfoExOverlappedResult(&overlapped);
@@ -180,12 +182,13 @@ bool TransportTCP::ConnectAsClient()
     NEUTRAL_REPORT_INFO("TransportTCP", "Подключение к " + m_host + ":" + portStr);
 
     // Одна межа на весь Open: пошук імені й усі адреси разом (#151).
-    const ULONGLONG openDeadline = GetTickCount64() + static_cast<ULONGLONG>((std::max)(m_connectTimeoutMs, 0));
-    const int dnsWaitMs = m_connectTimeoutMs > 0 ? (std::min)(m_connectTimeoutMs, static_cast<int>(DNS_TIMEOUT_MS))
-                                                 : static_cast<int>(DNS_TIMEOUT_MS);
+    const ULONGLONG openStart = GetTickCount64();
+    const ULONGLONG openDeadline = openStart + static_cast<ULONGLONG>((std::max)(m_connectTimeoutMs, 0));
+    const ULONGLONG dnsDeadline = m_connectTimeoutMs > 0 ? (std::min)(openDeadline, openStart + DNS_TIMEOUT_MS)
+                                                         : openStart + DNS_TIMEOUT_MS;
 
     std::vector<ResolvedAddr> addrs;
-    if (!ResolveWithDeadline(addrs, dnsWaitMs))
+    if (!ResolveWithDeadline(addrs, dnsDeadline))
     {
         return false;   // сообщение об ошибке уже выдано
     }
