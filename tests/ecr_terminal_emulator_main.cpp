@@ -172,18 +172,30 @@ static std::string MerchantNumber(const std::string& merchantId) { return "EMU00
 
 // Відповідь фінансової операції. Відмова за протоколом (reject): error:true, responseCode, чек і
 // errorDescription - як у зразку рядків 452-463. reject-soft лишає error:false (порушення протоколу).
-// Чек розміткою, як у N950: ті самі рядки-мітки в тому самому порядку, решта вигадана.
+// Чек розміткою, як у N950: ті самі теги, class, id і рядки-мітки в тому самому порядку, решта вигадана.
 static std::string ReceiptMarkup(const Receipt& r, bool copy) {
-    const auto line = [](const std::string& text) { return "<p>" + text + "</p>"; };
     const bool refund = r.txnType == "5";
-    std::string out = "<html><body>" + line("ПРИВАТБАНК") + line("ТЕСТОВИЙ МЕРЧАНТ") + line("ЄДРПОУ: 00000000");
-    if (copy) out += line("Копія");
-    out += line(refund ? "ЗАЯВКА НА ПОВЕРНЕННЯ" : r.txnType == "3" ? "СКАСУВАННЯ" : "ОПЛАТА") + line("Сума: " + r.amount + " ГРН");
-    if (refund) out += line("Буде зарахована на карту") + line("після оплати повернення") + line("торговою точкою");
-    out += line(r.pan) + line("Підпис власника картки не потрібен") + line("AID: A0000000031010") + line("Чек № " + r.invoiceNumber)
-        + line("Пакет: 000001") + line("Мерчант: " + MerchantNumber(r.merchantId)) + line("Термінал № " + MerchantNumber(r.merchantId))
-        + line("Код авторизації: " + r.approvalCode) + line("RRN: " + r.rrn) + line(r.date + " " + r.time);
-    return out + "</body></html>";
+    const auto pair = [](const char* leftId, const std::string& left, const char* rightId, const std::string& right) {
+        return "<div class=\"block5\"><div class=\"pull-left\" id=\"" + std::string(leftId) + "\"> " + left
+            + "</div><div class=\"pull-right\" id=\"" + rightId + "\"> " + right + " </div></div>";
+    };
+    std::string out = R"(<div class="receipt"><div class="font-xl">ПРИВАТБАНК</div><div class="font-xs" id="receipt_header">)"
+        "     ТЕСТОВИЙ МЕРЧАНТ<br/>        вул.Тестова 1<br/>         ЄДРПОУ: 00000000<br/> </div>";
+    if (copy) out += R"(<div class="copy block overline underline">Копія</div>)";
+    out += R"(<div class="oper" id="oper">)" + std::string(refund ? "ЗАЯВКА НА ПОВЕРНЕННЯ" : r.txnType == "3" ? "СКАСУВАННЯ" : "ОПЛАТА")
+        + R"(</div><div class="block" id="report_info"> <div class="block font-xl" id="amount">Сума: )" + r.amount + " грн.</div>";
+    if (refund)
+        out += R"(<div class="block font-xxs" id="infoblock_top">Буде зарахована на карту<br />після оплати повернення<br />)"
+               "торговою точкою</div>";
+    else out += "     </div>";
+    out += R"(<div class="block5">Підпис власника картки не потрібен</div><div class="block5 align-right"> </div>)"
+           R"(<div class="block" id="masked_pan"> VISA CREDIT )" + r.pan + R"(</div><div class="block mt-10" id="aid"> AID: A0000000031010 </div>)"
+           R"(<div class="block mb0 font-s">)"
+        + pair("datetime", r.date + " " + r.time, "receipt_id", "Чек № " + r.invoiceNumber + " (Пакет: 1)")
+        + pair("merchant", "Мерчант: " + MerchantNumber(r.merchantId) + " ", "terminal_name", "Термінал № " + MerchantNumber(r.merchantId))
+        + pair("approval_code", "Код авторизації: " + r.approvalCode + " ", "rrn", "RRN: " + r.rrn)
+        + (refund ? "</div></div></div>" : "</div></div>");
+    return out;
 }
 
 // Ідентифікатор сеансу в тексті скасування (вигляд - як у N950).
