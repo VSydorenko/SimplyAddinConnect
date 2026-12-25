@@ -65,6 +65,9 @@ public:
     /**
      * @brief Установить обработчик ошибок
      * @param callback Функция обратного вызова
+     *
+     * Текст ошибки может иметь отметки чужого текста (ServiceTools::Foreign): в приёмники идёт как есть, в другое
+     * место - через SplitForeign(...).clean.
      */
     virtual void SetErrorCallback(ErrorCallback callback) = 0;
     

@@ -9,11 +9,12 @@ struct ResultEnvelope {
     std::string description;   ///< людиночитний опис
     nlohmann::json payload = nlohmann::json::object();  ///< корисне навантаження операції
     std::string deviceCode;    ///< сирий код пристрою як прийшов ("0005", "1001"); порожній, коли результат дала компонента
+    /// У description є чужий текст (ServiceTools::Foreign): журнал пише замість усього description позначку.
+    bool foreign = false;
 
     static ResultEnvelope Ok(nlohmann::json payload = nlohmann::json::object()) {
         return ResultEnvelope{ true, "OK", "", std::move(payload), "" };
     }
-    static ResultEnvelope Fail(std::string code, std::string description) {
-        return ResultEnvelope{ false, std::move(code), std::move(description), nlohmann::json::object(), "" };
-    }
+    /// description може мати фрагменти ServiceTools::Foreign: у конверт іде чистий текст і ознака foreign.
+    static ResultEnvelope Fail(std::string code, const std::string& description);
 };

@@ -39,6 +39,33 @@ namespace ServiceTools {
 bool EnableComponentLogging(AddInNative* component, const std::string& logLevel, const std::string& logFilePath);
 
 //=================================================================================================
+// Чужой текст в сообщениях
+//=================================================================================================
+
+/// Чужой фрагмент сообщения: e.what(), текст библиотеки, значение параметра. Ставит тот, кто составляет строку:
+/// "Ошибка печати: " + Foreign(e.what()). REPORT_*, AddError и ResultEnvelope::Fail отдают 1С текст без отметок,
+/// а в журнал вместо фрагмента пишут [приховано]. Из самого фрагмента служебные символы удаляются.
+std::string Foreign(std::string_view text);
+
+struct ForeignSplit {
+    std::string clean;      ///< для 1С: весь текст без служебных символов
+    std::string journal;    ///< для журнала: вместо чужих фрагментов [приховано]
+    bool foreign = false;   ///< в тексте был чужой фрагмент
+};
+/// Единственное место, где текст с отметками делится на два. Отметка без пары не открывает остального: без конца -
+/// чужое всё до конца строки, без начала - всё от предыдущего фрагмента.
+ForeignSplit SplitForeign(std::string_view text);
+
+/// Текст для 1С в UTF-16: без служебных символов.
+std::u16string WithoutForeignMarks(std::u16string text);
+
+/// Рабочий номер устройства в тексте сообщения. Вид тот же, что разрешён в args (Hiding::Device): значение такого вида
+/// остаётся как есть, иного - Foreign(значение). Только с ними причина «робочий номер» в report-args.json.
+std::string WorkPort(std::string_view port);       ///< COM-порт
+std::string WorkAddress(std::string_view value);   ///< хост, идентификатор устройства
+std::string WorkQueue(std::string_view name);      ///< имя очереди печати
+
+//=================================================================================================
 // Паспорт драйвера
 //=================================================================================================
 
@@ -157,6 +184,7 @@ uint32_t CalculateCRC32(const std::vector<uint8_t>& data);
  * @param message Сообщение
  * 
  * @details Уходит в журнал процесса событием msg; журнала нет - Warn и Error идут в OutputDebugString.
+ * Чужие фрагменты (Foreign) в обоих случаях заменены на [приховано].
  * Уровень error ещё и регистрирует ошибку для 1С: AddError с текстом "[метод] сообщение".
  */
 void ReportComponentEvent(AddInNative* component, const char* level, const char* method,

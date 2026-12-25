@@ -23,6 +23,7 @@ int main() {
 #include <windows.h>
 #include <shellapi.h>   // CommandLineToArgvW (windows.h не тягне його при WIN32_LEAN_AND_MEAN)
 #include <psapi.h>      // EnumProcessModules — перепис модулів для кейса 12
+#include <bcrypt.h>     // SHA-256 документа — кейс 19
 #include <string>
 #include <vector>
 #include <cstdio>
@@ -30,6 +31,8 @@ int main() {
 #include <cstring>
 #include <cwchar>
 #include <algorithm>
+#include <map>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
@@ -37,6 +40,7 @@ int main() {
 
 #pragma comment(lib, "shell32.lib")  // CommandLineToArgvW
 #pragma comment(lib, "psapi.lib")    // EnumProcessModules
+#pragma comment(lib, "bcrypt.lib")   // BCryptHash
 
 // SDK 1С (include/). types.h визначає WCHAR_T=wchar_t та ADDIN_API=__stdcall
 // лише коли задано _WINDOWS — його задає CMake для цієї цілі (див. CMakeLists).
@@ -384,9 +388,11 @@ static void removeJournal(const std::wstring& path) {
     for (const auto& file : journalFiles(path)) DeleteFileW(file.c_str());
 }
 // Кожен рядок файла й частин мусить бути JSON-об'єктом. texts — поля text подій msg
-// (у них лапки вже не екрановані), raw — байти файлів як є.
-static bool readJournal(const std::wstring& path, std::vector<std::string>& texts, std::string& raw) {
-    for (const auto& file : journalFiles(path)) {
+// (у них лапки вже не екрановані), raw — байти файлів як є, events — усі події від найстарішої.
+static bool readJournal(const std::wstring& path, std::vector<std::string>& texts, std::string& raw, std::vector<json>& events) {
+    std::vector<std::wstring> files = journalFiles(path);
+    std::reverse(files.begin(), files.end());   // .3 — найстаріша частина
+    for (const auto& file : files) {
         if (file != path && !pathExists(file)) continue;
         std::string data;
         if (!readFileText(file, data)) { printf("FAIL: журнал не прочитано: %s\n", w2u8(file).c_str()); return false; }
@@ -401,6 +407,7 @@ static bool readJournal(const std::wstring& path, std::vector<std::string>& text
                 return false;
             }
             if (event.value("ev", "") == "msg") texts.push_back(event.value("text", ""));
+            events.push_back(event);
         }
     }
     return true;
@@ -408,6 +415,59 @@ static bool readJournal(const std::wstring& path, std::vector<std::string>& text
 static size_t countTexts(const std::vector<std::string>& texts, const char* part) {
     return (size_t)std::count_if(texts.begin(), texts.end(),
         [part](const std::string& text) { return text.find(part) != std::string::npos; });
+}
+// Виклики CallUapki у журналі за порядком: call і ret з одним номером n.
+struct JournalCall { json call, ret; };
+static std::vector<JournalCall> uapkiCalls(const std::vector<json>& events) {
+    std::vector<JournalCall> calls;
+    for (const json& event : events) {
+        if (event.value("m", "") != "CallUapki") continue;
+        if (event.value("ev", "") == "call") calls.push_back({ event, json::object() });
+        else if (event.value("ev", "") == "ret" && !calls.empty() && calls.back().call["n"] == event["n"]) calls.back().ret = event;
+    }
+    return calls;
+}
+// Тексти повідомлень рівня Warn і Error: відмова ВызватьUAPKI дає рівно одне.
+static std::vector<std::string> troubles(const std::vector<json>& events) {
+    std::vector<std::string> texts;
+    for (const json& event : events) {
+        const std::string level = event.value("ev", "") == "msg" ? event.value("lvl", "") : "";
+        if (level == "warn" || level == "error") texts.push_back(level + ": " + event.value("text", ""));
+    }
+    return texts;
+}
+static std::string refusal(const std::string& method, long code) {
+    return "warn: Отказ UAPKI, метод " + method + ", errorCode " + std::to_string(code);
+}
+static json at(const json& event, const char* pointer) {
+    return event.is_object() ? event.value(json::json_pointer(pointer), json()) : json();
+}
+// Поля параметрів і відповіді, розібрані журналом; рядок сховано цілком — null.
+static json journalParams(const JournalCall& c) {
+    const json json_ = at(c.call, "/args/Params/json");
+    return json_.is_null() ? at(c.call, "/args/Params/kv") : json_;
+}
+static json journalAnswer(const JournalCall& c) { return at(c.ret, "/result/json"); }
+
+// Чого у журналі бути не сміє: назва -> значення. Шукає в сирому тексті й у кожному рядку та назві поля розібраних
+// подій. Друкує всі знайдені, а не перше; повертає їх кількість.
+using Marks = std::vector<std::pair<std::string, std::string>>;
+static bool hasText(const json& node, const std::string& text) {
+    if (node.is_string()) return node.get_ref<const std::string&>().find(text) != std::string::npos;
+    for (const auto& item : node.items()) {
+        if (node.is_object() && item.key().find(text) != std::string::npos) return true;
+        if (node.is_structured() && hasText(item.value(), text)) return true;
+    }
+    return false;
+}
+static int countLeaks(const std::string& raw, const std::vector<json>& events, const Marks& marks) {
+    int leaks = 0;
+    for (const auto& [name, value] : marks) {
+        const bool found = value.empty() || raw.find(value) != std::string::npos
+            || std::any_of(events.begin(), events.end(), [&value = value](const json& event) { return hasText(event, value); });
+        if (found) { ++leaks; printf("  FAIL: %s: %s\n", name.c_str(), value.empty() ? "мітка порожня" : "значення є у журналі"); }
+    }
+    return leaks;
 }
 static std::string b64encode(const std::vector<unsigned char>& in) {
     static const char* T =
@@ -530,7 +590,7 @@ static std::string buildOpen(const std::wstring& p12Path) {
     return p.dump();
 }
 // Той самий OPEN, але в ПЛОСКОМУ форматі "ключ=значення" — це друга гілка розбору в
-// ExecuteUapkiCommand (ParseParamsString), і саме її docs/integration-1c/uapki.md радить
+// ExecuteUapkiCommand (Hiding::ParsePairs), і саме її docs/integration-1c/uapki.md радить
 // «для простих методів без вкладень». Пароль тут іде в компоненту сирим рядком, тож
 // перевірка «пароля немає в лозі» мусить покривати обидва формати, а не лише JSON.
 static std::string buildOpenFlat(const std::wstring& p12Path) {
@@ -885,8 +945,8 @@ static bool case5_crossValidatePrro(const std::wstring& binDir, const std::wstri
 // ========================================================================
 // КЕЙС 6 — пароль контейнера НЕ потрапляє у файл лога
 // ========================================================================
-// Журнал вмикається через ИспользоватьЛогирование. Перевіряємо не наявність
-// маскування, а ВІДСУТНІСТЬ секрету: єдине, що справді має значення.
+// Журнал вмикається через ИспользоватьЛогирование. Перевіряємо ВІДСУТНІСТЬ секрету, а
+// доказ, що виклики в журналі є й паролі в них були, — позначка в call і errorCode в ret.
 static bool case6_passwordNotLogged(const std::wstring& binDir, const std::wstring& dataDir) {
     printf("== Case 6: пароль не потрапляє в лог ==\n");
     std::wstring dllName = std::wstring(L"SimplyAddinConnectWin") + ARCH_W + L".dll";
@@ -914,27 +974,34 @@ static bool case6_passwordNotLogged(const std::wstring& binDir, const std::wstri
 
     c.call("CLOSE", "");
 
-    // Другий OPEN — плоским форматом. Окрема гілка розбору (ParseParamsString), і саме
-    // вона колись клала сирий рядок з паролем у журнал; без цього прогону регресія
-    // повернулася б непоміченою.
+    // Другий OPEN — плоским форматом: окрема гілка розбору параметрів.
     r = c.call("OPEN", buildOpenFlat(p12));
     printf("  OPEN (плоский): %s\n", r.c_str());
     CHECK(errCode(r, j) == 0, "OPEN (плоский формат) errorCode == 0");
 
     c.call("CLOSE", "");
+
+    json wrong = json::parse(buildOpen(p12));
+    wrong["password"] = "mark-wrong6";
+    const long refused = errCode(c.call("OPEN", wrong.dump()), j);
+    CHECK(refused > 0, "OPEN з хибним паролем відхилено");
     c.call("DEINIT", "");
     c.unload();                              // закрити журнал перед читанням
 
     std::vector<std::string> texts;
     std::string raw;
-    CHECK(readJournal(logPath, texts, raw), "журнал прочитано, кожен рядок — JSON");
+    std::vector<json> events;
+    CHECK(readJournal(logPath, texts, raw, events), "журнал прочитано, кожен рядок — JSON");
     // Позитивний контроль: без подій про обидва OPEN «пароля немає» нічого не доводить.
-    CHECK(countTexts(texts, "Начало выполнения команды UAPKI: OPEN") == 2,
-          "у журналі є події про обидва OPEN");
-    CHECK(raw.find("testpassword") == std::string::npos && countTexts(texts, "testpassword") == 0,
-          "пароль ВІДСУТНІЙ у журналі (обидва OPEN: JSON і плоский формат)");
-    CHECK(countTexts(texts, "\"password\":\"***\"") + countTexts(texts, "\"password\": \"***\"") > 0,
-          "у журналі є замаскований password");
+    int opens = 0;
+    for (const JournalCall& one : uapkiCalls(events)) {
+        if (at(one.call, "/args/Method") != "OPEN") continue;
+        CHECK(at(journalParams(one), "/password") == json({ { "~", "str" }, { "empty", false } }), "call OPEN: замість пароля позначка без довжини");
+        CHECK(at(one.ret, "/result/json/errorCode") == (++opens < 3 ? 0 : refused), "ret OPEN: errorCode той, що дістала 1С");
+    }
+    CHECK(opens == 3, "у журналі є виклики всіх OPEN");
+    CHECK(troubles(events) == std::vector<std::string>{ refusal("OPEN", refused) }, "хибний пароль - одне повідомлення Warn; успішні виклики - жодного");
+    CHECK(countLeaks(raw, events, { { "пароль", "testpassword" }, { "хибний пароль", "mark-wrong6" } }) == 0, "пароль ВІДСУТНІЙ у журналі (обидва OPEN: JSON і плоский формат)");
     removeJournal(logPath);
     return true;
 }
@@ -1851,18 +1918,19 @@ static bool case14_zeroProvidersIsError(const std::wstring& binDir) {
     c.unload();                              // закрити журнал перед читанням
     std::vector<std::string> texts;
     std::string raw;
-    CHECK(readJournal(logPath, texts, raw), "журнал прочитано, кожен рядок — JSON");
+    std::vector<json> events;
+    CHECK(readJournal(logPath, texts, raw, events), "журнал прочитано, кожен рядок — JSON");
     // Позитивний контроль ПЕРЕД перевіркою відсутності: доводить, що кодування журналу й
     // літерала збігаються. Без нього «рядка немає» зеленіло б і тоді, коли пошук
     // просто не вміє знайти кирилицю (testing-rules, правило 2).
-    // Контроль кодування — рядок ProvidersLoadedOrFail, що пишеться НЕЗАЛЕЖНО від
-    // порядку логування вердикту (і до виправлення, і після).
-    CHECK(countTexts(texts, "Провайдеры НКИ не загружены") > 0,
-          "у журналі є рядок ProvidersLoadedOrFail (позитивний контроль кодування)");
-    CHECK(countTexts(texts, "Команда UAPKI INIT завершилась с ошибкой") > 0,
-          "у журналі ЗАПИСАНО вердикт помилки INIT — 1С отримала 502");
-    CHECK(countTexts(texts, "Команда UAPKI INIT выполнена успешно") == 0,
-          "у журналі НЕМАЄ вердикту успіху INIT");
+    CHECK(troubles(events) == std::vector<std::string>{ refusal("INIT", 502) }, "про відмову одне повідомлення: Warn з кодом 502");
+    const std::vector<JournalCall> calls = uapkiCalls(events);
+    CHECK(calls.size() == 1, "у журналі рівно один виклик");
+    const json answer = journalAnswer(calls[0]);
+    CHECK(at(answer, "/errorCode") == 502, "ret INIT несе 502 — те саме, що отримала 1С");
+    CHECK(at(answer, "/error") == "NO_CM_PROVIDERS_LOADED: [приховано]", "ret INIT: код помилки видно, каталог — ні");
+    CHECK(at(answer, "/uapkiResponse/result/countCmProviders") == 0, "ret INIT: відповідь бібліотеки з нулем провайдерів видно");
+    CHECK(countLeaks(raw, events, { { "каталог провайдерів", fwd(binDir) } }) == 0, "каталогу провайдерів у журналі немає");
     removeJournal(logPath);
     return true;
 }
@@ -1913,14 +1981,22 @@ static bool case15_idempotentInit(const std::wstring& binDir) {
     c.unload();                              // закрити журнал перед читанням
     std::vector<std::string> texts;
     std::string raw;
-    CHECK(readJournal(logPath, texts, raw), "журнал прочитано, кожен рядок — JSON");
+    std::vector<json> events;
+    CHECK(readJournal(logPath, texts, raw, events), "журнал прочитано, кожен рядок — JSON");
     // Позитивний контроль ПЕРЕД перевіркою відсутності: доводить, що кодування журналу й
     // літерала збігаються. Без нього «рядка немає» зеленіло б і тоді, коли пошук
     // просто не вміє знайти кирилицю (testing-rules, правило 2).
-    CHECK(countTexts(texts, "Команда UAPKI INIT выполнена успешно") > 0,
-          "у журналі є вердикт успіху INIT (позитивний контроль кодування)");
-    CHECK(countTexts(texts, "Команда UAPKI INIT завершилась с ошибкой") == 0,
-          "у журналі НЕМАЄ вердикту помилки INIT — журнал каже те саме, що отримала 1С");
+    CHECK(countTexts(texts, "Повторный INIT") > 0,
+          "у журналі є рядок про повторний INIT (позитивний контроль кодування)");
+    CHECK(troubles(events) == std::vector<std::string>{ refusal("OPEN", ecOpen) }, "Warn лише про відмову OPEN: зведений повторний INIT його не дає");
+    std::vector<json> inits;
+    for (const JournalCall& one : uapkiCalls(events))
+        if (at(one.call, "/args/Method") == "INIT") inits.push_back(journalAnswer(one));
+    CHECK(inits.size() == 2, "у журналі обидва виклики INIT");
+    CHECK(at(inits[0], "/errorCode") == 0 && at(inits[1], "/errorCode") == 0,
+          "ret обох INIT несе errorCode 0 — журнал каже те саме, що отримала 1С");
+    CHECK(at(inits[1], "/result/alreadyInitialized") == true && at(inits[1], "/result/countCmProviders") == 1,
+          "ret INIT #2 несе alreadyInitialized і число провайдерів");
     removeJournal(logPath);
     return true;
 }
@@ -1965,6 +2041,11 @@ static bool case17_initConfigMismatch(const std::wstring& binDir) {
     const std::wstring dllPath = binDir + L"\\SimplyAddinConnectWin" + ARCH_W + L".dll";
     Component c;
     if (!c.load(dllPath)) return false;
+    wchar_t tmpDir[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmpDir);
+    const std::wstring logPath = std::wstring(tmpDir) + L"sac_case17_" + std::to_wstring(GetCurrentProcessId()) + L".log";
+    removeJournal(logPath);
+    CHECK(c.enableLogging(L"Warn", logPath), "лог увімкнено на рівні Warn");
 
     json a; a["offline"] = true;
     json j;
@@ -1995,7 +2076,14 @@ static bool case17_initConfigMismatch(const std::wstring& binDir) {
     CHECK(!j["result"].contains("alreadyInitialized"), "INIT(B) після DEINIT — справжня ініціалізація");
     CHECK(j["result"]["countCmProviders"].get<long>() == 1, "INIT(B) після DEINIT: countCmProviders == 1");
 
-    c.unload();
+    c.unload();                              // закрити журнал перед читанням
+    std::vector<std::string> texts;
+    std::string raw;
+    std::vector<json> events;
+    CHECK(readJournal(logPath, texts, raw, events), "журнал прочитано, кожен рядок — JSON");
+    CHECK(uapkiCalls(events).empty(), "на рівні Warn викликів у журналі немає");
+    CHECK(troubles(events) == std::vector<std::string>{ refusal("INIT", 4106) }, "відмову на рівні Warn видно: одне повідомлення про INIT(B)");
+    removeJournal(logPath);
     return true;
 }
 
@@ -2069,11 +2157,210 @@ static bool case18_jsonErrorNotShownTo1C(const std::wstring& binDir, const std::
 }
 
 // ========================================================================
+// КЕЙС 19 — журнал на Trace показує хід роботи ЕЦП і не показує значень.
+// Кожне приховане значення позначено міткою: вигадані — у запитах, справжні (підпис,
+// сертифікат, ім'я власника) беруться з відповідей, які отримала 1С. Мітки шукаються в
+// усьому журналі, а не в певних полях. Доказ, що шукати було де, — call і ret кожного виклику.
+// ========================================================================
+static std::string sha256Hex(const std::vector<unsigned char>& data) {
+    unsigned char digest[32] = {};
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, const_cast<PUCHAR>(data.data()), (ULONG)data.size(), digest, sizeof(digest)) != 0)
+        return {};
+    std::string hex;
+    for (const unsigned char byte : digest) { char two[3]; std::snprintf(two, sizeof(two), "%02x", byte); hex += two; }
+    return hex;
+}
+// Шматок із середини довгого значення: обрізане на початку чи в кінці теж знайдеться.
+static std::string middle(const std::string& text) { return text.size() < 48 ? text : text.substr(text.size() / 2 - 20, 40); }
+
+static bool case19_journalHidesValues(const std::wstring& binDir, const std::wstring& dataDir) {
+    printf("== Case 19: журнал ЕЦП на Trace — хід видно, значень немає ==\n");
+    const std::wstring tmp = makeTempDir(L"MarkDir19");
+    const std::wstring p12 = tmp + L"\\key.p12";
+    CHECK(CopyFileW((dataDir + L"\\test-diia.p12").c_str(), p12.c_str(), FALSE), "сховище скопійовано в тимчасову теку");
+    CreateDirectoryW((tmp + L"\\certs").c_str(), nullptr);
+    CreateDirectoryW((tmp + L"\\crls").c_str(), nullptr);
+    std::string trusted;
+    for (const wchar_t* prefix : { CERT_PREFIX_SIGN, CERT_PREFIX_ENCRYPT }) {
+        std::wstring cert;
+        CHECK(findCertByPrefix(dataDir + L"\\certs", prefix, cert)
+              && CopyFileW(cert.c_str(), (tmp + L"\\certs" + cert.substr(cert.find_last_of(L'\\'))).c_str(), FALSE)
+              && readCertB64(cert, trusted), "сертифікат скопійовано");
+    }
+    const std::wstring logPath = tmp.substr(0, tmp.find_last_of(L'\\')) + L"\\sac_case19_" + std::to_wstring(GetCurrentProcessId()) + L".log";
+    removeJournal(logPath);
+
+    Component c;
+    if (!c.load(binDir + L"\\SimplyAddinConnectWin" + ARCH_W + L".dll")) return false;
+    CHECK(c.enableLogging(L"Trace", logPath), "лог увімкнено");
+
+    struct Made { std::string method; long errorCode; };
+    std::vector<Made> made;
+    json j;
+    const auto run = [&](const std::string& method, const std::string& params) {
+        const long code = errCode(c.call(method, params), j);
+        printf("  %s: errorCode %ld\n", method.c_str(), code);
+        made.push_back({ method, code });
+        return code;
+    };
+
+    Marks marks = {
+        { "тека сховища, сертифікатів і СВС", "MarkDir19" }, { "адреса проксі", "mark-proxy19" }, { "облікові дані проксі", "mark-login19" },
+        { "адреса TSP", "mark-tsp19" }, { "довірений сертифікат", middle(trusted) }, { "пароль OPEN", "testpassword" },
+        { "користувач", "mark-user19" }, { "пароль у битому JSON", "mark-broken19" }, { "незнайомий метод", "MARK_METHOD19" },
+        { "параметр незнайомого методу", "mark-unknown19" }, { "новий пароль, JSON", "mark-new19" }, { "новий пароль, ключ=значення", "mark-flat19" },
+        { "ідентифікатор ключа", KEY_ID }, { "ідентифікатор шифрувального ключа", KEY_ID_ENCRYPT }, { "ідентифікатор документа", "mark-doc19" } };
+
+    { json p;
+      p["offline"] = true;
+      p["certCache"]["path"] = fwd(tmp) + "/certs/";
+      p["certCache"]["trustedCerts"] = json::array({ trusted });
+      p["crlCache"]["path"] = fwd(tmp) + "/crls/";
+      p["proxy"]["url"] = "http://mark-proxy19.invalid:3128";
+      p["proxy"]["credentials"] = "mark-login19:mark-login19";
+      p["tsp"]["url"] = "http://mark-tsp19.invalid/tsp";
+      CHECK(run("INIT", p.dump()) == 0, "INIT з проксі"); }
+
+    CHECK(run("MARK_METHOD19", R"({"password":"mark-unknown19"})") != 0, "незнайомий метод відхилено");
+    // Обірвано посеред пароля: саме такий шматок бібліотека розбору цитує у своєму тексті помилки.
+    CHECK(run("OPEN", R"({"password":"mark-broken19)") == 400, "битий JSON -> 400");
+
+    { json p = json::parse(buildOpen(p12));
+      p["mode"] = "RW";
+      p["username"] = "mark-user19";
+      CHECK(run("OPEN", p.dump()) == 0, "OPEN з файла"); }
+
+    // Документ від 1 КБ: коротший хеша в журналі не має.
+    std::string text;
+    while (text.size() < 1500) text += "The quick brown fox jumps over the lazy dog ";
+    const std::vector<unsigned char> document(text.begin(), text.end());
+    const std::string documentB64 = b64encode(document);
+    marks.push_back({ "документ", middle(documentB64) });
+
+    { json p; p["id"] = KEY_ID;
+      CHECK(run("SELECT_KEY", p.dump()) == 0, "SELECT_KEY, підписний ключ"); }
+    const std::string certificate = j["result"].value("certificate", "");
+    marks.push_back({ "сертифікат ключа", middle(certificate) });
+    marks.push_back({ "certId", middle(j["result"].value("certId", "")) });
+
+    { json p = json::parse(buildSign());
+      p["dataTbs"][0]["id"] = "mark-doc19";
+      p["dataTbs"][0]["bytes"] = documentB64;
+      CHECK(run("SIGN", p.dump()) == 0, "SIGN"); }
+    const json signature = j["result"]["signatures"][0];
+    std::vector<unsigned char> signatureBytes;
+    CHECK(b64decode(signature.value("bytes", ""), signatureBytes), "підпис розкодовано");
+    marks.push_back({ "підпис", middle(signature.value("bytes", "")) });
+    marks.push_back({ "геш документа", signature.value("messageDigest", "") });
+
+    { json p; p["bytes"] = certificate;
+      CHECK(run("CERT_INFO", p.dump()) == 0, "CERT_INFO"); }
+    const json certInfo = j["result"];
+    for (const char* person : { "subject", "issuer" })
+        for (const auto& item : certInfo[person].items())        // усе, крім коду країни
+            if (item.value().get<std::string>().size() > 2) marks.push_back({ std::string(person) + "." + item.key(), item.value().get<std::string>() });
+    marks.push_back({ "ім'я власника", certInfo["subject"].value("CN", "") });
+    marks.push_back({ "відкритий ключ", middle(certInfo["subjectPublicKeyInfo"].value("publicKey", "")) });
+
+    { json p; p["id"] = KEY_ID_ENCRYPT;
+      CHECK(run("SELECT_KEY", p.dump()) == 0, "SELECT_KEY, шифрувальний ключ"); }
+    { json p, to;
+      to["certId"] = j["result"].value("certId", "");
+      to["kdfAlgo"] = "1.2.804.2.1.1.1.1.3.7";
+      to["keyWrapAlgo"] = "1.2.804.2.1.1.1.1.1.3.11";
+      p["content"]["bytes"] = documentB64;
+      p["content"]["encryptionAlgo"] = "1.2.804.2.1.1.1.1.1.3.3.2";
+      p["recipientInfos"] = json::array({ to });
+      CHECK(run("ENCRYPT", p.dump()) == 0, "ENCRYPT"); }
+    const std::string encrypted = j["result"].value("bytes", "");
+    marks.push_back({ "зашифровані дані", middle(encrypted) });
+    { json p; p["bytes"] = encrypted;
+      CHECK(run("DECRYPT", p.dump()) == 0, "DECRYPT"); }
+    CHECK(j["result"]["content"].value("bytes", "") == documentB64, "розшифровано той самий документ");
+
+    CHECK(run("CHANGE_PASSWORD", R"({"newPassword":"mark-new19"})") == 0, "CHANGE_PASSWORD, JSON");
+    CHECK(run("CHANGE_PASSWORD", "newPassword='mark-flat19,x=1'") == 0, "CHANGE_PASSWORD, ключ=значення, пароль із комою");
+    CHECK(run("CLOSE", "") == 0, "CLOSE");
+
+    // Відкрилось новим паролем — бібліотека дістала його цілим, з комою і знаком рівності.
+    std::vector<unsigned char> storage;
+    CHECK(readFileBytes(p12, storage), "сховище прочитано");
+    const std::string storageB64 = b64encode(storage);
+    marks.push_back({ "сховище ключа", middle(storageB64) });
+    { json p;
+      p["provider"] = "PKCS12";
+      p["storage"] = "file://memory";
+      p["password"] = "mark-flat19,x=1";
+      p["mode"] = "RO";
+      p["openParams"]["bytes"] = storageB64;
+      CHECK(run("OPEN", p.dump()) == 0, "OPEN з пам'яті новим паролем"); }
+    CHECK(run("CLOSE", "") == 0, "CLOSE");
+    CHECK(run("DEINIT", "") == 0, "DEINIT");
+    c.unload();                              // закрити журнал перед читанням
+
+    std::vector<std::string> texts;
+    std::string raw;
+    std::vector<json> events;
+    CHECK(readJournal(logPath, texts, raw, events), "журнал прочитано, кожен рядок — JSON");
+
+    // Позитивний контроль: кожен виклик у журналі є, з методом, errorCode, який дістала 1С, і тривалістю.
+    const std::vector<JournalCall> calls = uapkiCalls(events);
+    CHECK(calls.size() == made.size(), "у журналі кожен виклик ЕЦП");
+    const json hidden = { { "~", "str" }, { "empty", false } };
+    int failed = 0;
+    const auto check = [&failed](bool good, const std::string& name) {
+        printf("  %s: %s\n", good ? "ok" : "FAIL", name.c_str());
+        if (!good) ++failed;
+    };
+    std::map<std::string, std::vector<size_t>> byMethod;
+    for (size_t i = 0; i < calls.size(); ++i) {
+        const JournalCall& one = calls[i];
+        byMethod[made[i].method].push_back(i);
+        check(at(one.ret, "/ms").is_number(), made[i].method + ": ms");
+        if (made[i].method == "MARK_METHOD19") {       // приховано весь виклик, видно лише те, що він був
+            check(at(one.call, "/args") == json({ { "Method", hidden }, { "Params", hidden } }), "незнайомий метод: і назва, і параметри - позначки");
+            check(at(one.ret, "/result/~0") == "str", "незнайомий метод: відповідь - позначка");
+            continue;
+        }
+        check(at(one.call, "/args/Method") == made[i].method, made[i].method + ": метод");
+        check(at(one.ret, "/result/json/errorCode") == made[i].errorCode, made[i].method + ": errorCode той, що дістала 1С");
+    }
+    const auto call = [&](const char* method, size_t index = 0) -> const JournalCall& { return calls[byMethod.at(method).at(index)]; };
+    const auto bytes = [](const std::vector<unsigned char>& data, bool hashed) {
+        json mark = { { "~", "str" }, { "len", data.size() } };
+        if (hashed) mark["sha256"] = sha256Hex(data);
+        return mark;
+    };
+
+    check(troubles(events) == std::vector<std::string>{ refusal("[приховано]", 4100), refusal("OPEN", 400) },
+          "відмови - по одному Warn: код незнайомого методу видно, назви немає; успішні виклики - жодного");
+    check(at(call("OPEN", 0).call, "/args/Params") == hidden, "битий JSON - одна позначка");
+    check(at(call("OPEN", 0).ret, "/result/json/error") == "Invalid JSON parameters", "битий JSON: причину видно");
+    check(at(journalParams(call("OPEN", 1)), "/storage") == json({ { "~", "path" }, { "place", at(journalParams(call("INIT")), "/certCache/path/place") }, { "ext", ".p12" } }),
+          "OPEN з файла: вид місця й розширення");
+    check(at(journalParams(call("OPEN", 2)), "/openParams/bytes") == bytes(storage, false), "OPEN з пам'яті: довжина сховища без хеша");
+    for (size_t i : { size_t(0), size_t(1) })
+        check(at(journalParams(call("CHANGE_PASSWORD", i)), "/newPassword") == hidden, "CHANGE_PASSWORD: замість пароля позначка без довжини");
+    check(at(journalParams(call("SIGN")), "/dataTbs/0/bytes") == bytes(document, true), "SIGN: довжина й sha256 документа");
+    check(at(journalAnswer(call("SIGN")), "/result/signatures/0/bytes") == bytes(signatureBytes, true), "SIGN: довжина й sha256 підпису");
+    check(at(journalAnswer(call("DECRYPT")), "/result/content/bytes") == bytes(document, false), "DECRYPT: довжина без хеша");
+    // Однакове за змістом ім'я в іншому місці дозволу не дістає.
+    check(at(journalAnswer(call("CERT_INFO")), "/result/serialNumber") == certInfo["serialNumber"], "CERT_INFO: serialNumber сертифіката видно");
+    check(at(journalAnswer(call("CERT_INFO")), "/result/subject") == json({ { "~", "obj" } }), "CERT_INFO: власника приховано цілком");
+
+    failed += countLeaks(raw, events, marks);
+    CHECK(failed == 0, "журнал: метод, errorCode і ms кожного виклику є, прихованих значень немає");
+    removeJournal(logPath);
+    rmrf(tmp);
+    return true;
+}
+
+// ========================================================================
 // main / CLI
 // ========================================================================
 static void usage() {
     printf(
-        "native_host <case 1..18> [mainDll] [dataDir] [binDir] [prroDir] [outSig]\n"
+        "native_host <case 1..19> [mainDll] [dataDir] [binDir] [prroDir] [outSig]\n"
         "  case     : номер сценарію (окремий процес на кейс — INIT раз на процес)\n"
         "  mainDll  : шлях до головної DLL (деф.: <binDir>/SimplyAddinConnectWin"
 #ifdef _WIN64
@@ -2100,7 +2387,7 @@ int main() {
 
     if (argc < 2) { usage(); LocalFree(wargv); return 2; }
     int kase = _wtoi(wargv[1]);
-    if (kase < 1 || kase > 18) { printf("Невідомий кейс: %s\n", w2u8(wargv[1]).c_str()); usage(); LocalFree(wargv); return 2; }
+    if (kase < 1 || kase > 19) { printf("Невідомий кейс: %s\n", w2u8(wargv[1]).c_str()); usage(); LocalFree(wargv); return 2; }
 
     std::wstring binDir  = argAt(4)[0] ? std::wstring(argAt(4)) : u8to16(HOST_BIN_DIR);
     std::wstring dataDir = argAt(3)[0] ? std::wstring(argAt(3)) : u8to16(HOST_DATA_DIR);
@@ -2149,6 +2436,7 @@ int main() {
             case 16: pass = case16_exitWithLoadedDll(binDir);                  break;
             case 17: pass = case17_initConfigMismatch(binDir);                 break;
             case 18: pass = case18_jsonErrorNotShownTo1C(binDir, dataDir);     break;
+            case 19: pass = case19_journalHidesValues(binDir, dataDir);        break;
         }
     } catch (const std::exception& e) {
         printf("FATAL: незловлений виняток: %s\n", e.what());

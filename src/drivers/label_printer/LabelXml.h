@@ -13,6 +13,8 @@ namespace labelprinter {
 // Value-семантика: відсутній атрибут Value != порожній рядок -> std::optional без значення.
 class LabelXml {
 public:
+    /// err від ParseLabelsTable і ParseConnectionParameters може мати позначки чужого тексту (ServiceTools::Foreign):
+    /// у приймачі йде як є, в інше місце - через SplitForeign(...).clean.
     static bool ParseLabelsTable(const std::string& xml, LabelBatch& out, std::string& err);
     static bool ParseConnectionParameters(const std::string& xml, DeviceProfile& out, std::string& err);
 

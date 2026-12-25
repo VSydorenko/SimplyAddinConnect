@@ -33,4 +33,7 @@ public:
 private:
     // Метод для регистрации методов компонента
     void RegisterMethods();
+
+    // Что из параметров и ответа видно в журнале: UapkiHidingRules
+    const Hiding::Table& JournalRules() const override;
 };

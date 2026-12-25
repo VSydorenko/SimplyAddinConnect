@@ -26,6 +26,7 @@ endif()
 # Лінкує OBJECT-бібліотеки ядра напряму; платформа 1С емулюється моками.
 # ---------------------------------------------------------------------------
 add_executable(core_selftest core_selftest.cpp
+    $<TARGET_OBJECTS:platform_component>   # ResultEnvelope::Fail - приймач чужого тексту
     $<TARGET_OBJECTS:base_component>
     $<TARGET_OBJECTS:helpers_component>
 )
@@ -69,6 +70,32 @@ target_compile_definitions(journal_selftest PRIVATE _WINDOWS UNICODE _UNICODE)
 target_link_libraries(journal_selftest PRIVATE mpr advapi32)
 if(MSVC)
     target_compile_options(journal_selftest PRIVATE /utf-8)
+endif()
+
+# ---------------------------------------------------------------------------
+# hiding_selftest — L0.13-харнес приховування даних журналу (без 1С, без UAPKI).
+# Таблиці правил класів і протоколів - дані, тож лінкуються сюди без самих класів.
+# ---------------------------------------------------------------------------
+add_executable(hiding_selftest hiding_selftest.cpp
+    $<TARGET_OBJECTS:hiding_tables_component>
+    $<TARGET_OBJECTS:base_component>
+    $<TARGET_OBJECTS:helpers_component>
+)
+set_target_properties(hiding_selftest PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    OUTPUT_NAME "hiding_selftest${_TEST_ARCH_SUFFIX}"
+)
+target_include_directories(hiding_selftest PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src
+    ${NLOHMANN_JSON_INCLUDE_DIR}
+)
+target_compile_definitions(hiding_selftest PRIVATE _WINDOWS UNICODE _UNICODE
+    HIDING_CASES="${CMAKE_SOURCE_DIR}/tests/data/journal/hiding-cases.json"
+)
+if(MSVC)
+    target_compile_options(hiding_selftest PRIVATE /utf-8)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -230,6 +257,7 @@ add_executable(label_printer_selftest ${CMAKE_SOURCE_DIR}/tests/label_printer_se
 target_sources(label_printer_selftest PRIVATE
     $<TARGET_OBJECTS:bpo_facade_component>             # BpoFacadeBase — база фасаду принтера
     $<TARGET_OBJECTS:label_facade_component>           # БПО-фасад AddinLabelPrinter (смоук через CreateObject)
+    $<TARGET_OBJECTS:hiding_tables_component>          # таблиця правил журналу принтера
     $<TARGET_OBJECTS:driver_label_printer_component>   # LabelRaster/GfEncoder/BarcodeZpl/LabelPrinterDriver
     $<TARGET_OBJECTS:platform_component>               # ResultEnvelope (результат операції драйвера)
     $<TARGET_OBJECTS:transport_component>              # TransportSpoolerRaw (Winspool RAW) + TCP/COM
@@ -324,7 +352,8 @@ set_target_properties(label_native_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_
 target_include_directories(label_native_host PRIVATE
     ${CMAKE_SOURCE_DIR}/include            # SDK 1С: ComponentBase.h, AddInDefBase.h, IMemoryManager.h
     ${CMAKE_SOURCE_DIR}/src                # support/LabelEmulator.h тягне заголовки з src-контексту
-    ${CMAKE_SOURCE_DIR})                   # корінь: "support/LabelEmulator.h"
+    ${CMAKE_SOURCE_DIR}                    # корінь: "support/LabelEmulator.h"
+    ${NLOHMANN_JSON_INCLUDE_DIR})          # розбір рядків журналу
 # _WINDOWS — КРИТИЧНО: types.h саме за ним вмикає WCHAR_T=wchar_t та ADDIN_API=__stdcall;
 # головна DLL зібрана з _WINDOWS, тож ABI (vtable calling convention) мусить збігатися.
 target_compile_definitions(label_native_host PRIVATE _WINDOWS UNICODE _UNICODE
